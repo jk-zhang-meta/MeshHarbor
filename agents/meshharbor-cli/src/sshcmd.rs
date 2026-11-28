@@ -460,7 +460,7 @@ impl ScpPlan {
 /// `device:path` → `Some(("device", "path"))`, by OpenSSH's own rule: a colon
 /// before any slash. A leading colon, or a Windows drive (`C:\x`, `C:/x`), is
 /// local. `[addr]:path` names a device by its overlay IPv6 address.
-fn remote_part(arg: &str) -> Option<(&str, &str)> {
+pub(crate) fn remote_part(arg: &str) -> Option<(&str, &str)> {
     if let Some(rest) = arg.strip_prefix('[') {
         let (inside, after) = rest.split_once(']')?;
         return after.strip_prefix(':').map(|path| (inside, path));
@@ -479,7 +479,7 @@ fn remote_part(arg: &str) -> Option<(&str, &str)> {
 /// `~/x` → `x`, `~` → `` (the home directory). The device's SFTP server
 /// starts in the account's home, so a relative path IS home-relative there,
 /// and this works against a server with no `expand-path` extension too.
-fn home_relative(path: &str) -> String {
+pub(crate) fn home_relative(path: &str) -> String {
     if path == "~" {
         return String::new();
     }

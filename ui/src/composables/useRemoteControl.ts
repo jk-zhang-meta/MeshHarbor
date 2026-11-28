@@ -56,6 +56,7 @@ import {
   DEFAULT_RCAS_SHARPNESS,
   type SharpenMode,
 } from '@/workers/rc-fsr-render'
+import { StreamingSha256, hashBlobSha256Hex } from '@/utils/sha256'
 
 /**
  * Remote-control session state machine driven from the controller browser.
@@ -5250,7 +5251,8 @@ export function useRemoteControl(
     name?: string
     size?: number | null
     mime?: string
-    resolve: (meta: { name: string; size: number | null; mime?: string }) => void
+    etag?: string
+    resolve: (meta: { name: string; size: number | null; mime?: string; etag?: string }) => void
     reject: (err: Error) => void
     timer: ReturnType<typeof setTimeout>
   }
@@ -7264,10 +7266,12 @@ export function useRemoteControl(
     write: (data: Uint8Array | ArrayBuffer) => Promise<void>
     close: () => Promise<void>
     abort: (reason?: unknown) => Promise<void>
+    seek?: (position: number) => Promise<void>
+    truncate?: (size: number) => Promise<void>
   }
   type DownloadEntry = {
     kind: 'download'
-    status: 'pending' | 'settled'
+    status: 'pending' | 'pending-resume' | 'finalizing' | 'settled'
     resolve: DownloadResolve
     reject: (err: Error) => void
     // Sink: either a streaming writable (Chrome) OR a Blob accumulator
@@ -7281,6 +7285,22 @@ export function useRemoteControl(
     bytesReceived: number
     expectedSize: number | null
     mime?: string
+    isFolder?: boolean
+    etag?: string
+    requestedOffset?: number
+    requestedLength?: number
+    skipFinalize?: boolean
+    hasPendingBlob?: boolean
+    pendingWriteBytes?: number
+    segmentStartOffset: number
+    segmentBytes: number
+    segmentHasher: StreamingSha256
+    writeChain: Promise<void>
+    writeError: Error | null
+    /** Transfers-panel row id (stays stable across re-ids). */
+    transferRowId: string
+    onDcClosed?: () => void
+    onEtagMismatch?: (message: string) => void
   }
   /**
    * Upload entry. rc.19 carries enough context to re-pump after a
@@ -7305,21 +7325,58 @@ export function useRemoteControl(
     file: File
     relPath?: string
     destPath?: string
+    expectedSha256?: string
+    /** Transfers-panel row id (stays stable if fresh-begin rebinds wire id). */
+    transferRowId: string
+    onDcClosed?: () => void
   }
   type RegistryEntry = UploadEntry | DownloadEntry
   const filesRegistry = new Map<string, RegistryEntry>()
+  /** Monotonic generation incremented on explicit disconnect() or fresh non-reconnect
+   *  connect(). Binds resumable upload/download retry loops to their originating
+   *  session so a cancelled/disconnected transfer can NEVER resume onto another agent. */
+  let disconnectGeneration = 0
 
-  /**
-   * rc.19: awaiters for `files:resumed { id, accepted_offset }`
-   * replies during the resume handshake window. Separate from
-   * `filesRegistry` because the resume wrapper needs the
-   * resumed reply BEFORE the entry transitions back to `'pending'`
-   * — routing through `filesRegistry.get(id)` would race with the
-   * close-handler's `'pending-resume'` patch. Shape mirrors the
-   * `pendingDirRequests` pattern used for `files:dir-list`.
-   */
+  function parseStrictSha256Hex(raw: unknown): { valid: boolean; value: string | null } {
+    // Only `undefined` (field omitted by an older 0.5.0 agent) counts as absent;
+    // explicit JSON `null`, empty strings, or non-64-hex values fail closed.
+    if (raw === undefined) return { valid: true, value: null }
+    if (typeof raw === 'string' && /^[0-9a-f]{64}$/i.test(raw)) {
+      return { valid: true, value: raw.toLowerCase() }
+    }
+    return { valid: false, value: null }
+  }
+
+  function settleAllFileTransfersOnDisconnect(reason: string): void {
+    activeDownloadId = null
+    for (const [id, w] of Array.from(pendingResumePromises.entries())) {
+      clearTimeout(w.timer)
+      pendingResumePromises.delete(id)
+      w.reject(new Error(reason))
+    }
+    for (const id of Array.from(filesRegistry.keys())) {
+      const entry = filesRegistry.get(id)
+      if (!entry || entry.status === 'settled' || entry.status === 'finalizing') continue
+      const settled = settleEntry(id)
+      if (!settled) continue
+      const rowId = settled.transferRowId || id
+      patchTransfer(rowId, { status: 'error', error: reason })
+      if (settled.kind === 'download' && settled.writable) {
+        void settled.writeChain
+          .catch(() => {})
+          .then(() => settled.writable?.abort(reason).catch(() => {}))
+      }
+      settled.onDcClosed?.()
+      settled.reject(new Error(reason))
+    }
+  }
+
+  type ResumeReply = {
+    acceptedOffset: number
+    prefixSha256?: string
+  }
   type ResumeWaiter = {
-    resolve: (acceptedOffset: number) => void
+    resolve: (reply: ResumeReply) => void
     reject: (err: Error) => void
     timer: ReturnType<typeof setTimeout>
   }
@@ -9542,6 +9599,7 @@ export function useRemoteControl(
       }
       const livePc = pc
       if (!livePc) return // unreachable: 'proceed' implies pc exists (TS narrowing only)
+      const readySid = typeof msg.session_id === 'string' ? msg.session_id : sessionId.value
       // FR-121 — under zones, the local agent's relay joins the servers
       // before the offer; a probe still running gets a short wait here (never
       // before the request), and what it finds rides the offer.
@@ -9552,7 +9610,7 @@ export function useRemoteControl(
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
         ])
         if (found && !sessionLocalRelay) sessionLocalRelay = found
-        if (!pc || pc !== livePc) return
+        if (!pc || pc !== livePc || sessionId.value !== readySid) return
       }
       if (zoneRoutePlan(sessionZoneRoute, sessionLocalRelay) === 'add_local_relay' && sessionLocalRelay) {
         const local = localRelayIceServer(sessionLocalRelay)
@@ -9576,7 +9634,9 @@ export function useRemoteControl(
       localIceOutbox.reset()
       try {
         const offer = await livePc.createOffer()
+        if (!pc || pc !== livePc || sessionId.value !== readySid) return
         await livePc.setLocalDescription(offer)
+        if (!pc || pc !== livePc || sessionId.value !== readySid) return
         const offerFrame: Record<string, unknown> = {
           t: 'rc:sdp.offer',
           session_id: msg.session_id,
@@ -9626,14 +9686,14 @@ export function useRemoteControl(
             pair: peerAuthKey ? await withinMs(peerAuthKey, 1500) : null,
           })
         }
-        if (!pc || pc !== livePc) {
-          localIceOutbox.reset()
+        if (!pc || pc !== livePc || sessionId.value !== readySid) {
           return
         }
         ws.sendRaw(offerFrame)
         localIceOutbox.markOfferSentAndFlush(askedSid || sessionId.value)
         markConnect('offer_sent')
       } catch (e) {
+        if (!pc || pc !== livePc || sessionId.value !== readySid) return
         localIceOutbox.reset()
         const msgText = (e as Error).message || 'createOffer failed'
         failWith(
@@ -9645,10 +9705,15 @@ export function useRemoteControl(
     on('rc:sdp.answer', async (msg) => {
       if (!pc) return
       if (!sessionGateAllows(msg.session_id, sessionId.value)) return
+      // Accept at most ONE answer per PeerConnection/offer so an overlapping
+      // second answer can never bypass in-flight peer authentication!
+      if (answerAcceptedForPc === pc) return
+      answerAcceptedForPc = pc
       // The peer this answer is for. Checking the answer awaits, and a
       // teardown (or a whole new attempt) can land meanwhile: an answer is
       // applied only to the peer that made the offer it answers.
       const answerPc = pc
+      const answerSid = sessionId.value
       markConnect('answer')
       try {
         // FR-52 P4e — an external session's answer must carry the DEVICE's
@@ -9667,11 +9732,12 @@ export function useRemoteControl(
               sdpFingerprint(String(msg.sdp ?? '')),
               msg.extauth_mac,
             ))
+          if (pc !== answerPc || sessionId.value !== answerSid) return
           if (!sealed) {
-            if (sessionId.value) {
+            if (answerSid) {
               ws.sendRaw({
                 t: 'rc:terminate',
-                session_id: sessionId.value,
+                session_id: answerSid,
                 reason: 'controller_hangup',
               })
             }
@@ -9708,14 +9774,14 @@ export function useRemoteControl(
             fingerprint: signedBy ? await peerAuthFingerprint(signedBy) : null,
             pinnedFingerprint: pinned ? await peerAuthFingerprint(pinned) : null,
           }
-          if (pc !== answerPc) return // torn down while the signature was checked
+          if (pc !== answerPc || sessionId.value !== answerSid) return // torn down while the signature was checked
           peerAuth.value = judged
           if (applyPeerAuthVerdict(verdict, pins, asked.userId, asked.agentId) === 'refuse') {
             console.warn('[rc] peer-auth: the device answer was refused:', verdict.kind)
-            if (sessionId.value) {
+            if (answerSid) {
               ws.sendRaw({
                 t: 'rc:terminate',
-                session_id: sessionId.value,
+                session_id: answerSid,
                 reason: 'controller_hangup',
               })
             }
@@ -9729,19 +9795,22 @@ export function useRemoteControl(
           }
         }
         // Torn down while the seal or the signature was being checked.
-        if (!pc || pc !== answerPc) return
+        if (!pc || pc !== answerPc || sessionId.value !== answerSid) return
         await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+        if (!pc || pc !== answerPc || sessionId.value !== answerSid) return
         remoteDescriptionSet = true
         // Flush any ICE that arrived early.
-        for (const c of pendingRemoteIce) {
+        const queuedIce = pendingRemoteIce.splice(0)
+        for (const c of queuedIce) {
+          if (!pc || pc !== answerPc || sessionId.value !== answerSid) return
           try {
             await pc.addIceCandidate(c)
           } catch {
             /* tolerate stale candidates */
           }
         }
-        pendingRemoteIce.length = 0
       } catch (e) {
+        if (pc !== answerPc || sessionId.value !== answerSid) return
         failWith((e as Error).message || 'setRemoteDescription failed', 'set_remote_description_failed')
       }
     })
@@ -10017,10 +10086,21 @@ export function useRemoteControl(
         msg.code === 'file_child_error' ||
         typeof (msg as { child_id?: unknown }).child_id === 'string'
       ) {
+        const errText =
+          typeof msg.message === 'string' && msg.message ? msg.message : 'file child error'
+        const targetChildId = (msg as { child_id?: unknown }).child_id
+        if (typeof targetChildId === 'string' && targetChildId.length > 0) {
+          const targetChild = activeChildPeers.get(targetChildId)
+          if (targetChild) {
+            console.warn('[rc] file-child signalling error — failing target child only:', msg)
+            targetChild.reject(new Error(errText))
+          } else {
+            console.warn('[rc] file-child signalling error for unknown/closed child:', targetChildId)
+          }
+          return
+        }
         console.warn('[rc] file-child signalling error — closing children only:', msg)
-        closeAllFileChildren(
-          typeof msg.message === 'string' && msg.message ? msg.message : 'file child error',
-        )
+        closeAllFileChildren(errText)
         return
       }
       failWith(friendlyRcError(msg.code, msg.message), typeof msg.code === 'string' ? msg.code : 'internal')
@@ -10262,6 +10342,63 @@ export function useRemoteControl(
   // one. (Attempts fired while the WS is down send into the void and
   // get re-laddered by the signalling timeout, so this also shortens
   // the worst case after a laptop wake.)
+  let answerAcceptedForPc: RTCPeerConnection | null = null
+  const notifiedClosedFilesChannels = new WeakSet<RTCDataChannel>()
+  function notifyFilesChannelClosed(closedCh: RTCDataChannel): void {
+    if (notifiedClosedFilesChannels.has(closedCh)) return
+    // Ignore late async close events from channels already superseded by a
+    // newer open files channel (teardown already notified the retiring DC).
+    if (channels.files && channels.files !== closedCh) return
+    notifiedClosedFilesChannels.add(closedCh)
+    activeDownloadId = null
+    for (const [id, w] of Array.from(pendingResumePromises.entries())) {
+      clearTimeout(w.timer)
+      pendingResumePromises.delete(id)
+      w.reject(new Error('files channel closed mid-resume'))
+    }
+    const errMsg = 'files channel closed'
+    for (const id of Array.from(filesRegistry.keys())) {
+      const entry = filesRegistry.get(id)
+      if (!entry || entry.status === 'settled' || entry.status === 'finalizing') continue
+      const rowId = entry.transferRowId || id
+      if (entry.kind === 'upload' && supportsResume.value) {
+        entry.status = 'pending-resume'
+        patchTransfer(rowId, { status: 'reconnecting', error: 'waiting for reconnect' })
+        entry.onDcClosed?.()
+        continue
+      }
+      if (entry.kind === 'download' && entry.skipFinalize) {
+        // Windowed stream (and its parent row) owns its shared writable across
+        // reconnects; notify any active window waiter WITHOUT aborting the
+        // shared writable.
+        entry.status = 'pending-resume'
+        entry.onDcClosed?.()
+        continue
+      }
+      if (entry.kind === 'download' && supportsResume.value && entry.onDcClosed) {
+        entry.status = 'pending-resume'
+        patchTransfer(rowId, { status: 'reconnecting', error: 'waiting for reconnect' })
+        entry.onDcClosed()
+        continue
+      }
+      const settled = settleEntry(id)
+      if (!settled) continue
+      patchTransfer(rowId, { status: 'error', error: errMsg })
+      if (settled.kind === 'upload') {
+        settled.onDcClosed?.()
+        settled.reject(new Error(errMsg))
+      } else if (settled.kind === 'download') {
+        if (settled.writable) {
+          void settled.writeChain
+            .catch(() => {})
+            .then(() => settled.writable?.abort(errMsg).catch(() => {}))
+        }
+        settled.onDcClosed?.()
+        settled.reject(new Error(errMsg))
+      }
+    }
+  }
+
   /** FR-141 — cancel the backoff timer and dial immediately when the target
    *  device announces it is back online (`device:presence` / `agent.is_online`). */
   function retryNowIfReconnecting(why = 'device came back online') {
@@ -10335,6 +10472,13 @@ export function useRemoteControl(
     stopHevcPath()
     closeAllFileChildren('session ended', true)
     fileChildRevoked.value = false
+    // Wake any in-flight file transfers attached to the retiring files DC
+    // BEFORE removing `channels.files` so automatic reconnect never strands
+    // pending waiters (the WeakSet guard deduplicates the browser's later
+    // async `onclose` event).
+    if (channels.files) {
+      notifyFilesChannelClosed(channels.files)
+    }
     for (const ch of Object.values(channels)) {
       try { ch.close() } catch { /* ignore */ }
     }
@@ -10343,6 +10487,7 @@ export function useRemoteControl(
       try { pc.close() } catch { /* ignore */ }
       pc = null
     }
+    answerAcceptedForPc = null
     remoteStream.value = null
     // Stop + drop the host-audio track so the <audio> sink goes silent
     // and the browser releases the decoder. The view's watcher clears
@@ -10414,12 +10559,10 @@ export function useRemoteControl(
     // falls back to the URL inside expectedOrgTid().
     orgId?: string,
   ) {
-    if (!isReconnect) {
-      clearRestartContinuity()
-    }
     // The reconnect path is allowed to drive `connect` while phase ==
     // 'reconnecting'; user-initiated calls must still be blocked from
-    // re-entering an active session.
+    // re-entering an active session BEFORE touching disconnectGeneration or
+    // cancelling active file transfers.
     if (
       phase.value !== 'idle'
       && phase.value !== 'closed'
@@ -10427,6 +10570,11 @@ export function useRemoteControl(
       && !(isReconnect && phase.value === 'reconnecting')
     ) {
       return // already active
+    }
+    if (!isReconnect) {
+      clearRestartContinuity()
+      disconnectGeneration += 1
+      settleAllFileTransfersOnDisconnect('switched remote session')
     }
     // FR-52 P4e — an external viewer starts only from a login in hand.
     if (externalMode && !externalAuth) {
@@ -10934,6 +11082,7 @@ export function useRemoteControl(
       stopClipboardSyncTriggers()
     }
     channels.files = pc.createDataChannel('files', { ordered: true })
+    channels.files.binaryType = 'arraybuffer'
     // FR-85 P3c — NOT the `record` channel: no grant has been seen yet (the
     // session request goes out below). `rc:session.created` opens it
     // (`openRecordChannel`).
@@ -10949,7 +11098,9 @@ export function useRemoteControl(
     // Binary frames are download chunks routed to the
     // `activeDownloadId`'s registry entry per the demux contract
     // (one active outgoing transfer at a time).
+    const filesCh = channels.files
     channels.files.onmessage = (ev) => {
+      if (channels.files !== filesCh) return
       if (typeof ev.data !== 'string') {
         // Binary frame — route to the active download's writable
         // or Blob accumulator. If no active download, drop (would
@@ -10957,16 +11108,103 @@ export function useRemoteControl(
         // without a preceding files:offer).
         if (!activeDownloadId) return
         const entry = filesRegistry.get(activeDownloadId)
-        if (!entry || entry.kind !== 'download' || entry.status === 'settled') return
+        if (!entry || entry.kind !== 'download' || entry.status === 'settled' || entry.status === 'finalizing') return
         // ev.data may be ArrayBuffer or Blob depending on the DC's
         // binaryType. webrtc-rs DCs default to ArrayBuffer.
         const data = ev.data as ArrayBuffer | Blob
-        if (data instanceof ArrayBuffer) {
+        if (data instanceof ArrayBuffer && !entry.hasPendingBlob) {
           appendDownloadChunk(entry, data)
+        } else if (data instanceof ArrayBuffer) {
+          const chunkLen = data.byteLength
+          const nextQueued = (entry.pendingWriteBytes ?? 0) + chunkLen
+          entry.pendingWriteBytes = nextQueued
+          if (entry.saveMode === 'stream' && nextQueued > DOWNLOAD_STREAM_INFLIGHT_CAP) {
+            abortDownloadStreamCap(entry)
+            return
+          }
+          if (
+            entry.saveMode === 'blob' &&
+            entry.bytesReceived + nextQueued > DOWNLOAD_BLOB_HARD_CAP
+          ) {
+            const id = activeDownloadId
+            if (id) {
+              const ch = channels.files
+              if (ch && ch.readyState === 'open') {
+                try { ch.send(JSON.stringify({ t: 'files:cancel', id })) } catch { /* dropped */ }
+              }
+              const settled = settleEntry(id)
+              if (settled?.kind === 'download') {
+                const msg = `download exceeds ${Math.round(DOWNLOAD_BLOB_HARD_CAP / (1024 * 1024 * 1024))} GiB browser-memory cap (use Chrome for streaming downloads)`
+                patchTransfer(settled.transferRowId || id, { status: 'error', error: msg })
+                settled.onDcClosed?.()
+                settled.reject(new Error(msg))
+              }
+              activeDownloadId = null
+            }
+            return
+          }
+          entry.writeChain = entry.writeChain
+            .then(async () => {
+              if ((entry.status as string) === 'settled' || entry.writeError) return
+              await appendDownloadChunk(entry, data, true)
+            })
+            .catch((e: unknown) => {
+              if (!entry.writeError) {
+                entry.writeError = e instanceof Error ? e : new Error(String(e))
+              }
+            })
+            .finally(() => {
+              entry.pendingWriteBytes = Math.max(0, (entry.pendingWriteBytes ?? 0) - chunkLen)
+            })
         } else if (data instanceof Blob) {
-          // Async path; we don't await — entries are kept in arrival
-          // order via the same await chain.
-          void data.arrayBuffer().then((buf) => appendDownloadChunk(entry, buf))
+          entry.hasPendingBlob = true
+          const blobLen = data.size
+          const nextQueued = (entry.pendingWriteBytes ?? 0) + blobLen
+          entry.pendingWriteBytes = nextQueued
+          if (entry.saveMode === 'stream' && nextQueued > DOWNLOAD_STREAM_INFLIGHT_CAP) {
+            abortDownloadStreamCap(entry)
+            return
+          }
+          if (
+            entry.saveMode === 'blob' &&
+            entry.bytesReceived + nextQueued > DOWNLOAD_BLOB_HARD_CAP
+          ) {
+            const id = activeDownloadId
+            if (id) {
+              const ch = channels.files
+              if (ch && ch.readyState === 'open') {
+                try { ch.send(JSON.stringify({ t: 'files:cancel', id })) } catch { /* dropped */ }
+              }
+              const settled = settleEntry(id)
+              if (settled?.kind === 'download') {
+                const msg = `download exceeds ${Math.round(DOWNLOAD_BLOB_HARD_CAP / (1024 * 1024 * 1024))} GiB browser-memory cap (use Chrome for streaming downloads)`
+                patchTransfer(settled.transferRowId || id, { status: 'error', error: msg })
+                settled.onDcClosed?.()
+                settled.reject(new Error(msg))
+              }
+              activeDownloadId = null
+            }
+            return
+          }
+          // Serialize async Blob conversion INSIDE entry.writeChain so arrival
+          // order is strictly preserved and files:eof awaiting writeChain can
+          // never race ahead of unread Blob chunks, while bounding queued Blob
+          // bytes BEFORE retaining them under DOWNLOAD_STREAM_INFLIGHT_CAP.
+          entry.writeChain = entry.writeChain
+            .then(async () => {
+              if ((entry.status as string) === 'settled' || entry.writeError) return
+              const buf = await data.arrayBuffer()
+              if ((entry.status as string) === 'settled' || entry.writeError) return
+              await appendDownloadChunk(entry, buf, true)
+            })
+            .catch((e: unknown) => {
+              if (!entry.writeError) {
+                entry.writeError = e instanceof Error ? e : new Error(String(e))
+              }
+            })
+            .finally(() => {
+              entry.pendingWriteBytes = Math.max(0, (entry.pendingWriteBytes ?? 0) - blobLen)
+            })
         }
         return
       }
@@ -10981,6 +11219,10 @@ export function useRemoteControl(
         parent?: string | null
         entries?: DirEntry[]
         bytes?: number
+        offset?: number
+        etag?: string
+        sha256?: string
+        prefix_sha256?: string
         message?: string
         /** rc.19 files:resumed reply — server-authoritative offset
          *  the browser should re-pump from. */
@@ -11013,18 +11255,36 @@ export function useRemoteControl(
         return
       }
       if (msg.t === 'files:complete') {
+        const resumeWaiter = pendingResumePromises.get(id)
+        if (resumeWaiter) {
+          clearTimeout(resumeWaiter.timer)
+          pendingResumePromises.delete(id)
+          resumeWaiter.resolve({ acceptedOffset: Number(msg.bytes ?? 0) })
+        }
         const entry = settleEntry(id)
         if (entry?.kind === 'upload') {
-          patchTransfer(id, { status: 'complete', bytes: Number(msg.bytes ?? 0) })
+          const rowId = entry.transferRowId || id
+          const parsedSha = parseStrictSha256Hex(msg.sha256)
+          if (
+            !parsedSha.valid ||
+            (parsedSha.value &&
+              entry.expectedSha256 &&
+              parsedSha.value !== entry.expectedSha256.toLowerCase())
+          ) {
+            const errMsg = !parsedSha.valid
+              ? 'malformed SHA-256 digest in complete ack'
+              : 'upload SHA-256 mismatch in complete ack'
+            patchTransfer(rowId, { status: 'error', error: errMsg })
+            entry.onDcClosed?.()
+            entry.reject(new Error(errMsg))
+            return
+          }
+          patchTransfer(rowId, { status: 'complete', bytes: Number(msg.bytes ?? 0) })
+          entry.onDcClosed?.()
           entry.resolve({ path: String(msg.path ?? ''), bytes: Number(msg.bytes ?? 0) })
         }
       } else if (msg.t === 'files:error') {
         const errMsg = String(msg.message ?? 'agent error')
-        // rc.19: if a resume handshake is waiting on this id, route
-        // the error THERE first. The wrapper falls back to a fresh
-        // `files:begin` with a new id (see uploadOneResumable).
-        // The original upload entry stays in `filesRegistry` so the
-        // wrapper can rebind it.
         const waiter = pendingResumePromises.get(id)
         if (waiter) {
           clearTimeout(waiter.timer)
@@ -11039,73 +11299,175 @@ export function useRemoteControl(
           probeWaiter.reject(new Error(errMsg))
           return
         }
-        // Errors can land for either an upload OR a download.
+        // Check if a resumed download hit remote-file mutation (etag mismatch)
+        // or raced a just-cancelled previous outgoing pump slot — let the
+        // download wrapper reset/retry cleanly instead of failing.
+        const currentEntry = filesRegistry.get(id)
+        if (
+          currentEntry?.kind === 'download' &&
+          currentEntry.status !== 'settled' &&
+          currentEntry.onEtagMismatch &&
+          /etag mismatch|exceeds file size|another outgoing transfer is already active/i.test(errMsg)
+        ) {
+          if (id === activeDownloadId) activeDownloadId = null
+          currentEntry.onEtagMismatch(errMsg)
+          return
+        }
         const entry = settleEntry(id)
         if (!entry) return
-        patchTransfer(id, { status: 'error', error: errMsg })
+        const rowId = entry.transferRowId || id
+        if (entry.kind === 'download' && entry.skipFinalize) {
+          if (id === activeDownloadId) activeDownloadId = null
+          entry.reject(new Error(errMsg))
+          return
+        }
+        patchTransfer(rowId, { status: 'error', error: errMsg })
+        entry.onDcClosed?.()
         if (entry.kind === 'upload') {
           entry.reject(new Error(errMsg))
         } else {
-          // Download error: abort writable so Chrome auto-deletes
-          // any partial file in the user's chosen save location.
           if (id === activeDownloadId) activeDownloadId = null
           if (entry.writable) {
-            void entry.writable.abort(errMsg).catch(() => {})
+            void entry.writeChain
+              .catch(() => {})
+              .then(() => entry.writable?.abort(errMsg).catch(() => {}))
           }
           entry.reject(new Error(errMsg))
         }
       } else if (msg.t === 'files:progress') {
         const bytes = Number(msg.bytes ?? 0)
-        patchTransfer(id, { status: 'running', bytes })
-        // rc.19: each progress envelope is a durable-bytes ack
-        // (agent calls sync_data per 1 MiB before emitting).
-        // Update the upload entry so a future resume request
-        // claims the right offset.
         const entry = filesRegistry.get(id)
+        const rowId = entry?.transferRowId || id
         if (entry?.kind === 'upload') {
           entry.bytesAcked = bytes
+          patchTransfer(rowId, { status: 'running', bytes })
+        } else if (!entry) {
+          patchTransfer(rowId, { status: 'running', bytes })
         }
       } else if (msg.t === 'files:resumed') {
-        // rc.19: agent → browser reply confirming the byte offset
-        // from which to re-pump. Routed via pendingResumePromises
-        // (NOT filesRegistry) — the entry is currently in
-        // 'pending-resume' state and we hand control back to the
-        // resume wrapper via this waiter.
         const waiter = pendingResumePromises.get(id)
         if (waiter) {
           clearTimeout(waiter.timer)
           pendingResumePromises.delete(id)
-          waiter.resolve(Number(msg.accepted_offset ?? 0))
+          const parsedPrefix = parseStrictSha256Hex(msg.prefix_sha256)
+          if (!parsedPrefix.valid) {
+            waiter.reject(new Error('malformed prefix_sha256 in files:resumed'))
+          } else {
+            waiter.resolve({
+              acceptedOffset: Number(msg.accepted_offset ?? 0),
+              prefixSha256: parsedPrefix.value ?? undefined,
+            })
+          }
         }
       } else if (msg.t === 'files:accepted') {
-        patchTransfer(id, { status: 'running' })
+        const entry = filesRegistry.get(id)
+        patchTransfer(entry?.transferRowId || id, { status: 'running' })
       } else if (msg.t === 'files:offer') {
         const probeWaiter = pendingProbePromises.get(id)
         if (probeWaiter) {
           probeWaiter.name = String(msg.name ?? 'download.bin')
           probeWaiter.size = typeof msg.size === 'number' ? msg.size : null
           probeWaiter.mime = typeof msg.mime === 'string' ? msg.mime : undefined
+          probeWaiter.etag = typeof msg.etag === 'string' && msg.etag.length > 0 ? msg.etag : undefined
           return
         }
         const entry = filesRegistry.get(id)
-        if (!entry || entry.kind !== 'download' || entry.status === 'settled') return
+        if (!entry || entry.kind !== 'download' || entry.status === 'settled' || entry.status === 'finalizing') return
+        const offeredOffset = typeof msg.offset === 'number' && msg.offset > 0 ? msg.offset : 0
+        const requestedOffset = entry.requestedOffset ?? 0
+        const offeredEtag = typeof msg.etag === 'string' && msg.etag.length > 0 ? msg.etag : undefined
+        const offeredSize = typeof msg.size === 'number' ? msg.size : null
+        // Validate resumed/windowed offers BEFORE mutating entry.expectedSize or entry.etag!
+        const offsetBad =
+          requestedOffset > 0
+            ? typeof msg.offset !== 'number' || offeredOffset !== requestedOffset
+            : typeof msg.offset === 'number' && msg.offset !== 0
+        const etagBad =
+          (requestedOffset > 0 || entry.skipFinalize) &&
+          Boolean(entry.etag) &&
+          offeredEtag !== entry.etag
+        const sizeBad =
+          (requestedOffset > 0 || entry.skipFinalize) &&
+          entry.expectedSize !== null &&
+          offeredSize !== entry.expectedSize
+        if (offsetBad || etagBad || sizeBad) {
+          const ch = channels.files
+          if (ch && ch.readyState === 'open') {
+            try { ch.send(JSON.stringify({ t: 'files:cancel', id })) } catch { /* ignore */ }
+          }
+          if (id === activeDownloadId) activeDownloadId = null
+          const mismatchMsg = offsetBad
+            ? `agent offered offset ${String(msg.offset ?? 0)} for requested ${requestedOffset}`
+            : 'remote file changed during download (etag mismatch)'
+          if (entry.onEtagMismatch) {
+            entry.onEtagMismatch(mismatchMsg)
+          } else {
+            const settled = settleEntry(id)
+            if (settled?.kind === 'download') {
+              patchTransfer(settled.transferRowId || id, { status: 'error', error: mismatchMsg })
+              if (settled.writable) {
+                void settled.writeChain.catch(() => {}).then(() => settled.writable?.abort(mismatchMsg).catch(() => {}))
+              }
+              settled.onDcClosed?.()
+              settled.reject(new Error(mismatchMsg))
+            }
+          }
+          return
+        }
         entry.name = String(msg.name ?? entry.suggestedName ?? 'download.bin')
-        entry.expectedSize = typeof msg.size === 'number' ? msg.size : null
+        entry.expectedSize = offeredSize
         entry.mime = typeof msg.mime === 'string' ? msg.mime : undefined
+        if (offeredEtag) {
+          entry.etag = offeredEtag
+        }
+        if (offeredOffset === 0 && entry.bytesReceived > 0) {
+          // Cleanly reset sink before accepting a byte-0 offer.
+          if (
+            entry.saveMode === 'stream' &&
+            entry.writable &&
+            (typeof entry.writable.truncate !== 'function' || typeof entry.writable.seek !== 'function')
+          ) {
+            const ch = channels.files
+            if (ch && ch.readyState === 'open') {
+              try { ch.send(JSON.stringify({ t: 'files:cancel', id })) } catch { /* ignore */ }
+            }
+            const settled = settleEntry(id)
+            if (settled?.kind === 'download') {
+              const errMsg = 'stream sink cannot rewind for full restart'
+              patchTransfer(settled.transferRowId || id, { status: 'error', error: errMsg })
+              void settled.writeChain.catch(() => {}).then(() => settled.writable?.abort(errMsg).catch(() => {}))
+              settled.onDcClosed?.()
+              settled.reject(new Error(errMsg))
+            }
+            return
+          }
+          entry.bytesReceived = 0
+          entry.blobs = []
+          entry.writeError = null
+          if (entry.saveMode === 'stream' && entry.writable) {
+            const w = entry.writable
+            entry.writeChain = entry.writeChain
+              .catch(() => {})
+              .then(async () => {
+                await w.truncate!(0)
+                await w.seek!(0)
+              })
+              .catch((e: unknown) => {
+                entry.writeError = e instanceof Error ? e : new Error(String(e))
+              })
+          }
+        }
+        entry.segmentStartOffset = offeredOffset
+        entry.segmentBytes = 0
+        entry.segmentHasher.reset()
         activeDownloadId = id
-        patchTransfer(id, {
+        patchTransfer(entry.transferRowId || id, {
           status: 'running',
           name: entry.name,
           total: entry.expectedSize,
+          bytes: entry.bytesReceived,
         })
-        // Resolve the save-mode: prefer streaming when the browser
-        // supports showSaveFilePicker AND the caller didn't preselect
-        // a Blob path. The picker MUST have been opened by the
-        // caller (a synchronous user gesture is required); by the
-        // time files:offer arrives we already have the writable in
-        // entry.writable if the picker resolved.
         if (entry.saveMode === 'pending') {
-          // No picker was set up; fall back to Blob accumulator.
           entry.saveMode = 'blob'
         }
       } else if (msg.t === 'files:eof') {
@@ -11117,76 +11479,90 @@ export function useRemoteControl(
             name: probeWaiter.name ?? 'download.bin',
             size: probeWaiter.size ?? null,
             mime: probeWaiter.mime,
+            etag: probeWaiter.etag,
           })
           return
         }
         const entry = filesRegistry.get(id)
-        if (!entry || entry.kind !== 'download' || entry.status === 'settled') return
-        const totalBytes = Number(msg.bytes ?? entry.bytesReceived)
+        if (!entry || entry.kind !== 'download' || entry.status === 'settled' || entry.status === 'finalizing') return
+        const parsedSha = parseStrictSha256Hex(msg.sha256)
+        const reportedSegmentBytes = typeof msg.bytes === 'number' ? msg.bytes : entry.segmentBytes
+        // Mark 'finalizing' synchronously BEFORE awaiting writeChain/finalizeDownload
+        // so a DC close during local disk flush can never flip this completed
+        // download back into 'pending-resume' or abort the local file handle.
+        entry.status = 'finalizing'
         if (id === activeDownloadId) activeDownloadId = null
-        // Finalize: close the writable (Chrome streaming) or trigger
-        // the anchor download (Blob fallback).
-        void finalizeDownload(entry, totalBytes).then(
-          () => {
+        void entry.writeChain
+          .then(async () => {
+            if ((entry.status as string) === 'settled') return
+            if (!parsedSha.valid) {
+              throw new Error('download SHA-256 verification failed: malformed digest in files:eof')
+            }
+            if (entry.writeError) {
+              throw entry.writeError
+            }
+            if (entry.segmentBytes !== reportedSegmentBytes) {
+              throw new Error(
+                `download truncated: received ${entry.segmentBytes} of ${reportedSegmentBytes} segment bytes`,
+              )
+            }
+            if (entry.requestedLength !== undefined) {
+              if (entry.segmentBytes !== entry.requestedLength) {
+                throw new Error(
+                  `download window size mismatch: received ${entry.segmentBytes} of ${entry.requestedLength} bytes`,
+                )
+              }
+            } else if (entry.expectedSize !== null && entry.bytesReceived !== entry.expectedSize) {
+              throw new Error(
+                `download size mismatch: received ${entry.bytesReceived} of ${entry.expectedSize} bytes`,
+              )
+            }
+            if (parsedSha.value) {
+              const actualSha = entry.segmentHasher.digestHex()
+              if (actualSha !== parsedSha.value) {
+                throw new Error(
+                  `download SHA-256 verification failed: expected ${parsedSha.value}, got ${actualSha}`,
+                )
+              }
+            }
+            if (entry.skipFinalize) {
+              const settled = settleEntry(id)
+              if (settled?.kind === 'download') {
+                settled.resolve({ name: entry.name, bytes: entry.bytesReceived })
+              }
+              return
+            }
+            await finalizeDownload(entry, entry.bytesReceived)
             const settled = settleEntry(id)
             if (settled?.kind === 'download') {
-              patchTransfer(id, { status: 'complete', bytes: totalBytes })
-              settled.resolve({ name: entry.name, bytes: totalBytes })
+              patchTransfer(settled.transferRowId || id, {
+                status: 'complete',
+                bytes: entry.bytesReceived,
+              })
+              settled.onDcClosed?.()
+              settled.resolve({ name: entry.name, bytes: entry.bytesReceived })
             }
-          },
-          (err: unknown) => {
+          })
+          .catch((err: unknown) => {
             const settled = settleEntry(id)
             if (settled?.kind === 'download') {
               const errMsg = err instanceof Error ? err.message : String(err)
-              patchTransfer(id, { status: 'error', error: errMsg })
+              if (settled.skipFinalize) {
+                settled.reject(new Error(errMsg))
+                return
+              }
+              patchTransfer(settled.transferRowId || id, { status: 'error', error: errMsg })
+              if (settled.writable) {
+                void settled.writable.abort(errMsg).catch(() => {})
+              }
+              settled.onDcClosed?.()
               settled.reject(new Error(errMsg))
             }
-          }
-        )
+          })
       }
     }
-    // DC close handler. Pre-rc.19: every pending transfer is
-    // settled with "channel closed" and the operator has to manually
-    // retry. rc.19: when the agent has the resume cap, UPLOAD
-    // entries are deferred to 'pending-resume' state so the
-    // `uploadOneResumable` wrapper can issue `files:resume` after
-    // the WebRTC peer reconnects (handled by `scheduleReconnect`).
-    // Downloads still fail-fast — host → browser resume is future
-    // work.
     channels.files.onclose = () => {
-      activeDownloadId = null
-      // Reject any in-flight resume handshakes — the new DC will
-      // get a fresh waiter.
-      for (const [id, w] of Array.from(pendingResumePromises.entries())) {
-        clearTimeout(w.timer)
-        pendingResumePromises.delete(id)
-        w.reject(new Error('files channel closed mid-resume'))
-      }
-      const errMsg = 'files channel closed'
-      for (const id of Array.from(filesRegistry.keys())) {
-        const entry = filesRegistry.get(id)
-        if (!entry || entry.status === 'settled') continue
-        if (entry.kind === 'upload' && supportsResume.value) {
-          // Defer settle — the uploadOneResumable wrapper is awaiting
-          // the next `phase === 'connected'` and will issue
-          // `files:resume`. Transition to 'pending-resume' so a
-          // late files:complete on a stale DC can't double-settle.
-          entry.status = 'pending-resume'
-          patchTransfer(id, { status: 'reconnecting', error: 'waiting for reconnect' })
-          continue
-        }
-        const settled = settleEntry(id)
-        if (!settled) continue
-        patchTransfer(id, { status: 'error', error: errMsg })
-        if (settled.kind === 'upload') {
-          settled.reject(new Error(errMsg))
-        } else if (settled.kind === 'download') {
-          if (settled.writable) {
-            void settled.writable.abort(errMsg).catch(() => {})
-          }
-          settled.reject(new Error(errMsg))
-        }
-      }
+      notifyFilesChannelClosed(filesCh)
     }
 
     // Subscribe to the clipboard DC. Agent -> browser messages are
@@ -12423,6 +12799,8 @@ export function useRemoteControl(
     }
     if (abandonedAgentId !== null) abandonedRequests.arm(abandonedAgentId)
     phase.value = 'closed'
+    disconnectGeneration += 1
+    settleAllFileTransfersOnDisconnect('disconnected by operator')
     teardown()
     removeRcHandlers()
   }
@@ -13968,38 +14346,26 @@ export function useRemoteControl(
    * Used by both the first attempt (after `files:begin`) and every
    * resume attempt (after `files:resumed`).
    */
-  async function innerPump(file: File, startOffset: number, id: string): Promise<void> {
-    // rc.23 hotfix #3 (the field-test host 2026-05-13): 64 KiB sat exactly at
-    // webrtc-rs's SCTP `max_message_size` default (65536), so any
-    // 64-KiB outbound chunk that landed AT the boundary triggered
-    // `failed to handle_inbound: ErrChunk` warnings + silent drop on
-    // the agent side. Sub-32-KiB files succeeded (single chunk fits
-    // comfortably), 1 MiB files failed (16 chunks each at the
-    // boundary). Drop to 16 KiB — 4× margin, well within both SCTP
-    // implementations' guaranteed-unfragmented size + matches what
-    // RustDesk + most browser-based file-transfer libraries use.
-    // The trade-off is ~3× more send() calls per MB, but each
-    // call is sub-microsecond and the SCTP layer pipelines them.
+  async function innerPump(
+    file: File,
+    startOffset: number,
+    wireId: string,
+    rowId: string,
+    fileSha256?: string,
+    onEndSent?: () => void,
+  ): Promise<void> {
     const CHUNK = 16 * 1024
     let offset = startOffset
-    // Cancellation: `cancelUpload(id)` settles the registry entry
-    // locally; the pump checks status between chunks and exits.
     const isCancelled = () => {
-      const e = filesRegistry.get(id)
+      const e = filesRegistry.get(wireId)
       return !e || e.status === 'settled'
     }
     while (offset < file.size) {
       if (isCancelled()) return
-      // P0-3 fix: re-read live channel every loop iteration. After a
-      // DC drop + reconnect, `channels.files` is a NEW
-      // RTCDataChannel; the stale capture would throw "DataChannel
-      // is not opened" indefinitely.
       const ch = channels.files
       if (!ch || ch.readyState !== 'open') {
         throw makeChannelClosedError(file, offset)
       }
-      // Back off when the sctp buffer fills up so the browser
-      // doesn't OOM on huge files.
       while (ch.bufferedAmount > 4 * 1024 * 1024) {
         if (ch.readyState !== 'open') {
           throw makeChannelClosedError(file, offset)
@@ -14010,8 +14376,6 @@ export function useRemoteControl(
       const end = Math.min(offset + CHUNK, file.size)
       const slice = file.slice(offset, end)
       const buf = await slice.arrayBuffer()
-      // Re-read after the await — readyState can flip during the
-      // ArrayBuffer materialisation.
       const ch2 = channels.files
       if (!ch2 || ch2.readyState !== 'open') {
         throw makeChannelClosedError(file, offset)
@@ -14023,7 +14387,7 @@ export function useRemoteControl(
         throw makeChannelClosedError(file, offset)
       }
       offset = end
-      patchTransfer(id, { status: 'running', bytes: offset })
+      patchTransfer(rowId, { status: 'running', bytes: offset })
     }
     if (isCancelled()) return
     const ch = channels.files
@@ -14031,7 +14395,10 @@ export function useRemoteControl(
       throw makeChannelClosedError(file, offset)
     }
     try {
-      ch.send(JSON.stringify({ t: 'files:end', id }))
+      const endMsg: Record<string, unknown> = { t: 'files:end', id: wireId }
+      if (fileSha256) endMsg.sha256 = fileSha256
+      ch.send(JSON.stringify(endMsg))
+      onEndSent?.()
     } catch {
       throw makeChannelClosedError(file, offset)
     }
@@ -14044,8 +14411,17 @@ export function useRemoteControl(
    * Cancelled by `onBeforeUnmount` via the same `stop` registry as
    * the rest of the composable.
    */
-  function waitForConnected(timeoutMs: number = 30_000): Promise<boolean> {
+  function waitForConnected(
+    timeoutMs: number = 30_000,
+    expectedDisconnectGen?: number,
+  ): Promise<boolean> {
+    if (expectedDisconnectGen !== undefined && disconnectGeneration !== expectedDisconnectGen) {
+      return Promise.resolve(false)
+    }
     if (phase.value === 'connected') return Promise.resolve(true)
+    if (phase.value === 'closed' || phase.value === 'error' || phase.value === 'idle') {
+      return Promise.resolve(false)
+    }
     // rc.23 — pass `Number.POSITIVE_INFINITY` to wait indefinitely
     // for the next 'connected' transition. `setTimeout(fn, Infinity)`
     // is implementation-defined (most engines clamp to ~2^31-1 ms
@@ -14063,6 +14439,12 @@ export function useRemoteControl(
       const stop = watch(
         phase,
         (p) => {
+          if (expectedDisconnectGen !== undefined && disconnectGeneration !== expectedDisconnectGen) {
+            if (timer !== null) clearTimeout(timer)
+            stop()
+            resolve(false)
+            return
+          }
           if (p === 'connected') {
             if (timer !== null) clearTimeout(timer)
             stop()
@@ -14078,30 +14460,19 @@ export function useRemoteControl(
     })
   }
 
-  /**
-   * rc.23 hotfix — wait for `channels.files` to be open. Necessary
-   * companion to {@link waitForConnected} for the resume loop:
-   * `phase = 'connected'` only means the WebRTC PeerConnection is
-   * up, not that the file DC has re-opened. When the agent drops
-   * the file DC mid-transfer but keeps the peer alive (some failure
-   * modes do this), `runOnce` throws "channel closed" synchronously,
-   * `waitForConnected` returns true immediately, the loop re-enters,
-   * throws again — tight async loop that burns CPU and freezes the
-   * tab. Field repro on the field-test host 2026-05-12 (CV.pdf upload + rc.23
-   * web on rc.23 agent → tab had to be killed).
-   *
-   * `pollIntervalMs` defaults to 250 — cheap; the DC opens once per
-   * resume cycle so we don't pay a steady cost. `timeoutMs` defaults
-   * to `Number.POSITIVE_INFINITY` so the loop matches the parent
-   * "DC always stays open" contract; finite caps are useful only
-   * when an outer caller wants to bail.
-   */
   function waitForFilesChannel(
     timeoutMs: number = Number.POSITIVE_INFINITY,
-    pollIntervalMs: number = 250
+    pollIntervalMs: number = 250,
+    expectedDisconnectGen?: number,
   ): Promise<boolean> {
+    if (expectedDisconnectGen !== undefined && disconnectGeneration !== expectedDisconnectGen) {
+      return Promise.resolve(false)
+    }
     if (channels.files && channels.files.readyState === 'open') {
       return Promise.resolve(true)
+    }
+    if (phase.value === 'closed' || phase.value === 'error' || phase.value === 'idle') {
+      return Promise.resolve(false)
     }
     return new Promise((resolve) => {
       const wantTimer = Number.isFinite(timeoutMs)
@@ -14115,6 +14486,10 @@ export function useRemoteControl(
       }
       const timer = wantTimer ? setTimeout(() => finish(false), timeoutMs) : null
       const poll = setInterval(() => {
+        if (expectedDisconnectGen !== undefined && disconnectGeneration !== expectedDisconnectGen) {
+          finish(false)
+          return
+        }
         if (channels.files && channels.files.readyState === 'open') {
           finish(true)
           return
@@ -14139,17 +14514,26 @@ export function useRemoteControl(
    * `supportsResume.value === false` branch falls through to a
    * single fresh-begin attempt with the original fail-fast error.
    */
+  function isTerminalFileTransferError(errMsg: string): boolean {
+    return /cancelled|canceled|revoked|insufficient disk space|symlink|sha-256|sha256|not a regular file|no such file|permission denied|refused|disabled|exceeds|denylist|not available/i.test(
+      errMsg,
+    )
+  }
+
   function uploadOne(
     file: File,
     relPath?: string,
     destPath?: string,
-    options?: { childConnections?: number },
+    options?: { childConnections?: number; reuseRowId?: string },
   ): Promise<{ path: string; bytes: number }> {
     const initialCh = channels.files
     if (!initialCh || initialCh.readyState !== 'open') {
       return Promise.reject(new Error('files channel not open'))
     }
-    const id = `up-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const rowId =
+      options?.reuseRowId ??
+      `up-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    let wireId = rowId
     const requestedUploadChildren = clampUploadChildConnections(
       options?.childConnections ??
         (concurrentUploadChildren.value > 0
@@ -14170,7 +14554,7 @@ export function useRemoteControl(
       channels.control?.readyState === 'open'
     ) {
       return uploadFileWithChildren({
-        id,
+        id: rowId,
         file,
         relPath,
         destPath,
@@ -14181,7 +14565,11 @@ export function useRemoteControl(
       })
     }
 
+    const originGen = disconnectGeneration
+    const originAgentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
+
     return new Promise((resolve, reject) => {
+      let wakeDcClosed: (() => void) | null = null
       const entry: UploadEntry = {
         kind: 'upload',
         status: 'pending',
@@ -14191,41 +14579,43 @@ export function useRemoteControl(
         file,
         relPath,
         destPath,
+        transferRowId: rowId,
+        onDcClosed: () => {
+          const w = wakeDcClosed
+          wakeDcClosed = null
+          w?.()
+        },
       }
-      filesRegistry.set(id, entry)
-      pushTransfer({
-        id,
-        kind: 'upload',
-        // Show the relative path in the Transfers panel for folder
-        // uploads so the operator can tell `file.txt` (root) apart
-        // from `MyFolder/sub/file.txt` (deep).
-        name: relPath ?? file.name,
-        bytes: 0,
-        total: file.size,
-        status: 'queued',
-      })
+      filesRegistry.set(wireId, entry)
+      if (!options?.reuseRowId) {
+        pushTransfer({
+          id: rowId,
+          kind: 'upload',
+          name: relPath ?? file.name,
+          bytes: 0,
+          total: file.size,
+          status: 'queued',
+        })
+      } else {
+        patchTransfer(rowId, { status: 'running', bytes: 0, total: file.size, error: undefined })
+      }
 
-      // Local error → settle the registry entry ourselves and reject.
-      // (Agent-side errors arrive via the persistent listener.)
       const localFail = (err: Error) => {
-        const settled = settleEntry(id)
+        const settled = settleEntry(wireId)
         if (settled) {
-          patchTransfer(id, { status: 'error', error: err.message })
+          patchTransfer(rowId, { status: 'error', error: err.message })
           settled.reject(err)
         }
       }
 
-      function sendBegin(ch: RTCDataChannel): boolean {
+      function sendBegin(ch: RTCDataChannel, activeWireId: string): boolean {
         try {
           if (ch.readyState !== 'open') {
-            throw new Error('files channel closed before files:begin could be sent')
+            throw makeChannelClosedError(file, 0)
           }
-          // Folder-upload extension (file-DC v2.1) + path-targeted
-          // upload extension (v2.2). Old agents ignore unknown JSON
-          // fields and use `name` as the basename.
           const beginMsg: Record<string, unknown> = {
             t: 'files:begin',
-            id,
+            id: activeWireId,
             name: file.name,
             size: file.size,
             mime: file.type || undefined,
@@ -14235,186 +14625,267 @@ export function useRemoteControl(
           ch.send(JSON.stringify(beginMsg))
           return true
         } catch (e) {
+          if (isChannelClosedError(e)) throw e
           localFail(e instanceof Error ? e : new Error(String(e)))
           return false
         }
       }
 
-      // rc.19: send `files:resume { id, offset }` and await the
-      // matching `files:resumed { id, accepted_offset }` (or
-      // `files:error` → reject the waiter, wrapper falls back to a
-      // fresh `files:begin` with a NEW id). 10 s timeout — way more
-      // than the agent's local lookup + truncate + reopen.
-      function sendResume(ch: RTCDataChannel, offset: number): Promise<number> {
-        return new Promise<number>((resolveResume, rejectResume) => {
+      function sendResume(
+        ch: RTCDataChannel,
+        activeWireId: string,
+        offset: number,
+        sha256Prefix?: string,
+      ): Promise<ResumeReply> {
+        return new Promise<ResumeReply>((resolveResume, rejectResume) => {
           const timer = setTimeout(() => {
-            pendingResumePromises.delete(id)
+            pendingResumePromises.delete(activeWireId)
             rejectResume(new Error('files:resumed timeout'))
-          }, 10_000)
-          pendingResumePromises.set(id, {
+          }, 30_000)
+          pendingResumePromises.set(activeWireId, {
             resolve: resolveResume,
             reject: rejectResume,
             timer,
           })
           try {
             if (ch.readyState !== 'open') {
-              throw new Error('files channel closed before files:resume could be sent')
+              throw makeChannelClosedError(file, offset)
             }
-            ch.send(JSON.stringify({ t: 'files:resume', id, offset }))
+            const msg: Record<string, unknown> = { t: 'files:resume', id: activeWireId, offset }
+            if (sha256Prefix) msg.sha256_prefix = sha256Prefix
+            ch.send(JSON.stringify(msg))
           } catch (e) {
             clearTimeout(timer)
-            pendingResumePromises.delete(id)
+            pendingResumePromises.delete(activeWireId)
             rejectResume(e instanceof Error ? e : new Error(String(e)))
           }
         })
       }
 
-      function sendCancelBestEffort(): void {
+      function sendCancelBestEffort(activeWireId: string): void {
         const ch = channels.files
         if (!ch || ch.readyState !== 'open') return
         try {
-          ch.send(JSON.stringify({ t: 'files:cancel', id }))
+          ch.send(JSON.stringify({ t: 'files:cancel', id: activeWireId }))
         } catch {
           /* DC closed between check and send — agent's 24h sweep cleans the partial */
         }
       }
 
-      // rc.23 — infinite retry. The DC effectively stays "open" from
-      // the operator's POV: every drop triggers a resume on the next
-      // 'connected' transition; the loop only exits when the operator
-      // cancels via Cancel button (which settles the registry entry)
-      // or files:complete arrives. `MAX_ATTEMPTS` retained as a label
-      // for log lines + UI "attempt N/MAX" rendering, but tied to
-      // `Number.POSITIVE_INFINITY` so the budget check below is a
-      // no-op. Was 6; rolled forward on the field-test host field repro where
-      // ESET caused the agent to be killed repeatedly during 14 MB
-      // uploads and the 6-attempt cap surfaced "exhausted" before
-      // the DC could reconnect.
+      function rebindFreshWireId(): string | null {
+        if ((entry.status as string) === 'settled') return null
+        const prevWireId = wireId
+        const nextWireId = `${rowId}-f${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+        filesRegistry.delete(prevWireId)
+        wireId = nextWireId
+        entry.bytesAcked = 0
+        filesRegistry.set(wireId, entry)
+        return nextWireId
+      }
+
       const MAX_ATTEMPTS = Number.POSITIVE_INFINITY
       let attempt = 0
+      let needsFreshBegin = true
+      let endSent = false
+      let fileSha256: string | undefined
+
+      const waitPostEndAckOrDrop = (): Promise<void> => {
+        if (entry.status === 'settled') return Promise.resolve()
+        if (entry.status === 'pending-resume' || !channels.files || channels.files.readyState !== 'open') {
+          return Promise.reject(makeChannelClosedError(file, entry.bytesAcked))
+        }
+        return new Promise<void>((res, rej) => {
+          wakeDcClosed = () => {
+            if (entry.status === 'settled') {
+              res()
+            } else {
+              rej(makeChannelClosedError(file, entry.bytesAcked))
+            }
+          }
+        })
+      }
+
+      const isEntrySettled = () => (entry.status as string) === 'settled'
+      const isSameSession = () => {
+        if (disconnectGeneration !== originGen) return false
+        const curAgent = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
+        if (originAgentId && curAgent && curAgent !== originAgentId) return false
+        return true
+      }
 
       const runOnce = async (): Promise<void> => {
-        // Bail if the operator cancelled or a fatal error already
-        // settled the registry entry.
-        const e = filesRegistry.get(id)
-        if (!e || e.status === 'settled') return
+        if (isEntrySettled()) return
+        if (!isSameSession()) {
+          localFail(new Error('disconnected or switched remote session'))
+          return
+        }
+        if (!fileSha256) {
+          fileSha256 = await hashBlobSha256Hex(file)
+          entry.expectedSha256 = fileSha256
+          if (isEntrySettled()) return
+          if (!isSameSession()) {
+            localFail(new Error('disconnected or switched remote session'))
+            return
+          }
+        }
 
         let startOffset = 0
         const ch = channels.files
         if (!ch || ch.readyState !== 'open') {
-          throw makeChannelClosedError(file, e.kind === 'upload' ? e.bytesAcked : 0)
+          throw makeChannelClosedError(file, entry.bytesAcked)
         }
 
-        if (attempt === 0) {
-          // First attempt — fresh begin.
-          if (!sendBegin(ch)) return
-          // Transition the entry back to 'pending' (it might have been
-          // 'pending-resume' if this is a fresh-id fallback after a
-          // resume error).
-          if (e.kind === 'upload') e.status = 'pending'
-          patchTransfer(id, { status: 'running' })
+        if (needsFreshBegin) {
+          if (!sendBegin(ch, wireId)) return
+          needsFreshBegin = false
+          entry.status = 'pending'
+          patchTransfer(rowId, { status: 'running', bytes: 0, error: undefined })
         } else {
-          // Resume attempt. supportsResume is already guaranteed
-          // true by the catch-block guard below.
-          patchTransfer(id, {
+          patchTransfer(rowId, {
             status: 'reconnecting',
             error: `attempt ${attempt + 1}`,
           })
-          // Transition back to 'pending' so files:complete settles
-          // through the normal path.
-          if (e.kind === 'upload') e.status = 'pending'
-          const requested = e.kind === 'upload' ? e.bytesAcked : 0
-          const accepted = await sendResume(ch, requested)
-          startOffset = accepted
-          if (e.kind === 'upload') e.bytesAcked = accepted
-          patchTransfer(id, { status: 'running', bytes: startOffset })
+          entry.status = 'pending'
+          const requested = entry.bytesAcked
+          const reqPrefixSha =
+            requested > 0 ? await hashBlobSha256Hex(file, requested) : undefined
+          if (isEntrySettled()) return
+          if (!isSameSession()) {
+            localFail(new Error('disconnected or switched remote session'))
+            return
+          }
+          if ((entry.status as string) !== 'pending') {
+            throw makeChannelClosedError(file, entry.bytesAcked)
+          }
+          const chResume = channels.files
+          if (!chResume || chResume.readyState !== 'open') {
+            throw makeChannelClosedError(file, entry.bytesAcked)
+          }
+          let reply: ResumeReply
+          try {
+            reply = await sendResume(chResume, wireId, requested, reqPrefixSha)
+          } catch (resumeErr) {
+            if (isEntrySettled()) return
+            const resumeErrMsg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
+            if (
+              isChannelClosedError(resumeErr) ||
+              /closed|timeout|in-flight/i.test(resumeErrMsg)
+            ) {
+              throw makeChannelClosedError(file, entry.bytesAcked)
+            }
+            if (endSent) {
+              // `files:end` was already transmitted before the drop and the agent
+              // has neither a partial nor a completion receipt (e.g. restarted
+              // after committing). Do NOT silently start a duplicate fresh upload.
+              throw new Error(
+                'upload finished sending but completion confirmation was lost after reconnect; verify destination before retrying',
+              )
+            }
+            const liveCh = channels.files
+            if (!liveCh || liveCh.readyState !== 'open') {
+              throw makeChannelClosedError(file, entry.bytesAcked)
+            }
+            // Agent rejected resume (e.g. restarted & partial missing) — fall
+            // back cleanly to a fresh `files:begin` with a new wire id.
+            sendCancelBestEffort(wireId)
+            if (!rebindFreshWireId()) return
+            needsFreshBegin = true
+            if (!sendBegin(liveCh, wireId)) return
+            needsFreshBegin = false
+            entry.status = 'pending'
+            patchTransfer(rowId, { status: 'running', bytes: 0, error: undefined })
+            reply = { acceptedOffset: 0 }
+          }
+          if (isEntrySettled()) return
+          if (reply.acceptedOffset > 0 && reply.prefixSha256) {
+            const localPrefixSha = await hashBlobSha256Hex(file, reply.acceptedOffset)
+            if (isEntrySettled()) return
+            if (!isSameSession()) {
+              localFail(new Error('disconnected or switched remote session'))
+              return
+            }
+            if ((entry.status as string) !== 'pending') {
+              throw makeChannelClosedError(file, entry.bytesAcked)
+            }
+            if (localPrefixSha !== reply.prefixSha256.toLowerCase()) {
+              const liveCh = channels.files
+              if (!liveCh || liveCh.readyState !== 'open') {
+                throw makeChannelClosedError(file, entry.bytesAcked)
+              }
+              // Corrupt on-disk partial detected — cancel and cleanly restart from 0.
+              sendCancelBestEffort(wireId)
+              if (!rebindFreshWireId()) return
+              needsFreshBegin = true
+              if (!sendBegin(liveCh, wireId)) return
+              needsFreshBegin = false
+              entry.status = 'pending'
+              patchTransfer(rowId, { status: 'running', bytes: 0, error: undefined })
+              reply = { acceptedOffset: 0 }
+            }
+          }
+          startOffset = reply.acceptedOffset
+          entry.bytesAcked = startOffset
+          patchTransfer(rowId, { status: 'running', bytes: startOffset, error: undefined })
         }
-        await innerPump(file, startOffset, id)
-        // files:end is sent by innerPump on success; the listener
-        // resolves the outer promise on files:complete.
+        await innerPump(file, startOffset, wireId, rowId, fileSha256, () => {
+          endSent = true
+        })
+        // Stay alive until files:complete settles the entry OR the DC drops
+        // between files:end and files:complete (fixes hung upload promise).
+        await waitPostEndAckOrDrop()
       }
 
       const runResumable = async (): Promise<void> => {
         while (attempt < MAX_ATTEMPTS) {
           try {
             await runOnce()
-            return // success — listener resolves via files:complete
+            return
           } catch (err) {
-            const e = filesRegistry.get(id)
-            if (!e || e.status === 'settled') return // settled by listener
-            const canRetry = supportsResume.value && isChannelClosedError(err)
+            if (isEntrySettled()) return
+            const canRetry = supportsResume.value && isChannelClosedError(err) && isSameSession()
             if (!canRetry) {
               localFail(err instanceof Error ? err : new Error(String(err)))
               return
             }
-            // Channel closed mid-flight with resume cap — wait for
-            // reconnect and retry.
-            patchTransfer(id, {
+            patchTransfer(rowId, {
               status: 'reconnecting',
               error: `attempt ${attempt + 1}`,
             })
-            // rc.23 — wait forever for the peer to come back. The
-            // resume loop is the operator's "DC stays open" promise;
-            // legacy 30 s timeout could fire while the agent was
-            // being installer-restarted by msiexec (5-90 s window
-            // observed during auto-update on the field-test host). Outer
-            // settle-check at the top of `runOnce` handles the
-            // operator-cancel path.
-            const e2 = filesRegistry.get(id)
-            if (!e2 || e2.status === 'settled') return
-            // rc.23 hotfix — bound the retry rate to prevent a tight
-            // async loop when the file DC is closed but the peer is
-            // still 'connected'. Without this delay, `runOnce` throws
-            // "channel closed" synchronously, `waitForConnected`
-            // returns true immediately (phase already 'connected'),
-            // we retry, throw again — thousands of iterations per
-            // second pin a CPU core and freeze the browser tab. Field
-            // repro on the field-test host 2026-05-12 (CV.pdf upload). Backstop
-            // delay also gives the agent breathing room to reopen
-            // the DC before we ping it again.
             const backoffMs =
               attempt < RC_RECONNECT_LADDER_MS.length
                 ? RC_RECONNECT_LADDER_MS[attempt]
                 : RC_RECONNECT_STEADY_MS
             await new Promise((r) => setTimeout(r, backoffMs))
-            // Re-check settled after the sleep — operator may have
-            // cancelled while we were waiting.
-            const e3 = filesRegistry.get(id)
-            if (!e3 || e3.status === 'settled') return
-            // Block until 'connected' fires; the watch handler that
-            // resolves waitForConnected fires unconditionally on the
-            // peer-level 'connected' transition.
-            const connected = await waitForConnected(Number.POSITIVE_INFINITY)
-            if (!connected) {
-              // waitForConnected only returns false on timeout. With
-              // an infinite timeout the only way out is the settle
-              // check above; surface a defensive error if we somehow
-              // get here.
+            if (isEntrySettled()) return
+            if (!isSameSession()) {
+              localFail(new Error('disconnected or switched remote session'))
+              return
+            }
+            const connected = await waitForConnected(Number.POSITIVE_INFINITY, originGen)
+            if (!connected || !isSameSession()) {
               localFail(new Error('reconnect wait returned without connecting (defensive)'))
               return
             }
-            // rc.23 hotfix — also wait for the file DC to re-open.
-            // `phase === 'connected'` is necessary but not sufficient:
-            // if the agent dropped just the file DC, the peer never
-            // transitions, and `runOnce` would throw on entry without
-            // the DC ready. waitForFilesChannel polls every 250 ms
-            // for `channels.files.readyState === 'open'`.
-            const fileChanOpen = await waitForFilesChannel(Number.POSITIVE_INFINITY)
-            if (!fileChanOpen) {
+            if (isEntrySettled()) return
+            const fileChanOpen = await waitForFilesChannel(
+              Number.POSITIVE_INFINITY,
+              250,
+              originGen,
+            )
+            if (!fileChanOpen || !isSameSession()) {
               localFail(new Error('file channel did not re-open (operator disconnect?)'))
               return
             }
             attempt += 1
           }
         }
-        // MAX_ATTEMPTS is Infinity in rc.23 — this is unreachable but
-        // kept as a defensive surface so a future regression flips
-        // MAX_ATTEMPTS without leaving the loop able to silently exit.
-        sendCancelBestEffort()
+        sendCancelBestEffort(wireId)
         localFail(new Error('resumable upload exited the infinite-retry loop unexpectedly'))
       }
 
-      void runResumable()
+      void runResumable().catch((err: unknown) => {
+        localFail(err instanceof Error ? err : new Error(String(err)))
+      })
     })
   }
 
@@ -14439,29 +14910,73 @@ export function useRemoteControl(
   // (in files:offer); we can refuse early. Folder zips (Phase 4) ride
   // a Chrome-only path that bypasses this entirely.
   const DOWNLOAD_BLOB_HARD_CAP = 2 * 1024 * 1024 * 1024 // 2 GiB
+  // Cap outstanding un-flushed disk write buffers on streaming downloads so a
+  // stalled/slow local disk sink cannot OOM the renderer tab.
+  const DOWNLOAD_STREAM_INFLIGHT_CAP = 64 * 1024 * 1024 // 64 MiB
+
+  function abortDownloadStreamCap(entry: DownloadEntry) {
+    const id = activeDownloadId
+    const msg = 'local disk write queue exceeded 64 MiB memory bound'
+    entry.writeError = new Error(msg)
+    if (id) {
+      const ch = channels.files
+      if (ch && ch.readyState === 'open') {
+        try { ch.send(JSON.stringify({ t: 'files:cancel', id })) } catch { /* dropped */ }
+      }
+      const settled = settleEntry(id)
+      if (settled?.kind === 'download') {
+        if (!settled.skipFinalize) {
+          patchTransfer(settled.transferRowId || id, { status: 'error', error: msg })
+          void settled.writeChain
+            .catch(() => {})
+            .then(() => settled.writable?.abort(msg).catch(() => {}))
+        }
+        settled.onDcClosed?.()
+        settled.reject(new Error(msg))
+      }
+      activeDownloadId = null
+    }
+  }
 
   /** Append one binary chunk to a download entry's sink. Tracks total
-   *  bytes for the Transfers panel + enforces the Blob-fallback hard
-   *  cap so a wedged stream doesn't OOM the tab. */
-  function appendDownloadChunk(entry: DownloadEntry, buf: ArrayBuffer) {
+   *  bytes for the Transfers panel + enforces memory caps on both streaming
+   *  write queues and the Blob-fallback accumulator. */
+  function appendDownloadChunk(entry: DownloadEntry, buf: ArrayBuffer, fromWriteChain = false) {
     if (entry.status === 'settled') return
+    entry.segmentHasher.update(buf)
+    entry.segmentBytes += buf.byteLength
     entry.bytesReceived += buf.byteLength
-    patchTransfer(entry === filesRegistry.get(activeDownloadId ?? '') ? (activeDownloadId as string) : '', {
+    patchTransfer(entry.transferRowId || (activeDownloadId ?? ''), {
       status: 'running',
       bytes: entry.bytesReceived,
     })
     if (entry.saveMode === 'stream' && entry.writable) {
-      // Chrome streaming path: write directly to the user-chosen
-      // file. Errors propagate via files:error from the agent or
-      // via the writable's own promise (handled in finalizeDownload).
-      void entry.writable.write(buf).catch(() => {
-        // Swallow; the writable's close()/abort() in finalize will
-        // surface the underlying error.
-      })
+      const w = entry.writable
+      if (fromWriteChain) {
+        return w.write(buf)
+      }
+      const nextQueued = (entry.pendingWriteBytes ?? 0) + buf.byteLength
+      entry.pendingWriteBytes = nextQueued
+      if (nextQueued > DOWNLOAD_STREAM_INFLIGHT_CAP) {
+        abortDownloadStreamCap(entry)
+        return
+      }
+      const chunkLen = buf.byteLength
+      entry.writeChain = entry.writeChain
+        .then(async () => {
+          if (entry.status === 'settled' || entry.writeError) return
+          await w.write(buf)
+        })
+        .catch((e: unknown) => {
+          if (!entry.writeError) {
+            entry.writeError = e instanceof Error ? e : new Error(String(e))
+          }
+        })
+        .finally(() => {
+          entry.pendingWriteBytes = Math.max(0, (entry.pendingWriteBytes ?? 0) - chunkLen)
+        })
     } else if (entry.saveMode === 'blob') {
       if (entry.bytesReceived > DOWNLOAD_BLOB_HARD_CAP) {
-        // Sentinel: settle now with an error and drop the buffer.
-        // Send a cancel to the agent so it stops sending bytes.
         const id = activeDownloadId
         if (id) {
           const ch = channels.files
@@ -14471,7 +14986,8 @@ export function useRemoteControl(
           const settled = settleEntry(id)
           if (settled?.kind === 'download') {
             const msg = `download exceeds ${Math.round(DOWNLOAD_BLOB_HARD_CAP / (1024 * 1024 * 1024))} GiB browser-memory cap (use Chrome for streaming downloads)`
-            patchTransfer(id, { status: 'error', error: msg })
+            patchTransfer(settled.transferRowId || id, { status: 'error', error: msg })
+            settled.onDcClosed?.()
             settled.reject(new Error(msg))
           }
           activeDownloadId = null
@@ -14565,7 +15081,7 @@ export function useRemoteControl(
   function probeFileMetadata(
     probeId: string,
     path: string,
-  ): Promise<{ name: string; size: number | null; mime?: string }> {
+  ): Promise<{ name: string; size: number | null; mime?: string; etag?: string }> {
     const ch = channels.files
     if (!ch || ch.readyState !== 'open') {
       return Promise.reject(new Error('files channel not open'))
@@ -14586,11 +15102,29 @@ export function useRemoteControl(
     })
   }
 
+  function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve()
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
   function reserveFileChild(
     sid: string,
     transferId: string,
     direction: 'download' | 'upload' = 'download',
   ): Promise<string> {
+    if (fileChildRevoked.value) {
+      return Promise.reject(new Error('file child capability revoked'))
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         const q = pendingChildReserve.get(transferId)
@@ -14618,9 +15152,15 @@ export function useRemoteControl(
     transferId: string,
     direction: 'download' | 'upload' = 'download',
   ): Promise<void> {
+    if (fileChildRevoked.value) {
+      return Promise.reject(new Error('file child capability revoked'))
+    }
     const ctrl = channels.control
     if (!ctrl || ctrl.readyState !== 'open') {
       return Promise.reject(new Error('control channel not open'))
+    }
+    if (pendingChildPrepare.has(childId)) {
+      return Promise.reject(new Error(`duplicate file child id ${childId}`))
     }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -14645,17 +15185,6 @@ export function useRemoteControl(
     })
   }
 
-  async function computeBlobSha256Hex(blob: Blob): Promise<string> {
-    const buf = await blob.arrayBuffer()
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', buf)
-    const bytes = new Uint8Array(digest)
-    let hex = ''
-    for (let i = 0; i < bytes.length; i += 1) {
-      hex += bytes[i]!.toString(16).padStart(2, '0')
-    }
-    return hex
-  }
-
   async function uploadFileWithChildren(args: {
     id: string
     file: File
@@ -14667,6 +15196,13 @@ export function useRemoteControl(
     userId: string
   }): Promise<{ path: string; bytes: number }> {
     const { id, file, relPath, destPath, childCount, sid, agentId, userId } = args
+    const MAX_STRIPE_ATTEMPTS = 3
+    const STRIPE_RETRY_BACKOFF_MS = [500, 1500]
+    const CHILD_NEGOTIATION_TIMEOUT_MS = 30_000
+    const originGen = disconnectGeneration
+    let attemptAborted = false
+    const transferAbort = new AbortController()
+    let stripePromises: Array<Promise<unknown>> = []
     pushTransfer({
       id,
       kind: 'upload',
@@ -14675,6 +15211,7 @@ export function useRemoteControl(
       total: file.size,
       status: 'queued',
     })
+    let cancelledByOperator = false
     let outerReject: ((err: Error) => void) | null = null
     const cancelPromise = new Promise<never>((_, reject) => {
       outerReject = reject
@@ -14684,17 +15221,22 @@ export function useRemoteControl(
       status: 'pending',
       resolve: () => {},
       reject: (err: Error) => {
+        if (/cancelled|canceled/i.test(err.message)) {
+          cancelledByOperator = true
+        }
         outerReject?.(err)
       },
       bytesAcked: 0,
       file,
       relPath,
       destPath,
+      transferRowId: id,
     })
 
+    const eofSentStripes = new Set<number>()
     try {
       const totalSize = file.size
-      const sha256 = await computeBlobSha256Hex(file)
+      const sha256 = await hashBlobSha256Hex(file)
       const keyMat = await ensureFileChildRegistered()
       const actualChildren = Math.min(childCount, Math.max(1, totalSize))
       const base = totalSize === 0 ? 0 : Math.floor(totalSize / actualChildren)
@@ -14714,14 +15256,26 @@ export function useRemoteControl(
         childPc: RTCPeerConnection
       }
 
-      const stripePromises = Array.from({ length: actualChildren }, async (_, idx) => {
-        const offset = totalSize === 0 ? 0 : idx * base + Math.min(idx, rem)
-        const length = totalSize === 0 ? 0 : base + (idx < rem ? 1 : 0)
-        const stripeId = `${id}-s${idx}`
+      const runOneUploadStripeAttempt = async (
+        idx: number,
+        offset: number,
+        length: number,
+        stripeAttempt: number,
+      ): Promise<ChildUploadHandle> => {
+        if (attemptAborted || cancelledByOperator || fileChildRevoked.value || disconnectGeneration !== originGen) {
+          throw new Error(cancelledByOperator ? 'cancelled by operator' : 'child upload aborted')
+        }
+        const stripeId = stripeAttempt === 0 ? `${id}-s${idx}` : `${id}-s${idx}-r${stripeAttempt}`
         const childId = await reserveFileChild(sid, id, 'upload')
+        if (attemptAborted || cancelledByOperator || fileChildRevoked.value || disconnectGeneration !== originGen) {
+          throw new Error(cancelledByOperator ? 'cancelled by operator' : 'child upload aborted')
+        }
         await prepareFileChild(childId, id, 'upload')
         if (fileChildRevoked.value) {
           throw new Error('file child capability revoked')
+        }
+        if (attemptAborted || cancelledByOperator || disconnectGeneration !== originGen) {
+          throw new Error(cancelledByOperator ? 'cancelled by operator' : 'child upload aborted')
         }
         const childPc = new RTCPeerConnection({
           iceServers: lastIceServers as RTCIceServer[],
@@ -14735,291 +15289,386 @@ export function useRemoteControl(
           /* ignore if unsupported in mock */
         }
 
-        return await new Promise<ChildUploadHandle>((resolveStripe, rejectStripe) => {
-          const UPLOAD_STRIPE_PACE_BYTES_PER_SEC = 2 * 1024 * 1024
-          const UPLOAD_STRIPE_BURST_BYTES = 32 * 1024
-          const UPLOAD_STRIPE_BUFFERED_HIGH_BYTES = 64 * 1024
-          let settled = false
-          let stripeSent = 0
-          let allowedBytes = 0
-          let chunkBytes = 16 * 1024
-          let eofSent = false
-          let pumping = false
-          let paceTokens = UPLOAD_STRIPE_BURST_BYTES
-          let lastPaceRefillMs = performance.now()
+        let attemptSent = 0
+        try {
+          return await new Promise<ChildUploadHandle>((resolveStripe, rejectStripe) => {
+            const UPLOAD_STRIPE_PACE_BYTES_PER_SEC = 2 * 1024 * 1024
+            const UPLOAD_STRIPE_BURST_BYTES = 32 * 1024
+            const UPLOAD_STRIPE_BUFFERED_HIGH_BYTES = 64 * 1024
+            let settled = false
+            let stripeSent = 0
+            let allowedBytes = 0
+            let chunkBytes = 16 * 1024
+            let eofSent = false
+            let pumping = false
+            let paceTokens = UPLOAD_STRIPE_BURST_BYTES
+            let lastPaceRefillMs = performance.now()
 
-          let offerSent = false
-          const pendingLocalIce: RTCIceCandidateInit[] = []
-
-          const failStripe = (err: Error) => {
-            if (settled) return
-            settled = true
-            activeChildPeers.delete(childId)
-            try {
-              filesDc.close()
-            } catch {
-              /* ignore */
-            }
-            try {
-              childPc.close()
-            } catch {
-              /* ignore */
-            }
-            if (offerSent && !fileChildRevoked.value) {
-              ws.sendRaw({
-                t: 'rc:file.child.complete',
-                session_id: sid,
-                child_id: childId,
-                transfer_id: id,
-              })
-            }
-            rejectStripe(err)
-          }
-
-          activeChildPeers.set(childId, {
-            transferId: id,
-            pc: childPc,
-            dc: filesDc,
-            remoteDescriptionSet: false,
-            pendingIce: [],
-            reject: failStripe,
-          })
-
-          childPc.onicecandidate = (ev) => {
-            if (!ev.candidate || settled) return
-            const candidate = ev.candidate.toJSON()
-            if (!offerSent) {
-              pendingLocalIce.push(candidate)
-              return
-            }
-            ws.sendRaw({
-              t: 'rc:file.ice',
-              session_id: sid,
-              child_id: childId,
-              transfer_id: id,
-              candidate,
-            })
-          }
-
-          const pumpStripe = async () => {
-            if (pumping || settled || eofSent) return
-            pumping = true
-            try {
-              while (!settled && !eofSent && stripeSent < length && stripeSent < allowedBytes) {
-                if (filesDc.readyState !== 'open') {
-                  throw new Error('child upload channel closed during send')
-                }
-                if ((filesDc.bufferedAmount ?? 0) > UPLOAD_STRIPE_BUFFERED_HIGH_BYTES) {
-                  await new Promise<void>((r) => {
-                    let done = false
-                    const finish = () => {
-                      if (done) return
-                      done = true
-                      clearTimeout(t)
-                      filesDc.removeEventListener?.('bufferedamountlow', finish)
-                      r()
-                    }
-                    const t = setTimeout(finish, 10)
-                    filesDc.addEventListener?.('bufferedamountlow', finish)
-                  })
-                  if (settled || eofSent) break
-                  if ((filesDc.bufferedAmount ?? 0) > UPLOAD_STRIPE_BUFFERED_HIGH_BYTES) continue
-                }
-                const remainingInCredit = allowedBytes - stripeSent
-                const remainingInStripe = length - stripeSent
-                const step = Math.min(chunkBytes, remainingInCredit, remainingInStripe)
-                if (step <= 0) break
-                const nowMs = performance.now()
-                const elapsedMs = Math.max(0, nowMs - lastPaceRefillMs)
-                lastPaceRefillMs = nowMs
-                paceTokens = Math.min(
-                  UPLOAD_STRIPE_BURST_BYTES,
-                  paceTokens + (elapsedMs * UPLOAD_STRIPE_PACE_BYTES_PER_SEC) / 1000,
-                )
-                if (paceTokens < step) {
-                  const waitMs = Math.max(
-                    2,
-                    Math.ceil(((step - paceTokens) * 1000) / UPLOAD_STRIPE_PACE_BYTES_PER_SEC),
-                  )
-                  await new Promise<void>((r) => setTimeout(r, waitMs))
-                  if (settled || eofSent) break
-                  continue
-                }
-                paceTokens -= step
-                const sliceStart = offset + stripeSent
-                const chunkBuf = await file.slice(sliceStart, sliceStart + step).arrayBuffer()
-                if (settled) return
-                filesDc.send(chunkBuf)
-                stripeSent += chunkBuf.byteLength
-                totalSent += chunkBuf.byteLength
-                const regEntry = filesRegistry.get(id)
-                if (regEntry && regEntry.kind === 'upload') {
-                  regEntry.bytesAcked = totalSent
-                }
-                patchTransfer(id, { status: 'running', bytes: totalSent })
-              }
-              if (!settled && !eofSent && stripeSent === length) {
-                eofSent = true
-                filesDc.send(
-                  JSON.stringify({
-                    t: 'files:upload.eof',
-                    id,
-                    stripe_id: stripeId,
-                    bytes: stripeSent,
-                  }),
-                )
-              }
-            } catch (e) {
-              failStripe(e instanceof Error ? e : new Error(String(e)))
-            } finally {
-              pumping = false
-              if (!settled && !eofSent && stripeSent < length && stripeSent < allowedBytes) {
-                void pumpStripe()
+            let offerSent = false
+            const pendingLocalIce: RTCIceCandidateInit[] = []
+            let negotiationTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+              failStripe(new Error(`child upload stripe ${idx} negotiation timed out`))
+            }, CHILD_NEGOTIATION_TIMEOUT_MS)
+            const clearNegotiationTimer = () => {
+              if (negotiationTimer !== null) {
+                clearTimeout(negotiationTimer)
+                negotiationTimer = null
               }
             }
-          }
 
-          filesDc.onopen = () => {
-            if (settled) return
-            try {
-              const beginMsg: Record<string, unknown> = {
-                t: 'files:upload.begin',
-                id,
-                stripe_id: stripeId,
-                stripe_index: idx,
-                stripe_count: actualChildren,
-                offset,
-                length,
-                name: file.name,
-                size: totalSize,
-                sha256,
-              }
-              if (relPath) beginMsg.rel_path = relPath
-              if (destPath) beginMsg.dest_path = destPath
-              filesDc.send(JSON.stringify(beginMsg))
-            } catch (e) {
-              failStripe(e instanceof Error ? e : new Error(String(e)))
-            }
-          }
-
-          filesDc.onmessage = (ev) => {
-            if (settled || typeof ev.data !== 'string') return
-            let msg: {
-              t?: string
-              id?: string
-              stripe_id?: string
-              acked_bytes?: number
-              credit_bytes?: number
-              chunk_bytes?: number
-              bytes?: number
-              path?: string
-              sha256?: string
-              message?: string
-            }
-            try {
-              msg = JSON.parse(ev.data)
-            } catch {
-              return
-            }
-            if (msg.t === 'files:error') {
-              failStripe(new Error(String(msg.message ?? 'child upload error')))
-            } else if (msg.t === 'files:upload.credit') {
-              const acked = typeof msg.acked_bytes === 'number' ? msg.acked_bytes : 0
-              const credit = typeof msg.credit_bytes === 'number' ? msg.credit_bytes : 0
-              if (typeof msg.chunk_bytes === 'number' && msg.chunk_bytes > 0) {
-                chunkBytes = msg.chunk_bytes
-              }
-              const nextAllowed = Math.min(length, acked + credit)
-              if (nextAllowed > allowedBytes) {
-                allowedBytes = nextAllowed
-              }
-              void pumpStripe()
-            } else if (msg.t === 'files:upload.stripe_done') {
-              if (stripeSent !== length) {
-                failStripe(
-                  new Error(`child upload stripe ${idx} incomplete (${stripeSent}/${length})`),
-                )
-                return
-              }
+            const failStripe = (err: Error) => {
+              if (settled) return
               settled = true
-              resolveStripe({ childId, filesDc, childPc })
-            } else if (msg.t === 'files:upload.complete') {
-              if (stripeSent !== length) {
-                failStripe(
-                  new Error(`child upload stripe ${idx} incomplete (${stripeSent}/${length})`),
-                )
-                return
+              clearNegotiationTimer()
+              activeChildPeers.delete(childId)
+              try {
+                filesDc.close()
+              } catch {
+                /* ignore */
               }
-              if (
-                typeof msg.sha256 === 'string' &&
-                msg.sha256.toLowerCase() !== sha256.toLowerCase()
-              ) {
-                failStripe(new Error('upload sha256 mismatch in complete ack'))
-                return
+              try {
+                childPc.close()
+              } catch {
+                /* ignore */
               }
-              completedResult = {
-                path: typeof msg.path === 'string' && msg.path ? msg.path : file.name,
-                bytes: typeof msg.bytes === 'number' ? msg.bytes : totalSize,
-                sha256: typeof msg.sha256 === 'string' ? msg.sha256 : sha256,
-              }
-              settled = true
-              resolveStripe({ childId, filesDc, childPc })
-            }
-          }
-
-          filesDc.onclose = () => {
-            if (!settled) {
-              failStripe(new Error(`child upload channel closed early (${stripeSent}/${length})`))
-            }
-          }
-
-          void (async () => {
-            try {
-              const offer = await childPc.createOffer()
-              await childPc.setLocalDescription(offer)
-              const offerSdp = childPc.localDescription?.sdp ?? offer.sdp ?? ''
-              const proof = await signFileChildOfferProof({
-                pair: keyMat.pair,
-                publicKeyB64: keyMat.publicKeyB64,
-                sessionId: sid,
-                childId,
-                transferId: id,
-                direction: 'upload',
-                agentId,
-                controllerUserId: userId,
-                offerSdp,
-              })
-              if (!proof) {
-                throw new Error('failed to sign child upload SDP offer proof')
-              }
-              ws.sendRaw({
-                t: 'rc:file.sdp.offer',
-                session_id: sid,
-                child_id: childId,
-                transfer_id: id,
-                direction: 'upload',
-                sdp: offerSdp,
-                proof,
-              })
-              offerSent = true
-              for (const candidate of pendingLocalIce.splice(0)) {
-                if (settled) break
+              if (offerSent && !fileChildRevoked.value) {
                 ws.sendRaw({
-                  t: 'rc:file.ice',
+                  t: 'rc:file.child.complete',
                   session_id: sid,
                   child_id: childId,
                   transfer_id: id,
-                  candidate,
                 })
               }
-            } catch (e) {
-              failStripe(e instanceof Error ? e : new Error(String(e)))
+              rejectStripe(err)
             }
-          })()
-        })
-      })
 
-      const childHandles = await Promise.race([Promise.all(stripePromises), cancelPromise])
+            activeChildPeers.set(childId, {
+              transferId: id,
+              pc: childPc,
+              dc: filesDc,
+              remoteDescriptionSet: false,
+              pendingIce: [],
+              reject: failStripe,
+            })
+
+            childPc.onicecandidate = (ev) => {
+              if (!ev.candidate || settled) return
+              const candidate = ev.candidate.toJSON()
+              if (!offerSent) {
+                pendingLocalIce.push(candidate)
+                return
+              }
+              ws.sendRaw({
+                t: 'rc:file.ice',
+                session_id: sid,
+                child_id: childId,
+                transfer_id: id,
+                candidate,
+              })
+            }
+
+            const pumpStripe = async () => {
+              if (pumping || settled || eofSent) return
+              pumping = true
+              try {
+                while (!settled && !eofSent && stripeSent < length && stripeSent < allowedBytes) {
+                  if (filesDc.readyState !== 'open') {
+                    throw new Error('child upload channel closed during send')
+                  }
+                  if ((filesDc.bufferedAmount ?? 0) > UPLOAD_STRIPE_BUFFERED_HIGH_BYTES) {
+                    await new Promise<void>((r) => {
+                      let done = false
+                      const finish = () => {
+                        if (done) return
+                        done = true
+                        clearTimeout(t)
+                        filesDc.removeEventListener?.('bufferedamountlow', finish)
+                        r()
+                      }
+                      const t = setTimeout(finish, 10)
+                      filesDc.addEventListener?.('bufferedamountlow', finish)
+                    })
+                    if (settled || eofSent) break
+                    if ((filesDc.bufferedAmount ?? 0) > UPLOAD_STRIPE_BUFFERED_HIGH_BYTES) continue
+                  }
+                  const remainingInCredit = allowedBytes - stripeSent
+                  const remainingInStripe = length - stripeSent
+                  const step = Math.min(chunkBytes, remainingInCredit, remainingInStripe)
+                  if (step <= 0) break
+                  const nowMs = performance.now()
+                  const elapsedMs = Math.max(0, nowMs - lastPaceRefillMs)
+                  lastPaceRefillMs = nowMs
+                  paceTokens = Math.min(
+                    UPLOAD_STRIPE_BURST_BYTES,
+                    paceTokens + (elapsedMs * UPLOAD_STRIPE_PACE_BYTES_PER_SEC) / 1000,
+                  )
+                  if (paceTokens < step) {
+                    const waitMs = Math.max(
+                      2,
+                      Math.ceil(((step - paceTokens) * 1000) / UPLOAD_STRIPE_PACE_BYTES_PER_SEC),
+                    )
+                    await new Promise<void>((r) => setTimeout(r, waitMs))
+                    if (settled || eofSent) break
+                    continue
+                  }
+                  paceTokens -= step
+                  const sliceStart = offset + stripeSent
+                  const chunkBuf = await file.slice(sliceStart, sliceStart + step).arrayBuffer()
+                  if (settled) return
+                  filesDc.send(chunkBuf)
+                  stripeSent += chunkBuf.byteLength
+                  attemptSent = stripeSent
+                  totalSent += chunkBuf.byteLength
+                  const regEntry = filesRegistry.get(id)
+                  if (regEntry && regEntry.kind === 'upload') {
+                    regEntry.bytesAcked = Math.min(totalSize, totalSent)
+                  }
+                  patchTransfer(id, { status: 'running', bytes: Math.min(totalSize, totalSent) })
+                }
+                if (!settled && !eofSent && stripeSent === length) {
+                  eofSent = true
+                  eofSentStripes.add(idx)
+                  filesDc.send(
+                    JSON.stringify({
+                      t: 'files:upload.eof',
+                      id,
+                      stripe_id: stripeId,
+                      bytes: stripeSent,
+                    }),
+                  )
+                }
+              } catch (e) {
+                failStripe(e instanceof Error ? e : new Error(String(e)))
+              } finally {
+                pumping = false
+                if (!settled && !eofSent && stripeSent < length && stripeSent < allowedBytes) {
+                  void pumpStripe()
+                }
+              }
+            }
+
+            filesDc.onopen = () => {
+              if (settled) return
+              clearNegotiationTimer()
+              try {
+                const beginMsg: Record<string, unknown> = {
+                  t: 'files:upload.begin',
+                  id,
+                  stripe_id: stripeId,
+                  stripe_index: idx,
+                  stripe_count: actualChildren,
+                  offset,
+                  length,
+                  name: file.name,
+                  size: totalSize,
+                  sha256,
+                }
+                if (relPath) beginMsg.rel_path = relPath
+                if (destPath) beginMsg.dest_path = destPath
+                filesDc.send(JSON.stringify(beginMsg))
+              } catch (e) {
+                failStripe(e instanceof Error ? e : new Error(String(e)))
+              }
+            }
+
+            filesDc.onmessage = (ev) => {
+              if (settled || typeof ev.data !== 'string') return
+              let msg: {
+                t?: string
+                id?: string
+                stripe_id?: string
+                acked_bytes?: number
+                credit_bytes?: number
+                chunk_bytes?: number
+                bytes?: number
+                path?: string
+                sha256?: string
+                message?: string
+              }
+              try {
+                msg = JSON.parse(ev.data)
+              } catch {
+                return
+              }
+              if (msg.t === 'files:error') {
+                failStripe(new Error(String(msg.message ?? 'child upload error')))
+              } else if (msg.t === 'files:upload.credit') {
+                // Only reject fresh credit as a lost server receipt on a RETRY
+                // attempt (`stripeAttempt > 0 && stripeSent === 0`) after EVERY
+                // stripe already sent EOF. On a healthy original attempt where
+                // `eofSent` just fired locally, an in-flight replenishment from
+                // an earlier chunk is normal and simply ignored.
+                if (eofSent) {
+                  return
+                }
+                if (
+                  stripeAttempt > 0 &&
+                  stripeSent === 0 &&
+                  eofSentStripes.has(idx) &&
+                  eofSentStripes.size >= actualChildren
+                ) {
+                  failStripe(
+                    new Error(
+                      'upload completion ambiguous after EOF (server lost receipt); refusing duplicate upload',
+                    ),
+                  )
+                  return
+                }
+                const acked = typeof msg.acked_bytes === 'number' ? msg.acked_bytes : 0
+                const credit = typeof msg.credit_bytes === 'number' ? msg.credit_bytes : 0
+                if (typeof msg.chunk_bytes === 'number' && msg.chunk_bytes > 0) {
+                  chunkBytes = msg.chunk_bytes
+                }
+                const nextAllowed = Math.min(length, acked + credit)
+                if (nextAllowed > allowedBytes) {
+                  allowedBytes = nextAllowed
+                }
+                void pumpStripe()
+              } else if (msg.t === 'files:upload.stripe_done') {
+                if (stripeSent !== length) {
+                  failStripe(
+                    new Error(`child upload stripe ${idx} incomplete (${stripeSent}/${length})`),
+                  )
+                  return
+                }
+                settled = true
+                clearNegotiationTimer()
+                resolveStripe({ childId, filesDc, childPc })
+              } else if (msg.t === 'files:upload.complete') {
+                const parsedUploadSha = parseStrictSha256Hex(msg.sha256)
+                const isIdempotentReceiptReplay =
+                  stripeSent === 0 &&
+                  eofSentStripes.has(idx) &&
+                  parsedUploadSha.valid &&
+                  parsedUploadSha.value === sha256.toLowerCase() &&
+                  typeof msg.bytes === 'number' &&
+                  msg.bytes === totalSize
+                if (stripeSent !== length && !isIdempotentReceiptReplay) {
+                  failStripe(
+                    new Error(`child upload stripe ${idx} incomplete (${stripeSent}/${length})`),
+                  )
+                  return
+                }
+                if (
+                  !parsedUploadSha.valid ||
+                  (parsedUploadSha.value && parsedUploadSha.value !== sha256.toLowerCase())
+                ) {
+                  failStripe(
+                    new Error(
+                      !parsedUploadSha.valid
+                        ? 'upload sha256 malformed in complete ack'
+                        : 'upload sha256 mismatch in complete ack',
+                    ),
+                  )
+                  return
+                }
+                completedResult = {
+                  path: typeof msg.path === 'string' && msg.path ? msg.path : file.name,
+                  bytes: typeof msg.bytes === 'number' ? msg.bytes : totalSize,
+                  sha256: parsedUploadSha.value ?? sha256,
+                }
+                settled = true
+                clearNegotiationTimer()
+                resolveStripe({ childId, filesDc, childPc })
+              }
+            }
+
+            filesDc.onclose = () => {
+              if (!settled) {
+                failStripe(new Error(`child upload channel closed early (${stripeSent}/${length})`))
+              }
+            }
+
+            void (async () => {
+              try {
+                const offer = await childPc.createOffer()
+                await childPc.setLocalDescription(offer)
+                const offerSdp = childPc.localDescription?.sdp ?? offer.sdp ?? ''
+                const proof = await signFileChildOfferProof({
+                  pair: keyMat.pair,
+                  publicKeyB64: keyMat.publicKeyB64,
+                  sessionId: sid,
+                  childId,
+                  transferId: id,
+                  direction: 'upload',
+                  agentId,
+                  controllerUserId: userId,
+                  offerSdp,
+                })
+                if (!proof) {
+                  throw new Error('failed to sign child upload SDP offer proof')
+                }
+                ws.sendRaw({
+                  t: 'rc:file.sdp.offer',
+                  session_id: sid,
+                  child_id: childId,
+                  transfer_id: id,
+                  direction: 'upload',
+                  sdp: offerSdp,
+                  proof,
+                })
+                offerSent = true
+                for (const candidate of pendingLocalIce.splice(0)) {
+                  if (settled) break
+                  ws.sendRaw({
+                    t: 'rc:file.ice',
+                    session_id: sid,
+                    child_id: childId,
+                    transfer_id: id,
+                    candidate,
+                  })
+                }
+              } catch (e) {
+                failStripe(e instanceof Error ? e : new Error(String(e)))
+              }
+            })()
+          })
+        } catch (err) {
+          // Rewind uncommitted bytes from this failed stripe attempt.
+          totalSent = Math.max(0, totalSent - attemptSent)
+          patchTransfer(id, { status: 'running', bytes: totalSent })
+          throw err
+        }
+      }
+
+      const uploadStripePromises = Array.from({ length: actualChildren }, async (_, idx) => {
+        const offset = totalSize === 0 ? 0 : idx * base + Math.min(idx, rem)
+        const length = totalSize === 0 ? 0 : base + (idx < rem ? 1 : 0)
+        let lastErr: Error = new Error('child upload failed')
+        for (let stripeAttempt = 0; stripeAttempt < MAX_STRIPE_ATTEMPTS; stripeAttempt += 1) {
+          if (attemptAborted || cancelledByOperator || fileChildRevoked.value || disconnectGeneration !== originGen) {
+            throw lastErr
+          }
+          try {
+            return await runOneUploadStripeAttempt(idx, offset, length, stripeAttempt)
+          } catch (e) {
+            lastErr = e instanceof Error ? e : new Error(String(e))
+            if (
+              attemptAborted ||
+              cancelledByOperator ||
+              fileChildRevoked.value ||
+              disconnectGeneration !== originGen ||
+              isTerminalFileTransferError(lastErr.message) ||
+              stripeAttempt + 1 >= MAX_STRIPE_ATTEMPTS
+            ) {
+              throw lastErr
+            }
+            const delay = STRIPE_RETRY_BACKOFF_MS[stripeAttempt] ?? 1500
+            await sleepAbortable(delay, transferAbort.signal)
+            if (attemptAborted || cancelledByOperator || fileChildRevoked.value || disconnectGeneration !== originGen) {
+              throw lastErr
+            }
+            if (phase.value !== 'connected') {
+              const ok = await waitForConnected(15_000, originGen)
+              if (!ok || attemptAborted) throw lastErr
+            }
+          }
+        }
+        throw lastErr
+      })
+      stripePromises = uploadStripePromises
+
+      const childHandles = await Promise.race([Promise.all(uploadStripePromises), cancelPromise])
       for (const h of childHandles) {
         activeChildPeers.delete(h.childId)
         try {
@@ -15047,12 +15696,289 @@ export function useRemoteControl(
       patchTransfer(id, { status: 'complete', bytes: done.bytes })
       return { path: done.path, bytes: done.bytes }
     } catch (e) {
-      settleEntry(id)
+      attemptAborted = true
+      transferAbort.abort()
       const errMsg = e instanceof Error ? e.message : String(e)
       closeTransferFileChildren(id, errMsg)
+      if (stripePromises.length > 0) {
+        await Promise.allSettled(stripePromises)
+      }
+      // Automatic fallback to single-DC resumable upload ONLY when we have NOT
+      // already sent EOF for every stripe (once all stripes sent EOF, the host
+      // may already have committed; falling back would duplicate the file).
+      const allStripesSentEof = eofSentStripes.size > 0 && eofSentStripes.size >= Math.min(childCount, Math.max(1, file.size))
+      const shouldFallback =
+        !allStripesSentEof &&
+        !cancelledByOperator &&
+        !fileChildRevoked.value &&
+        disconnectGeneration === originGen &&
+        !isTerminalFileTransferError(errMsg) &&
+        channels.files?.readyState === 'open'
+      if (shouldFallback) {
+        filesRegistry.delete(id)
+        try {
+          channels.files?.send(JSON.stringify({ t: 'files:cancel', id }))
+        } catch {
+          /* best effort */
+        }
+        return uploadOne(file, relPath, destPath, {
+          childConnections: 0,
+          reuseRowId: id,
+        })
+      }
+      settleEntry(id)
       patchTransfer(id, { status: 'error', error: errMsg })
       throw e instanceof Error ? e : new Error(errMsg)
     }
+  }
+
+  function downloadFileSingle(args: {
+    id: string
+    path: string
+    fallbackName: string
+    writable: SaveWritable | null
+    saveMode: DownloadEntry['saveMode']
+    reuseRow?: boolean
+  }): Promise<{ name: string; bytes: number }> {
+    const { id: rowId, path, fallbackName, writable, saveMode, reuseRow } = args
+    let wireId = rowId
+    const originGen = disconnectGeneration
+    const originAgentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
+
+    return new Promise<{ name: string; bytes: number }>((resolve, reject) => {
+      let wakeEvent: ((kind: 'dc-closed' | 'etag-mismatch', msg?: string) => void) | null = null
+      const entry: DownloadEntry = {
+        kind: 'download',
+        status: 'pending',
+        resolve,
+        reject,
+        saveMode,
+        writable,
+        blobs: [],
+        name: fallbackName,
+        suggestedName: fallbackName,
+        bytesReceived: 0,
+        expectedSize: null,
+        segmentStartOffset: 0,
+        segmentBytes: 0,
+        segmentHasher: new StreamingSha256(),
+        writeChain: Promise.resolve(),
+        writeError: null,
+        transferRowId: rowId,
+        onDcClosed: () => {
+          const w = wakeEvent
+          wakeEvent = null
+          w?.('dc-closed')
+        },
+        onEtagMismatch: (msg: string) => {
+          const w = wakeEvent
+          wakeEvent = null
+          w?.('etag-mismatch', msg)
+        },
+      }
+      filesRegistry.set(wireId, entry)
+      if (!reuseRow) {
+        pushTransfer({
+          id: rowId,
+          kind: 'download',
+          name: fallbackName,
+          bytes: 0,
+          total: null,
+          status: 'queued',
+        })
+      } else {
+        patchTransfer(rowId, { status: 'running', bytes: 0, error: undefined })
+      }
+
+      const failDownload = (err: Error) => {
+        const settled = settleEntry(wireId)
+        if (settled?.kind === 'download') {
+          if (wireId === activeDownloadId) activeDownloadId = null
+          patchTransfer(rowId, { status: 'error', error: err.message })
+          if (settled.writable) {
+            void settled.writeChain
+              .catch(() => {})
+              .then(() => settled.writable?.abort(err.message).catch(() => {}))
+          }
+          settled.reject(err)
+        }
+      }
+
+      const resetSinkToZero = async (): Promise<void> => {
+        await entry.writeChain.catch(() => {})
+        if (entry.saveMode === 'stream' && entry.writable) {
+          if (
+            typeof entry.writable.truncate !== 'function' ||
+            typeof entry.writable.seek !== 'function'
+          ) {
+            throw new Error('stream sink does not support truncate/seek for clean restart')
+          }
+          await entry.writable.truncate(0)
+          await entry.writable.seek(0)
+        }
+        entry.bytesReceived = 0
+        entry.requestedOffset = 0
+        entry.segmentStartOffset = 0
+        entry.segmentBytes = 0
+        entry.segmentHasher.reset()
+        entry.etag = undefined
+        entry.blobs = []
+        entry.writeError = null
+      }
+
+      const rebindWireId = () => {
+        if ((entry.status as string) === 'settled') return
+        filesRegistry.delete(wireId)
+        wireId = `${rowId}-r${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+        filesRegistry.set(wireId, entry)
+      }
+
+      const isDownloadSettled = () => (entry.status as string) === 'settled'
+      const isSameSession = () => {
+        if (disconnectGeneration !== originGen) return false
+        const curAgent = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
+        if (originAgentId && curAgent && curAgent !== originAgentId) return false
+        return true
+      }
+
+      const runResumableDownload = async (): Promise<void> => {
+        let attempt = 0
+        let alreadyActiveRetries = 0
+        while (!isDownloadSettled()) {
+          if (!isSameSession()) {
+            failDownload(new Error('disconnected or switched remote session'))
+            return
+          }
+          const ch = channels.files
+          if (!ch || ch.readyState !== 'open') {
+            if (!supportsResume.value) {
+              failDownload(new Error('files channel closed'))
+              return
+            }
+          } else {
+            await entry.writeChain.catch(() => {})
+            if (isDownloadSettled() || (entry.status as string) === 'finalizing') return
+            if (entry.writeError) {
+              failDownload(entry.writeError)
+              return
+            }
+            entry.status = 'pending'
+            const wantResume =
+              attempt > 0 &&
+              entry.bytesReceived > 0 &&
+              entry.expectedSize !== null &&
+              entry.bytesReceived < entry.expectedSize &&
+              Boolean(entry.etag)
+            const req: Record<string, unknown> = { t: 'files:get', id: wireId, path }
+            if (wantResume) {
+              entry.requestedOffset = entry.bytesReceived
+              req.offset = entry.bytesReceived
+              req.if_etag = entry.etag
+            } else if (attempt > 0 && entry.bytesReceived > 0) {
+              await resetSinkToZero()
+            } else {
+              entry.requestedOffset = 0
+            }
+            // Arm event waiter BEFORE ch.send() so synchronous or fast microtask
+            // replies (e.g. immediate files:error etag mismatch or DC drop) can
+            // never fire before wakeEvent is registered.
+            const evPromise = new Promise<{ kind: 'settled' | 'dc-closed' | 'etag-mismatch'; msg?: string }>(
+              (res) => {
+                if (isDownloadSettled() || (entry.status as string) === 'finalizing') {
+                  res({ kind: 'settled' })
+                  return
+                }
+                wakeEvent = (kind, msg) => {
+                  if (isDownloadSettled() || (entry.status as string) === 'finalizing') res({ kind: 'settled' })
+                  else res({ kind, msg })
+                }
+              },
+            )
+            let sendFailed = false
+            try {
+              ch.send(JSON.stringify(req))
+            } catch (e) {
+              sendFailed = true
+              wakeEvent = null
+              if (!supportsResume.value) {
+                failDownload(e instanceof Error ? e : new Error(String(e)))
+                return
+              }
+            }
+            if (!sendFailed) {
+              const ev = await evPromise
+              if (ev.kind === 'settled' || isDownloadSettled() || (entry.status as string) === 'finalizing') return
+              if (ev.kind === 'etag-mismatch') {
+                if (/another outgoing transfer is already active/i.test(ev.msg ?? '')) {
+                  alreadyActiveRetries += 1
+                  if (alreadyActiveRetries > 20) {
+                    failDownload(new Error(ev.msg ?? 'another outgoing transfer is already active'))
+                    return
+                  }
+                  // Previous cancelled pump is releasing its outgoing slot on the
+                  // agent — wait briefly and retry without losing progress.
+                  await new Promise((r) => setTimeout(r, 100))
+                  if (isDownloadSettled() || (entry.status as string) === 'finalizing') return
+                  rebindWireId()
+                  attempt += 1
+                  continue
+                }
+                alreadyActiveRetries = 0
+                // Remote file changed on disk mid-download — cleanly restart from byte 0.
+                await resetSinkToZero()
+                rebindWireId()
+                attempt += 1
+                continue
+              }
+              if (!supportsResume.value) {
+                failDownload(new Error('files channel closed'))
+                return
+              }
+            }
+          }
+
+          if (!isSameSession()) {
+            failDownload(new Error('disconnected or switched remote session'))
+            return
+          }
+          patchTransfer(rowId, {
+            status: 'reconnecting',
+            error: `attempt ${attempt + 1}`,
+          })
+          const backoffMs =
+            attempt < RC_RECONNECT_LADDER_MS.length
+              ? RC_RECONNECT_LADDER_MS[attempt]
+              : RC_RECONNECT_STEADY_MS
+          await new Promise((r) => setTimeout(r, backoffMs))
+          if (isDownloadSettled() || (entry.status as string) === 'finalizing') return
+          if (!isSameSession()) {
+            failDownload(new Error('disconnected or switched remote session'))
+            return
+          }
+          const connected = await waitForConnected(Number.POSITIVE_INFINITY, originGen)
+          if (!connected || !isSameSession()) {
+            failDownload(new Error('files channel closed'))
+            return
+          }
+          if (isDownloadSettled() || (entry.status as string) === 'finalizing') return
+          const fileChanOpen = await waitForFilesChannel(
+            Number.POSITIVE_INFINITY,
+            250,
+            originGen,
+          )
+          if (!fileChanOpen || !isSameSession()) {
+            failDownload(new Error('file channel did not re-open (operator disconnect?)'))
+            return
+          }
+          rebindWireId()
+          attempt += 1
+        }
+      }
+
+      void runResumableDownload().catch((err: unknown) => {
+        failDownload(err instanceof Error ? err : new Error(String(err)))
+      })
+    })
   }
 
   async function downloadFileWithChildren(args: {
@@ -15069,6 +15995,14 @@ export function useRemoteControl(
   }): Promise<{ name: string; bytes: number }> {
     const { id, path, fallbackName, writable, saveMode, childCount, sizeHint, sid, agentId, userId } =
       args
+    const MAX_STRIPE_ATTEMPTS = 3
+    const STRIPE_RETRY_BACKOFF_MS = [500, 1500]
+    const CHILD_NEGOTIATION_TIMEOUT_MS = 30_000
+    const X14_DOWNLOAD_MAX_MEM_BYTES = 128 * 1024 * 1024
+    const originGen = disconnectGeneration
+    let attemptAborted = false
+    const transferAbort = new AbortController()
+    let stripePromises: Array<Promise<ArrayBuffer[]>> = []
     pushTransfer({
       id,
       kind: 'download',
@@ -15077,16 +16011,59 @@ export function useRemoteControl(
       total: sizeHint ?? null,
       status: 'queued',
     })
+    let cancelledByOperator = false
+    let outerReject: ((err: Error) => void) | null = null
+    const cancelPromise = new Promise<never>((_, reject) => {
+      outerReject = reject
+    })
+    filesRegistry.set(id, {
+      kind: 'download',
+      status: 'pending',
+      resolve: () => {},
+      reject: (err: Error) => {
+        if (/cancelled|canceled/i.test(err.message)) {
+          cancelledByOperator = true
+        }
+        outerReject?.(err)
+      },
+      saveMode,
+      writable,
+      blobs: [],
+      name: fallbackName,
+      suggestedName: fallbackName,
+      bytesReceived: 0,
+      expectedSize: sizeHint ?? null,
+      segmentStartOffset: 0,
+      segmentBytes: 0,
+      segmentHasher: new StreamingSha256(),
+      writeChain: Promise.resolve(),
+      writeError: null,
+      transferRowId: id,
+      skipFinalize: true,
+    })
+
+    const originAgentId = lastConnectArgs?.agentId ?? null
+    const requireWritableRewind = async (w: SaveWritable, pos: number) => {
+      if (typeof w.truncate !== 'function' || typeof w.seek !== 'function') {
+        throw new Error('save sink does not support truncate/seek rewind')
+      }
+      await w.truncate(pos)
+      await w.seek(pos)
+    }
+
     let resolvedName = fallbackName
     let resolvedMime: string | undefined
-    let totalSize: number | null = typeof sizeHint === 'number' ? sizeHint : null
+    let resolvedEtag: string | undefined
+    let totalSize: number | null = null
     try {
-      if (totalSize === null) {
-        const probed = await probeFileMetadata(`${id}-probe`, path)
-        resolvedName = probed.name || fallbackName
-        resolvedMime = probed.mime
-        totalSize = probed.size
-      }
+      // Always probe authoritative size + etag on the primary files channel so
+      // a stale directory-listing sizeHint can never mis-slice stripes or miss
+      // mid-download file mutations across stripes.
+      const probed = await probeFileMetadata(`${id}-probe`, path)
+      resolvedName = probed.name || fallbackName
+      resolvedMime = probed.mime
+      resolvedEtag = probed.etag
+      totalSize = probed.size
       if (totalSize === null || totalSize < 0) {
         throw new Error('unable to determine file size for striped download')
       }
@@ -15094,6 +16071,191 @@ export function useRemoteControl(
         throw new Error(
           `download exceeds ${Math.round(DOWNLOAD_BLOB_HARD_CAP / (1024 * 1024 * 1024))} GiB browser-memory cap`,
         )
+      }
+      // Striped download requires an authoritative version ETag so concurrent
+      // stripes can never splice bytes from two versions of a mutated file;
+      // fall back cleanly to single-DC full GET when the peer omits ETag.
+      if (!resolvedEtag) {
+        if (
+          cancelledByOperator ||
+          disconnectGeneration !== originGen ||
+          (lastConnectArgs?.agentId ?? null) !== originAgentId
+        ) {
+          throw new Error('session changed before download fallback')
+        }
+        filesRegistry.delete(id)
+        return downloadFileSingle({
+          id,
+          path,
+          fallbackName: resolvedName,
+          writable,
+          saveMode,
+          reuseRow: true,
+        })
+      }
+      // For streaming saves > 128 MiB with an authoritative ETag, download
+      // sequentially in bounded 16 MiB range windows on the primary files DC,
+      // draining `writable.write(...)` to disk BEFORE requesting the next
+      // window so memory stays strictly O(1) <= 16 MiB even against a slow disk.
+      if (saveMode === 'stream' && writable && totalSize > X14_DOWNLOAD_MAX_MEM_BYTES) {
+        const WINDOW_BYTES = 16 * 1024 * 1024
+        const WINDOW_RETRY_MAX = 6
+        const WINDOW_RETRY_BACKOFF = [500, 1000, 2000, 4000, 5000, 5000]
+        patchTransfer(id, { status: 'running', name: resolvedName, total: totalSize })
+        let cursor = 0
+        let winIdx = 0
+        let activeEtag = resolvedEtag
+        let activeTotal = totalSize
+        let restartedForMutation = false
+        while (cursor < activeTotal) {
+          if (cancelledByOperator || disconnectGeneration !== originGen) {
+            throw new Error(cancelledByOperator ? 'cancelled by operator' : 'disconnected')
+          }
+          const winLen = Math.min(WINDOW_BYTES, activeTotal - cursor)
+          const wireId = `${id}-w${winIdx}`
+          let attempt = 0
+          while (true) {
+            if (cancelledByOperator || disconnectGeneration !== originGen) {
+              throw new Error(cancelledByOperator ? 'cancelled by operator' : 'disconnected')
+            }
+            const fch = channels.files
+            if (!fch || fch.readyState !== 'open') {
+              patchTransfer(id, { status: 'reconnecting', bytes: cursor })
+              const ok = await waitForFilesChannel(30_000, 100, originGen)
+              if (!ok || cancelledByOperator || disconnectGeneration !== originGen) {
+                throw new Error('files channel disconnected during windowed download')
+              }
+              continue
+            }
+            const winWireId = attempt === 0 ? wireId : `${wireId}-r${attempt}`
+            let winEntryRef: DownloadEntry | null = null
+            try {
+              await new Promise<void>((resolveWin, rejectWin) => {
+                let winSettled = false
+                const finish = (err?: Error) => {
+                  if (winSettled) return
+                  winSettled = true
+                  filesRegistry.delete(winWireId)
+                  if (activeDownloadId === winWireId) activeDownloadId = null
+                  if (err) rejectWin(err)
+                  else resolveWin()
+                }
+                const winEntry: DownloadEntry = {
+                  kind: 'download',
+                  status: 'pending',
+                  resolve: () => finish(),
+                  reject: (e: Error) => finish(e),
+                  saveMode: 'stream',
+                  writable,
+                  blobs: [],
+                  name: resolvedName,
+                  suggestedName: fallbackName,
+                  bytesReceived: cursor,
+                  expectedSize: activeTotal,
+                  requestedOffset: cursor,
+                  requestedLength: winLen,
+                  etag: activeEtag,
+                  mime: resolvedMime,
+                  segmentStartOffset: cursor,
+                  segmentBytes: 0,
+                  segmentHasher: new StreamingSha256(),
+                  writeChain: Promise.resolve(),
+                  writeError: null,
+                  pendingWriteBytes: 0,
+                  transferRowId: id,
+                  skipFinalize: true,
+                  onEtagMismatch: () => finish(new Error('etag mismatch')),
+                  onDcClosed: () => finish(new Error('files channel closed during window')),
+                }
+                winEntryRef = winEntry
+                filesRegistry.set(winWireId, winEntry)
+                // Do NOT bind `activeDownloadId` before `files:offer` arrives
+                // so any stray binary frames from an older transfer cannot land here.
+                try {
+                  fch.send(
+                    JSON.stringify({
+                      t: 'files:get',
+                      id: winWireId,
+                      path,
+                      offset: cursor,
+                      length: winLen,
+                      if_etag: activeEtag,
+                    }),
+                  )
+                } catch (sendErr) {
+                  finish(sendErr instanceof Error ? sendErr : new Error(String(sendErr)))
+                }
+              })
+              // Window bytes verified via SHA-256 and fully drained to disk!
+              cursor += winLen
+              winIdx += 1
+              patchTransfer(id, { status: 'running', bytes: cursor, total: activeTotal })
+              break
+            } catch (winErr) {
+              // ALWAYS drain any in-flight writable.write() promises from the
+              // failed window BEFORE rewinding/truncating or falling back!
+              if (winEntryRef) {
+                await (winEntryRef as DownloadEntry).writeChain.catch(() => {})
+              }
+              const wmsg = winErr instanceof Error ? winErr.message : String(winErr)
+              if (/etag mismatch/i.test(wmsg) && !restartedForMutation) {
+                restartedForMutation = true
+                await requireWritableRewind(writable, 0)
+                if (
+                  cancelledByOperator ||
+                  disconnectGeneration !== originGen ||
+                  (lastConnectArgs?.agentId ?? null) !== originAgentId ||
+                  channels.files?.readyState !== 'open'
+                ) {
+                  throw new Error('session changed before download retry')
+                }
+                const reprobed = await probeFileMetadata(`${id}-reprobe`, path)
+                if (!reprobed.etag || reprobed.size === null) {
+                  if (
+                    cancelledByOperator ||
+                    disconnectGeneration !== originGen ||
+                    (lastConnectArgs?.agentId ?? null) !== originAgentId
+                  ) {
+                    throw new Error('session changed before download fallback')
+                  }
+                  filesRegistry.delete(id)
+                  return downloadFileSingle({
+                    id,
+                    path,
+                    fallbackName: resolvedName,
+                    writable,
+                    saveMode,
+                    reuseRow: true,
+                  })
+                }
+                activeEtag = reprobed.etag
+                activeTotal = reprobed.size
+                cursor = 0
+                winIdx = 0
+                break
+              }
+              if (
+                cancelledByOperator ||
+                disconnectGeneration !== originGen ||
+                isTerminalFileTransferError(wmsg) ||
+                attempt >= WINDOW_RETRY_MAX
+              ) {
+                throw winErr
+              }
+              await requireWritableRewind(writable, cursor)
+              attempt += 1
+              patchTransfer(id, { status: 'reconnecting', bytes: cursor })
+              await sleepAbortable(
+                WINDOW_RETRY_BACKOFF[attempt - 1] ?? 2000,
+                transferAbort.signal,
+              )
+            }
+          }
+        }
+        await writable.close()
+        settleEntry(id)
+        patchTransfer(id, { status: 'complete', bytes: activeTotal })
+        return { name: resolvedName, bytes: activeTotal }
       }
       const entry: DownloadEntry = {
         kind: 'download',
@@ -15108,6 +16270,13 @@ export function useRemoteControl(
         bytesReceived: 0,
         expectedSize: totalSize,
         mime: resolvedMime,
+        etag: resolvedEtag,
+        segmentStartOffset: 0,
+        segmentBytes: 0,
+        segmentHasher: new StreamingSha256(),
+        writeChain: Promise.resolve(),
+        writeError: null,
+        transferRowId: id,
       }
       patchTransfer(id, {
         status: 'running',
@@ -15116,6 +16285,7 @@ export function useRemoteControl(
       })
       if (totalSize === 0) {
         await finalizeDownload(entry, 0)
+        settleEntry(id)
         patchTransfer(id, { status: 'complete', bytes: 0 })
         return { name: resolvedName, bytes: 0 }
       }
@@ -15125,13 +16295,25 @@ export function useRemoteControl(
       const rem = totalSize % actualChildren
       let totalReceived = 0
 
-      const stripePromises = Array.from({ length: actualChildren }, async (_, idx) => {
-        const offset = idx * base + Math.min(idx, rem)
-        const length = base + (idx < rem ? 1 : 0)
+      const runOneDownloadStripeAttempt = async (
+        idx: number,
+        offset: number,
+        length: number,
+        stripeAttempt: number,
+      ): Promise<ArrayBuffer[]> => {
+        if (attemptAborted || cancelledByOperator || fileChildRevoked.value || disconnectGeneration !== originGen) {
+          throw new Error(cancelledByOperator ? 'cancelled by operator' : 'child download aborted')
+        }
         const childId = await reserveFileChild(sid, id)
+        if (attemptAborted || cancelledByOperator || fileChildRevoked.value || disconnectGeneration !== originGen) {
+          throw new Error(cancelledByOperator ? 'cancelled by operator' : 'child download aborted')
+        }
         await prepareFileChild(childId, id)
         if (fileChildRevoked.value) {
           throw new Error('file child capability revoked')
+        }
+        if (attemptAborted || cancelledByOperator || disconnectGeneration !== originGen) {
+          throw new Error(cancelledByOperator ? 'cancelled by operator' : 'child download aborted')
         }
         const childPc = new RTCPeerConnection({
           iceServers: lastIceServers as RTCIceServer[],
@@ -15140,124 +16322,36 @@ export function useRemoteControl(
         const filesDc = childPc.createDataChannel('files', { ordered: true })
         filesDc.binaryType = 'arraybuffer'
 
-        return await new Promise<ArrayBuffer[]>((resolveStripe, rejectStripe) => {
-          let settled = false
-          const chunks: ArrayBuffer[] = []
-          let stripeBytes = 0
-          const stripeTransferId = `${id}-s${idx}`
+        let attemptBytes = 0
+        try {
+          return await new Promise<ArrayBuffer[]>((resolveStripe, rejectStripe) => {
+            let settled = false
+            let offerValidated = false
+            const chunks: ArrayBuffer[] = []
+            const stripeHasher = new StreamingSha256()
+            let stripeBytes = 0
+            let pendingBlobBytes = 0
+            let stripeBlobChain: Promise<void> = Promise.resolve()
+            let hasPendingBlob = false
+            const stripeTransferId =
+              stripeAttempt === 0 ? `${id}-s${idx}` : `${id}-s${idx}-r${stripeAttempt}`
 
-          let offerSent = false
-          const pendingLocalIce: RTCIceCandidateInit[] = []
-
-          const failStripe = (err: Error) => {
-            if (settled) return
-            settled = true
-            activeChildPeers.delete(childId)
-            try {
-              filesDc.close()
-            } catch {
-              /* ignore */
-            }
-            try {
-              childPc.close()
-            } catch {
-              /* ignore */
-            }
-            if (offerSent && !fileChildRevoked.value) {
-              ws.sendRaw({
-                t: 'rc:file.child.complete',
-                session_id: sid,
-                child_id: childId,
-                transfer_id: id,
-              })
-            }
-            rejectStripe(err)
-          }
-
-          activeChildPeers.set(childId, {
-            transferId: id,
-            pc: childPc,
-            dc: filesDc,
-            remoteDescriptionSet: false,
-            pendingIce: [],
-            reject: failStripe,
-          })
-
-          childPc.onicecandidate = (ev) => {
-            if (!ev.candidate || settled) return
-            const candidate = ev.candidate.toJSON()
-            if (!offerSent) {
-              pendingLocalIce.push(candidate)
-              return
-            }
-            ws.sendRaw({
-              t: 'rc:file.ice',
-              session_id: sid,
-              child_id: childId,
-              transfer_id: id,
-              candidate,
-            })
-          }
-
-          filesDc.onopen = () => {
-            if (settled) return
-            try {
-              filesDc.send(
-                JSON.stringify({
-                  t: 'files:get',
-                  id: stripeTransferId,
-                  path,
-                  offset,
-                  length,
-                }),
-              )
-            } catch (e) {
-              failStripe(e instanceof Error ? e : new Error(String(e)))
-            }
-          }
-
-          filesDc.onmessage = (ev) => {
-            if (settled) return
-            if (typeof ev.data !== 'string') {
-              const data = ev.data as ArrayBuffer | Blob
-              const onBuf = (buf: ArrayBuffer) => {
-                if (settled) return
-                chunks.push(buf)
-                stripeBytes += buf.byteLength
-                totalReceived += buf.byteLength
-                patchTransfer(id, { status: 'running', bytes: totalReceived })
+            let offerSent = false
+            const pendingLocalIce: RTCIceCandidateInit[] = []
+            let negotiationTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+              failStripe(new Error(`child download stripe ${idx} negotiation timed out`))
+            }, CHILD_NEGOTIATION_TIMEOUT_MS)
+            const clearNegotiationTimer = () => {
+              if (negotiationTimer !== null) {
+                clearTimeout(negotiationTimer)
+                negotiationTimer = null
               }
-              if (data instanceof ArrayBuffer) {
-                onBuf(data)
-              } else if (data instanceof Blob) {
-                void data.arrayBuffer().then(onBuf)
-              }
-              return
             }
-            let msg: { t?: string; id?: string; bytes?: number; message?: string; name?: string; mime?: string }
-            try {
-              msg = JSON.parse(ev.data)
-            } catch {
-              return
-            }
-            if (msg.t === 'files:offer' && idx === 0) {
-              if (typeof msg.name === 'string' && msg.name) {
-                resolvedName = msg.name
-                entry.name = msg.name
-              }
-              if (typeof msg.mime === 'string' && msg.mime) {
-                entry.mime = msg.mime
-              }
-            } else if (msg.t === 'files:error') {
-              failStripe(new Error(String(msg.message ?? 'child download error')))
-            } else if (msg.t === 'files:eof') {
-              if (stripeBytes !== length) {
-                failStripe(
-                  new Error(`child stripe ${idx} truncated (${stripeBytes}/${length} bytes)`),
-                )
-                return
-              }
+
+            const failStripe = (err: Error) => {
+              if (settled) return
               settled = true
+              clearNegotiationTimer()
               activeChildPeers.delete(childId)
               try {
                 filesDc.close()
@@ -15269,68 +16363,336 @@ export function useRemoteControl(
               } catch {
                 /* ignore */
               }
-              ws.sendRaw({
-                t: 'rc:file.child.complete',
-                session_id: sid,
-                child_id: childId,
-                transfer_id: id,
-              })
-              resolveStripe(chunks)
-            }
-          }
-
-          filesDc.onclose = () => {
-            if (!settled) {
-              failStripe(new Error(`child files channel closed early (${stripeBytes}/${length})`))
-            }
-          }
-
-          void (async () => {
-            try {
-              const offer = await childPc.createOffer()
-              await childPc.setLocalDescription(offer)
-              const offerSdp = childPc.localDescription?.sdp ?? offer.sdp ?? ''
-              const proof = await signFileChildOfferProof({
-                pair: keyMat.pair,
-                publicKeyB64: keyMat.publicKeyB64,
-                sessionId: sid,
-                childId,
-                transferId: id,
-                agentId,
-                controllerUserId: userId,
-                offerSdp,
-              })
-              if (!proof) {
-                throw new Error('failed to sign child SDP offer proof')
-              }
-              ws.sendRaw({
-                t: 'rc:file.sdp.offer',
-                session_id: sid,
-                child_id: childId,
-                transfer_id: id,
-                direction: 'download',
-                sdp: offerSdp,
-                proof,
-              })
-              offerSent = true
-              for (const candidate of pendingLocalIce.splice(0)) {
-                if (settled) break
+              if (offerSent && !fileChildRevoked.value) {
                 ws.sendRaw({
-                  t: 'rc:file.ice',
+                  t: 'rc:file.child.complete',
                   session_id: sid,
                   child_id: childId,
                   transfer_id: id,
-                  candidate,
                 })
               }
-            } catch (e) {
-              failStripe(e instanceof Error ? e : new Error(String(e)))
+              rejectStripe(err)
             }
-          })()
-        })
-      })
 
-      const orderedStripes = await Promise.all(stripePromises)
+            activeChildPeers.set(childId, {
+              transferId: id,
+              pc: childPc,
+              dc: filesDc,
+              remoteDescriptionSet: false,
+              pendingIce: [],
+              reject: failStripe,
+            })
+
+            childPc.onicecandidate = (ev) => {
+              if (!ev.candidate || settled) return
+              const candidate = ev.candidate.toJSON()
+              if (!offerSent) {
+                pendingLocalIce.push(candidate)
+                return
+              }
+              ws.sendRaw({
+                t: 'rc:file.ice',
+                session_id: sid,
+                child_id: childId,
+                transfer_id: id,
+                candidate,
+              })
+            }
+
+            filesDc.onopen = () => {
+              if (settled) return
+              clearNegotiationTimer()
+              try {
+                const req: Record<string, unknown> = {
+                  t: 'files:get',
+                  id: stripeTransferId,
+                  path,
+                  offset,
+                  length,
+                }
+                if (resolvedEtag) {
+                  req.if_etag = resolvedEtag
+                }
+                filesDc.send(JSON.stringify(req))
+              } catch (e) {
+                failStripe(e instanceof Error ? e : new Error(String(e)))
+              }
+            }
+
+            filesDc.onmessage = (ev) => {
+              if (settled) return
+              if (typeof ev.data !== 'string') {
+                if (!offerValidated) {
+                  failStripe(new Error(`child stripe ${idx} received data before validated files:offer`))
+                  return
+                }
+                const data = ev.data as ArrayBuffer | Blob
+                const onBuf = (buf: ArrayBuffer) => {
+                  if (settled) return
+                  if (!offerValidated) {
+                    failStripe(new Error(`child stripe ${idx} received data before validated files:offer`))
+                    return
+                  }
+                  if (stripeBytes + buf.byteLength > length) {
+                    failStripe(
+                      new Error(
+                        `child stripe ${idx} overflow (${stripeBytes + buf.byteLength}/${length} bytes)`,
+                      ),
+                    )
+                    return
+                  }
+                  chunks.push(buf)
+                  stripeHasher.update(buf)
+                  stripeBytes += buf.byteLength
+                  attemptBytes = stripeBytes
+                  totalReceived += buf.byteLength
+                  patchTransfer(id, {
+                    status: 'running',
+                    bytes: Math.min(totalSize ?? totalReceived, totalReceived),
+                  })
+                }
+                if (data instanceof ArrayBuffer && !hasPendingBlob) {
+                  onBuf(data)
+                } else if (data instanceof ArrayBuffer) {
+                  if (stripeBytes + pendingBlobBytes + data.byteLength > length) {
+                    failStripe(
+                      new Error(
+                        `child stripe ${idx} overflow (${stripeBytes + pendingBlobBytes + data.byteLength}/${length} bytes)`,
+                      ),
+                    )
+                    return
+                  }
+                  pendingBlobBytes += data.byteLength
+                  stripeBlobChain = stripeBlobChain.then(() => {
+                    pendingBlobBytes = Math.max(0, pendingBlobBytes - data.byteLength)
+                    onBuf(data)
+                  })
+                } else if (data instanceof Blob) {
+                  if (stripeBytes + pendingBlobBytes + data.size > length) {
+                    failStripe(
+                      new Error(
+                        `child stripe ${idx} overflow (${stripeBytes + pendingBlobBytes + data.size}/${length} bytes)`,
+                      ),
+                    )
+                    return
+                  }
+                  hasPendingBlob = true
+                  const blobSize = data.size
+                  pendingBlobBytes += blobSize
+                  stripeBlobChain = stripeBlobChain.then(async () => {
+                    try {
+                      if (settled) return
+                      const buf = await data.arrayBuffer()
+                      onBuf(buf)
+                    } finally {
+                      pendingBlobBytes = Math.max(0, pendingBlobBytes - blobSize)
+                    }
+                  })
+                }
+                return
+              }
+              let msg: {
+                t?: string
+                id?: string
+                size?: number
+                offset?: number
+                bytes?: number
+                sha256?: string
+                etag?: string
+                message?: string
+                name?: string
+                mime?: string
+              }
+              try {
+                msg = JSON.parse(ev.data)
+              } catch {
+                return
+              }
+              if (msg.t === 'files:offer') {
+                // Require matching transfer id, version ETag, exact total file
+                // size, and requested stripe offset on EVERY child stripe.
+                if (msg.id !== undefined && msg.id !== stripeTransferId) {
+                  failStripe(new Error(`child stripe ${idx} offer id mismatch`))
+                  return
+                }
+                if (typeof msg.etag !== 'string' || msg.etag !== resolvedEtag) {
+                  failStripe(new Error(`child stripe ${idx} etag mismatch`))
+                  return
+                }
+                if (typeof msg.size !== 'number' || msg.size !== totalSize) {
+                  failStripe(new Error(`child stripe ${idx} size mismatch (etag mismatch)`))
+                  return
+                }
+                if (typeof msg.offset !== 'number' || msg.offset !== offset) {
+                  failStripe(new Error(`child stripe ${idx} offset mismatch`))
+                  return
+                }
+                offerValidated = true
+                if (idx === 0) {
+                  if (typeof msg.name === 'string' && msg.name) {
+                    resolvedName = msg.name
+                    entry.name = msg.name
+                  }
+                  if (typeof msg.mime === 'string' && msg.mime) {
+                    entry.mime = msg.mime
+                  }
+                }
+              } else if (msg.t === 'files:error') {
+                failStripe(new Error(String(msg.message ?? 'child download error')))
+              } else if (msg.t === 'files:eof') {
+                if (!offerValidated) {
+                  failStripe(new Error(`child stripe ${idx} received EOF before validated files:offer`))
+                  return
+                }
+                const parsedSha = parseStrictSha256Hex(msg.sha256)
+                void stripeBlobChain.then(() => {
+                  if (settled) return
+                  if (!offerValidated) {
+                    failStripe(new Error(`child stripe ${idx} received EOF before validated files:offer`))
+                    return
+                  }
+                  if (!parsedSha.valid) {
+                    failStripe(
+                      new Error(`child stripe ${idx} SHA-256 verification failed: malformed digest`),
+                    )
+                    return
+                  }
+                  if (stripeBytes !== length) {
+                    failStripe(
+                      new Error(`child stripe ${idx} truncated (${stripeBytes}/${length} bytes)`),
+                    )
+                    return
+                  }
+                  if (parsedSha.value) {
+                    const actualSha = stripeHasher.digestHex()
+                    if (actualSha !== parsedSha.value) {
+                      failStripe(
+                        new Error(
+                          `child stripe ${idx} SHA-256 verification failed: expected ${parsedSha.value}, got ${actualSha}`,
+                        ),
+                      )
+                      return
+                    }
+                  }
+                  settled = true
+                  clearNegotiationTimer()
+                  activeChildPeers.delete(childId)
+                  try {
+                    filesDc.close()
+                  } catch {
+                    /* ignore */
+                  }
+                  try {
+                    childPc.close()
+                  } catch {
+                    /* ignore */
+                  }
+                  ws.sendRaw({
+                    t: 'rc:file.child.complete',
+                    session_id: sid,
+                    child_id: childId,
+                    transfer_id: id,
+                  })
+                  resolveStripe(chunks)
+                })
+              }
+            }
+
+            filesDc.onclose = () => {
+              if (!settled) {
+                failStripe(new Error(`child files channel closed early (${stripeBytes}/${length})`))
+              }
+            }
+
+            void (async () => {
+              try {
+                const offer = await childPc.createOffer()
+                await childPc.setLocalDescription(offer)
+                const offerSdp = childPc.localDescription?.sdp ?? offer.sdp ?? ''
+                const proof = await signFileChildOfferProof({
+                  pair: keyMat.pair,
+                  publicKeyB64: keyMat.publicKeyB64,
+                  sessionId: sid,
+                  childId,
+                  transferId: id,
+                  agentId,
+                  controllerUserId: userId,
+                  offerSdp,
+                })
+                if (!proof) {
+                  throw new Error('failed to sign child SDP offer proof')
+                }
+                ws.sendRaw({
+                  t: 'rc:file.sdp.offer',
+                  session_id: sid,
+                  child_id: childId,
+                  transfer_id: id,
+                  direction: 'download',
+                  sdp: offerSdp,
+                  proof,
+                })
+                offerSent = true
+                for (const candidate of pendingLocalIce.splice(0)) {
+                  if (settled) break
+                  ws.sendRaw({
+                    t: 'rc:file.ice',
+                    session_id: sid,
+                    child_id: childId,
+                    transfer_id: id,
+                    candidate,
+                  })
+                }
+              } catch (e) {
+                failStripe(e instanceof Error ? e : new Error(String(e)))
+              }
+            })()
+          })
+        } catch (err) {
+          totalReceived = Math.max(0, totalReceived - attemptBytes)
+          patchTransfer(id, { status: 'running', bytes: totalReceived })
+          throw err
+        }
+      }
+
+      const downloadStripePromises = Array.from({ length: actualChildren }, async (_, idx) => {
+        const offset = idx * base + Math.min(idx, rem)
+        const length = base + (idx < rem ? 1 : 0)
+        let lastErr: Error = new Error('child download failed')
+        for (let stripeAttempt = 0; stripeAttempt < MAX_STRIPE_ATTEMPTS; stripeAttempt += 1) {
+          if (attemptAborted || cancelledByOperator || fileChildRevoked.value || disconnectGeneration !== originGen) {
+            throw lastErr
+          }
+          try {
+            return await runOneDownloadStripeAttempt(idx, offset, length, stripeAttempt)
+          } catch (e) {
+            lastErr = e instanceof Error ? e : new Error(String(e))
+            if (
+              attemptAborted ||
+              cancelledByOperator ||
+              fileChildRevoked.value ||
+              disconnectGeneration !== originGen ||
+              /etag mismatch/i.test(lastErr.message) ||
+              isTerminalFileTransferError(lastErr.message) ||
+              stripeAttempt + 1 >= MAX_STRIPE_ATTEMPTS
+            ) {
+              throw lastErr
+            }
+            const delay = STRIPE_RETRY_BACKOFF_MS[stripeAttempt] ?? 1500
+            await sleepAbortable(delay, transferAbort.signal)
+            if (attemptAborted || cancelledByOperator || fileChildRevoked.value || disconnectGeneration !== originGen) {
+              throw lastErr
+            }
+            if (phase.value !== 'connected') {
+              const ok = await waitForConnected(15_000, originGen)
+              if (!ok || attemptAborted) throw lastErr
+            }
+          }
+        }
+        throw lastErr
+      })
+      stripePromises = downloadStripePromises
+
+      const orderedStripes = await Promise.race([Promise.all(downloadStripePromises), cancelPromise])
       for (const stripeChunks of orderedStripes) {
         for (const chunk of stripeChunks) {
           if (entry.saveMode === 'stream' && entry.writable) {
@@ -15342,11 +16704,73 @@ export function useRemoteControl(
       }
       entry.bytesReceived = totalSize
       await finalizeDownload(entry, totalSize)
+      settleEntry(id)
       patchTransfer(id, { status: 'complete', bytes: totalSize })
       return { name: resolvedName, bytes: totalSize }
     } catch (e) {
+      attemptAborted = true
+      transferAbort.abort()
       const errMsg = e instanceof Error ? e.message : String(e)
       closeTransferFileChildren(id, errMsg)
+      if (stripePromises.length > 0) {
+        await Promise.allSettled(stripePromises)
+      }
+      // Automatic fallback to single-DC resumable download reusing the already-open
+      // writable handle (no second save picker!) on non-terminal child failure
+      // or mid-transfer file mutation (etag mismatch).
+      const shouldFallback =
+        !cancelledByOperator &&
+        !fileChildRevoked.value &&
+        disconnectGeneration === originGen &&
+        (!isTerminalFileTransferError(errMsg) || /etag mismatch/i.test(errMsg)) &&
+        channels.files?.readyState === 'open'
+      if (shouldFallback) {
+        // Keep `id` registered in `filesRegistry` UNTIL AFTER async disk rewind
+        // completes so an operator `cancelDownload(id)` during `truncate`/`seek`
+        // flips `cancelledByOperator` instead of being silently lost!
+        if (writable) {
+          try {
+            await requireWritableRewind(writable, 0)
+          } catch (rewindErr) {
+            filesRegistry.delete(id)
+            const rewindMsg = rewindErr instanceof Error ? rewindErr.message : String(rewindErr)
+            patchTransfer(id, { status: 'error', error: rewindMsg })
+            void writable.abort(rewindMsg).catch(() => {})
+            throw rewindErr instanceof Error ? rewindErr : new Error(rewindMsg)
+          }
+        }
+        // Re-verify operator cancellation & device/session identity AFTER the
+        // async rewind awaits before unregistering and launching fallback!
+        if (
+          cancelledByOperator ||
+          disconnectGeneration !== originGen ||
+          (lastConnectArgs?.agentId ?? null) !== originAgentId ||
+          channels.files?.readyState !== 'open'
+        ) {
+          filesRegistry.delete(id)
+          const msg = cancelledByOperator
+            ? 'cancelled by user'
+            : 'session changed before download fallback'
+          patchTransfer(id, {
+            status: cancelledByOperator ? 'cancelled' : 'error',
+            error: msg,
+          })
+          if (writable) {
+            void writable.abort(msg).catch(() => {})
+          }
+          throw new Error(msg)
+        }
+        filesRegistry.delete(id)
+        return downloadFileSingle({
+          id,
+          path,
+          fallbackName: resolvedName,
+          writable,
+          saveMode,
+          reuseRow: true,
+        })
+      }
+      settleEntry(id)
       patchTransfer(id, { status: 'error', error: errMsg })
       if (writable) {
         void writable.abort(errMsg).catch(() => {})
@@ -15378,6 +16802,12 @@ export function useRemoteControl(
     if (!ch || ch.readyState !== 'open') {
       throw new Error('files channel not open')
     }
+    // Capture session identity BEFORE awaiting showSaveFilePicker so switching
+    // devices while the native save dialog is open can never send this path to
+    // a newly connected device.
+    const prePickerGen = disconnectGeneration
+    const prePickerSid = sessionId.value
+    const prePickerAgentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
     const id = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
     const fallbackName = suggestedName ?? path.split(/[\\/]/).pop() ?? 'download.bin'
 
@@ -15406,6 +16836,20 @@ export function useRemoteControl(
       }
     } else {
       saveMode = 'blob'
+    }
+
+    const postPickerAgentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
+    if (
+      disconnectGeneration !== prePickerGen ||
+      sessionId.value !== prePickerSid ||
+      postPickerAgentId !== prePickerAgentId ||
+      !channels.files ||
+      channels.files.readyState !== 'open'
+    ) {
+      if (writable) {
+        await writable.abort('remote session changed while save picker was open').catch(() => {})
+      }
+      throw new Error('remote session changed or disconnected while save dialog was open')
     }
 
     const requestedChildren = clampDownloadChildConnections(
@@ -15441,53 +16885,18 @@ export function useRemoteControl(
       })
     }
 
-    return new Promise<{ name: string; bytes: number }>((resolve, reject) => {
-      const entry: DownloadEntry = {
-        kind: 'download',
-        status: 'pending',
-        resolve,
-        reject,
-        saveMode,
-        writable,
-        blobs: [],
-        name: fallbackName,
-        suggestedName: fallbackName,
-        bytesReceived: 0,
-        expectedSize: null,
-      }
-      filesRegistry.set(id, entry)
-      pushTransfer({
-        id,
-        kind: 'download',
-        name: fallbackName,
-        bytes: 0,
-        total: null,
-        status: 'queued',
-      })
-      try {
-        ch.send(JSON.stringify({ t: 'files:get', id, path }))
-      } catch (e) {
-        const settled = settleEntry(id)
-        if (settled?.kind === 'download') {
-          const msg = e instanceof Error ? e.message : String(e)
-          patchTransfer(id, { status: 'error', error: msg })
-          if (writable) void writable.abort(msg).catch(() => {})
-          settled.reject(new Error(msg))
-        }
-      }
+    return downloadFileSingle({
+      id,
+      path,
+      fallbackName,
+      writable,
+      saveMode,
     })
   }
 
   /** Download an entire folder from the host as a streaming zip.
-   *  Same `files:offer` → binary chunks → `files:eof` envelope as
-   *  `downloadFile`, but the agent zips on the fly with no temp
-   *  disk and `size` arrives as `null` (unknown until end-of-stream).
-   *
-   *  **Refused on browsers without `showSaveFilePicker`** (Firefox,
-   *  Safari < 17, older mobile). Folder zips don't have an upfront
-   *  size, so the Blob fallback would risk OOMing on a large folder.
-   *  Operators on those browsers see a clear toast asking them to
-   *  use Chrome/Edge; download-individual-files still works. */
+   *  Supports automatic clean restart from byte 0 on transient DC drop when
+   *  the browser's writable stream supports `truncate` + `seek` (Chrome/Edge). */
   async function downloadFolder(
     path: string,
     suggestedName?: string
@@ -15496,6 +16905,9 @@ export function useRemoteControl(
     if (!ch || ch.readyState !== 'open') {
       throw new Error('files channel not open')
     }
+    const prePickerGen = disconnectGeneration
+    const prePickerSid = sessionId.value
+    const prePickerAgentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
     type ShowSaveFilePicker = (options?: {
       suggestedName?: string
       types?: { description?: string; accept: Record<string, string[]> }[]
@@ -15509,7 +16921,8 @@ export function useRemoteControl(
         'Folder downloads require Chrome / Edge (need streaming disk writes — Firefox / Safari fallback would OOM on large zips)'
       )
     }
-    const id = `dlf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const rowId = `dlf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    let wireId = rowId
     const folderBase = path.split(/[\\/]/).filter(Boolean).pop() ?? 'folder'
     const fallbackName = suggestedName ?? `${folderBase}.zip`
 
@@ -15529,7 +16942,26 @@ export function useRemoteControl(
       throw e instanceof Error ? e : new Error(String(e))
     }
 
+    const postPickerAgentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
+    if (
+      disconnectGeneration !== prePickerGen ||
+      sessionId.value !== prePickerSid ||
+      postPickerAgentId !== prePickerAgentId ||
+      !channels.files ||
+      channels.files.readyState !== 'open'
+    ) {
+      await writable.abort('remote session changed while save picker was open').catch(() => {})
+      throw new Error('remote session changed or disconnected while save dialog was open')
+    }
+
+    const canRestartStream =
+      typeof writable.truncate === 'function' && typeof writable.seek === 'function'
+    const MAX_FOLDER_RETRIES = 6
+    const originGen = prePickerGen
+    const originAgentId = prePickerAgentId
+
     return new Promise<{ name: string; bytes: number }>((resolve, reject) => {
+      let wakeDcClosed: (() => void) | null = null
       const entry: DownloadEntry = {
         kind: 'download',
         status: 'pending',
@@ -15542,73 +16974,256 @@ export function useRemoteControl(
         suggestedName: fallbackName,
         bytesReceived: 0,
         expectedSize: null,
+        isFolder: true,
+        segmentStartOffset: 0,
+        segmentBytes: 0,
+        segmentHasher: new StreamingSha256(),
+        writeChain: Promise.resolve(),
+        writeError: null,
+        transferRowId: rowId,
+        onDcClosed: canRestartStream
+          ? () => {
+              const w = wakeDcClosed
+              wakeDcClosed = null
+              w?.()
+            }
+          : undefined,
       }
-      filesRegistry.set(id, entry)
+      filesRegistry.set(wireId, entry)
       pushTransfer({
-        id,
+        id: rowId,
         kind: 'download',
         name: fallbackName,
         bytes: 0,
         total: null,
         status: 'queued',
       })
-      try {
-        ch.send(JSON.stringify({ t: 'files:get-folder', id, path, format: 'zip' }))
-      } catch (e) {
-        const settled = settleEntry(id)
+
+      const failFolder = (err: Error) => {
+        const settled = settleEntry(wireId)
         if (settled?.kind === 'download') {
-          const msg = e instanceof Error ? e.message : String(e)
-          patchTransfer(id, { status: 'error', error: msg })
-          if (writable) void writable.abort(msg).catch(() => {})
-          settled.reject(new Error(msg))
+          if (wireId === activeDownloadId) activeDownloadId = null
+          patchTransfer(rowId, { status: 'error', error: err.message })
+          if (settled.writable) {
+            void settled.writeChain
+              .catch(() => {})
+              .then(() => settled.writable?.abort(err.message).catch(() => {}))
+          }
+          settled.reject(err)
         }
       }
+
+      const isFolderSettled = () => (entry.status as string) === 'settled'
+      const isSameSession = () => {
+        if (disconnectGeneration !== originGen) return false
+        const curAgent = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
+        if (originAgentId && curAgent && curAgent !== originAgentId) return false
+        return true
+      }
+
+      const runFolder = async (): Promise<void> => {
+        let attempt = 0
+        while (!isFolderSettled()) {
+          if (!isSameSession()) {
+            failFolder(new Error('disconnected or switched remote session'))
+            return
+          }
+          const liveCh = channels.files
+          if (!liveCh || liveCh.readyState !== 'open') {
+            if (!supportsResume.value || !canRestartStream || attempt >= MAX_FOLDER_RETRIES) {
+              failFolder(new Error('files channel closed'))
+              return
+            }
+          } else {
+            if (attempt > 0) {
+              await entry.writeChain.catch(() => {})
+              if (isFolderSettled() || (entry.status as string) === 'finalizing') return
+              entry.bytesReceived = 0
+              entry.segmentBytes = 0
+              entry.segmentHasher.reset()
+              entry.writeError = null
+              await writable!.truncate!(0)
+              await writable!.seek!(0)
+            }
+            entry.status = 'pending'
+            // Arm DC-close waiter BEFORE sending so synchronous replies/closes cannot race.
+            const dcClosedPromise = canRestartStream
+              ? new Promise<void>((res) => {
+                  if (isFolderSettled() || (entry.status as string) === 'finalizing') {
+                    res()
+                    return
+                  }
+                  wakeDcClosed = () => res()
+                })
+              : null
+            let sendFailed = false
+            try {
+              liveCh.send(JSON.stringify({ t: 'files:get-folder', id: wireId, path, format: 'zip' }))
+            } catch (e) {
+              sendFailed = true
+              wakeDcClosed = null
+              if (!supportsResume.value || !canRestartStream || attempt >= MAX_FOLDER_RETRIES) {
+                failFolder(e instanceof Error ? e : new Error(String(e)))
+                return
+              }
+            }
+            if (!canRestartStream) return
+            if (!sendFailed && dcClosedPromise) {
+              await dcClosedPromise
+              if (isFolderSettled() || (entry.status as string) === 'finalizing') return
+              if (!supportsResume.value || attempt >= MAX_FOLDER_RETRIES) {
+                failFolder(new Error('files channel closed'))
+                return
+              }
+            }
+          }
+
+          if (!isSameSession()) {
+            failFolder(new Error('disconnected or switched remote session'))
+            return
+          }
+          patchTransfer(rowId, {
+            status: 'reconnecting',
+            error: `attempt ${attempt + 1}/${MAX_FOLDER_RETRIES}`,
+          })
+          const backoffMs =
+            attempt < RC_RECONNECT_LADDER_MS.length
+              ? RC_RECONNECT_LADDER_MS[attempt]
+              : RC_RECONNECT_STEADY_MS
+          await new Promise((r) => setTimeout(r, backoffMs))
+          if (isFolderSettled() || (entry.status as string) === 'finalizing') return
+          if (!isSameSession()) {
+            failFolder(new Error('disconnected or switched remote session'))
+            return
+          }
+          const connected = await waitForConnected(Number.POSITIVE_INFINITY, originGen)
+          if (!connected || !isSameSession()) {
+            failFolder(new Error('files channel closed'))
+            return
+          }
+          if (isFolderSettled() || (entry.status as string) === 'finalizing') return
+          const fileChanOpen = await waitForFilesChannel(
+            Number.POSITIVE_INFINITY,
+            250,
+            originGen,
+          )
+          if (!fileChanOpen || !isSameSession()) {
+            failFolder(new Error('file channel did not re-open (operator disconnect?)'))
+            return
+          }
+          if (isFolderSettled() || (entry.status as string) === 'finalizing') return
+          filesRegistry.delete(wireId)
+          wireId = `${rowId}-r${attempt + 1}`
+          filesRegistry.set(wireId, entry)
+          attempt += 1
+        }
+      }
+
+      void runFolder().catch((err: unknown) => {
+        failFolder(err instanceof Error ? err : new Error(String(err)))
+      })
     })
   }
 
-  /** Ask the agent to cancel an in-flight download. Best-effort: the
-   *  agent flips its AtomicBool and the next chunk-loop iteration
-   *  exits. The Promise rejects via the resulting `files:error`. */
+  function findRegistryKeyForTransfer(id: string): string | null {
+    if (filesRegistry.has(id)) return id
+    for (const [k, v] of filesRegistry.entries()) {
+      if (v.transferRowId === id) return k
+    }
+    return null
+  }
+
+  /** Ask the agent to cancel an in-flight download and immediately settle
+   *  locally (even while reconnecting, streaming windows, or running striped
+   *  child connections). */
   function cancelDownload(id: string): void {
+    const matchedKeys: string[] = []
+    for (const [k, v] of filesRegistry.entries()) {
+      if (k === id || v.transferRowId === id) {
+        matchedKeys.push(k)
+      }
+    }
     const ch = channels.files
-    if (!ch || ch.readyState !== 'open') return
-    try {
-      ch.send(JSON.stringify({ t: 'files:cancel', id }))
-    } catch {
-      /* dropped */
+    if (ch && ch.readyState === 'open') {
+      const wireIds = new Set<string>(matchedKeys)
+      wireIds.add(id)
+      for (const wireId of wireIds) {
+        try {
+          ch.send(JSON.stringify({ t: 'files:cancel', id: wireId }))
+        } catch {
+          /* dropped */
+        }
+      }
+    }
+    if (matchedKeys.length === 0) return
+    const abortChains: Promise<void>[] = []
+    let sharedWritable: SaveWritable | undefined
+    let rowId = id
+    for (const key of matchedKeys) {
+      const settled = settleEntry(key)
+      if (settled?.kind === 'download') {
+        if (key === activeDownloadId) activeDownloadId = null
+        if (settled.transferRowId) rowId = settled.transferRowId
+        if (settled.writable) {
+          sharedWritable = settled.writable
+          abortChains.push(settled.writeChain.catch(() => {}))
+        }
+        settled.onDcClosed?.()
+        settled.reject(new Error('cancelled by operator'))
+      }
+    }
+    patchTransfer(rowId, {
+      status: 'cancelled',
+      error: 'cancelled by operator',
+    })
+    closeTransferFileChildren(rowId, 'cancelled by operator')
+    if (sharedWritable) {
+      void Promise.all(abortChains).then(() =>
+        sharedWritable?.abort('cancelled by operator').catch(() => {}),
+      )
     }
   }
 
-  /** Cancel an in-flight upload. Settles the registry entry locally
-   *  (rejects the Promise + flags the Transfer panel row as
-   *  cancelled). The browser-side `pump()` loop checks `readyState`
-   *  + the entry status before each chunk send, so by settling here
-   *  the next iteration short-circuits and stops sending bytes. The
-   *  agent will see the DC stay open with no more chunks; eventually
-   *  its existing short-transfer-on-end logic / DC-close cleanup
-   *  handles the half-uploaded file (left on disk under Downloads/
-   *  for the operator to delete or resume manually).
-   *
-   *  Symmetric with `cancelDownload` so the Transfers panel can
-   *  render a single "Cancel" affordance regardless of direction. */
   function cancelUpload(id: string): void {
-    const entry = filesRegistry.get(id)
-    if (!entry || entry.kind !== 'upload' || entry.status === 'settled') return
-    const settled = settleEntry(id)
-    if (settled?.kind === 'upload') {
-      patchTransfer(id, { status: 'cancelled', error: 'cancelled by operator' })
-      if (activeChildPeers.size > 0 || pendingChildReserve.has(id)) {
-        closeAllFileChildren('cancelled by operator')
+    const key = findRegistryKeyForTransfer(id)
+    const ch = channels.files
+    if (ch && ch.readyState === 'open') {
+      try {
+        ch.send(JSON.stringify({ t: 'files:cancel', id: key ?? id }))
+        if (key && key !== id) {
+          ch.send(JSON.stringify({ t: 'files:cancel', id }))
+        }
+      } catch {
+        /* dropped */
       }
+    }
+    if (!key) return
+    const entry = filesRegistry.get(key)
+    if (!entry || entry.kind !== 'upload' || entry.status === 'settled') return
+    const settled = settleEntry(key)
+    if (settled?.kind === 'upload') {
+      const rowId = settled.transferRowId || id
+      if (ch && ch.readyState === 'open' && rowId !== key && rowId !== id) {
+        try {
+          ch.send(JSON.stringify({ t: 'files:cancel', id: rowId }))
+        } catch {
+          /* dropped */
+        }
+      }
+      patchTransfer(rowId, {
+        status: 'cancelled',
+        error: 'cancelled by operator',
+      })
+      closeTransferFileChildren(rowId, 'cancelled by operator')
+      settled.onDcClosed?.()
       settled.reject(new Error('cancelled by operator'))
     }
   }
 
-  /** Cancel a transfer regardless of direction. Convenience for the
-   *  Transfers panel UI which doesn't need to know upload vs
-   *  download — it just calls `cancelTransfer(id)` per row. */
   function cancelTransfer(id: string): void {
-    const entry = filesRegistry.get(id)
+    const key = findRegistryKeyForTransfer(id)
+    if (!key) return
+    const entry = filesRegistry.get(key)
     if (!entry) return
     if (entry.kind === 'upload') cancelUpload(id)
     else cancelDownload(id)

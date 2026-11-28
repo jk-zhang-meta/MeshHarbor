@@ -586,17 +586,56 @@ pub fn active_transfer_count() -> usize {
 /// the registry is process-global, so use [`reset_partial_registry`]
 /// at the start of every test that touches partial state.
 pub(crate) static PARTIAL_REGISTRY: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, PartialEntry>>,
+    std::sync::Mutex<std::collections::HashMap<(String, String), PartialEntry>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// One registered partial: its `meta.json`, and who staged it. FR-97 P3d —
-/// a resume, a cancel and the sweep act on the partial AS whoever staged
-/// it: in the person's own folder, `meta.json` is theirs to edit, and a
-/// resume renames to the folder it names.
+/// One registered partial: its `meta.json`, who staged it, owner scope
+/// (isolating ordinary org sessions from per-grant share sessions), monotonic
+/// writer generation, and a per-transfer async lease serializing writes,
+/// resume takeover, verification, and atomic publication.
 #[derive(Debug, Clone)]
 pub(crate) struct PartialEntry {
     pub(crate) meta_path: PathBuf,
     pub(crate) who: FsAs,
+    pub(crate) owner_scope: String,
+    pub(crate) active_gen: u64,
+    pub(crate) io_lock: Arc<Mutex<()>>,
+}
+
+static NEXT_PARTIAL_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_partial_gen() -> u64 {
+    NEXT_PARTIAL_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Validate a wire transfer ID so joining it beneath `.meshharbor-partial/` can
+/// NEVER traverse outside the staging root or inject separators/symlinks.
+pub(crate) fn validate_transfer_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(anyhow!("invalid transfer id length"));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(anyhow!(
+            "invalid transfer id {id:?}: only ASCII letters, digits, '-' and '_' are permitted"
+        ));
+    }
+    Ok(())
+}
+
+fn default_owner_scope() -> String {
+    "org".to_string()
+}
+
+fn owner_scope_for(shared_who: Option<&FsAs>) -> String {
+    match shared_who {
+        None => "org".to_string(),
+        Some(FsAs::Daemon) => "share:daemon".to_string(),
+        #[cfg(target_os = "linux")]
+        Some(FsAs::Person { account, .. }) => format!("share:person:{}", account.name),
+    }
 }
 
 /// Test-only escape hatch — clears the partial registry between
@@ -611,6 +650,1376 @@ pub(crate) struct PartialEntry {
 pub fn reset_partial_registry() {
     let mut g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     g.clear();
+    let mut c = COMMITTED_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+    c.clear();
+    let mut x = X14_COMMITTED_RECEIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    x.clear();
+}
+
+#[derive(Debug, Clone)]
+struct CommittedReceipt {
+    path: PathBuf,
+    bytes: u64,
+    sha256: String,
+    committed_at: std::time::Instant,
+}
+
+const COMMITTED_RECEIPT_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+const COMMITTED_RECEIPT_MAX: usize = 256;
+
+static COMMITTED_RECEIPTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), CommittedReceipt>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn record_committed_receipt(
+    owner_scope: String,
+    id: String,
+    path: PathBuf,
+    bytes: u64,
+    sha256: String,
+) {
+    let now = std::time::Instant::now();
+    let mut g = COMMITTED_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, v| now.duration_since(v.committed_at) <= COMMITTED_RECEIPT_TTL);
+    if g.len() >= COMMITTED_RECEIPT_MAX
+        && let Some(oldest_key) = g
+            .iter()
+            .min_by_key(|(_, v)| v.committed_at)
+            .map(|(k, _)| k.clone())
+    {
+        g.remove(&oldest_key);
+    }
+    g.insert(
+        (owner_scope, id),
+        CommittedReceipt {
+            path,
+            bytes,
+            sha256,
+            committed_at: now,
+        },
+    );
+}
+
+#[derive(Debug, Clone)]
+struct X14CommittedReceipt {
+    path: PathBuf,
+    bytes: u64,
+    sha256: String,
+    name: String,
+    rel_path: Option<String>,
+    dest_path: Option<String>,
+    committed_at: std::time::Instant,
+}
+
+static X14_COMMITTED_RECEIPTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(bson::oid::ObjectId, String), X14CommittedReceipt>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[allow(clippy::too_many_arguments)]
+fn record_x14_committed_receipt(
+    session_id: bson::oid::ObjectId,
+    transfer_id: String,
+    path: PathBuf,
+    bytes: u64,
+    sha256: String,
+    name: String,
+    rel_path: Option<String>,
+    dest_path: Option<String>,
+) {
+    let now = std::time::Instant::now();
+    let mut g = X14_COMMITTED_RECEIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, v| now.duration_since(v.committed_at) <= COMMITTED_RECEIPT_TTL);
+    if g.len() >= COMMITTED_RECEIPT_MAX
+        && let Some(oldest_key) = g
+            .iter()
+            .min_by_key(|(_, v)| v.committed_at)
+            .map(|(k, _)| k.clone())
+    {
+        g.remove(&oldest_key);
+    }
+    g.insert(
+        (session_id, transfer_id),
+        X14CommittedReceipt {
+            path,
+            bytes,
+            sha256,
+            name,
+            rel_path,
+            dest_path,
+            committed_at: now,
+        },
+    );
+}
+
+/// Replay a recently committed X14 upload receipt ONLY when the caller's
+/// metadata (`size`, `sha256`, `name`, `rel_path`, `dest_path`) matches the
+/// committed transfer (preventing an old receipt from falsely completing a
+/// different upload that reused a transfer ID).
+pub fn lookup_x14_committed_receipt_matching(
+    session_id: bson::oid::ObjectId,
+    transfer_id: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    name: &str,
+    rel_path: Option<&str>,
+    dest_path: Option<&str>,
+) -> Option<(PathBuf, u64, String)> {
+    let now = std::time::Instant::now();
+    let mut g = X14_COMMITTED_RECEIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (session_id, transfer_id.to_string());
+    if let Some(r) = g.get(&key) {
+        if now.duration_since(r.committed_at) <= COMMITTED_RECEIPT_TTL {
+            let sha_norm = expected_sha256.trim().to_ascii_lowercase();
+            if r.bytes == expected_size
+                && r.sha256 == sha_norm
+                && r.name == name
+                && r.rel_path.as_deref() == rel_path
+                && r.dest_path.as_deref() == dest_path
+            {
+                return Some((r.path.clone(), r.bytes, r.sha256.clone()));
+            }
+            return None;
+        }
+        g.remove(&key);
+    }
+    None
+}
+
+pub fn lookup_x14_committed_receipt(
+    session_id: bson::oid::ObjectId,
+    transfer_id: &str,
+) -> Option<(PathBuf, u64, String)> {
+    let now = std::time::Instant::now();
+    let mut g = X14_COMMITTED_RECEIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (session_id, transfer_id.to_string());
+    if let Some(r) = g.get(&key) {
+        if now.duration_since(r.committed_at) <= COMMITTED_RECEIPT_TTL {
+            return Some((r.path.clone(), r.bytes, r.sha256.clone()));
+        }
+        g.remove(&key);
+    }
+    None
+}
+
+/// Open an existing Unix directory by walking every component from `/` with
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (so a replaced symlinked ancestor
+/// cannot redirect staging cleanup or publication). Falls back to opening the
+/// canonical path directly only when `dir` is relative.
+#[cfg(unix)]
+fn open_dir_chain_nofollow(dir: &std::path::Path) -> std::io::Result<libc::c_int> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let mut comps = dir.components();
+    let first = comps.next();
+    let mut cur_fd = match first {
+        Some(std::path::Component::RootDir) => unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        },
+        _ => {
+            let c_dir = CString::new(dir.as_os_str().as_bytes())
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+            let fd = unsafe {
+                libc::open(
+                    c_dir.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            return if fd < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(fd)
+            };
+        }
+    };
+    if cur_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for comp in comps {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                let c_seg = match CString::new(seg.as_bytes()) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        unsafe {
+                            libc::close(cur_fd);
+                        }
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "NUL in path component",
+                        ));
+                    }
+                };
+                let next = unsafe {
+                    libc::openat(
+                        cur_fd,
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                unsafe {
+                    libc::close(cur_fd);
+                }
+                if next < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                cur_fd = next;
+            }
+            _ => {
+                unsafe {
+                    libc::close(cur_fd);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing non-canonical path component",
+                ));
+            }
+        }
+    }
+    Ok(cur_fd)
+}
+
+/// Remove a single per-id staging directory ONLY when its pinned `meta.json`
+/// still belongs to `expected_scope` (prevents a late cancel from deleting a
+/// newer share grant's same-ID staging directory in a shared drop folder).
+fn safe_remove_partial_dir_for_scope(partial_dir: &std::path::Path, expected_scope: &str) {
+    let Some(parent) = partial_dir.parent() else {
+        return;
+    };
+    let Some(leaf) = partial_dir.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::Read as _;
+        use std::os::unix::io::FromRawFd;
+        let Ok(c_leaf) = CString::new(leaf.as_bytes()) else {
+            return;
+        };
+        let Ok(pfd) = open_dir_chain_nofollow(parent) else {
+            return;
+        };
+        let dfd = unsafe {
+            libc::openat(
+                pfd,
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dfd >= 0 {
+            let c_data = CString::new("data").unwrap();
+            let c_meta = CString::new("meta.json").unwrap();
+            let mraw = unsafe {
+                libc::openat(
+                    dfd,
+                    c_meta.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            let scope_ok = if mraw >= 0 {
+                let mf = unsafe { std::fs::File::from_raw_fd(mraw) };
+                if mf.metadata().is_ok_and(|m| m.is_file()) {
+                    let mut buf = Vec::new();
+                    mf.take(64 * 1024 + 1).read_to_end(&mut buf).is_ok()
+                        && buf.len() <= 64 * 1024
+                        && serde_json::from_slice::<PartialMeta>(&buf)
+                            .is_ok_and(|m| m.owner_scope == expected_scope)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if scope_ok {
+                unsafe {
+                    libc::unlinkat(dfd, c_data.as_ptr(), 0);
+                    libc::unlinkat(dfd, c_meta.as_ptr(), 0);
+                }
+            }
+            unsafe {
+                libc::close(dfd);
+            }
+            if scope_ok {
+                unsafe {
+                    libc::unlinkat(pfd, c_leaf.as_ptr(), libc::AT_REMOVEDIR);
+                }
+            }
+        }
+        unsafe {
+            libc::close(pfd);
+        }
+        let _ = std::fs::remove_dir(parent);
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Read as _;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let _ = (parent, leaf);
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
+        #[repr(C)]
+        struct FileDispositionInfo {
+            delete_file: u8,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lpFileName: *const u16,
+                dwDesiredAccess: u32,
+                dwShareMode: u32,
+                lpSecurityAttributes: *const core::ffi::c_void,
+                dwCreationDisposition: u32,
+                dwFlagsAndAttributes: u32,
+                hTemplateFile: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn GetFinalPathNameByHandleW(
+                hFile: *mut core::ffi::c_void,
+                lpszFilePath: *mut u16,
+                cchFilePath: u32,
+                dwFlags: u32,
+            ) -> u32;
+            fn SetFileInformationByHandle(
+                hFile: *mut core::ffi::c_void,
+                FileInformationClass: i32,
+                lpFileInformation: *const core::ffi::c_void,
+                dwBufferSize: u32,
+            ) -> i32;
+        }
+        let open_no_reparse = |p: &std::path::Path, access: u32, share: u32, flags: u32| -> Option<std::fs::File> {
+            let pw: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+            let h = unsafe {
+                CreateFileW(
+                    pw.as_ptr(),
+                    access,
+                    share,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    flags | FILE_FLAG_OPEN_REPARSE_POINT,
+                    core::ptr::null_mut(),
+                )
+            };
+            let invalid = (-1isize) as *mut core::ffi::c_void;
+            if h.is_null() || h == invalid {
+                return None;
+            }
+            let f = unsafe { std::fs::File::from_raw_handle(h) };
+            let (attrs, _, _) = windows_file_attrs_and_id(&f).ok()?;
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return None;
+            }
+            Some(f)
+        };
+        let final_path_lower = |f: &std::fs::File| -> Option<String> {
+            let mut buf = vec![0u16; 32768];
+            let n = unsafe {
+                GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+            };
+            if n == 0 || (n as usize) >= buf.len() {
+                return None;
+            }
+            Some(
+                std::ffi::OsString::from_wide(&buf[..n as usize])
+                    .to_string_lossy()
+                    .to_ascii_lowercase(),
+            )
+        };
+        let mark_delete = |f: &std::fs::File| {
+            let info = FileDispositionInfo { delete_file: 1 };
+            unsafe {
+                SetFileInformationByHandle(
+                    f.as_raw_handle(),
+                    FILE_DISPOSITION_INFO_CLASS,
+                    (&info as *const FileDispositionInfo).cast(),
+                    core::mem::size_of::<FileDispositionInfo>() as u32,
+                );
+            }
+        };
+        // 1. Open `partial_dir` without following reparse points and pin its final path.
+        let Some(dir_h) = open_no_reparse(
+            partial_dir,
+            FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        ) else {
+            return;
+        };
+        let Some(dir_canon) = final_path_lower(&dir_h) else {
+            return;
+        };
+        let dir_prefix = if dir_canon.ends_with('\\') {
+            dir_canon.clone()
+        } else {
+            format!("{dir_canon}\\")
+        };
+        // 2. Open `meta.json` WITHOUT FILE_SHARE_DELETE so NTFS prevents
+        //    concurrent rename/replacement of `partial_dir` or `meta.json` while
+        //    we verify `owner_scope` and delete `data` + `meta.json` + `dir_h`
+        //    through their own verified handles!
+        let meta_path = partial_dir.join("meta.json");
+        let Some(meta_h) = open_no_reparse(&meta_path, GENERIC_READ | DELETE, FILE_SHARE_READ, 0) else {
+            return;
+        };
+        if final_path_lower(&meta_h).as_deref() != Some(&format!("{dir_prefix}meta.json")) {
+            return;
+        }
+        let mut buf = Vec::new();
+        let mut meta_ref = &meta_h;
+        if meta_ref.take(64 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 64 * 1024 {
+            return;
+        }
+        if !serde_json::from_slice::<PartialMeta>(&buf)
+            .is_ok_and(|m| m.owner_scope == expected_scope)
+        {
+            return;
+        }
+        // 3. Delete `data` through its own verified open handle while `meta_h`
+        //    pins `partial_dir` against rename/swap!
+        let data_path = partial_dir.join("data");
+        if let Some(data_h) = open_no_reparse(&data_path, FILE_READ_ATTRIBUTES | DELETE, 0, 0)
+            && final_path_lower(&data_h).as_deref() == Some(&format!("{dir_prefix}data"))
+        {
+            mark_delete(&data_h);
+            drop(data_h);
+        }
+        // 4. Mark `meta.json` delete-on-close and close it, then mark `dir_h`
+        //    delete-on-close and close it.
+        mark_delete(&meta_h);
+        drop(meta_h);
+        mark_delete(&dir_h);
+        drop(dir_h);
+        let _ = std::fs::remove_dir(parent);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::Read as _;
+        let _ = (parent, leaf);
+        let meta_path = partial_dir.join("meta.json");
+        let scope_ok = std::fs::symlink_metadata(&meta_path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .and_then(|_| std::fs::File::open(&meta_path).ok())
+            .is_some_and(|mf| {
+                let mut buf = Vec::new();
+                mf.take(64 * 1024 + 1).read_to_end(&mut buf).is_ok()
+                    && buf.len() <= 64 * 1024
+                    && serde_json::from_slice::<PartialMeta>(&buf)
+                        .is_ok_and(|m| m.owner_scope == expected_scope)
+            });
+        if scope_ok {
+            safe_remove_partial_dir(partial_dir);
+        }
+    }
+}
+
+/// Remove a single per-id staging directory (`<staging_root>/<id>`) without
+/// following symlinks or walking arbitrary subdirectories.
+fn safe_remove_partial_dir(partial_dir: &std::path::Path) {
+    let Some(parent) = partial_dir.parent() else {
+        return;
+    };
+    let Some(leaf) = partial_dir.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let Ok(c_leaf) = CString::new(leaf.as_bytes()) else {
+            return;
+        };
+        let Ok(pfd) = open_dir_chain_nofollow(parent) else {
+            return;
+        };
+        let dfd = unsafe {
+            libc::openat(
+                pfd,
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dfd >= 0 {
+            let c_data = CString::new("data").unwrap();
+            let c_meta = CString::new("meta.json").unwrap();
+            unsafe {
+                libc::unlinkat(dfd, c_data.as_ptr(), 0);
+                libc::unlinkat(dfd, c_meta.as_ptr(), 0);
+                libc::close(dfd);
+            }
+            unsafe {
+                libc::unlinkat(pfd, c_leaf.as_ptr(), libc::AT_REMOVEDIR);
+            }
+        }
+        unsafe {
+            libc::close(pfd);
+        }
+        let _ = std::fs::remove_dir(parent);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = leaf;
+        if let Ok(pm) = std::fs::symlink_metadata(parent)
+            && !pm.file_type().is_symlink()
+            && pm.is_dir()
+            && let Ok(dm) = std::fs::symlink_metadata(partial_dir)
+            && !dm.file_type().is_symlink()
+            && dm.is_dir()
+        {
+            for name in ["data", "meta.json"] {
+                let p = partial_dir.join(name);
+                if let Ok(fm) = std::fs::symlink_metadata(&p)
+                    && !fm.file_type().is_symlink()
+                    && fm.is_file()
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+            let _ = std::fs::remove_dir(partial_dir);
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+/// Windows atomic no-replace file move (`MoveFileExW` WITHOUT
+/// `MOVEFILE_REPLACE_EXISTING`), failing with `AlreadyExists` if `dst` exists.
+#[cfg(windows)]
+fn windows_move_no_replace(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Read `(volume_serial, file_index)` and link count for an open Windows file
+/// handle via `GetFileInformationByHandle` (Windows equivalent of `(dev, ino)`).
+#[cfg(windows)]
+fn windows_file_info_id(file: &std::fs::File) -> Result<(u64, u64, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            hFile: *mut core::ffi::c_void,
+            lpFileInformation: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("GetFileInformationByHandle failed");
+    }
+    let idx = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Ok((u64::from(info.volume_serial_number), idx, info.number_of_links))
+}
+
+#[cfg(windows)]
+fn windows_file_attrs_and_id(file: &std::fs::File) -> Result<(u32, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            hFile: *mut core::ffi::c_void,
+            lpFileInformation: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("GetFileInformationByHandle failed");
+    }
+    let idx = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Ok((
+        info.file_attributes,
+        u64::from(info.volume_serial_number),
+        idx,
+    ))
+}
+
+#[cfg(windows)]
+fn windows_file_volume_index(file: &std::fs::File) -> Result<(u64, u64)> {
+    let (vol, idx, _) = windows_file_info_id(file)?;
+    Ok((vol, idx))
+}
+
+#[cfg(windows)]
+fn windows_rename_handle_no_replace(
+    file: &std::fs::File,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    const FILE_RENAME_INFO_CLASS: i32 = 3;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(
+            hFile: *mut core::ffi::c_void,
+            FileInformationClass: i32,
+            lpFileInformation: *const core::ffi::c_void,
+            dwBufferSize: u32,
+        ) -> i32;
+    }
+    let dst_name = dst
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing dst leaf"))?;
+    let dst_parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let canon_dst_parent = std::fs::canonicalize(dst_parent)?;
+    let dst_abs = canon_dst_parent.join(dst_name);
+    let dst_w: Vec<u16> = dst_abs.as_os_str().encode_wide().collect();
+    let name_bytes = dst_w
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path too long"))?;
+    #[repr(C)]
+    struct FileRenameInfo {
+        replace_if_exists: u8,
+        root_directory: *mut core::ffi::c_void,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+    let name_offset = core::mem::offset_of!(FileRenameInfo, file_name);
+    let total_size = name_offset + name_bytes + 2;
+    let mut aligned = vec![0u64; total_size.div_ceil(8)];
+    let base_ptr = aligned.as_mut_ptr().cast::<u8>();
+    unsafe {
+        let hdr = base_ptr.cast::<FileRenameInfo>();
+        core::ptr::addr_of_mut!((*hdr).replace_if_exists).write(0);
+        core::ptr::addr_of_mut!((*hdr).root_directory).write(core::ptr::null_mut());
+        core::ptr::addr_of_mut!((*hdr).file_name_length).write(name_bytes as u32);
+        core::ptr::copy_nonoverlapping(
+            dst_w.as_ptr().cast::<u8>(),
+            base_ptr.add(name_offset),
+            name_bytes,
+        );
+    }
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FILE_RENAME_INFO_CLASS,
+            base_ptr.cast(),
+            total_size as u32,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(80 | 183)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                err.to_string(),
+            ));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Publish a verified staged file (`src_dir/src_name`) into `dest_root` +
+/// optional `rel_dirs` under a collision-free unique name WITHOUT overwriting
+/// any existing file and WITHOUT following symlinked ancestor directories.
+/// Both Unix and Windows callers retain `staged_handle` OPEN across this call
+/// so neither `(dev, ino)` nor `(volume_serial, file_index)` can be recycled,
+/// and Windows falls back to handle-bound `SetFileInformationByHandle`
+/// (`ReplaceIfExists = 0`) without ever closing the verified handle first.
+#[allow(clippy::too_many_arguments)]
+fn publish_staged_no_replace(
+    src_dir: &std::path::Path,
+    src_name: &str,
+    dest_root: &std::path::Path,
+    rel_dirs: &[String],
+    leaf_name: &str,
+    id_for_tmp: &str,
+    expected_inode: Option<(u64, u64)>,
+    staged_handle: Option<&std::fs::File>,
+) -> Result<PathBuf> {
+    #[cfg(unix)]
+    let _ = staged_handle;
+    let unique_name_for = |attempt: usize| -> String {
+        if attempt == 0 {
+            return leaf_name.to_string();
+        }
+        let p = std::path::Path::new(leaf_name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(leaf_name);
+        match p.extension().and_then(|e| e.to_str()) {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({attempt}).{ext}"),
+            _ => format!("{stem} ({attempt})"),
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
+
+        struct OwnedFd(libc::c_int);
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+
+        let src_fd = OwnedFd(
+            open_dir_chain_nofollow(src_dir)
+                .with_context(|| format!("pinning staging dir {}", src_dir.display()))?,
+        );
+        let mut cur_fd = OwnedFd(
+            open_dir_chain_nofollow(dest_root)
+                .with_context(|| format!("pinning destination root {}", dest_root.display()))?,
+        );
+
+        let mut logical_parent = dest_root.to_path_buf();
+        for comp in rel_dirs {
+            let c_comp = CString::new(comp.as_bytes())
+                .map_err(|_| anyhow!("invalid relative directory component"))?;
+            let mk = unsafe { libc::mkdirat(cur_fd.0, c_comp.as_ptr(), 0o755) };
+            if mk != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err).with_context(|| {
+                        format!("creating folder upload dir {comp} under {}", logical_parent.display())
+                    });
+                }
+            }
+            let next_raw = unsafe {
+                libc::openat(
+                    cur_fd.0,
+                    c_comp.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                    return Err(anyhow!(
+                        "refusing symlink component {comp:?} under {}",
+                        logical_parent.display()
+                    ));
+                }
+                return Err(err).with_context(|| {
+                    format!("opening pinned dir {comp} under {}", logical_parent.display())
+                });
+            }
+            cur_fd = OwnedFd(next_raw);
+            logical_parent.push(comp);
+        }
+
+        let c_src_name =
+            CString::new(src_name.as_bytes()).map_err(|_| anyhow!("invalid staging filename"))?;
+        let verify_at_inode = |dir_fd: libc::c_int, c_name: &CString| -> Result<()> {
+            if let Some((exp_dev, exp_ino)) = expected_inode {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                } != 0
+                {
+                    return Err(std::io::Error::last_os_error())
+                        .context("verifying staged file inode");
+                }
+                #[allow(clippy::unnecessary_cast)]
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino)
+                {
+                    return Err(anyhow!(
+                        "staged file was replaced between verification and publication"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        verify_at_inode(src_fd.0, &c_src_name)?;
+        for attempt in 0..64 {
+            let cand_name = unique_name_for(attempt);
+            let c_cand = CString::new(cand_name.as_bytes())
+                .map_err(|_| anyhow!("invalid candidate filename"))?;
+            let rc = unsafe {
+                libc::linkat(src_fd.0, c_src_name.as_ptr(), cur_fd.0, c_cand.as_ptr(), 0)
+            };
+            if rc == 0 {
+                if let Err(e) = verify_at_inode(cur_fd.0, &c_cand) {
+                    unsafe {
+                        libc::unlinkat(cur_fd.0, c_cand.as_ptr(), 0);
+                    }
+                    return Err(e);
+                }
+                unsafe {
+                    libc::unlinkat(src_fd.0, c_src_name.as_ptr(), 0);
+                    libc::fsync(cur_fd.0);
+                }
+                return Ok(logical_parent.join(cand_name));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            if is_cross_volume_error(&err) {
+                // Cross-volume publish: copy into an exclusively-created hidden
+                // sibling inside pinned `cur_fd`; arm cleanup ONLY after create_new.
+                let rand_suffix: u64 = rand::random();
+                let tmp_name = format!(".mh-publish-{id_for_tmp}-{rand_suffix:016x}.tmp");
+                let c_tmp = CString::new(tmp_name.as_bytes())
+                    .map_err(|_| anyhow!("invalid cross-volume temp name"))?;
+                let tmp_raw = unsafe {
+                    libc::openat(
+                        cur_fd.0,
+                        c_tmp.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o644,
+                    )
+                };
+                if tmp_raw < 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("creating exclusive cross-volume staging sibling");
+                }
+                // `tmp_file` owns `tmp_raw`; cleanup guard is armed ONLY now that
+                // exclusive creation succeeded (never deletes pre-existing files).
+                let mut tmp_file = unsafe { std::fs::File::from_raw_fd(tmp_raw) };
+                let copy_res = (|| -> Result<(u64, u64)> {
+                    let sraw = unsafe {
+                        libc::openat(
+                            src_fd.0,
+                            c_src_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if sraw < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .context("opening staged source for cross-volume copy");
+                    }
+                    let mut sfile = unsafe { std::fs::File::from_raw_fd(sraw) };
+                    let sm = sfile.metadata()?;
+                    if !sm.is_file() {
+                        return Err(anyhow!("staged cross-volume source is not a regular file"));
+                    }
+                    if let Some((exp_dev, exp_ino)) = expected_inode
+                        && (sm.dev(), sm.ino()) != (exp_dev, exp_ino)
+                    {
+                        return Err(anyhow!(
+                            "staged file was replaced before cross-volume publication"
+                        ));
+                    }
+                    std::io::copy(&mut sfile, &mut tmp_file)?;
+                    tmp_file.sync_all()?;
+                    let tm = tmp_file.metadata()?;
+                    Ok((tm.dev(), tm.ino()))
+                })();
+                // Keep `tmp_file` OPEN across `linkat` AND post-link `fstatat`
+                // verification so the kernel cannot recycle `tmp_id` `(dev, ino)`!
+                let tmp_id = match copy_res {
+                    Ok(id) => id,
+                    Err(ce) => {
+                        drop(tmp_file);
+                        unsafe {
+                            libc::unlinkat(cur_fd.0, c_tmp.as_ptr(), 0);
+                        }
+                        return Err(ce.context("cross-volume staged copy failed"));
+                    }
+                };
+                for inner in 0..64 {
+                    let c2_name = unique_name_for(inner);
+                    let c2 = CString::new(c2_name.as_bytes())
+                        .map_err(|_| anyhow!("invalid candidate filename"))?;
+                    let r2 = unsafe {
+                        libc::linkat(cur_fd.0, c_tmp.as_ptr(), cur_fd.0, c2.as_ptr(), 0)
+                    };
+                    if r2 == 0 {
+                        // Verify the newly linked destination inode matches the
+                        // exact STILL-OPEN verified cross-volume temporary copy!
+                        let mut st2: libc::stat = unsafe { std::mem::zeroed() };
+                        let ok_id = unsafe {
+                            libc::fstatat(
+                                cur_fd.0,
+                                c2.as_ptr(),
+                                &mut st2,
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        } == 0 && {
+                            #[allow(clippy::unnecessary_cast)]
+                            let got = (st2.st_dev as u64, st2.st_ino as u64);
+                            (st2.st_mode & libc::S_IFMT) == libc::S_IFREG && got == tmp_id
+                        };
+                        drop(tmp_file);
+                        if !ok_id {
+                            unsafe {
+                                libc::unlinkat(cur_fd.0, c2.as_ptr(), 0);
+                                libc::unlinkat(cur_fd.0, c_tmp.as_ptr(), 0);
+                            }
+                            return Err(anyhow!(
+                                "cross-volume staged copy was replaced before publication"
+                            ));
+                        }
+                        unsafe {
+                            libc::unlinkat(cur_fd.0, c_tmp.as_ptr(), 0);
+                            libc::unlinkat(src_fd.0, c_src_name.as_ptr(), 0);
+                            libc::fsync(cur_fd.0);
+                        }
+                        return Ok(logical_parent.join(c2_name));
+                    }
+                    let e2 = std::io::Error::last_os_error();
+                    if e2.kind() == std::io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    drop(tmp_file);
+                    unsafe {
+                        libc::unlinkat(cur_fd.0, c_tmp.as_ptr(), 0);
+                    }
+                    return Err(e2).context("cross-volume linkat into destination failed");
+                }
+                drop(tmp_file);
+                unsafe {
+                    libc::unlinkat(cur_fd.0, c_tmp.as_ptr(), 0);
+                }
+                return Err(anyhow!(
+                    "exhausted unique filename candidates without overwriting"
+                ));
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "atomic linkat {} -> {}",
+                    src_dir.join(src_name).display(),
+                    logical_parent.join(cand_name).display()
+                )
+            });
+        }
+        Err(anyhow!(
+            "exhausted unique filename candidates without overwriting"
+        ))
+    }
+
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        let verify_win_published = |published: &std::path::Path, exp: Option<(u64, u64)>| -> Result<()> {
+            if let Some(exp_id) = exp {
+                let verify_res = (|| -> Result<()> {
+                    let pf = std::fs::File::open(published)
+                        .with_context(|| format!("verifying published {}", published.display()))?;
+                    let got = windows_file_volume_index(&pf)?;
+                    drop(pf);
+                    if got != exp_id {
+                        return Err(anyhow!(
+                            "staged file was replaced between verification and publication"
+                        ));
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = verify_res {
+                    if let Err(rm_err) = std::fs::remove_file(published)
+                        && rm_err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(anyhow!(
+                            "staged publication verification failed ({e}); rollback removal of {} also failed ({rm_err})",
+                            published.display()
+                        ));
+                    }
+                    return Err(e);
+                }
+            }
+            Ok(())
+        };
+        #[cfg(not(windows))]
+        let _ = expected_inode;
+        let src_path = src_dir.join(src_name);
+        let mut parent = dest_root.to_path_buf();
+        ensure_no_symlink_chain(dest_root, &parent)?;
+        for comp in rel_dirs {
+            parent.push(comp);
+            match std::fs::create_dir(&parent) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("creating {}", parent.display()));
+                }
+            }
+            ensure_no_symlink_chain(dest_root, &parent)?;
+        }
+        for attempt in 0..64 {
+            let candidate = parent.join(unique_name_for(attempt));
+            #[cfg(windows)]
+            let res = match std::fs::hard_link(&src_path, &candidate) {
+                Ok(()) => {
+                    verify_win_published(&candidate, expected_inode)?;
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+                Err(e) if is_cross_volume_error(&e) => Err(e),
+                Err(_) => {
+                    let Some(sh) = staged_handle else {
+                        return Err(anyhow!(
+                            "cannot run handle-bound Windows publication fallback without open staged handle"
+                        ));
+                    };
+                    // Handle-bound atomic no-replace rename through the STILL-OPEN
+                    // verified staged handle (never closes before rename!).
+                    windows_rename_handle_no_replace(sh, &candidate).and_then(|()| {
+                        verify_win_published(&candidate, expected_inode)
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                    })
+                }
+            };
+            #[cfg(not(windows))]
+            let res = {
+                let _ = staged_handle;
+                std::fs::hard_link(&src_path, &candidate).map(|()| {
+                    let _ = std::fs::remove_file(&src_path);
+                })
+            };
+            match res {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if is_cross_volume_error(&e) => {
+                    let rand_suffix: u64 = rand::random();
+                    let sibling_tmp =
+                        parent.join(format!(".mh-publish-{id_for_tmp}-{rand_suffix:016x}.tmp"));
+                    let mut sibling_opts = std::fs::OpenOptions::new();
+                    sibling_opts.create_new(true).write(true);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        const GENERIC_WRITE: u32 = 0x4000_0000;
+                        const DELETE: u32 = 0x0001_0000;
+                        const FILE_SHARE_READ: u32 = 0x0000_0001;
+                        sibling_opts.access_mode(GENERIC_WRITE | DELETE);
+                        sibling_opts.share_mode(FILE_SHARE_READ);
+                    }
+                    let mut dst_f = sibling_opts
+                        .open(&sibling_tmp)
+                        .context("creating exclusive cross-volume sibling temp file")?;
+                    // Cleanup guard armed ONLY AFTER `create_new(true)` succeeded!
+                    let copy_res = (|| -> Result<Option<(u64, u64)>> {
+                        if let Some(mut sh) = staged_handle {
+                            use std::io::Seek;
+                            #[cfg(windows)]
+                            if let Some(exp_id) = expected_inode
+                                && windows_file_volume_index(sh)? != exp_id
+                            {
+                                return Err(anyhow!(
+                                    "staged handle identity mismatch before cross-volume publication"
+                                ));
+                            }
+                            sh.seek(std::io::SeekFrom::Start(0))?;
+                            std::io::copy(&mut sh, &mut dst_f)?;
+                        } else {
+                            let mut src_f = std::fs::File::open(&src_path)?;
+                            #[cfg(windows)]
+                            if let Some(exp_id) = expected_inode
+                                && windows_file_volume_index(&src_f)? != exp_id
+                            {
+                                return Err(anyhow!(
+                                    "staged file was replaced before cross-volume publication"
+                                ));
+                            }
+                            std::io::copy(&mut src_f, &mut dst_f)?;
+                        }
+                        dst_f.sync_all()?;
+                        #[cfg(windows)]
+                        {
+                            return Ok(Some(windows_file_volume_index(&dst_f)?));
+                        }
+                        #[cfg(not(windows))]
+                        Ok(None)
+                    })();
+                    let sibling_id = match copy_res {
+                        Ok(id) => id,
+                        Err(ce) => {
+                            drop(dst_f);
+                            let _ = std::fs::remove_file(&sibling_tmp);
+                            return Err(ce.context("cross-volume staged copy failed"));
+                        }
+                    };
+                    // Keep `dst_f` OPEN across BOTH `hard_link` AND the
+                    // handle-bound `SetFileInformationByHandle(FileRenameInfo)`
+                    // fallback so the OS can NEVER recycle `sibling_id`!
+                    for inner in 0..64 {
+                        let c2 = parent.join(unique_name_for(inner));
+                        #[cfg(windows)]
+                        let r2 = match std::fs::hard_link(&sibling_tmp, &c2) {
+                            Ok(()) => verify_win_published(&c2, sibling_id)
+                                .map_err(|e| std::io::Error::other(e.to_string())),
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+                            Err(_) => break,
+                        };
+                        #[cfg(not(windows))]
+                        let r2 = {
+                            let _ = sibling_id;
+                            std::fs::hard_link(&sibling_tmp, &c2)
+                        };
+                        match r2 {
+                            Ok(()) => {
+                                drop(dst_f);
+                                let _ = std::fs::remove_file(&sibling_tmp);
+                                return Ok(c2);
+                            }
+                            Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(e2) => {
+                                drop(dst_f);
+                                let _ = std::fs::remove_file(&sibling_tmp);
+                                return Err(e2).context("cross-volume publish failed");
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    for inner in 0..64 {
+                        let c2 = parent.join(unique_name_for(inner));
+                        let r2 = windows_rename_handle_no_replace(&dst_f, &c2).and_then(|()| {
+                            verify_win_published(&c2, sibling_id)
+                                .map_err(|e| std::io::Error::other(e.to_string()))
+                        });
+                        match r2 {
+                            Ok(()) => {
+                                drop(dst_f);
+                                return Ok(c2);
+                            }
+                            Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(e2) => {
+                                drop(dst_f);
+                                let _ = std::fs::remove_file(&sibling_tmp);
+                                return Err(e2).context("cross-volume publish failed");
+                            }
+                        }
+                    }
+                    drop(dst_f);
+                    let _ = std::fs::remove_file(&sibling_tmp);
+                    return Err(anyhow!(
+                        "exhausted unique filename candidates without overwriting"
+                    ));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("publishing {} -> {}", src_path.display(), candidate.display())
+                    });
+                }
+            }
+        }
+        Err(anyhow!(
+            "exhausted unique filename candidates without overwriting"
+        ))
+    }
+}
+
+/// Verify that an ALREADY-OPENED file descriptor is NOT one of the agent's
+/// protected secret files (defense against symlink swaps, ancestor replacement,
+/// and hard links pointing to `config.toml` or `portal-restore-token`).
+fn refuse_agent_secret_fd(
+    path: &std::path::Path,
+    file: &std::fs::File,
+    meta: &std::fs::Metadata,
+) -> Result<()> {
+    refuse_agent_secret(path)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if let Ok(fd_path) = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
+            refuse_agent_secret(&fd_path)?;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == 0 {
+            if let Ok(cstr) = CStr::from_bytes_until_nul(&buf) {
+                let fd_path = PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes()));
+                refuse_agent_secret(&fd_path)?;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let target_id = (meta.dev(), meta.ino());
+        let mut dirs: Vec<PathBuf> = vec![PathBuf::from("/etc/meshharbor")];
+        if let Some(pd) = crate::appdirs::project_dirs() {
+            dirs.push(pd.config_dir().to_path_buf());
+            dirs.push(pd.data_local_dir().to_path_buf());
+        }
+        if let Some(parent) = path.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        for dir in dirs {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                let name_cmp = if fold_case() {
+                    name.to_lowercase()
+                } else {
+                    name
+                };
+                if !AGENT_SECRET_PREFIXES.iter().any(|p| name_cmp.starts_with(p)) {
+                    continue;
+                }
+                let p = ent.path();
+                if !is_agent_secret(&p) {
+                    continue;
+                }
+                if let Ok(sm) = std::fs::symlink_metadata(&p)
+                    && sm.is_file()
+                    && (sm.dev(), sm.ino()) == target_id
+                {
+                    return Err(anyhow!(
+                        "{} refers to the agent's own credentials — file transfer never sends it",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        unsafe extern "system" {
+            fn GetFinalPathNameByHandleW(
+                hFile: *mut core::ffi::c_void,
+                lpszFilePath: *mut u16,
+                cchFilePath: u32,
+                dwFlags: u32,
+            ) -> u32;
+        }
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0,
+            )
+        };
+        if n == 0 || (n as usize) >= buf.len() {
+            return Err(anyhow!(
+                "refusing {}: could not resolve final path of opened handle",
+                path.display()
+            ));
+        }
+        let final_os = std::ffi::OsString::from_wide(&buf[..n as usize]);
+        let final_str = final_os.to_string_lossy();
+        let lower = final_str.to_ascii_lowercase();
+        if lower.contains("\\\\?\\globalroot")
+            || lower.contains("//?/globalroot")
+            || lower.contains("\\windows\\system32\\config\\")
+            || lower.contains("/windows/system32/config/")
+        {
+            return Err(anyhow!(
+                "opened handle path {} is denied",
+                path.display()
+            ));
+        }
+        let final_path = PathBuf::from(final_os);
+        refuse_agent_secret(&final_path)?;
+        let _ = meta;
+    }
+
+    Ok(())
+}
+
+/// Open an outgoing file without blocking on Unix FIFOs (`O_NONBLOCK`),
+/// immediately verifying `fstat` reports a regular file and re-validating
+/// the opened descriptor against the protected agent-secret policy.
+fn open_regular_nonblock(path: &std::path::Path) -> Result<(std::fs::File, std::fs::Metadata)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("fstat {}", path.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!("not a regular file: {}", path.display()));
+    }
+    refuse_agent_secret_fd(path, &file, &meta)?;
+    Ok((file, meta))
 }
 
 /// Per-partial metadata persisted next to the staging `data` file as
@@ -635,6 +2044,17 @@ pub(crate) struct PartialMeta {
     /// for collision-resolution.
     #[serde(default)]
     pub rel_path: Option<String>,
+    /// Owner scope (`"org"` or `"share:<account>"`) binding resume/cancel to
+    /// the same authorization boundary that created the partial.
+    #[serde(default = "default_owner_scope")]
+    pub owner_scope: String,
+    /// OS identity of the originally created staging `data` file
+    /// (`(dev, ino)` on Unix; `(volume_serial, file_index)` on Windows),
+    /// verified before resume ever truncates or appends to `data`.
+    #[serde(default)]
+    pub data_dev: Option<u64>,
+    #[serde(default)]
+    pub data_ino: Option<u64>,
 }
 
 /// Age threshold for [`sweep_orphans`] — partials older than this
@@ -884,14 +2304,24 @@ async fn sweep_orphans_dir_as(who: &FsAs, dir: PathBuf) -> (usize, usize) {
             return (0, 0);
         }
     };
-    let kept = survivors.len();
+    let mut kept = 0usize;
     if let Ok(mut g) = PARTIAL_REGISTRY.lock() {
-        for (id, meta_path) in survivors {
+        for (id, meta_path, owner_scope) in survivors {
+            // Never adopt share-grant partials under the daemon's sweeping
+            // identity; they remain on disk for on-demand resume under their
+            // authenticated grant's own `FsAs` identity.
+            if owner_scope.starts_with("grant:") {
+                continue;
+            }
+            kept += 1;
             g.insert(
-                id,
+                (owner_scope.clone(), id),
                 PartialEntry {
                     meta_path,
                     who: who.clone(),
+                    owner_scope,
+                    active_gen: next_partial_gen(),
+                    io_lock: Arc::new(Mutex::new(())),
                 },
             );
         }
@@ -903,65 +2333,236 @@ async fn sweep_orphans_dir_as(who: &FsAs, dir: PathBuf) -> (usize, usize) {
 }
 
 /// The sweep's filesystem half, on THIS (blocking) thread under the
-/// caller's identity: the survivors as `(id, meta.json)`, and how many
-/// partials were removed.
-fn sweep_orphans_dir_here(dir: &std::path::Path, now: i64) -> (Vec<(String, PathBuf)>, usize) {
+/// caller's identity: the survivors as `(id, meta.json, owner_scope)`, and how
+/// many partials were removed. Uses pinned directory fds (`open`/`openat`/
+/// `fdopendir`/`unlinkat` with `O_NOFOLLOW`) on Unix so a replaced staging root
+/// or child symlink can NEVER delete unrelated directories.
+fn sweep_orphans_dir_here(
+    dir: &std::path::Path,
+    now: i64,
+) -> (Vec<(String, PathBuf, String)>, usize) {
     let mut survivors = Vec::new();
     let mut swept = 0usize;
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::debug!(dir = %dir.display(), "sweep_orphans: dir absent; nothing to do");
+
+    #[cfg(unix)]
+    {
+        use std::ffi::{CStr, CString};
+        use std::io::Read as _;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+
+        struct OwnedFd(libc::c_int);
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+
+        let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
             return (survivors, 0);
-        }
-        Err(e) => {
-            tracing::warn!(dir = %dir.display(), %e, "sweep_orphans: read_dir failed");
-            return (survivors, 0);
-        }
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        // `DirEntry::file_type` does not follow a link: a link to a folder
-        // is skipped, never walked.
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let id = match path.file_name().and_then(|s| s.to_str()) {
-            Some(s) => s.to_string(),
-            None => continue,
         };
-        let meta_path = path.join("meta.json");
-        let meta_bytes = match std::fs::read(&meta_path) {
-            Ok(b) => b,
-            Err(_) => {
-                // No meta.json — partial state corrupt, prune.
-                let _ = std::fs::remove_dir_all(&path);
+        let root_fd = OwnedFd(unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        });
+        if root_fd.0 < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::NotFound {
+                tracing::debug!(dir = %dir.display(), "sweep_orphans: dir absent; nothing to do");
+            } else {
+                tracing::warn!(dir = %dir.display(), %e, "sweep_orphans: refusing non-directory/symlink or unreadable staging root");
+            }
+            return (survivors, 0);
+        }
+        let dup_fd = unsafe { libc::dup(root_fd.0) };
+        if dup_fd < 0 {
+            return (survivors, 0);
+        }
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            unsafe {
+                libc::close(dup_fd);
+            }
+            return (survivors, 0);
+        }
+        let mut child_ids = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if let Ok(s) = name.to_str()
+                && s != "."
+                && s != ".."
+                && validate_transfer_id(s).is_ok()
+            {
+                child_ids.push(s.to_string());
+            }
+        }
+        unsafe {
+            libc::closedir(dirp);
+        }
+
+        let c_meta = CString::new("meta.json").unwrap();
+        let c_data = CString::new("data").unwrap();
+        for id in child_ids {
+            let Ok(c_id) = CString::new(id.as_bytes()) else {
+                continue;
+            };
+            let child_fd = OwnedFd(unsafe {
+                libc::openat(
+                    root_fd.0,
+                    c_id.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            });
+            if child_fd.0 < 0 {
+                continue;
+            }
+            let remove_pinned_child = |cfd: libc::c_int, cid: &CString| unsafe {
+                libc::unlinkat(cfd, c_data.as_ptr(), 0);
+                libc::unlinkat(cfd, c_meta.as_ptr(), 0);
+                libc::unlinkat(root_fd.0, cid.as_ptr(), libc::AT_REMOVEDIR);
+            };
+            let mraw = unsafe {
+                libc::openat(
+                    child_fd.0,
+                    c_meta.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            let meta_bytes = if mraw >= 0 {
+                let mf = unsafe { std::fs::File::from_raw_fd(mraw) };
+                if mf.metadata().is_ok_and(|m| m.is_file()) {
+                    let mut buf = Vec::new();
+                    mf.take(64 * 1024 + 1)
+                        .read_to_end(&mut buf)
+                        .ok()
+                        .filter(|_| buf.len() <= 64 * 1024)
+                        .map(|_| buf)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(meta_bytes) = meta_bytes else {
+                remove_pinned_child(child_fd.0, &c_id);
+                swept += 1;
+                continue;
+            };
+            let meta: PartialMeta = match serde_json::from_slice(&meta_bytes) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(id = %id, %e, "sweep_orphans: corrupt meta.json; removing");
+                    remove_pinned_child(child_fd.0, &c_id);
+                    swept += 1;
+                    continue;
+                }
+            };
+            if now - meta.created_at_unix > PARTIAL_ORPHAN_TTL_SECS {
+                tracing::info!(
+                    id = %id,
+                    age_h = (now - meta.created_at_unix) / 3600,
+                    "sweep_orphans: removing orphaned partial"
+                );
+                remove_pinned_child(child_fd.0, &c_id);
                 swept += 1;
                 continue;
             }
-        };
-        let meta: PartialMeta = match serde_json::from_slice(&meta_bytes) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(meta = %meta_path.display(), %e, "sweep_orphans: corrupt meta.json; removing");
-                let _ = std::fs::remove_dir_all(&path);
-                swept += 1;
-                continue;
-            }
-        };
-        if now - meta.created_at_unix > PARTIAL_ORPHAN_TTL_SECS {
-            tracing::info!(
-                id = %id,
-                age_h = (now - meta.created_at_unix) / 3600,
-                "sweep_orphans: removing orphaned partial"
-            );
-            let _ = std::fs::remove_dir_all(&path);
-            swept += 1;
-            continue;
+            survivors.push((id.clone(), dir.join(&id).join("meta.json"), meta.owner_scope));
         }
-        survivors.push((id, meta_path));
+        return (survivors, swept);
     }
-    (survivors, swept)
+
+    #[cfg(not(unix))]
+    {
+        let dir_meta = match std::fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(dir = %dir.display(), "sweep_orphans: dir absent; nothing to do");
+                return (survivors, 0);
+            }
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), %e, "sweep_orphans: stat failed");
+                return (survivors, 0);
+            }
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            tracing::warn!(dir = %dir.display(), "sweep_orphans: refusing non-directory/symlink staging root");
+            return (survivors, 0);
+        }
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), %e, "sweep_orphans: read_dir failed");
+                return (survivors, 0);
+            }
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let id = match path.file_name().and_then(|s| s.to_str()) {
+                Some(s) if validate_transfer_id(s).is_ok() => s.to_string(),
+                _ => continue,
+            };
+            let meta_path = path.join("meta.json");
+            let meta_bytes = match std::fs::symlink_metadata(&meta_path)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                .and_then(|_| std::fs::File::open(&meta_path).ok())
+                .and_then(|mf| {
+                    use std::io::Read as _;
+                    if !mf.metadata().is_ok_and(|m| m.is_file()) {
+                        return None;
+                    }
+                    let mut buf = Vec::new();
+                    mf.take(64 * 1024 + 1)
+                        .read_to_end(&mut buf)
+                        .ok()
+                        .filter(|_| buf.len() <= 64 * 1024)
+                        .map(|_| buf)
+                })
+            {
+                Some(b) => b,
+                None => {
+                    safe_remove_partial_dir(&path);
+                    swept += 1;
+                    continue;
+                }
+            };
+            let meta: PartialMeta = match serde_json::from_slice(&meta_bytes) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(meta = %meta_path.display(), %e, "sweep_orphans: corrupt meta.json; removing");
+                    safe_remove_partial_dir(&path);
+                    swept += 1;
+                    continue;
+                }
+            };
+            if now - meta.created_at_unix > PARTIAL_ORPHAN_TTL_SECS {
+                tracing::info!(
+                    id = %id,
+                    age_h = (now - meta.created_at_unix) / 3600,
+                    "sweep_orphans: removing orphaned partial"
+                );
+                safe_remove_partial_dir(&path);
+                swept += 1;
+                continue;
+            }
+            survivors.push((id, meta_path, meta.owner_scope));
+        }
+        (survivors, swept)
+    }
 }
 
 /// Incoming control messages over the `files` DC (string payloads).
@@ -974,6 +2575,23 @@ fn sweep_orphans_dir_here(dir: &std::path::Path, now: i64) -> (Vec<(String, Path
 /// rejecting unknown variants on the agent side and the agent
 /// emitting only the original variants when the operator never
 /// triggers a download.
+/// Deserializer for optional SHA-256 fields that distinguishes field omission
+/// (`None`) from an explicit JSON `null` (which fails closed at deserialization
+/// time instead of silently disabling digest verification).
+fn deserialize_strict_optional_digest<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        Some(s) => Ok(Some(s)),
+        None => Err(serde::de::Error::custom(
+            "SHA-256 digest field cannot be null",
+        )),
+    }
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "t")]
 pub(crate) enum FilesIncoming {
@@ -1008,11 +2626,17 @@ pub(crate) enum FilesIncoming {
         dest_path: Option<String>,
     },
     #[serde(rename = "files:end")]
-    End { id: String },
+    End {
+        id: String,
+        #[serde(default, deserialize_with = "deserialize_strict_optional_digest")]
+        sha256: Option<String>,
+    },
     /// Browser → Agent: download a single file from the host.
     /// Path is the absolute host path. Subject to denylist + read
     /// permission of the agent process. Optional `offset` and `length`
-    /// allow X14 download-only child connections to stripe byte ranges.
+    /// allow resumable single-DC downloads and X14 child connections to
+    /// stripe byte ranges. Optional `if_etag` guards resumed downloads
+    /// against mid-transfer remote file mutations.
     #[serde(rename = "files:get")]
     Get {
         id: String,
@@ -1021,6 +2645,8 @@ pub(crate) enum FilesIncoming {
         offset: Option<u64>,
         #[serde(default)]
         length: Option<u64>,
+        #[serde(default)]
+        if_etag: Option<String>,
     },
     /// Browser → Agent: download a folder as a streaming zip
     /// (Phase 4). `format` is currently always `"zip"`.
@@ -1060,7 +2686,7 @@ pub(crate) enum FilesIncoming {
     Resume {
         id: String,
         offset: u64,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_strict_optional_digest")]
         sha256_prefix: Option<String>,
     },
     /// X14 — Browser → Agent striped upload begin on an upload-only child DC.
@@ -1104,6 +2730,8 @@ pub(crate) enum FilesOutgoing<'a> {
         id: &'a str,
         path: &'a str,
         bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sha256: Option<&'a str>,
     },
     #[serde(rename = "files:error")]
     Error { id: &'a str, message: &'a str },
@@ -1116,12 +2744,22 @@ pub(crate) enum FilesOutgoing<'a> {
         name: &'a str,
         size: Option<u64>,
         mime: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        etag: Option<&'a str>,
     },
     /// Agent → Browser: terminal frame for an outgoing transfer.
     /// Sent after the last binary chunk; carries the final byte
-    /// count so the browser can verify a complete stream.
+    /// count and streaming SHA-256 hex of the sent segment so the
+    /// browser can verify stream integrity.
     #[serde(rename = "files:eof")]
-    Eof { id: &'a str, bytes: u64 },
+    Eof {
+        id: &'a str,
+        bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sha256: Option<&'a str>,
+    },
     /// Agent → Browser: directory listing reply. `parent` is the
     /// canonical parent path (or `None` at the root / drives view).
     /// Permission-denied per-entry results are dropped from the
@@ -1148,7 +2786,12 @@ pub(crate) enum FilesOutgoing<'a> {
     /// file is gone. After this reply the browser sends a normal
     /// `files:end` once it has pumped the remaining bytes.
     #[serde(rename = "files:resumed")]
-    Resumed { id: &'a str, accepted_offset: u64 },
+    Resumed {
+        id: &'a str,
+        accepted_offset: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefix_sha256: Option<&'a str>,
+    },
     /// X14 — Agent → Browser receiver-granted upload credit window.
     /// The browser may only send up to `acked_bytes + credit_bytes` bytes for
     /// `stripe_id`.
@@ -1252,6 +2895,12 @@ pub(crate) struct IncomingTransfer {
     /// resumed): the end-time rename and its cleanup run as them too, even
     /// after someone else has signed in at the screen.
     pub who: FsAs,
+    /// Monotonic writer generation binding this handle to `PARTIAL_REGISTRY`
+    /// so a superseded DC can never publish or truncate over a newer resume.
+    pub generation: u64,
+    /// Per-transfer lease shared with `PARTIAL_REGISTRY` serializing chunk
+    /// writes, resume takeover, final verification, and atomic publication.
+    pub io_lock: Arc<Mutex<()>>,
     /// rc.19: increments [`ACTIVE_TRANSFERS`] on creation, decrements
     /// on drop. Last field so it drops AFTER `file` — guarantees the
     /// kernel page cache has reached the disk-flush queue before the
@@ -1273,6 +2922,9 @@ pub(crate) struct OutgoingTransfer {
     pub offset: u64,
     #[allow(dead_code)]
     pub length: Option<u64>,
+    /// Pre-opened, ETag-validated, seeked file handle (eliminates path-reopen
+    /// TOCTOU between `begin_outgoing_range_checked` and pumping).
+    pub file: Option<File>,
     /// #1730 — a TOKEN, not a flag: the pumps race every await against it.
     /// A flag read between awaits was never read by a pump parked inside
     /// one (a send on a channel whose peer vanished never returns), so a
@@ -1300,6 +2952,10 @@ pub struct FilesHandler {
     /// otherwise start a download after the teardown, whose pump outlives
     /// it (found in review; the clipboard's `stopped` is the same guard).
     ended: Arc<AtomicBool>,
+    /// Shared gate held for reading across upload verification/publication so
+    /// [`Self::end_session`] waits for any in-flight commit to drain before
+    /// returning.
+    commit_gate: Arc<tokio::sync::RwLock<()>>,
     /// MeshHarbor — the identity EVERY filesystem step of this channel runs
     /// as, fixed for its life: `Some` for a shared session
     /// (`crate::share_files`), whose recipient's file operations never run as
@@ -1307,6 +2963,10 @@ pub struct FilesHandler {
     /// not only the writes. `None` is the ordinary session, unchanged: a
     /// transfer writes as [`FsAs::now`], and reads run as the daemon.
     who: Option<FsAs>,
+    /// Authenticated principal / share-grant scope isolating partials, resumes,
+    /// cancels, and receipts across distinct share grants even when they map to
+    /// the same OS account.
+    scope_tag: Option<String>,
 }
 
 impl Default for FilesHandler {
@@ -1321,16 +2981,56 @@ impl FilesHandler {
             incoming: Arc::new(Mutex::new(None)),
             outgoing: Arc::new(Mutex::new(None)),
             ended: Arc::new(AtomicBool::new(false)),
+            commit_gate: Arc::new(tokio::sync::RwLock::new(())),
             who: None,
+            scope_tag: None,
         }
     }
 
-    /// A channel whose every filesystem step runs as `who` (a shared session).
-    pub(crate) fn acting_as(who: FsAs) -> Self {
+    /// An unshared org channel bound to an explicit principal/org scope string
+    /// (e.g. `org:<tenant_id>:user:<controller_user_id>`).
+    pub(crate) fn for_org_scope(scope: String) -> Self {
         Self {
-            who: Some(who),
+            scope_tag: Some(scope),
             ..Self::new()
         }
+    }
+
+    /// Fallback unshared org channel scoped to its session when no stable
+    /// tenant/user principal was attached.
+    pub(crate) fn for_org_session(session_id: bson::oid::ObjectId) -> Self {
+        Self {
+            scope_tag: Some(format!("org:session:{}", session_id.to_hex())),
+            ..Self::new()
+        }
+    }
+
+    /// A channel whose every filesystem step runs as `who`, scoped to a specific
+    /// authenticated share grant (`grant_id`).
+    pub(crate) fn acting_as_grant(who: FsAs, grant_id: bson::oid::ObjectId) -> Self {
+        let base = owner_scope_for(Some(&who));
+        Self {
+            who: Some(who),
+            scope_tag: Some(format!("grant:{}:{base}", grant_id.to_hex())),
+            ..Self::new()
+        }
+    }
+
+    /// Test / legacy helper creating a shared channel scoped to `who`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn acting_as(who: FsAs) -> Self {
+        let base = owner_scope_for(Some(&who));
+        Self {
+            who: Some(who),
+            scope_tag: Some(base),
+            ..Self::new()
+        }
+    }
+
+    fn owner_scope(&self) -> String {
+        self.scope_tag
+            .clone()
+            .unwrap_or_else(|| owner_scope_for(self.who.as_ref()))
     }
 
     /// Who an upload starting now writes as.
@@ -1403,6 +3103,55 @@ impl FilesHandler {
         // Before anything lands on disk (a message straddling the session's
         // end); an upload that got past this is dropped by `end_session`.
         self.refuse_if_ended()?;
+        validate_transfer_id(&id)?;
+        let owner_scope = self.owner_scope();
+        let reg_key = (owner_scope.clone(), id.clone());
+        let generation = next_partial_gen();
+        let io_lock = Arc::new(Mutex::new(()));
+        // Atomically claim `(owner_scope, id)` BEFORE touching disk so a second
+        // `files:begin` with the same wire ID in a different destination can
+        // never clobber the active partial entry, and invalidate any stale
+        // committed receipt for this key. RAII guard guarantees release on ANY
+        // early return (including resolve_dest_path_as / download_dir_for errors).
+        struct ClaimGuard {
+            key: Option<(String, String)>,
+            generation: u64,
+        }
+        impl Drop for ClaimGuard {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take()
+                    && let Ok(mut g) = PARTIAL_REGISTRY.lock()
+                    && g.get(&key).is_some_and(|e| e.active_gen == self.generation)
+                {
+                    g.remove(&key);
+                }
+            }
+        }
+        {
+            let mut g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            if g.contains_key(&reg_key) {
+                return Err(anyhow!(
+                    "id {id} already has partial state; send files:resume"
+                ));
+            }
+            g.insert(
+                reg_key.clone(),
+                PartialEntry {
+                    meta_path: PathBuf::new(),
+                    who: who.clone(),
+                    owner_scope: owner_scope.clone(),
+                    active_gen: generation,
+                    io_lock: io_lock.clone(),
+                },
+            );
+            if let Ok(mut c) = COMMITTED_RECEIPTS.lock() {
+                c.remove(&reg_key);
+            }
+        }
+        let mut claim_guard = ClaimGuard {
+            key: Some(reg_key.clone()),
+            generation,
+        };
         if expected > MAX_TRANSFER_BYTES {
             return Err(anyhow!(
                 "transfer size {expected} exceeds the {} B cap",
@@ -1453,6 +3202,16 @@ impl FilesHandler {
                 .context("resolving Downloads folder")?,
         };
         let filename = sanitize_filename(&name);
+        if let Some(rel_s) = rel_path.filter(|p| !p.is_empty())
+            && let Some(resolved) = resolve_folder_upload_path(&target_dir, rel_s)
+            && let Some(parent) = resolved.parent()
+            && let Some(run) = agent_state_run(parent)
+        {
+            return Err(anyhow!(
+                "upload relative destination {} enters protected agent state (…{run}…) — refused",
+                parent.display()
+            ));
+        }
 
         // rc.19: stage at <dest_dir>/.meshharbor-partial/<id>/data so a
         // mid-upload DC drop leaves the partial discoverable (B1 +
@@ -1462,11 +3221,12 @@ impl FilesHandler {
         // Every step below touches the target folder, so all of it runs as
         // `who` (FR-97 P3d).
         let (reserved_final, meta_path, file) = {
-            let (target_dir, partial_dir, filename, id) = (
+            let (target_dir, partial_dir, filename, id, owner_scope_for_meta) = (
                 target_dir.clone(),
                 partial_dir.clone(),
                 filename.clone(),
                 id.clone(),
+                owner_scope.clone(),
             );
             let rel_for_path = rel_path.filter(|p| !p.is_empty()).map(str::to_string);
             let rel_for_meta = rel_path.map(str::to_string);
@@ -1489,33 +3249,7 @@ impl FilesHandler {
                     None => unique_path(&target_dir, &filename),
                 };
 
-                // B1 fix — reject if an existing partial dir is on disk for
-                // this id. The browser MUST send `files:resume` instead, or
-                // generate a new UUID. Without this check the data file
-                // below would truncate the existing partial. The
-                // `PARTIAL_REGISTRY` lookup is an optimisation — the
-                // authoritative test is the on-disk dir. `symlink_metadata`:
-                // a link planted there counts as "on disk" too.
-                if std::fs::symlink_metadata(&partial_dir).is_ok() {
-                    return Err(anyhow!(
-                        "id {id} already has partial state; send files:resume"
-                    ));
-                }
-
-                let parent_partial = partial_dir
-                    .parent()
-                    .expect("partial_dir has a parent by construction");
-                std::fs::create_dir_all(parent_partial)
-                    .with_context(|| format!("creating {}", parent_partial.display()))?;
-                set_hidden(parent_partial);
-                // `create_dir`, never `_all`: this id's folder is made now,
-                // or the begin fails — an existing one is never adopted.
-                std::fs::create_dir(&partial_dir)
-                    .with_context(|| format!("creating {}", partial_dir.display()))?;
-
-                // Write meta.json BEFORE opening the data file. If meta
-                // write fails the staging dir is left empty (cheap to clean).
-                let meta = PartialMeta {
+                let mut meta = PartialMeta {
                     protocol_version: 1,
                     filename: filename.clone(),
                     expected_size: expected,
@@ -1523,48 +3257,238 @@ impl FilesHandler {
                     reserved_final_path: reserved_final.clone(),
                     created_at_unix: chrono::Utc::now().timestamp(),
                     rel_path: rel_for_meta,
+                    owner_scope: owner_scope_for_meta,
+                    data_dev: None,
+                    data_ino: None,
                 };
                 let meta_path = partial_dir.join("meta.json");
-                let meta_bytes =
-                    serde_json::to_vec_pretty(&meta).context("serialising partial meta.json")?;
-                std::fs::write(&meta_path, &meta_bytes)
-                    .with_context(|| format!("writing {}", meta_path.display()))?;
 
-                // `create_new`: the folder is new, so the file must be too;
-                // a link planted in its place refuses the open.
-                let data_path = partial_dir.join("data");
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&data_path)
-                    .with_context(|| format!("creating {}", data_path.display()))?;
+                #[cfg(unix)]
+                let file = {
+                    use std::ffi::CString;
+                    use std::io::Write as _;
+                    use std::os::unix::ffi::OsStrExt;
+                    use std::os::unix::fs::MetadataExt;
+                    use std::os::unix::io::FromRawFd;
+
+                    struct OwnedFd(libc::c_int);
+                    impl Drop for OwnedFd {
+                        fn drop(&mut self) {
+                            if self.0 >= 0 {
+                                unsafe {
+                                    libc::close(self.0);
+                                }
+                            }
+                        }
+                    }
+
+                    // Pin target_dir -> `.meshharbor-partial` -> `<id>` via
+                    // openat/mkdirat(O_NOFOLLOW) so a replaced ancestor symlink
+                    // can never redirect staging creation.
+                    std::fs::create_dir_all(&target_dir)
+                        .with_context(|| format!("creating {}", target_dir.display()))?;
+                    let c_target = CString::new(target_dir.as_os_str().as_bytes())
+                        .map_err(|_| anyhow!("invalid target dir path"))?;
+                    let dir_fd = OwnedFd(unsafe {
+                        libc::open(
+                            c_target.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                    });
+                    if dir_fd.0 < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .with_context(|| format!("pinning {}", target_dir.display()));
+                    }
+                    let c_partial_root = CString::new(".meshharbor-partial").unwrap();
+                    let mk_root = unsafe { libc::mkdirat(dir_fd.0, c_partial_root.as_ptr(), 0o700) };
+                    if mk_root != 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(e).context("creating .meshharbor-partial");
+                        }
+                    }
+                    let root_fd = OwnedFd(unsafe {
+                        libc::openat(
+                            dir_fd.0,
+                            c_partial_root.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    });
+                    if root_fd.0 < 0 {
+                        let e = std::io::Error::last_os_error();
+                        if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                            return Err(anyhow!("refusing symlinked partial staging root"));
+                        }
+                        return Err(e).context("opening pinned .meshharbor-partial");
+                    }
+                    let c_id = CString::new(id.as_bytes()).map_err(|_| anyhow!("invalid id"))?;
+                    if unsafe { libc::mkdirat(root_fd.0, c_id.as_ptr(), 0o700) } != 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            return Err(anyhow!(
+                                "id {id} already has partial state; send files:resume"
+                            ));
+                        }
+                        return Err(e)
+                            .with_context(|| format!("creating {}", partial_dir.display()));
+                    }
+                    let id_fd = OwnedFd(unsafe {
+                        libc::openat(
+                            root_fd.0,
+                            c_id.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    });
+                    if id_fd.0 < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .with_context(|| format!("opening pinned {}", partial_dir.display()));
+                    }
+                    // Create `data` FIRST and capture its exact `(dev, ino)` so
+                    // `meta.json` binds resume strictly to THIS data file!
+                    let c_data = CString::new("data").unwrap();
+                    let draw = unsafe {
+                        libc::openat(
+                            id_fd.0,
+                            c_data.as_ptr(),
+                            libc::O_RDWR
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o600,
+                        )
+                    };
+                    if draw < 0 {
+                        return Err(std::io::Error::last_os_error()).with_context(|| {
+                            format!("creating {}", partial_dir.join("data").display())
+                        });
+                    }
+                    let df = unsafe { std::fs::File::from_raw_fd(draw) };
+                    let dm = df
+                        .metadata()
+                        .context("fstat newly created partial data file")?;
+                    meta.data_dev = Some(dm.dev());
+                    meta.data_ino = Some(dm.ino());
+                    let meta_bytes =
+                        serde_json::to_vec_pretty(&meta).context("serialising partial meta.json")?;
+
+                    let c_meta = CString::new("meta.json").unwrap();
+                    let mraw = unsafe {
+                        libc::openat(
+                            id_fd.0,
+                            c_meta.as_ptr(),
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o600,
+                        )
+                    };
+                    if mraw < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .with_context(|| format!("creating {}", meta_path.display()));
+                    }
+                    let mut mf = unsafe { std::fs::File::from_raw_fd(mraw) };
+                    mf.write_all(&meta_bytes)
+                        .with_context(|| format!("writing {}", meta_path.display()))?;
+                    drop(mf);
+                    df
+                };
+
+                #[cfg(not(unix))]
+                let file = {
+                    if std::fs::symlink_metadata(&partial_dir).is_ok() {
+                        return Err(anyhow!(
+                            "id {id} already has partial state; send files:resume"
+                        ));
+                    }
+                    let parent_partial = partial_dir
+                        .parent()
+                        .expect("partial_dir has a parent by construction");
+                    std::fs::create_dir_all(parent_partial)
+                        .with_context(|| format!("creating {}", parent_partial.display()))?;
+                    let pp_meta = std::fs::symlink_metadata(parent_partial)
+                        .with_context(|| format!("stat {}", parent_partial.display()))?;
+                    if pp_meta.file_type().is_symlink() || !pp_meta.is_dir() {
+                        return Err(anyhow!("refusing symlinked partial staging root"));
+                    }
+                    set_hidden(parent_partial);
+                    std::fs::create_dir(&partial_dir)
+                        .with_context(|| format!("creating {}", partial_dir.display()))?;
+                    let data_path = partial_dir.join("data");
+                    let mut data_opts = std::fs::OpenOptions::new();
+                    data_opts.read(true).write(true).create_new(true);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        const GENERIC_READ: u32 = 0x8000_0000;
+                        const GENERIC_WRITE: u32 = 0x4000_0000;
+                        const DELETE: u32 = 0x0001_0000;
+                        data_opts.access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
+                    }
+                    let df = data_opts
+                        .open(&data_path)
+                        .with_context(|| format!("creating {}", data_path.display()))?;
+                    #[cfg(windows)]
+                    {
+                        let (vol, idx) = windows_file_volume_index(&df)?;
+                        meta.data_dev = Some(vol);
+                        meta.data_ino = Some(idx);
+                    }
+                    let meta_bytes =
+                        serde_json::to_vec_pretty(&meta).context("serialising partial meta.json")?;
+                    let mut mf = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&meta_path)
+                        .with_context(|| format!("creating {}", meta_path.display()))?;
+                    std::io::Write::write_all(&mut mf, &meta_bytes)
+                        .with_context(|| format!("writing {}", meta_path.display()))?;
+                    df
+                };
                 Ok((reserved_final, meta_path, file))
             })
             .await?
         };
-        // The open file carries the identity's rights from here on; the
-        // writes through it need no identity of their own.
         let file = File::from_std(file);
 
-        // Populate the in-memory registry so a same-process resume
-        // request (DC drop without agent restart) can find this
-        // partial without re-running the orphan sweep.
+        let mut guard = self.incoming.lock().await;
+        if let Err(ended_err) = self.refuse_if_ended() {
+            drop(guard);
+            drop(file);
+            if let Ok(mut g) = PARTIAL_REGISTRY.lock()
+                && g.get(&reg_key)
+                    .is_some_and(|e| e.active_gen == generation)
+            {
+                g.remove(&reg_key);
+            }
+            let pd_clean = partial_dir.clone();
+            let _ = who
+                .run(move || {
+                    safe_remove_partial_dir(&pd_clean);
+                    Ok(())
+                })
+                .await;
+            return Err(ended_err);
+        }
+        // Update the claimed registry entry with the resolved `meta_path` and
+        // disarm the RAII cleanup guard ONLY once session is confirmed active.
         if let Ok(mut g) = PARTIAL_REGISTRY.lock() {
             g.insert(
-                id.clone(),
+                reg_key,
                 PartialEntry {
                     meta_path,
                     who: who.clone(),
+                    owner_scope,
+                    active_gen: generation,
+                    io_lock: io_lock.clone(),
                 },
             );
         }
-
-        let mut guard = self.incoming.lock().await;
+        claim_guard.key = None;
         if guard.is_some() {
-            // A previous transfer on THIS DC was in-flight and never
-            // got files:end (browser closed or error). Drop it; the
-            // partial dir + meta.json remain on disk for a future
-            // resume attempt (or the orphan sweep after 24h).
+            // Drop any abandoned in-flight handle on THIS DC.
         }
         *guard = Some(IncomingTransfer {
             id,
@@ -1578,22 +3502,37 @@ impl FilesHandler {
             last_synced: 0,
             rel_path: rel_path.map(|s| s.to_string()),
             who,
+            generation,
+            io_lock: io_lock.clone(),
             _active_guard: ActiveTransferGuard::new(),
         });
         Ok(reserved_final)
     }
 
-    /// Append binary data to the active incoming transfer. Returns
-    /// the total byte count after this append, and whether this
-    /// append crossed a progress-report threshold.
+    /// Append binary data to the active incoming transfer. Acquires the
+    /// per-transfer `io_lock` and verifies writer generation so a superseded
+    /// DC handle can NEVER mutate a staging file after takeover or publication.
     pub async fn chunk(&self, data: &[u8]) -> Result<Option<ChunkProgress>> {
+        let owner_scope = self.owner_scope();
         let mut guard = self.incoming.lock().await;
         let Some(state) = guard.as_mut() else {
-            // Chunk arrived without an active transfer. Browser sent
-            // bytes before files:begin or after files:end — we choose
-            // to drop rather than guess.
             return Err(anyhow!("no active transfer"));
         };
+        let io_lock = state.io_lock.clone();
+        let _io_guard = io_lock.lock().await;
+        {
+            let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (owner_scope, state.id.clone());
+            match g.get(&key) {
+                Some(entry) if entry.active_gen == state.generation => {}
+                _ => {
+                    return Err(anyhow!(
+                        "upload {} was superseded by a newer resume generation",
+                        state.id
+                    ));
+                }
+            }
+        }
         state.received = state.received.saturating_add(data.len() as u64);
         if state.received > state.expected {
             return Err(anyhow!(
@@ -1603,18 +3542,11 @@ impl FilesHandler {
             ));
         }
         state.file.write_all(data).await?;
-        // rc.19 B2 fix — flush the kernel page cache to disk every
-        // FSYNC_THRESHOLD_BYTES so a hard kill (msiexec
-        // TerminateProcess, BSOD, power loss) loses at most one
-        // window of progress, not the entire transfer. Tuned to
-        // 1 MiB; see FSYNC_THRESHOLD_BYTES doc.
+        // Drain Tokio's background `spawn_blocking` write before releasing
+        // `_io_guard` so a concurrent resume takeover can never race a pending
+        // kernel write on the old descriptor.
+        state.file.flush().await?;
         if state.received - state.last_synced >= FSYNC_THRESHOLD_BYTES {
-            // sync_data flushes file content + metadata required to
-            // read it back, but skips timestamp metadata — faster
-            // than sync_all and sufficient for our durability needs.
-            // Failure is logged but not fatal; the next chunk will
-            // try again. (Disk full / quota errors will surface on
-            // the next write_all anyway.)
             if let Err(e) = state.file.sync_data().await {
                 tracing::debug!(%e, "files: sync_data failed; will retry next window");
             }
@@ -1638,116 +3570,247 @@ impl FilesHandler {
     /// <id>/` dir + registry entry. Returns the *actual* final path
     /// (may differ from the begin-time reservation per M4 fix).
     pub async fn end(&self, id: &str) -> Result<(PathBuf, u64)> {
+        let (path, bytes, _sha) = self.end_verified(id, None).await?;
+        Ok((path, bytes))
+    }
+
+    /// Finalize the active incoming transfer with optional whole-file SHA-256
+    /// verification before atomic publication. When `expected_sha256` is
+    /// `Some`, a hash mismatch deletes the corrupt staging directory and fails
+    /// closed so corrupted bytes are never renamed into the destination folder.
+    pub async fn end_verified(
+        &self,
+        id: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<(PathBuf, u64, String)> {
+        // Strict validation: distinguish omitted (`None`) from a present blank
+        // or malformed digest (which must ALWAYS fail closed).
+        let expected_sha_norm = match expected_sha256 {
+            Some(raw) => {
+                let norm = raw.trim().to_ascii_lowercase();
+                if norm.len() != 64 || !norm.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(anyhow!(
+                        "files:end sha256 must be a valid 64-character hex digest"
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+        let _commit_guard = self.commit_gate.read().await;
+        self.refuse_if_ended()?;
+        let owner_scope = self.owner_scope();
         let mut guard = self.incoming.lock().await;
         let Some(mut state) = guard.take() else {
             return Err(anyhow!("no active transfer to end"));
         };
         if state.id != id {
-            // Put the state back so we don't drop someone else's
-            // transfer on an id mismatch.
             let wrong_id = state.id.clone();
             *guard = Some(state);
             return Err(anyhow!(
                 "files:end id={id} but active transfer is {wrong_id}"
             ));
         }
+        drop(guard);
+
+        // Acquire the per-transfer lease BEFORE checking generation, flushing,
+        // hashing, or publishing so no superseded DC writer or concurrent
+        // resume can touch this inode during verification or commit.
+        let io_lock = state.io_lock.clone();
+        let _io_guard = io_lock.lock().await;
+        self.refuse_if_ended()?;
+        let reg_key = (owner_scope.clone(), state.id.clone());
+        {
+            let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            match g.get(&reg_key) {
+                Some(reg_entry) if reg_entry.active_gen == state.generation => {}
+                _ => {
+                    return Err(anyhow!(
+                        "upload {id} was superseded by a newer resume generation"
+                    ));
+                }
+            }
+        }
         state.file.flush().await?;
-        state.file.sync_all().await.ok();
+        state
+            .file
+            .sync_all()
+            .await
+            .context("flushing upload data to disk before verification")?;
         if state.received != state.expected {
-            // Don't commit the partial — leave the staging dir on disk
-            // so a future files:resume can complete it. Re-insert the
-            // state slot is wrong (we already moved file out of state),
-            // but the partial dir IS the durable state. Browser will
-            // get files:error and may retry via resume.
             return Err(anyhow!(
                 "short transfer: received {} of {} bytes",
                 state.received,
                 state.expected
             ));
         }
-        // Drop the file handle BEFORE the rename — Windows refuses
-        // to rename an open file. tokio::fs::File::drop just queues
-        // close, so we explicitly await... actually drop is fine
-        // because end() returns shortly after; if it ever races, the
-        // commit_partial below would error and the caller surfaces
-        // it. We could `drop(state.file)` explicitly for clarity:
-        drop(state.file);
+        // Retain the exact open OS handle (`O_RDWR` / read+write) into `who.run`
+        // so SHA-256 verification reads THIS exact verified descriptor (zero
+        // blocking pathname reopen, zero FIFO hang, zero swap TOCTOU), captures
+        // its OS file identity (`(dev, ino)` on Unix / `(vol, index)` on Windows),
+        // and closes right before atomic no-replace publication.
+        let std_file = state.file.into_std().await;
 
-        // M4 fix: re-run unique_path at rename time so an operator
-        // who created a colliding file mid-upload doesn't make us
-        // overwrite their work. FR-97 P3d: every step in the target
-        // folder runs as whoever began the transfer.
-        let (dest_dir, filename, rel, partial_dir) = (
+        let (dest_dir, filename, rel, partial_dir, expected_bytes, id_for_tmp) = (
             state.dest_dir.clone(),
             state.filename.clone(),
             state.rel_path.clone(),
             state.partial_dir.clone(),
+            state.received,
+            state.id.clone(),
         );
-        let actual_final_path = state
+        let ended_flag = self.ended.clone();
+        let commit_res = state
             .who
             .run(move || {
-                let actual_final_path = match rel.as_deref().filter(|p| !p.is_empty()) {
-                    Some(rel) => resolve_folder_upload_path(&dest_dir, rel)
-                        .unwrap_or_else(|| unique_path(&dest_dir, &filename)),
-                    None => unique_path(&dest_dir, &filename),
+                use std::io::{Seek as _, SeekFrom};
+                let mut df = std_file;
+                let dm = df
+                    .metadata()
+                    .context("fstat staged upload handle before SHA-256")?;
+                if !dm.is_file() {
+                    return Err(anyhow!("refusing non-regular staged data file"));
+                }
+                if dm.len() != expected_bytes {
+                    return Err(anyhow!(
+                        "staged file length {} does not match declared size {}",
+                        dm.len(),
+                        expected_bytes
+                    ));
+                }
+                #[cfg(unix)]
+                let expected_inode: Option<(u64, u64)> = {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((dm.dev(), dm.ino()))
                 };
-                if let Some(parent) = actual_final_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .with_context(|| format!("creating final parent {}", parent.display()))?;
+                #[cfg(windows)]
+                let expected_inode: Option<(u64, u64)> = Some(windows_file_volume_index(&df)?);
+                #[cfg(not(any(unix, windows)))]
+                let expected_inode: Option<(u64, u64)> = None;
+
+                df.seek(SeekFrom::Start(0))
+                    .context("seeking staged upload handle to 0 for SHA-256")?;
+                let computed_sha256 = sha256_reader_exact_eof(&mut df, expected_bytes)?;
+
+                if let Some(exp) = expected_sha_norm.as_deref()
+                    && computed_sha256 != exp
+                {
+                    drop(df);
+                    safe_remove_partial_dir(&partial_dir);
+                    return Err(anyhow!(
+                        "upload SHA-256 verification failed: expected {exp}, got {computed_sha256}"
+                    ));
                 }
 
-                let data_path = partial_dir.join("data");
-                // rc.22 — the staging dir may now be on a different volume than
-                // the final destination (PROGRAMDATA = C:, dest_path could be
-                // D:\, a network mapped drive, or operator-redirected
-                // Downloads). `rename` returns `ErrorKind::CrossesDevices` in
-                // that case (Windows `ERROR_NOT_SAME_DEVICE` / Linux `EXDEV`);
-                // fall back to copy + remove. Cross-volume costs an extra pass
-                // through the file (35 MB ≈ 200 ms on NVMe, single-digit
-                // seconds on HDD or 1 GbE SMB) which is acceptable for a
-                // one-shot at end-time — the per-chunk write loop is what we
-                // want to keep on PROGRAMDATA.
-                match std::fs::rename(&data_path, &actual_final_path) {
-                    Ok(()) => {}
-                    Err(e) if is_cross_volume_error(&e) => {
-                        tracing::info!(
-                            from = %data_path.display(),
-                            to = %actual_final_path.display(),
-                            "files: cross-volume staging → final; copy+remove fallback"
-                        );
-                        std::fs::copy(&data_path, &actual_final_path).with_context(|| {
-                            format!(
-                                "cross-volume copy {} -> {}",
-                                data_path.display(),
-                                actual_final_path.display()
-                            )
-                        })?;
-                        std::fs::remove_file(&data_path).ok();
-                    }
-                    Err(e) => {
-                        return Err(anyhow::Error::from(e).context(format!(
-                            "renaming {} -> {}",
-                            data_path.display(),
-                            actual_final_path.display()
-                        )));
-                    }
+                if ended_flag.load(Ordering::Acquire) {
+                    drop(df);
+                    return Err(anyhow!("the session is over"));
                 }
 
-                // Cleanup: remove the per-id staging dir, then the parent
-                // `.meshharbor-partial/` dir if it's now empty so the staging
-                // convention stays invisible (best-effort).
-                let _ = std::fs::remove_dir_all(&partial_dir);
-                if let Some(parent) = partial_dir.parent() {
-                    let _ = std::fs::remove_dir(parent);
+                // Resolve sanitized relative directory components and leaf name,
+                // verify the effective publication parent is NOT inside protected
+                // agent state, then publish atomically via pinned directory fds
+                // (retaining `df` OPEN across publication on ALL platforms!).
+                let (rel_dirs, leaf_name) = match rel.as_deref().filter(|p| !p.is_empty()) {
+                    Some(rel_s) => match resolve_folder_upload_path(&dest_dir, rel_s) {
+                        Some(resolved) => {
+                            let stripped = resolved.strip_prefix(&dest_dir).unwrap_or(&resolved);
+                            let mut comps: Vec<String> = stripped
+                                .components()
+                                .filter_map(|c| match c {
+                                    std::path::Component::Normal(s) => {
+                                        s.to_str().map(str::to_string)
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            let leaf = comps.pop().unwrap_or_else(|| filename.clone());
+                            (comps, leaf)
+                        }
+                        None => (Vec::new(), filename.clone()),
+                    },
+                    None => (Vec::new(), filename.clone()),
+                };
+                let mut effective_parent = dest_dir.clone();
+                for c in &rel_dirs {
+                    effective_parent.push(c);
                 }
-                Ok(actual_final_path)
+                if let Some(run) = agent_state_run(&effective_parent) {
+                    drop(df);
+                    return Err(anyhow!(
+                        "upload relative destination {} enters protected agent state (…{run}…) — refused",
+                        effective_parent.display()
+                    ));
+                }
+
+                let actual_final_path = publish_staged_no_replace(
+                    &partial_dir,
+                    "data",
+                    &dest_dir,
+                    &rel_dirs,
+                    &leaf_name,
+                    &id_for_tmp,
+                    expected_inode,
+                    Some(&df),
+                )?;
+                drop(df);
+                safe_remove_partial_dir(&partial_dir);
+                Ok((actual_final_path, computed_sha256))
             })
-            .await?;
+            .await;
+
+        let (actual_final_path, computed_sha256) = match commit_res {
+            Ok(v) => v,
+            Err(e) => {
+                if e.to_string().contains("SHA-256 verification failed")
+                    && let Ok(mut g) = PARTIAL_REGISTRY.lock()
+                    && g.get(&reg_key)
+                        .is_some_and(|entry| entry.active_gen == state.generation)
+                {
+                    g.remove(&reg_key);
+                }
+                return Err(e);
+            }
+        };
+        // Record receipt atomically BEFORE removing the live `PARTIAL_REGISTRY`
+        // claim (lock order `PARTIAL_REGISTRY` -> `COMMITTED_RECEIPTS`, matching
+        // `begin_as`) so a new `begin` cannot claim `id` in between.
         if let Ok(mut g) = PARTIAL_REGISTRY.lock() {
-            g.remove(&state.id);
+            record_committed_receipt(
+                owner_scope,
+                state.id.clone(),
+                actual_final_path.clone(),
+                state.received,
+                computed_sha256.clone(),
+            );
+            if g.get(&reg_key)
+                .is_some_and(|entry| entry.active_gen == state.generation)
+            {
+                g.remove(&reg_key);
+            }
         }
 
-        Ok((actual_final_path, state.received))
+        Ok((actual_final_path, state.received, computed_sha256))
+    }
+
+    /// Look up whether `id` was recently finalized and committed by the same
+    /// owner scope so a `files:resume` after a lost `files:complete` ACK can
+    /// replay completion idempotently instead of uploading a duplicate file.
+    pub fn lookup_committed_receipt(&self, id: &str) -> Option<(PathBuf, u64, String)> {
+        if validate_transfer_id(id).is_err() {
+            return None;
+        }
+        let scope = self.owner_scope();
+        let now = std::time::Instant::now();
+        let mut g = COMMITTED_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (scope, id.to_string());
+        if let Some(r) = g.get(&key) {
+            if now.duration_since(r.committed_at) <= COMMITTED_RECEIPT_TTL {
+                return Some((r.path.clone(), r.bytes, r.sha256.clone()));
+            }
+            g.remove(&key);
+        }
+        None
     }
 
     /// Drop any in-flight incoming transfer (DC closed mid-upload).
@@ -1775,6 +3838,9 @@ impl FilesHandler {
         if let Some(state) = self.outgoing.lock().await.as_ref() {
             state.cancel.cancel();
         }
+        // Drain any in-flight `end_verified` verification/publication before
+        // returning from teardown.
+        let _drained = self.commit_gate.write().await;
     }
 
     fn refuse_if_ended(&self) -> Result<()> {
@@ -1804,33 +3870,53 @@ impl FilesHandler {
         // Remove the staging dir if known via the registry. Even if
         // in-flight state didn't match, a partial from a previous DC
         // might still be on disk.
+        if validate_transfer_id(id).is_err() {
+            return cleared_state;
+        }
+        let caller_scope = self.owner_scope();
+        let reg_key = (caller_scope.clone(), id.to_string());
         let staging = {
             let g = match PARTIAL_REGISTRY.lock() {
                 Ok(g) => g,
                 Err(_) => return cleared_state,
             };
-            // meta_path is <dest_dir>/.meshharbor-partial/<id>/meta.json;
-            // parent is the per-id staging dir.
-            g.get(id).and_then(|e| {
-                e.meta_path
-                    .parent()
-                    .map(|p| (p.to_path_buf(), e.who.clone()))
+            g.get(&reg_key).and_then(|e| {
+                e.meta_path.parent().map(|p| {
+                    (
+                        p.to_path_buf(),
+                        e.who.clone(),
+                        e.io_lock.clone(),
+                        e.active_gen,
+                    )
+                })
             })
         };
-        if let Some((dir, who)) = staging {
-            // FR-97 P3d — removed as whoever staged it.
+        if let Some((dir, who, io_lock, snapped_gen)) = staging {
+            let _io_guard = io_lock.lock().await;
+            let removed_matching_gen = {
+                if let Ok(mut g) = PARTIAL_REGISTRY.lock()
+                    && g.get(&reg_key)
+                        .is_some_and(|e| e.active_gen == snapped_gen)
+                {
+                    g.remove(&reg_key);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !removed_matching_gen {
+                return cleared_state;
+            }
+            // FR-97 P3d — removed as whoever staged it, verifying pinned
+            // `meta.json.owner_scope == caller_scope` before unlinking so a
+            // late cancel can NEVER delete another grant's same-ID staging dir.
+            let scope_for_rm = caller_scope;
             let _ = who
                 .run(move || {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    if let Some(parent) = dir.parent() {
-                        let _ = std::fs::remove_dir(parent);
-                    }
+                    safe_remove_partial_dir_for_scope(&dir, &scope_for_rm);
                     Ok(())
                 })
                 .await;
-            if let Ok(mut g) = PARTIAL_REGISTRY.lock() {
-                g.remove(id);
-            }
             true
         } else {
             cleared_state
@@ -1859,25 +3945,78 @@ impl FilesHandler {
     /// when the agent's on-disk size is smaller than what the
     /// browser thinks it acked (B3 fix in the rc.19 plan).
     pub async fn resume_incoming(&self, id: &str, requested_offset: u64) -> Result<u64> {
-        // Locate meta_path: registry first, then on-demand probe at
-        // the canonical Downloads-rooted location for cross-restart
-        // discovery survivors. Poison-tolerant — the HashMap has no
-        // invariants a panicking test/peer could break.
+        let res = self
+            .resume_incoming_verified(id, requested_offset, None)
+            .await?;
+        Ok(res.accepted_offset)
+    }
+
+    /// Resume a previously-started upload after a DC drop, computing the
+    /// on-disk SHA-256 of `[0, accepted_offset)` and optionally checking it
+    /// against `expected_prefix_sha256`. On prefix hash mismatch at
+    /// `requested_offset`, resets `accepted_offset` to `0` so corrupt partial
+    /// bytes are never silently stitched into the completed file.
+    pub async fn resume_incoming_verified(
+        &self,
+        id: &str,
+        requested_offset: u64,
+        expected_prefix_sha256: Option<&str>,
+    ) -> Result<ResumeAccepted> {
+        self.refuse_if_ended()?;
+        validate_transfer_id(id)?;
+        // Reject ANY supplied digest (including empty/whitespace) unless it is
+        // an exact 64-character ASCII hex SHA-256 digest.
+        let expected_prefix_norm = match expected_prefix_sha256 {
+            Some(raw) => {
+                let norm = raw.to_ascii_lowercase();
+                if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(anyhow!(
+                        "files:resume sha256_prefix must be a valid 64-character hex digest"
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+        // Check DC slot BEFORE touching disk. If the SAME transfer id is already
+        // installed on this DC (e.g. a slow resume timed out on the browser and
+        // was retried), return its accepted state idempotently instead of
+        // rejecting and causing the browser to cancel a live partial!
+        {
+            let guard = self.incoming.lock().await;
+            if let Some(active) = guard.as_ref() {
+                if active.id == id {
+                    let received = active.received;
+                    let data_path = active.partial_dir.join("data");
+                    let who = active.who.clone();
+                    drop(guard);
+                    let prefix_sha256 = if received > 0 {
+                        Some(
+                            who.run(move || sha256_file_prefix(&data_path, received))
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    return Ok(ResumeAccepted {
+                        accepted_offset: received,
+                        prefix_sha256,
+                    });
+                }
+                return Err(anyhow!(
+                    "files:resume {id} but another transfer is in-flight on this DC"
+                ));
+            }
+        }
+        let caller_scope = self.owner_scope();
+        let reg_key = (caller_scope.clone(), id.to_string());
         let entry = {
             let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            g.get(id).cloned()
+            g.get(&reg_key).cloned()
         };
-        let (meta_path, who) = match entry {
-            Some(e) => (e.meta_path, e.who),
+        let (meta_path, who, io_lock) = match entry {
+            Some(e) => (e.meta_path, e.who, e.io_lock),
             None => {
-                // On-demand fallback (sweep may have raced or the
-                // partial lives under the staging root but registry
-                // was cleared). rc.22 — the staging root depends on
-                // the strategy: PROGRAMDATA on Windows (always-on by
-                // default), or `<Downloads>/.meshharbor-partial/` for the
-                // legacy escape-hatch path / non-Windows. FR-97 P3d —
-                // probed, like everything after, as whoever a drop would
-                // be written as now.
                 let who = self.who_now();
                 let canonical = {
                     #[cfg(target_os = "windows")]
@@ -1902,73 +4041,503 @@ impl FilesHandler {
                             .join("meta.json")
                     }
                 };
+                // Phase 1: verify BOTH existence AND `meta.owner_scope == caller_scope`
+                // BEFORE inserting anything into `PARTIAL_REGISTRY` so a caller from a
+                // different share grant or org scope can NEVER poison the registry or
+                // later cancel another scope's partial!
                 let probe = canonical.clone();
-                if !who
-                    .run(move || Ok(std::fs::metadata(&probe).is_ok()))
-                    .await?
-                {
+                let probe_scope = caller_scope.clone();
+                let probe_id = id.to_string();
+                let verified_owner = who
+                    .run(move || {
+                        let parent = probe.parent().ok_or_else(|| anyhow!("no parent"))?;
+                        #[cfg(unix)]
+                        let meta_bytes = {
+                            use std::ffi::CString;
+                            use std::io::Read as _;
+                            use std::os::unix::io::FromRawFd;
+                            struct OwnedFd(libc::c_int);
+                            impl Drop for OwnedFd {
+                                fn drop(&mut self) {
+                                    if self.0 >= 0 {
+                                        unsafe {
+                                            libc::close(self.0);
+                                        }
+                                    }
+                                }
+                            }
+                            let Ok(pd_raw) = open_dir_chain_nofollow(parent) else {
+                                return Ok(None);
+                            };
+                            let pd_fd = OwnedFd(pd_raw);
+                            let c_meta = CString::new("meta.json").unwrap();
+                            let mraw = unsafe {
+                                libc::openat(
+                                    pd_fd.0,
+                                    c_meta.as_ptr(),
+                                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                                )
+                            };
+                            if mraw < 0 {
+                                return Ok(None);
+                            }
+                            let mf = unsafe { std::fs::File::from_raw_fd(mraw) };
+                            if !mf.metadata()?.is_file() {
+                                return Err(anyhow!("refusing non-regular meta.json"));
+                            }
+                            let mut buf = Vec::new();
+                            mf.take(64 * 1024 + 1).read_to_end(&mut buf)?;
+                            if buf.len() > 64 * 1024 {
+                                return Err(anyhow!("meta.json exceeds maximum size"));
+                            }
+                            buf
+                        };
+                        #[cfg(not(unix))]
+                        let meta_bytes = {
+                            use std::io::Read as _;
+                            let Ok(pm) = std::fs::symlink_metadata(parent) else {
+                                return Ok(None);
+                            };
+                            if pm.file_type().is_symlink() || !pm.is_dir() {
+                                return Ok(None);
+                            }
+                            let Ok(mm) = std::fs::symlink_metadata(&probe) else {
+                                return Ok(None);
+                            };
+                            if mm.file_type().is_symlink() || !mm.is_file() {
+                                return Ok(None);
+                            }
+                            let mf = std::fs::File::open(&probe)?;
+                            if !mf.metadata()?.is_file() {
+                                return Err(anyhow!("refusing non-regular meta.json"));
+                            }
+                            let mut buf = Vec::new();
+                            mf.take(64 * 1024 + 1).read_to_end(&mut buf)?;
+                            if buf.len() > 64 * 1024 {
+                                return Err(anyhow!("meta.json exceeds maximum size"));
+                            }
+                            buf
+                        };
+                        let meta: PartialMeta = serde_json::from_slice(&meta_bytes)
+                            .with_context(|| format!("parsing {}", probe.display()))?;
+                        if meta.owner_scope != probe_scope {
+                            return Err(anyhow!(
+                                "partial {probe_id} belongs to a different transfer scope"
+                            ));
+                        }
+                        Ok(Some(()))
+                    })
+                    .await?;
+                if verified_owner.is_none() {
                     return Err(anyhow!("no partial state for id {id}"));
                 }
-                (canonical, who)
+                let lock = {
+                    let mut g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                    g.entry(reg_key.clone())
+                        .or_insert_with(|| PartialEntry {
+                            meta_path: canonical.clone(),
+                            who: who.clone(),
+                            owner_scope: caller_scope.clone(),
+                            active_gen: next_partial_gen(),
+                            io_lock: Arc::new(Mutex::new(())),
+                        })
+                        .io_lock
+                        .clone()
+                };
+                (canonical, who, lock)
             }
         };
 
-        // FR-97 P3d — read, truncate and reopen as whoever staged the
-        // partial: in the person's own folder, `meta.json` is theirs to
-        // edit, and the end-time rename goes where it says.
-        let (meta, partial_dir, accepted, file) = who
+        // Acquire the per-transfer `io_lock` BEFORE reading/hashing/truncating so
+        // any in-flight `chunk()` on a dropped DC drains completely before
+        // truncation and generation bump.
+        let _io_guard = io_lock.lock().await;
+        let id_for_log = id.to_string();
+        let expected_scope = caller_scope.clone();
+        let meta_path_for_reg = meta_path.clone();
+        let writer_for_policy = who.writer();
+        let rules_for_policy = files_dir::Rules::from_env();
+        let browse_enabled = is_remote_browse_enabled();
+        let default_dl_dir = match download_dir_for(&who).await {
+            Ok(d) => who
+                .run(move || Ok(std::fs::canonicalize(&d).unwrap_or(d)))
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        let (meta, partial_dir, accepted, prefix_sha256, file) = who
             .run(move || {
-                let meta_bytes = std::fs::read(&meta_path)
-                    .with_context(|| format!("reading {}", meta_path.display()))?;
-                let meta: PartialMeta = serde_json::from_slice(&meta_bytes)
-                    .with_context(|| format!("parsing {}", meta_path.display()))?;
                 let partial_dir = meta_path
                     .parent()
                     .ok_or_else(|| anyhow!("meta_path has no parent"))?
                     .to_path_buf();
-                let data_path = partial_dir.join("data");
-
-                // disk_size — the source of truth for how much survived. May
-                // be smaller than the browser's requested offset (kill
-                // happened between sync_data calls).
-                let disk_size = std::fs::metadata(&data_path)
-                    .with_context(|| format!("stat {}", data_path.display()))?
-                    .len();
-
-                // B3 truncation: align to 256 KiB so resumes match the
-                // existing files:progress cadence the browser uses for
-                // bytesAcked.
-                const ALIGN_MASK: u64 = !(256 * 1024 - 1);
-                let accepted = requested_offset.min(disk_size) & ALIGN_MASK;
-
-                // Truncate the file in place to accepted, then open for
-                // append.
+                let validate_restored_meta = |meta: &PartialMeta| -> Result<()> {
+                    if meta.owner_scope != expected_scope {
+                        return Err(anyhow!(
+                            "partial {id_for_log} belongs to a different transfer scope"
+                        ));
+                    }
+                    if meta.expected_size > MAX_TRANSFER_BYTES {
+                        return Err(anyhow!(
+                            "restored partial size {} exceeds the {} B cap",
+                            meta.expected_size,
+                            MAX_TRANSFER_BYTES
+                        ));
+                    }
+                    if meta.filename.is_empty()
+                        || sanitize_filename(&meta.filename) != meta.filename
+                    {
+                        return Err(anyhow!("restored partial has invalid filename"));
+                    }
+                    let dest_str = meta
+                        .dest_dir
+                        .to_str()
+                        .ok_or_else(|| anyhow!("restored partial has non-UTF-8 dest_dir"))?;
+                    let canonical_dest =
+                        resolve_dest_path_here(dest_str, &writer_for_policy, &rules_for_policy)
+                            .context("re-validating restored partial destination policy")?;
+                    if canonical_dest != meta.dest_dir {
+                        return Err(anyhow!(
+                            "restored partial dest_dir {} does not match canonical {}",
+                            meta.dest_dir.display(),
+                            canonical_dest.display()
+                        ));
+                    }
+                    if !browse_enabled
+                        && default_dl_dir
+                            .as_ref()
+                            .is_none_or(|dl| canonical_dest != *dl)
+                    {
+                        return Err(anyhow!(
+                            "restored partial custom destination {} is disallowed while remote browse is off",
+                            canonical_dest.display()
+                        ));
+                    }
+                    let expected_pd = partial_dir_for(&canonical_dest, &id_for_log);
+                    if partial_dir != expected_pd {
+                        return Err(anyhow!(
+                            "restored partial staging dir {} does not match destination {}",
+                            partial_dir.display(),
+                            canonical_dest.display()
+                        ));
+                    }
+                    if let Some(rel_s) = meta.rel_path.as_deref().filter(|p| !p.is_empty())
+                        && let Some(resolved) = resolve_folder_upload_path(&canonical_dest, rel_s)
+                        && let Some(parent) = resolved.parent()
+                        && let Some(run) = agent_state_run(parent)
+                    {
+                        return Err(anyhow!(
+                            "restored partial relative destination enters protected agent state (…{run}…)"
+                        ));
+                    }
+                    Ok(())
+                };
+                #[cfg(unix)]
                 {
-                    let truncate_file = std::fs::OpenOptions::new()
-                        .write(true)
+                    use std::ffi::CString;
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    use std::os::unix::fs::MetadataExt;
+                    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+                    struct OwnedFd(libc::c_int);
+                    impl Drop for OwnedFd {
+                        fn drop(&mut self) {
+                            if self.0 >= 0 {
+                                unsafe {
+                                    libc::close(self.0);
+                                }
+                            }
+                        }
+                    }
+
+                    let pd_fd = OwnedFd(
+                        open_dir_chain_nofollow(&partial_dir)
+                            .with_context(|| format!("pinning {}", partial_dir.display()))?,
+                    );
+                    let mut pd_st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::fstat(pd_fd.0, &mut pd_st) } != 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .with_context(|| format!("fstat {}", partial_dir.display()));
+                    }
+                    let c_meta = CString::new("meta.json").unwrap();
+                    let mraw = unsafe {
+                        libc::openat(
+                            pd_fd.0,
+                            c_meta.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if mraw < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .with_context(|| format!("opening {}", meta_path.display()));
+                    }
+                    let mf = unsafe { std::fs::File::from_raw_fd(mraw) };
+                    if !mf.metadata()?.is_file() {
+                        return Err(anyhow!("refusing non-regular meta.json"));
+                    }
+                    let mut meta_bytes = Vec::new();
+                    mf.take(64 * 1024 + 1).read_to_end(&mut meta_bytes)?;
+                    if meta_bytes.len() > 64 * 1024 {
+                        return Err(anyhow!("meta.json exceeds maximum size"));
+                    }
+                    let meta: PartialMeta = serde_json::from_slice(&meta_bytes)
+                        .with_context(|| format!("parsing {}", meta_path.display()))?;
+                    validate_restored_meta(&meta)?;
+
+                    // Open `data` ONCE with O_RDWR|O_NOFOLLOW|O_NONBLOCK, verify
+                    // exclusive ownership (`nlink == 1` + same owner as staging dir),
+                    // hash, truncate, switch to O_APPEND (clearing O_NONBLOCK), and
+                    // retain THIS EXACT descriptor without closing/reopening!
+                    let c_data = CString::new("data").unwrap();
+                    let draw = unsafe {
+                        libc::openat(
+                            pd_fd.0,
+                            c_data.as_ptr(),
+                            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if draw < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .with_context(|| format!("opening {}/data", partial_dir.display()));
+                    }
+                    let mut df = unsafe { std::fs::File::from_raw_fd(draw) };
+                    let dm = df.metadata()?;
+                    if !dm.is_file() {
+                        return Err(anyhow!("refusing non-regular partial data file"));
+                    }
+                    if dm.nlink() != 1 {
+                        return Err(anyhow!(
+                            "refusing multiply-linked partial data file (nlink={})",
+                            dm.nlink()
+                        ));
+                    }
+                    if dm.uid() != pd_st.st_uid {
+                        return Err(anyhow!(
+                            "refusing partial data file owned by uid {} (expected {})",
+                            dm.uid(),
+                            pd_st.st_uid
+                        ));
+                    }
+                    match (meta.data_dev, meta.data_ino) {
+                        (Some(exp_dev), Some(exp_ino))
+                            if (dm.dev(), dm.ino()) == (exp_dev, exp_ino) => {}
+                        _ => {
+                            return Err(anyhow!(
+                                "refusing substituted partial data file (inode does not match meta.json)"
+                            ));
+                        }
+                    }
+                    let disk_size = dm.len();
+                    const ALIGN_MASK: u64 = !(256 * 1024 - 1);
+                    let mut accepted = requested_offset.min(disk_size) & ALIGN_MASK;
+                    let mut prefix_sha256 = if accepted > 0 {
+                        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut rem = accepted;
+                        while rem > 0 {
+                            let want = rem.min(buf.len() as u64) as usize;
+                            let n = df.read(&mut buf[..want])?;
+                            if n == 0 {
+                                return Err(anyhow!(
+                                    "partial data ended early while hashing prefix"
+                                ));
+                            }
+                            ctx.update(&buf[..n]);
+                            rem -= n as u64;
+                        }
+                        let dig = ctx.finish();
+                        let mut hex = String::with_capacity(64);
+                        for b in dig.as_ref() {
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        Some(hex)
+                    } else {
+                        None
+                    };
+
+                    if let (Some(exp), Some(actual)) = (
+                        expected_prefix_norm.as_deref(),
+                        prefix_sha256.as_deref(),
+                    ) && accepted == requested_offset
+                        && actual != exp
+                    {
+                        tracing::warn!(
+                            id = %id_for_log,
+                            accepted,
+                            expected = %exp,
+                            actual = %actual,
+                            "files: resume prefix SHA-256 mismatch — resetting accepted_offset to 0"
+                        );
+                        accepted = 0;
+                        prefix_sha256 = None;
+                    }
+                    df.set_len(accepted).with_context(|| {
+                        format!("truncating {}/data to {accepted}", partial_dir.display())
+                    })?;
+                    df.seek(SeekFrom::End(0)).with_context(|| {
+                        format!("seeking {}/data to end", partial_dir.display())
+                    })?;
+                    let cur_fl = unsafe { libc::fcntl(df.as_raw_fd(), libc::F_GETFL) };
+                    if cur_fl < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .context("F_GETFL on resumed partial handle");
+                    }
+                    let new_fl = (cur_fl & !libc::O_NONBLOCK) | libc::O_APPEND;
+                    if unsafe { libc::fcntl(df.as_raw_fd(), libc::F_SETFL, new_fl) } != 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .context("F_SETFL O_APPEND on resumed partial handle");
+                    }
+                    Ok((meta, partial_dir, accepted, prefix_sha256, df))
+                }
+
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    let pd_meta = std::fs::symlink_metadata(&partial_dir)
+                        .with_context(|| format!("stat {}", partial_dir.display()))?;
+                    if pd_meta.file_type().is_symlink() || !pd_meta.is_dir() {
+                        return Err(anyhow!("refusing non-directory partial staging path"));
+                    }
+                    let mm = std::fs::symlink_metadata(&meta_path)
+                        .with_context(|| format!("stat {}", meta_path.display()))?;
+                    if mm.file_type().is_symlink() || !mm.is_file() {
+                        return Err(anyhow!("refusing non-regular meta.json"));
+                    }
+                    let mf = std::fs::File::open(&meta_path)
+                        .with_context(|| format!("opening {}", meta_path.display()))?;
+                    if !mf.metadata()?.is_file() {
+                        return Err(anyhow!("refusing non-regular meta.json"));
+                    }
+                    let mut meta_bytes = Vec::new();
+                    mf.take(64 * 1024 + 1)
+                        .read_to_end(&mut meta_bytes)
+                        .with_context(|| format!("reading {}", meta_path.display()))?;
+                    if meta_bytes.len() > 64 * 1024 {
+                        return Err(anyhow!("meta.json exceeds maximum size"));
+                    }
+                    let meta: PartialMeta = serde_json::from_slice(&meta_bytes)
+                        .with_context(|| format!("parsing {}", meta_path.display()))?;
+                    validate_restored_meta(&meta)?;
+                    let data_path = partial_dir.join("data");
+                    let dm_l = std::fs::symlink_metadata(&data_path)
+                        .with_context(|| format!("stat {}", data_path.display()))?;
+                    if dm_l.file_type().is_symlink() || !dm_l.is_file() {
+                        return Err(anyhow!("refusing non-regular partial data file"));
+                    }
+                    let mut open_opts = std::fs::OpenOptions::new();
+                    open_opts.read(true).write(true);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        const GENERIC_READ: u32 = 0x8000_0000;
+                        const GENERIC_WRITE: u32 = 0x4000_0000;
+                        const DELETE: u32 = 0x0001_0000;
+                        open_opts.access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
+                    }
+                    let mut df = open_opts
                         .open(&data_path)
-                        .with_context(|| format!("opening {} for truncate", data_path.display()))?;
-                    truncate_file.set_len(accepted).with_context(|| {
+                        .with_context(|| format!("opening {}", data_path.display()))?;
+                    let dm = df.metadata()?;
+                    if !dm.is_file() {
+                        return Err(anyhow!("refusing non-regular partial data file"));
+                    }
+                    #[cfg(windows)]
+                    {
+                        let (vol, idx, nlinks) = windows_file_info_id(&df)?;
+                        if nlinks > 1 {
+                            return Err(anyhow!(
+                                "refusing multiply-linked partial data file (nlink={nlinks})"
+                            ));
+                        }
+                        match (meta.data_dev, meta.data_ino) {
+                            (Some(exp_vol), Some(exp_idx)) if (vol, idx) == (exp_vol, exp_idx) => {}
+                            _ => {
+                                return Err(anyhow!(
+                                    "refusing substituted partial data file (volume/index does not match meta.json)"
+                                ));
+                            }
+                        }
+                    }
+
+                    let disk_size = dm.len();
+
+                    const ALIGN_MASK: u64 = !(256 * 1024 - 1);
+                    let mut accepted = requested_offset.min(disk_size) & ALIGN_MASK;
+                    let mut prefix_sha256 = if accepted > 0 {
+                        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut rem = accepted;
+                        while rem > 0 {
+                            let want = rem.min(buf.len() as u64) as usize;
+                            let n = df.read(&mut buf[..want])?;
+                            if n == 0 {
+                                return Err(anyhow!(
+                                    "partial data ended early while hashing prefix"
+                                ));
+                            }
+                            ctx.update(&buf[..n]);
+                            rem -= n as u64;
+                        }
+                        let dig = ctx.finish();
+                        let mut hex = String::with_capacity(64);
+                        for b in dig.as_ref() {
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        Some(hex)
+                    } else {
+                        None
+                    };
+
+                    if let (Some(exp), Some(actual)) = (
+                        expected_prefix_norm.as_deref(),
+                        prefix_sha256.as_deref(),
+                    ) && accepted == requested_offset
+                        && actual != exp
+                    {
+                        tracing::warn!(
+                            id = %id_for_log,
+                            accepted,
+                            expected = %exp,
+                            actual = %actual,
+                            "files: resume prefix SHA-256 mismatch — resetting accepted_offset to 0"
+                        );
+                        accepted = 0;
+                        prefix_sha256 = None;
+                    }
+
+                    df.set_len(accepted).with_context(|| {
                         format!("truncating {} to {accepted}", data_path.display())
                     })?;
+                    df.seek(SeekFrom::End(0)).with_context(|| {
+                        format!("seeking {} to end", data_path.display())
+                    })?;
+                    Ok((meta, partial_dir, accepted, prefix_sha256, df))
                 }
-                let file = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&data_path)
-                    .with_context(|| format!("re-opening {} for append", data_path.display()))?;
-                Ok((meta, partial_dir, accepted, file))
             })
             .await?;
         let file = File::from_std(file);
 
-        // Reinstall state on THIS DC. Refuse if the slot is already
-        // populated — browser is misbehaving if it sends resume
-        // while another transfer is in-flight on the same DC.
+        let generation = next_partial_gen();
         let mut guard = self.incoming.lock().await;
+        self.refuse_if_ended()?;
         if guard.is_some() {
             return Err(anyhow!(
                 "files:resume {id} but another transfer is in-flight on this DC"
             ));
+        }
+        if let Ok(mut g) = PARTIAL_REGISTRY.lock() {
+            g.insert(
+                reg_key,
+                PartialEntry {
+                    meta_path: meta_path_for_reg,
+                    who: who.clone(),
+                    owner_scope: caller_scope,
+                    active_gen: generation,
+                    io_lock: io_lock.clone(),
+                },
+            );
         }
         *guard = Some(IncomingTransfer {
             id: id.to_string(),
@@ -1982,15 +4551,21 @@ impl FilesHandler {
             last_synced: accepted,
             rel_path: meta.rel_path.clone(),
             who,
+            generation,
+            io_lock: io_lock.clone(),
             _active_guard: ActiveTransferGuard::new(),
         });
         tracing::info!(
             id,
             requested_offset,
             accepted_offset = accepted,
+            has_prefix_sha = prefix_sha256.is_some(),
             "files: resume accepted"
         );
-        Ok(accepted)
+        Ok(ResumeAccepted {
+            accepted_offset: accepted,
+            prefix_sha256,
+        })
     }
 
     /// The id of the currently-active incoming transfer, if any.
@@ -2022,30 +4597,51 @@ impl FilesHandler {
         offset: Option<u64>,
         length: Option<u64>,
     ) -> Result<OutgoingOffer> {
-        let (resolved, meta) = match &self.who {
+        self.begin_outgoing_range_checked(id, path, offset, length, None)
+            .await
+    }
+
+    pub async fn begin_outgoing_range_checked(
+        &self,
+        id: String,
+        path: &str,
+        offset: Option<u64>,
+        length: Option<u64>,
+        if_etag: Option<&str>,
+    ) -> Result<OutgoingOffer> {
+        // Open ONCE with O_NONBLOCK on Unix (prevents stranding blocking workers
+        // on FIFOs with no writer) and compute a handle-bound version ETag
+        // (dev+ino+ctime on Unix; volume+file-index+ChangeTime on Windows).
+        let (resolved, mut file, meta, etag) = match &self.who {
             None => {
-                let resolved = validate_outgoing_path(path).context("validating outgoing path")?;
-                refuse_agent_secret(&resolved)?;
-                // Stat to surface a real error before we set state, AND get
-                // the size for the offer.
-                let meta = tokio::fs::metadata(&resolved)
-                    .await
-                    .with_context(|| format!("stat {}", resolved.display()))?;
-                (resolved, meta)
-            }
-            // A shared session resolves and stats as its own identity: a
-            // path that account cannot reach is an error, never root's.
-            Some(who) => {
                 let input = path.to_string();
-                who.run(move || {
+                let (resolved, std_file, meta, etag) = tokio::task::spawn_blocking(move || {
                     let resolved =
                         validate_outgoing_path(&input).context("validating outgoing path")?;
                     refuse_agent_secret(&resolved)?;
-                    let meta = std::fs::metadata(&resolved)
-                        .with_context(|| format!("stat {}", resolved.display()))?;
-                    Ok((resolved, meta))
+                    let (f, meta) = open_regular_nonblock(&resolved)?;
+                    let etag = file_etag_for_handle(&f, &meta)
+                        .context("computing strong handle version ETag")?;
+                    Ok::<_, anyhow::Error>((resolved, f, meta, etag))
                 })
-                .await?
+                .await
+                .context("outgoing open worker panicked")??;
+                (resolved, File::from_std(std_file), meta, etag)
+            }
+            Some(who) => {
+                let input = path.to_string();
+                let (resolved, std_file, meta, etag) = who
+                    .run(move || {
+                        let resolved =
+                            validate_outgoing_path(&input).context("validating outgoing path")?;
+                        refuse_agent_secret(&resolved)?;
+                        let (f, meta) = open_regular_nonblock(&resolved)?;
+                        let etag = file_etag_for_handle(&f, &meta)
+                            .context("computing strong handle version ETag")?;
+                        Ok((resolved, f, meta, etag))
+                    })
+                    .await?;
+                (resolved, File::from_std(std_file), meta, etag)
             }
         };
         if !meta.is_file() {
@@ -2058,6 +4654,13 @@ impl FilesHandler {
                 MAX_TRANSFER_BYTES
             ));
         }
+        if let Some(expected_etag) = if_etag.map(str::trim).filter(|s| !s.is_empty())
+            && expected_etag != etag
+        {
+            return Err(anyhow!(
+                "remote file changed since download started (etag mismatch)"
+            ));
+        }
         let start = offset.unwrap_or(0);
         if start > size {
             return Err(anyhow!("range offset {start} exceeds file size {size}"));
@@ -2066,6 +4669,12 @@ impl FilesHandler {
             && start.checked_add(len).is_none_or(|end| end > size)
         {
             return Err(anyhow!("range {start}..+{len} exceeds file size {size}"));
+        }
+        if start > 0 {
+            use tokio::io::AsyncSeekExt;
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .with_context(|| format!("seeking {} to {start}", resolved.display()))?;
         }
 
         let name = resolved
@@ -2090,6 +4699,7 @@ impl FilesHandler {
             size,
             offset: start,
             length,
+            file: Some(file),
             cancel: cancel.clone(),
             _active_guard: ActiveTransferGuard::new(),
         });
@@ -2102,16 +4712,19 @@ impl FilesHandler {
             offset: start,
             length,
             mime,
+            etag: Some(etag),
+            pinned_root: None,
             cancel,
         })
     }
 
-    /// Open the outgoing transfer's file for reading. Caller pumps
-    /// chunks via the returned handle.
+    /// Take the pre-opened, ETag-validated, seeked file handle for the active
+    /// outgoing transfer (falling back to path open only if a legacy test called
+    /// `open_outgoing` twice).
     pub async fn open_outgoing(&self, id: &str) -> Result<File> {
-        let (path, offset) = {
-            let guard = self.outgoing.lock().await;
-            let Some(state) = guard.as_ref() else {
+        let (path, offset, preopened) = {
+            let mut guard = self.outgoing.lock().await;
+            let Some(state) = guard.as_mut() else {
                 return Err(anyhow!("no active outgoing transfer"));
             };
             if state.id != id {
@@ -2120,14 +4733,15 @@ impl FilesHandler {
                     state.id
                 ));
             }
-            (state.path.clone(), state.offset)
+            (state.path.clone(), state.offset, state.file.take())
         };
+        if let Some(f) = preopened {
+            return Ok(f);
+        }
         let mut file = match &self.who {
             None => File::open(&path)
                 .await
                 .with_context(|| format!("opening {}", path.display()))?,
-            // The open is where access is checked: as the shared identity.
-            // Reading the descriptor afterwards needs no identity at all.
             Some(who) => {
                 let p = path.clone();
                 let std_file = who
@@ -2162,6 +4776,13 @@ impl FilesHandler {
         true
     }
 
+    /// Cancel any active outgoing transfer on DC close without ending the session.
+    pub async fn cancel_all_outgoing(&self) {
+        if let Some(state) = self.outgoing.lock().await.as_ref() {
+            state.cancel.cancel();
+        }
+    }
+
     /// Clear the active outgoing transfer state. Called by the pump
     /// task when the transfer terminates (success, cancel, or error).
     pub async fn finish_outgoing(&self, id: &str) {
@@ -2174,9 +4795,285 @@ impl FilesHandler {
     }
 }
 
+/// Reply returned by [`FilesHandler::resume_incoming_verified`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeAccepted {
+    pub accepted_offset: u64,
+    pub prefix_sha256: Option<String>,
+}
+
+pub(crate) fn file_etag(meta: &std::fs::Metadata) -> String {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Include dev + ino + ctime (ns) so in-place edits that preserve mtime
+        // via utimensat AND atomic inode replacements always change the ETag.
+        format!(
+            "{}:{mtime_ns}:{}:{}:{}:{}",
+            meta.len(),
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let ctime_ns = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}:{mtime_ns}:{ctime_ns}", meta.len())
+    }
+}
+
+/// Handle-bound strong version ETag.
+/// - On Unix, `dev:ino:size:mtime_ns:ctime_s:ctime_ns` changes on any write,
+///   `utimensat`, or replacement.
+/// - On Windows, queries `GetFileInformationByHandle` (volume serial + file
+///   index + creation/write times) AND `GetFileInformationByHandleEx(FileBasicInfo)`
+///   (`ChangeTime`, the NTFS kernel change timestamp updated on every in-place
+///   edit even when `LastWriteTime` is restored) so neither in-place edits nor
+///   same-metadata replacements can silently reuse a stale ETag.
+pub(crate) fn file_etag_for_handle(
+    file: &std::fs::File,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileBasicInfo {
+            creation_time: i64,
+            last_access_time: i64,
+            last_write_time: i64,
+            change_time: i64,
+            file_attributes: u32,
+        }
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                hFile: *mut core::ffi::c_void,
+                lpFileInformation: *mut ByHandleFileInformation,
+            ) -> i32;
+            fn GetFileInformationByHandleEx(
+                hFile: *mut core::ffi::c_void,
+                FileInformationClass: i32,
+                lpFileInformation: *mut core::ffi::c_void,
+                dwBufferSize: u32,
+            ) -> i32;
+        }
+        let handle = file.as_raw_handle();
+        let mut by_handle = ByHandleFileInformation::default();
+        let mut basic = FileBasicInfo::default();
+        let ok_bh = unsafe { GetFileInformationByHandle(handle, &mut by_handle) } != 0;
+        if !ok_bh {
+            return Err(std::io::Error::last_os_error());
+        }
+        // FileBasicInfo == 0
+        let ok_basic = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                0,
+                (&mut basic as *mut FileBasicInfo).cast(),
+                core::mem::size_of::<FileBasicInfo>() as u32,
+            )
+        } != 0;
+        if !ok_basic {
+            return Err(std::io::Error::last_os_error());
+        }
+        let size = (u64::from(by_handle.file_size_high) << 32) | u64::from(by_handle.file_size_low);
+        let index =
+            (u64::from(by_handle.file_index_high) << 32) | u64::from(by_handle.file_index_low);
+        let mtime = (u64::from(by_handle.last_write_time.high) << 32)
+            | u64::from(by_handle.last_write_time.low);
+        let ctime = basic.change_time as u64;
+        let _ = meta;
+        Ok(format!(
+            "{size}:{mtime}:{}:{index}:{ctime}",
+            by_handle.volume_serial_number
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        Ok(file_etag(meta))
+    }
+}
+
+pub(crate) async fn file_etag_for_tokio_file(file: &File) -> std::io::Result<String> {
+    #[cfg(windows)]
+    {
+        let std_dup = file.try_clone().await?.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            let meta = std_dup.metadata()?;
+            file_etag_for_handle(&std_dup, &meta)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = file.metadata().await?;
+        Ok(file_etag(&meta))
+    }
+}
+
+/// Hash an already-opened handle to EOF and verify its byte count equals
+/// `expected_len` (catches both short reads AND trailing bytes).
+fn sha256_reader_exact_eof<R: std::io::Read>(reader: &mut R, expected_len: u64) -> Result<String> {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hashed = 0u64;
+    loop {
+        let n = reader.read(&mut buf).context("reading file for SHA-256")?;
+        if n == 0 {
+            break;
+        }
+        hashed = hashed.saturating_add(n as u64);
+        if hashed > expected_len {
+            return Err(anyhow!(
+                "file grew past declared size during SHA-256 ({hashed} > {expected_len} bytes)"
+            ));
+        }
+        ctx.update(&buf[..n]);
+    }
+    if hashed != expected_len {
+        return Err(anyhow!(
+            "short read during SHA-256 ({hashed}/{expected_len} bytes)"
+        ));
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Hash the entire file to EOF and verify its byte count equals `expected_len`
+/// (catches both short reads AND any unexpected trailing bytes past `expected_len`).
+fn sha256_file_exact_eof(path: &std::path::Path, expected_len: u64) -> Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("opening {} for SHA-256", path.display()))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hashed = 0u64;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .with_context(|| format!("reading {} for SHA-256", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hashed = hashed.saturating_add(n as u64);
+        if hashed > expected_len {
+            return Err(anyhow!(
+                "staged file {} exceeded declared size ({hashed} > {expected_len})",
+                path.display()
+            ));
+        }
+        ctx.update(&buf[..n]);
+    }
+    if hashed != expected_len {
+        return Err(anyhow!(
+            "short read during SHA-256 of {} ({hashed}/{expected_len} bytes)",
+            path.display()
+        ));
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn sha256_file_prefix(path: &std::path::Path, len: u64) -> Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("opening {} for SHA-256", path.display()))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hashed = 0u64;
+    while hashed < len {
+        let to_read = (len - hashed).min(buf.len() as u64) as usize;
+        let n = f
+            .read(&mut buf[..to_read])
+            .with_context(|| format!("reading {} for SHA-256", path.display()))?;
+        if n == 0 {
+            return Err(anyhow!(
+                "short read during SHA-256 of {} ({hashed}/{len} bytes)",
+                path.display()
+            ));
+        }
+        ctx.update(&buf[..n]);
+        hashed += n as u64;
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Live OS handle pinning an authorized ZIP root directory continuously from
+/// `begin_outgoing_zip` admission through every member open and stream read:
+/// - Unix: holds the verified `O_DIRECTORY | O_NOFOLLOW` descriptor open so
+///   members are opened strictly via `openat(root_fd, ...)` with ZERO reopen
+///   and ZERO reusable `(dev, ino)` race!
+/// - Windows: holds the verified non-reparse directory handle open WITHOUT
+///   `FILE_SHARE_DELETE` so NTFS prevents renaming/replacing the root across
+///   the entire walk, and containment checks exact UTF-16 case-sensitive final
+///   paths.
+#[derive(Debug)]
+pub struct PinnedZipRoot {
+    #[cfg(unix)]
+    fd: std::os::unix::io::OwnedFd,
+    #[cfg(windows)]
+    handle: std::fs::File,
+    #[cfg(not(any(unix, windows)))]
+    _marker: (),
+}
+
 /// Metadata returned from [`FilesHandler::begin_outgoing`]. The peer
 /// layer uses these to format `files:offer` and to drive the pump
 /// (its stop token, [`OutgoingTransfer::cancel`]).
+#[derive(Debug)]
 pub struct OutgoingOffer {
     pub id: String,
     pub path: PathBuf,
@@ -2185,6 +5082,10 @@ pub struct OutgoingOffer {
     pub offset: u64,
     pub length: Option<u64>,
     pub mime: Option<&'static str>,
+    pub etag: Option<String>,
+    /// Live pinned OS directory handle captured at `begin_outgoing_zip`
+    /// authorization time and retained continuously across the ZIP walk.
+    pub pinned_root: Option<Arc<PinnedZipRoot>>,
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -2775,29 +5676,26 @@ impl FilesHandler {
     /// (folder zips have unknown size up front — it's a streaming
     /// stream).
     pub async fn begin_outgoing_zip(&self, id: String, path: &str) -> Result<OutgoingOffer> {
-        let (resolved, meta) = match &self.who {
+        let resolve_and_pin_root = |input: &str| -> Result<(PathBuf, Arc<PinnedZipRoot>)> {
+            let resolved = validate_outgoing_path(input).context("validating folder path")?;
+            if !std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                return Err(anyhow!("not a directory: {}", resolved.display()));
+            }
+            let pinned_root = Arc::new(pin_zip_root_dir(&resolved)?);
+            Ok((resolved, pinned_root))
+        };
+        let (resolved, pinned_root) = match &self.who {
             None => {
-                let resolved = validate_outgoing_path(path).context("validating folder path")?;
-                let meta = tokio::fs::metadata(&resolved)
+                let input = path.to_string();
+                tokio::task::spawn_blocking(move || resolve_and_pin_root(&input))
                     .await
-                    .with_context(|| format!("stat {}", resolved.display()))?;
-                (resolved, meta)
+                    .map_err(|e| anyhow!("zip root validation join error: {e}"))??
             }
             Some(who) => {
                 let input = path.to_string();
-                who.run(move || {
-                    let resolved =
-                        validate_outgoing_path(&input).context("validating folder path")?;
-                    let meta = std::fs::metadata(&resolved)
-                        .with_context(|| format!("stat {}", resolved.display()))?;
-                    Ok((resolved, meta))
-                })
-                .await?
+                who.run(move || resolve_and_pin_root(&input)).await?
             }
         };
-        if !meta.is_dir() {
-            return Err(anyhow!("not a directory: {}", resolved.display()));
-        }
         let folder_name = resolved
             .file_name()
             .and_then(|s| s.to_str())
@@ -2820,6 +5718,7 @@ impl FilesHandler {
             size: 0, // unknown for streaming zip
             offset: 0,
             length: None,
+            file: None,
             cancel: cancel.clone(),
             _active_guard: ActiveTransferGuard::new(),
         });
@@ -2831,8 +5730,96 @@ impl FilesHandler {
             offset: 0,
             length: None,
             mime: Some("application/zip"),
+            etag: None,
+            pinned_root: Some(pinned_root),
             cancel,
         })
+    }
+}
+
+/// Pin a validated canonical ZIP root directory without following symlinks on
+/// any component and KEEP the verified directory handle open for the entire
+/// duration of the walk (`O_DIRECTORY | O_NOFOLLOW` `OwnedFd` on Unix;
+/// non-reparse handle without `FILE_SHARE_DELETE` on Windows).
+fn pin_zip_root_dir(root_canon: &std::path::Path) -> Result<PinnedZipRoot> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let raw_fd = open_dir_chain_nofollow(root_canon)
+            .with_context(|| format!("pinning zip root {}", root_canon.display()))?;
+        let fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("fstat zip root {}", root_canon.display()));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(anyhow!("not a directory: {}", root_canon.display()));
+        }
+        Ok(PinnedZipRoot { fd })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        // Omit FILE_SHARE_DELETE so NTFS physically prevents any process from
+        // renaming or replacing `root_canon` from admission through walk EOF!
+        const FILE_SHARE_NO_DELETE: u32 = 0x0000_0001 | 0x0000_0002;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lpFileName: *const u16,
+                dwDesiredAccess: u32,
+                dwShareMode: u32,
+                lpSecurityAttributes: *const core::ffi::c_void,
+                dwCreationDisposition: u32,
+                dwFlagsAndAttributes: u32,
+                hTemplateFile: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+        }
+        let pw: Vec<u16> = root_canon.as_os_str().encode_wide().chain(Some(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                pw.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_NO_DELETE,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        let invalid = (-1isize) as *mut core::ffi::c_void;
+        if h.is_null() || h == invalid {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("pinning zip root {}", root_canon.display()));
+        }
+        let f = unsafe { std::fs::File::from_raw_handle(h) };
+        let (attrs, _, _) = windows_file_attrs_and_id(&f)?;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(anyhow!(
+                "refusing reparse-point zip root {}",
+                root_canon.display()
+            ));
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(anyhow!("not a directory: {}", root_canon.display()));
+        }
+        Ok(PinnedZipRoot { handle: f })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = std::fs::symlink_metadata(root_canon)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(anyhow!("not a directory: {}", root_canon.display()));
+        }
+        Ok(PinnedZipRoot { _marker: () })
     }
 }
 
@@ -2860,7 +5847,7 @@ pub async fn walk_and_zip<W>(
 where
     W: tokio::io::AsyncWrite + Unpin + Send,
 {
-    walk_and_zip_as(writer, root, cancel, None).await
+    walk_and_zip_as(writer, root, cancel, None, None).await
 }
 
 /// One directory entry of a zip walk, as the walking identity saw it.
@@ -2872,9 +5859,8 @@ enum ZipWalkEntry {
     Other,
 }
 
-/// Enumerate one directory of a zip walk. `None` is the daemon, exactly as
-/// before; `Some` is a shared session's identity, under which the listing,
-/// every entry's metadata and the cycle check's canonicalisation all run.
+/// Enumerate one directory of a zip walk WITHOUT following symlinks (`symlink_metadata`),
+/// so a symlinked child directory or file can never redirect the walk outside `root_canon`.
 async fn zip_walk_dir(who: Option<&FsAs>, dir: PathBuf) -> std::io::Result<Vec<ZipWalkEntry>> {
     match who {
         None => {
@@ -2882,7 +5868,8 @@ async fn zip_walk_dir(who: Option<&FsAs>, dir: PathBuf) -> std::io::Result<Vec<Z
             let mut out = Vec::new();
             while let Ok(Some(entry)) = read_dir.next_entry().await {
                 let path = entry.path();
-                out.push(match entry.metadata().await {
+                out.push(match tokio::fs::symlink_metadata(&path).await {
+                    Ok(m) if m.file_type().is_symlink() => ZipWalkEntry::Other,
                     Ok(m) if m.is_dir() => {
                         let canon = std::fs::canonicalize(&path).ok();
                         ZipWalkEntry::Dir(path, canon)
@@ -2902,7 +5889,8 @@ async fn zip_walk_dir(who: Option<&FsAs>, dir: PathBuf) -> std::io::Result<Vec<Z
                 for entry in std::fs::read_dir(&dir)? {
                     let Ok(entry) = entry else { break };
                     let path = entry.path();
-                    out.push(match entry.metadata() {
+                    out.push(match std::fs::symlink_metadata(&path) {
+                        Ok(m) if m.file_type().is_symlink() => ZipWalkEntry::Other,
                         Ok(m) if m.is_dir() => {
                             let canon = std::fs::canonicalize(&path).ok();
                             ZipWalkEntry::Dir(path, canon)
@@ -2921,14 +5909,170 @@ async fn zip_walk_dir(who: Option<&FsAs>, dir: PathBuf) -> std::io::Result<Vec<Z
     }
 }
 
-/// Open one file of a zip walk as the walking identity.
-async fn zip_walk_open(who: Option<&FsAs>, path: &std::path::Path) -> std::io::Result<File> {
+/// Open one file of a zip walk pinned strictly beneath `root_canon` without
+/// following symlinks in any relative component, using `O_NONBLOCK` and
+/// verifying regular-file type + protected-secret refusal on the opened handle.
+fn open_zip_member_under_root(
+    root_canon: &std::path::Path,
+    pinned_root: &PinnedZipRoot,
+    path: &std::path::Path,
+) -> Result<std::fs::File> {
+    let rel = path
+        .strip_prefix(root_canon)
+        .map_err(|_| anyhow!("zip member escapes selected root"))?;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        struct OwnedFdGuard(libc::c_int);
+        impl Drop for OwnedFdGuard {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+
+        let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(s) => comps.push(s),
+                _ => return Err(anyhow!("disallowed relative component in zip member")),
+            }
+        }
+        let Some(leaf) = comps.pop() else {
+            return Err(anyhow!("empty zip member relative path"));
+        };
+        // Traverse strictly from the LIVE authorized `pinned_root.fd` (zero
+        // pathname reopen of `root_canon`, zero reusable `(dev, ino)` race!).
+        let mut owned_sub: Option<OwnedFdGuard> = None;
+        let mut cur_fd = pinned_root.fd.as_raw_fd();
+        for seg in comps {
+            let c_seg = CString::new(seg.as_bytes())
+                .map_err(|_| anyhow!("NUL in zip directory component"))?;
+            let next = unsafe {
+                libc::openat(
+                    cur_fd,
+                    c_seg.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next < 0 {
+                return Err(std::io::Error::last_os_error()).context("pinning zip subdirectory");
+            }
+            cur_fd = next;
+            owned_sub = Some(OwnedFdGuard(next));
+        }
+        let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| anyhow!("NUL in zip filename"))?;
+        let raw = unsafe {
+            libc::openat(
+                cur_fd,
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        drop(owned_sub);
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error()).context("opening zip member");
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(raw) };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(anyhow!("zip member is not a regular file"));
+        }
+        refuse_agent_secret_fd(path, &file, &meta)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let (file, _meta) = open_regular_nonblock(path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            unsafe extern "system" {
+                fn GetFinalPathNameByHandleW(
+                    hFile: *mut core::ffi::c_void,
+                    lpszFilePath: *mut u16,
+                    cchFilePath: u32,
+                    dwFlags: u32,
+                ) -> u32;
+            }
+            let (fattrs, _, _) = windows_file_attrs_and_id(&file)?;
+            if (fattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(anyhow!("refusing reparse-point zip member"));
+            }
+            let mut buf = vec![0u16; 32768];
+            let n = unsafe {
+                GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+            };
+            if n == 0 || (n as usize) >= buf.len() {
+                return Err(anyhow!("failed to resolve zip member final path"));
+            }
+            let mut rbuf = vec![0u16; 32768];
+            let rn = unsafe {
+                GetFinalPathNameByHandleW(
+                    pinned_root.handle.as_raw_handle(),
+                    rbuf.as_mut_ptr(),
+                    rbuf.len() as u32,
+                    0,
+                )
+            };
+            if rn == 0 || (rn as usize) >= rbuf.len() {
+                return Err(anyhow!("failed to resolve pinned zip root final path"));
+            }
+            // Compare exact canonical UTF-16 code units CASE-SENSITIVELY:
+            // `GetFinalPathNameByHandleW` returns NTFS's authoritative on-disk
+            // casing for both handles, so any true descendant matches verbatim,
+            // while a case-only sibling on case-sensitive NTFS is REJECTED!
+            let file_u16 = &buf[..n as usize];
+            let root_u16 = &rbuf[..rn as usize];
+            let sep = b'\\' as u16;
+            let inside = if root_u16.last() == Some(&sep) {
+                file_u16.len() > root_u16.len() && file_u16.starts_with(root_u16)
+            } else {
+                file_u16.len() > root_u16.len() + 1
+                    && file_u16.starts_with(root_u16)
+                    && file_u16[root_u16.len()] == sep
+            };
+            if !inside {
+                return Err(anyhow!("zip member escaped selected folder root"));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = pinned_root;
+        let _ = rel;
+        Ok(file)
+    }
+}
+
+/// Open one file of a zip walk as the walking identity, pinned strictly under
+/// the live authorized `pinned_root` without following symlinks.
+async fn zip_walk_open(
+    who: Option<&FsAs>,
+    root_canon: &std::path::Path,
+    pinned_root: Arc<PinnedZipRoot>,
+    path: &std::path::Path,
+) -> std::io::Result<File> {
+    let rc = root_canon.to_path_buf();
+    let p = path.to_path_buf();
     match who {
-        None => File::open(path).await,
+        None => {
+            let f = tokio::task::spawn_blocking(move || {
+                open_zip_member_under_root(&rc, &pinned_root, &p)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))?
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+            Ok(File::from_std(f))
+        }
         Some(who) => {
-            let p = path.to_path_buf();
             let f = who
-                .run(move || Ok(std::fs::File::open(&p)?))
+                .run(move || open_zip_member_under_root(&rc, &pinned_root, &p))
                 .await
                 .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
             Ok(File::from_std(f))
@@ -2937,12 +6081,15 @@ async fn zip_walk_open(who: Option<&FsAs>, path: &std::path::Path) -> std::io::R
 }
 
 /// [`walk_and_zip`] as an explicit identity: `Some` for a shared session,
-/// whose recipient may zip only what that identity can read.
+/// whose recipient may zip only what that identity can read. When `pinned_root`
+/// is supplied by `begin_outgoing_zip`, that exact continuously-open OS root
+/// handle is used across the entire walk (zero reopen, zero inode-reuse race!).
 pub(crate) async fn walk_and_zip_as<W>(
     writer: W,
     root: &std::path::Path,
     cancel: tokio_util::sync::CancellationToken,
     who: Option<FsAs>,
+    pinned_root: Option<Arc<PinnedZipRoot>>,
 ) -> Result<u32>
 where
     W: tokio::io::AsyncWrite + Unpin + Send,
@@ -2952,15 +6099,26 @@ where
     use std::collections::HashSet;
     use tokio_util::compat::FuturesAsyncWriteCompatExt;
 
-    let root_canon = match &who {
-        None => std::fs::canonicalize(root)
-            .with_context(|| format!("canonicalising {}", root.display()))?,
-        Some(id) => {
-            let r = root.to_path_buf();
-            id.run(move || {
-                std::fs::canonicalize(&r).with_context(|| format!("canonicalising {}", r.display()))
-            })
-            .await?
+    let (root_canon, live_root) = if let Some(pr) = pinned_root {
+        (root.to_path_buf(), pr)
+    } else {
+        let resolve_and_pin = |r: &std::path::Path| -> Result<(PathBuf, Arc<PinnedZipRoot>)> {
+            let canon = std::fs::canonicalize(r)
+                .with_context(|| format!("canonicalising {}", r.display()))?;
+            let pr = Arc::new(pin_zip_root_dir(&canon)?);
+            Ok((canon, pr))
+        };
+        match &who {
+            None => {
+                let r = root.to_path_buf();
+                tokio::task::spawn_blocking(move || resolve_and_pin(&r))
+                    .await
+                    .map_err(|e| anyhow!("zip root pin join error: {e}"))??
+            }
+            Some(id) => {
+                let r = root.to_path_buf();
+                id.run(move || resolve_and_pin(&r)).await?
+            }
         }
     };
 
@@ -2993,10 +6151,10 @@ where
             }
             let path = match entry {
                 ZipWalkEntry::Dir(path, canon) => {
-                    // Cycle protection: canonical path already visited?
-                    // (Else branch — already-visited — is a silent skip:
-                    // symlink loop or hard-linked dir.)
+                    // Reject any directory whose canonical target escaped `root_canon`
+                    // and track visited canonical dirs to break cycles.
                     if let Some(canon) = canon
+                        && canon.starts_with(&root_canon)
                         && visited.insert(canon)
                     {
                         stack.push(path);
@@ -3033,7 +6191,8 @@ where
             // a single file are logged at debug and skipped — we
             // don't want one unreadable file to abort the whole
             // archive.
-            let mut src = match zip_walk_open(who.as_ref(), &path).await {
+            let mut src =
+                match zip_walk_open(who.as_ref(), &root_canon, live_root.clone(), &path).await {
                 Ok(f) => f,
                 Err(e) => {
                     tracing::debug!(file = %path.display(), %e, "zip walk: skipping unreadable file");
@@ -3680,6 +6839,11 @@ fn validate_and_resolve_child_upload_dir_here(
     let mut sub_dir = base_dir.clone();
     for dir_seg in &segments[..segments.len() - 1] {
         sub_dir.push(dir_seg);
+        if agent_state_run(&sub_dir).is_some() {
+            return Err(anyhow!(
+                "upload relative destination inside agent state directory is forbidden"
+            ));
+        }
         match std::fs::symlink_metadata(&sub_dir) {
             Ok(m) => {
                 if m.file_type().is_symlink() || !m.is_dir() {
@@ -3708,6 +6872,11 @@ fn validate_and_resolve_child_upload_dir_here(
         .with_context(|| format!("canonicalizing {}", sub_dir.display()))?;
     if !sub_canon.starts_with(&base_canon) {
         return Err(anyhow!("upload rel_path escaped target directory"));
+    }
+    if agent_state_run(&sub_canon).is_some() {
+        return Err(anyhow!(
+            "upload relative destination inside agent state directory is forbidden"
+        ));
     }
     Ok((sub_dir, leaf_name))
 }
@@ -3740,22 +6909,62 @@ struct ChildUploadSession {
     locked_paths: Vec<PathBuf>,
     file: Option<Arc<std::fs::File>>,
     stripes: std::collections::HashMap<String, ChildUploadStripeState>,
+    retired_stripes: std::collections::HashSet<String>,
     total_received: u64,
+    /// Number of positioned stripe writes currently executing on blocking
+    /// threads (prevents the idle sweeper from reaping a slow healthy write).
+    active_writes: usize,
+    /// True while `finish_child_upload_stripe` is hashing/publishing on disk.
+    committing: bool,
     committed: bool,
+    expired: bool,
+    /// True once `temp_path` has been removed or published so `Drop` never
+    /// performs duplicate removal.
+    temp_removed: bool,
+    /// Shared abort flag checked immediately before atomic publication.
+    aborted: Arc<AtomicBool>,
+    last_activity: std::time::Instant,
+    /// Shared read/write gate: positioned stripe writes take a read guard;
+    /// stripe retirement/replacement, abort teardown, and final
+    /// verification/publication take a write guard to guarantee all in-flight
+    /// I/O has drained.
+    io_rwlock: Arc<tokio::sync::RwLock<()>>,
     who: FsAs,
     _active_guard: ActiveTransferGuard,
 }
 
 impl ChildUploadSession {
-    fn cleanup_now(&mut self) {
+    fn release_locks_and_take_temp(&mut self) -> Option<(FsAs, PathBuf)> {
         self.file.take();
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.temp_path);
-        }
         if let Ok(mut active) = ACTIVE_UPLOAD_TARGET_PATHS.lock() {
             for p in self.locked_paths.drain(..) {
                 active.remove(&p);
             }
+        }
+        if !self.committed && !self.temp_removed {
+            self.temp_removed = true;
+            Some((self.who.clone(), self.temp_path.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn cleanup_now(&mut self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some((_who, temp_path)) = self.release_locks_and_take_temp() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+    }
+
+    async fn cleanup_async(&mut self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some((who, temp_path)) = self.release_locks_and_take_temp() {
+            let _ = who
+                .run(move || {
+                    let _ = std::fs::remove_file(&temp_path);
+                    Ok(())
+                })
+                .await;
         }
     }
 }
@@ -3773,6 +6982,38 @@ static CHILD_UPLOAD_SESSIONS: std::sync::LazyLock<
         std::collections::HashMap<ChildUploadKey, Arc<tokio::sync::Mutex<ChildUploadSession>>>,
     >,
 > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Sessions whose file children were revoked/closed. Checked under
+/// `CHILD_UPLOAD_SESSIONS` BEFORE admitting or inserting any new child upload so
+/// an already-dispatched `files:upload.begin` can never race `revoke_file_children`.
+static REVOKED_CHILD_UPLOAD_SESSIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<bson::oid::ObjectId, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const REVOKED_CHILD_UPLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+pub fn mark_session_child_uploads_revoked(session_id: bson::oid::ObjectId) {
+    let now = std::time::Instant::now();
+    let mut g = REVOKED_CHILD_UPLOAD_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, ts| now.duration_since(*ts) <= REVOKED_CHILD_UPLOAD_TTL);
+    g.insert(session_id, now);
+}
+
+fn is_session_child_uploads_revoked(session_id: bson::oid::ObjectId) -> bool {
+    let now = std::time::Instant::now();
+    let mut g = REVOKED_CHILD_UPLOAD_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ts) = g.get(&session_id).copied() {
+        if now.duration_since(ts) <= REVOKED_CHILD_UPLOAD_TTL {
+            return true;
+        }
+        g.remove(&session_id);
+    }
+    false
+}
 
 #[derive(Debug, Clone)]
 pub struct ChildUploadBeginGrant {
@@ -3859,8 +7100,16 @@ pub async fn begin_child_upload_stripe(
     }
 
     let key = (session_id, transfer_id.clone());
+    if is_session_child_uploads_revoked(session_id) {
+        return Err(anyhow!("child uploads for session {session_id} were revoked"));
+    }
+    // Opportunistically reap abandoned child upload sessions idle past TTL.
+    let _ = sweep_stale_child_uploads(CHILD_UPLOAD_STALE_TTL).await;
     let session_arc = {
         let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        if is_session_child_uploads_revoked(session_id) {
+            return Err(anyhow!("child uploads for session {session_id} were revoked"));
+        }
         if let Some(existing) = sessions.get(&key) {
             existing.clone()
         } else {
@@ -3922,8 +7171,9 @@ pub async fn begin_child_upload_stripe(
                         }
                     }
 
+                    let temp_nonce: u64 = rand::random();
                     let temp_name = format!(
-                        ".meshharbor-x14-upload-{}-{}.part",
+                        ".meshharbor-x14-upload-{}-{}-{temp_nonce:016x}.part",
                         session_id.to_hex(),
                         sanitize_filename(&tid_for_init)
                     );
@@ -3946,6 +7196,14 @@ pub async fn begin_child_upload_stripe(
                     {
                         use std::os::unix::fs::OpenOptionsExt;
                         open_opts.custom_flags(libc::O_NOFOLLOW);
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        const GENERIC_READ: u32 = 0x8000_0000;
+                        const GENERIC_WRITE: u32 = 0x4000_0000;
+                        const DELETE: u32 = 0x0001_0000;
+                        open_opts.access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
                     }
                     let file = match open_opts.open(&temp_path) {
                         Ok(f) => f,
@@ -3984,17 +7242,68 @@ pub async fn begin_child_upload_stripe(
                 locked_paths,
                 file: Some(Arc::new(file)),
                 stripes: std::collections::HashMap::new(),
+                retired_stripes: std::collections::HashSet::new(),
                 total_received: 0,
+                active_writes: 0,
+                committing: false,
                 committed: false,
-                who,
+                expired: false,
+                temp_removed: false,
+                aborted: Arc::new(AtomicBool::new(false)),
+                last_activity: std::time::Instant::now(),
+                io_rwlock: Arc::new(tokio::sync::RwLock::new(())),
+                who: who.clone(),
                 _active_guard: ActiveTransferGuard::new(),
             }));
+            // Re-check revocation AFTER async disk setup BEFORE inserting so
+            // a revoke that landed during setup immediately cleans up and rejects.
+            if is_session_child_uploads_revoked(session_id) {
+                let mut s = created.lock().await;
+                s.cleanup_async().await;
+                return Err(anyhow!("child uploads for session {session_id} were revoked"));
+            }
             sessions.insert(key.clone(), created.clone());
+            // Self-rearming activity-based expiry watchdog: sleeps for the
+            // remaining idle duration from `last_activity` (or backs off 5s
+            // while an active write/commit is running so it never busy-loops).
+            let watch_key = key.clone();
+            tokio::spawn(async move {
+                loop {
+                    let wait = {
+                        let sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+                        let Some(arc) = sessions.get(&watch_key).cloned() else {
+                            break;
+                        };
+                        drop(sessions);
+                        let sess = arc.lock().await;
+                        if sess.committed || sess.expired {
+                            break;
+                        }
+                        if sess.active_writes > 0 || sess.committing {
+                            std::time::Duration::from_secs(5)
+                        } else {
+                            CHILD_UPLOAD_STALE_TTL.saturating_sub(sess.last_activity.elapsed())
+                        }
+                    };
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    let _ = sweep_stale_child_uploads(CHILD_UPLOAD_STALE_TTL).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            });
             created
         }
     };
 
+    // First lock pass: check if superseding an existing stripe for the same
+    // `(stripe_index, offset, length)`, retire it, and drain all in-flight I/O
+    // via `io_rwlock.write()` BEFORE registering the replacement stripe.
     let mut sess = session_arc.lock().await;
+    if sess.expired || sess.committed || sess.committing {
+        return Err(anyhow!("child upload {} is no longer active", transfer_id));
+    }
     if sess.name != name
         || sess.expected_size != size
         || sess.expected_sha256 != sha256_norm
@@ -4002,23 +7311,86 @@ pub async fn begin_child_upload_stripe(
         || sess.rel_path != rel_path
         || sess.dest_path != dest_path
     {
-        sess.cleanup_now();
+        sess.expired = true;
+        sess.aborted.store(true, Ordering::Release);
+        let io_rwlock = sess.io_rwlock.clone();
         drop(sess);
-        CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
+        let _drain = io_rwlock.write().await;
+        let mut sess = session_arc.lock().await;
+        sess.cleanup_async().await;
+        drop(sess);
+        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        if sessions
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+        {
+            sessions.remove(&key);
+        }
         return Err(anyhow!(
             "child upload stripe metadata mismatch for transfer {}",
             transfer_id
         ));
     }
-    if sess.stripes.contains_key(&stripe_id)
-        || sess
-            .stripes
-            .values()
-            .any(|s| s.stripe_index == stripe_index)
-    {
-        sess.cleanup_now();
+    if sess.stripes.contains_key(&stripe_id) || sess.retired_stripes.contains(&stripe_id) {
+        sess.expired = true;
+        sess.aborted.store(true, Ordering::Release);
+        let io_rwlock = sess.io_rwlock.clone();
         drop(sess);
-        CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
+        let _drain = io_rwlock.write().await;
+        let mut sess = session_arc.lock().await;
+        sess.cleanup_async().await;
+        drop(sess);
+        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        if sessions
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+        {
+            sessions.remove(&key);
+        }
+        return Err(anyhow!(
+            "duplicate child upload stripe {} (index {})",
+            stripe_id,
+            stripe_index
+        ));
+    }
+    let retry_superseded_key = sess
+        .stripes
+        .iter()
+        .find(|(_, s)| s.stripe_index == stripe_index && s.offset == offset && s.length == length)
+        .map(|(k, _)| k.clone());
+    if let Some(old_id) = retry_superseded_key
+        && let Some(removed) = sess.stripes.remove(&old_id)
+    {
+        sess.total_received = sess.total_received.saturating_sub(removed.written_bytes);
+        sess.retired_stripes.insert(old_id);
+        let io_rwlock = sess.io_rwlock.clone();
+        drop(sess);
+        let _drain = io_rwlock.write().await;
+        sess = session_arc.lock().await;
+        if sess.expired || sess.committed || sess.committing {
+            return Err(anyhow!("child upload {} ended during stripe drain", transfer_id));
+        }
+    }
+    if sess
+        .stripes
+        .values()
+        .any(|s| s.stripe_index == stripe_index)
+    {
+        sess.expired = true;
+        sess.aborted.store(true, Ordering::Release);
+        let io_rwlock = sess.io_rwlock.clone();
+        drop(sess);
+        let _drain = io_rwlock.write().await;
+        let mut sess = session_arc.lock().await;
+        sess.cleanup_async().await;
+        drop(sess);
+        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        if sessions
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+        {
+            sessions.remove(&key);
+        }
         return Err(anyhow!(
             "duplicate child upload stripe {} (index {})",
             stripe_id,
@@ -4029,9 +7401,21 @@ pub async fn begin_child_upload_stripe(
     for existing in sess.stripes.values() {
         let existing_end = existing.offset + existing.length;
         if offset < existing_end && existing.offset < new_end {
-            sess.cleanup_now();
+            sess.expired = true;
+            sess.aborted.store(true, Ordering::Release);
+            let io_rwlock = sess.io_rwlock.clone();
             drop(sess);
-            CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
+            let _drain = io_rwlock.write().await;
+            let mut sess = session_arc.lock().await;
+            sess.cleanup_async().await;
+            drop(sess);
+            let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+            if sessions
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+            {
+                sessions.remove(&key);
+            }
             return Err(anyhow!(
                 "overlapping child upload stripe range [{offset}, {new_end})"
             ));
@@ -4046,6 +7430,7 @@ pub async fn begin_child_upload_stripe(
         UPLOAD_CREDIT_INITIAL_BYTES
     };
     let credit_bytes = length.min(initial_window);
+    sess.last_activity = std::time::Instant::now();
     sess.stripes.insert(
         stripe_id.clone(),
         ChildUploadStripeState {
@@ -4091,10 +7476,22 @@ pub async fn write_child_upload_chunk(
             .ok_or_else(|| anyhow!("no active child upload for transfer {}", transfer_id))?
     };
 
+    let io_rwlock = {
+        let sess = session_arc.lock().await;
+        sess.io_rwlock.clone()
+    };
+    let _io_guard = io_rwlock.read().await;
+
     let chunk_len = data.len() as u64;
     let (write_offset, stripe_len, file_arc, who) = {
         let mut sess = session_arc.lock().await;
+        if sess.expired || sess.committed || sess.committing || sess.aborted.load(Ordering::Acquire) {
+            return Err(anyhow!("retired child upload stripe {}", stripe_id));
+        }
         let check_res = {
+            if sess.retired_stripes.contains(stripe_id) {
+                return Err(anyhow!("retired child upload stripe {}", stripe_id));
+            }
             let Some(stripe) = sess.stripes.get_mut(stripe_id) else {
                 return Err(anyhow!("unknown child upload stripe {}", stripe_id));
             };
@@ -4126,9 +7523,23 @@ pub async fn write_child_upload_chunk(
         let (write_offset, stripe_len) = match check_res {
             Ok(v) => v,
             Err(err) => {
-                sess.cleanup_now();
+                // Release shared read guard, acquire exclusive `io_rwlock.write()`
+                // drain before cleanup, and remove `&key` ONLY if pointer-equal!
+                sess.expired = true;
+                sess.aborted.store(true, Ordering::Release);
                 drop(sess);
-                CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
+                drop(_io_guard);
+                let _io_drain = io_rwlock.write().await;
+                let mut sess = session_arc.lock().await;
+                sess.cleanup_async().await;
+                drop(sess);
+                let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+                if sessions
+                    .get(&key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+                {
+                    sessions.remove(&key);
+                }
                 return Err(err);
             }
         };
@@ -4136,6 +7547,8 @@ pub async fn write_child_upload_chunk(
             return Err(anyhow!("child upload temp file already closed"));
         };
         let who = sess.who.clone();
+        sess.active_writes = sess.active_writes.saturating_add(1);
+        sess.last_activity = std::time::Instant::now();
         (write_offset, stripe_len, file_arc, who)
     };
 
@@ -4150,20 +7563,41 @@ pub async fn write_child_upload_chunk(
         .await;
 
     let mut sess = session_arc.lock().await;
+    sess.active_writes = sess.active_writes.saturating_sub(1);
+    sess.last_activity = std::time::Instant::now();
+    // Check retirement/expiry FIRST so a failing late write on a retired stripe
+    // can NEVER trigger transfer-wide cleanup of active sibling stripes!
+    if sess.retired_stripes.contains(stripe_id)
+        || sess.expired
+        || sess.committed
+        || sess.committing
+    {
+        return Err(anyhow!("retired child upload stripe {}", stripe_id));
+    }
     let write_elapsed = match write_res {
         Ok(elapsed) => elapsed,
         Err(e) => {
-            sess.cleanup_now();
+            sess.expired = true;
+            sess.aborted.store(true, Ordering::Release);
             drop(sess);
-            CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
+            drop(_io_guard);
+            let _io_drain = io_rwlock.write().await;
+            let mut sess = session_arc.lock().await;
+            sess.cleanup_async().await;
+            drop(sess);
+            let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+            if sessions
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+            {
+                sessions.remove(&key);
+            }
             return Err(e);
         }
     };
     if sess.file.is_none() {
         return Err(anyhow!("child upload aborted during chunk write"));
     }
-    sess.total_received = sess.total_received.saturating_add(chunk_len);
-
     let Some(stripe) = sess.stripes.get_mut(stripe_id) else {
         return Err(anyhow!("unknown child upload stripe {}", stripe_id));
     };
@@ -4172,7 +7606,8 @@ pub async fn write_child_upload_chunk(
     let unacked = written.saturating_sub(stripe.last_credit_acked);
     let threshold =
         (stripe.credit_window / 4).clamp(UPLOAD_CREDIT_CHUNK_BYTES, UPLOAD_CREDIT_REPLENISH_BYTES);
-    if written < stripe_len && (unacked >= threshold || written == stripe.allowed_bytes) {
+    let need_replenish = written < stripe_len && (unacked >= threshold || written == stripe.allowed_bytes);
+    let replenish_out = if need_replenish {
         let (next_window, pace_delay) = if is_test_fixed_max_credit_enabled() {
             (UPLOAD_CREDIT_MAX_BYTES, std::time::Duration::ZERO)
         } else {
@@ -4189,7 +7624,7 @@ pub async fn write_child_upload_chunk(
         stripe.last_credit_acked = written;
         let credit_bytes = (stripe_len - written).min(stripe.credit_window);
         stripe.allowed_bytes = stripe.allowed_bytes.max(written + credit_bytes);
-        return Ok(Some(ChildUploadCreditReplenish {
+        Some(ChildUploadCreditReplenish {
             transfer_id: transfer_id.to_string(),
             stripe_id: stripe_id.to_string(),
             acked_bytes: written,
@@ -4197,9 +7632,13 @@ pub async fn write_child_upload_chunk(
             chunk_bytes: UPLOAD_CREDIT_CHUNK_BYTES,
             pace_delay,
             window_halvings: stripe.window_halvings,
-        }));
-    }
-    Ok(None)
+        })
+    } else {
+        None
+    };
+    sess.total_received = sess.total_received.saturating_add(chunk_len);
+    sess.last_activity = std::time::Instant::now();
+    Ok(replenish_out)
 }
 
 pub async fn finish_child_upload_stripe(
@@ -4218,28 +7657,56 @@ pub async fn finish_child_upload_stripe(
     };
 
     let mut sess = session_arc.lock().await;
-    {
+    if sess.expired || sess.committed || sess.committing || sess.aborted.load(Ordering::Acquire) {
+        return Err(anyhow!(
+            "child upload {} already committing, finished, or expired",
+            transfer_id
+        ));
+    }
+    let abort_err: Option<anyhow::Error> = {
+        if sess.retired_stripes.contains(stripe_id) {
+            return Err(anyhow!("retired child upload stripe {}", stripe_id));
+        }
         let Some(stripe) = sess.stripes.get_mut(stripe_id) else {
             return Err(anyhow!("unknown child upload stripe {}", stripe_id));
         };
+        if stripe.eof_seen {
+            return Err(anyhow!("duplicate EOF for child upload stripe {}", stripe_id));
+        }
         if stripe.received != stripe.length
             || stripe.written_bytes != stripe.length
             || reported_bytes != stripe.length
         {
-            let err = anyhow!(
+            Some(anyhow!(
                 "child upload stripe {} incomplete at EOF ({}/{}/{}/{})",
                 stripe_id,
                 stripe.received,
                 stripe.written_bytes,
                 reported_bytes,
                 stripe.length
-            );
-            sess.cleanup_now();
-            drop(sess);
-            CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
-            return Err(err);
+            ))
+        } else {
+            stripe.eof_seen = true;
+            None
         }
-        stripe.eof_seen = true;
+    };
+    if let Some(err) = abort_err {
+        sess.expired = true;
+        sess.aborted.store(true, Ordering::Release);
+        let io_rwlock = sess.io_rwlock.clone();
+        drop(sess);
+        let _io_drain = io_rwlock.write().await;
+        let mut sess = session_arc.lock().await;
+        sess.cleanup_async().await;
+        drop(sess);
+        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        if sessions
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+        {
+            sessions.remove(&key);
+        }
+        return Err(err);
     }
 
     let all_done = sess.stripes.len() == usize::from(sess.stripe_count)
@@ -4260,49 +7727,116 @@ pub async fn finish_child_upload_stripe(
         .collect();
     ranges.sort_by_key(|r| r.0);
     let mut cursor = 0u64;
+    let mut cover_err: Option<anyhow::Error> = None;
     for (off, len) in ranges {
         if off != cursor {
-            sess.cleanup_now();
-            drop(sess);
-            CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
-            return Err(anyhow!(
+            cover_err = Some(anyhow!(
                 "child upload stripes have gap or overlap at offset {off} (expected {cursor})"
             ));
+            break;
         }
         cursor = cursor.saturating_add(len);
     }
-    if cursor != sess.expected_size || sess.total_received != sess.expected_size {
-        let expected_size = sess.expected_size;
-        sess.cleanup_now();
-        drop(sess);
-        CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
-        return Err(anyhow!(
+    if cover_err.is_none()
+        && (cursor != sess.expected_size || sess.total_received != sess.expected_size)
+    {
+        cover_err = Some(anyhow!(
             "child upload total bytes {} does not match declared size {}",
             cursor,
-            expected_size
+            sess.expected_size
         ));
     }
+    if let Some(err) = cover_err {
+        sess.expired = true;
+        sess.aborted.store(true, Ordering::Release);
+        let io_rwlock = sess.io_rwlock.clone();
+        drop(sess);
+        let _io_drain = io_rwlock.write().await;
+        let mut sess = session_arc.lock().await;
+        sess.cleanup_async().await;
+        drop(sess);
+        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        if sessions
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+        {
+            sessions.remove(&key);
+        }
+        return Err(err);
+    }
 
-    // Remove from active sessions map before committing on disk.
-    CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
-
-    let file = sess
-        .file
-        .take()
-        .ok_or_else(|| anyhow!("child upload temp file missing"))?;
-    let expected_size = sess.expected_size;
-    let expected_sha256 = sess.expected_sha256.clone();
-    let temp_path = sess.temp_path.clone();
-    let final_parent_dir = sess.final_parent_dir.clone();
-    let filename = sess.filename.clone();
-    let reserved_final_path = sess.reserved_final_path.clone();
-    let who = sess.who.clone();
+    // Drain ALL in-flight stripe I/O via exclusive `io_rwlock.write()` BEFORE
+    // hashing or publishing so no stale positioned write can race commit.
+    // Keep `key` in `CHILD_UPLOAD_SESSIONS` until publication completes (or
+    // fails) so a concurrent revoke/abort finds this pending publication, flips
+    // `aborted`, and waits for `_io_drain` before teardown returns.
+    let io_rwlock = sess.io_rwlock.clone();
+    drop(sess);
+    let _io_drain = io_rwlock.write().await;
+    let (
+        file,
+        expected_size,
+        expected_sha256,
+        temp_path,
+        final_parent_dir,
+        filename,
+        reserved_final_path,
+        who,
+        aborted,
+        receipt_name,
+        receipt_rel_path,
+        receipt_dest_path,
+    ) = {
+        let mut sess = session_arc.lock().await;
+        if sess.expired || sess.committed || sess.committing || sess.aborted.load(Ordering::Acquire)
+        {
+            return Err(anyhow!(
+                "child upload {} already finished or expired",
+                transfer_id
+            ));
+        }
+        sess.committing = true;
+        let file = sess
+            .file
+            .take()
+            .ok_or_else(|| anyhow!("child upload temp file missing"))?;
+        (
+            file,
+            sess.expected_size,
+            sess.expected_sha256.clone(),
+            sess.temp_path.clone(),
+            sess.final_parent_dir.clone(),
+            sess.filename.clone(),
+            sess.reserved_final_path.clone(),
+            sess.who.clone(),
+            sess.aborted.clone(),
+            sess.name.clone(),
+            sess.rel_path.clone(),
+            sess.dest_path.clone(),
+        )
+    };
+    let tid_for_pub = transfer_id.to_string();
 
     let commit_result = who
         .run(move || {
             use std::io::{Read, Seek, SeekFrom, Write};
             (&*file).flush().context("flushing upload temp file")?;
             file.sync_all().context("syncing upload temp file")?;
+            #[cfg(unix)]
+            let expected_inode: Option<(u64, u64)> = {
+                use std::os::unix::fs::MetadataExt;
+                let fm = file
+                    .metadata()
+                    .context("fstat upload temp file before SHA-256")?;
+                if !fm.is_file() {
+                    return Err(anyhow!("upload temp handle is not a regular file"));
+                }
+                Some((fm.dev(), fm.ino()))
+            };
+            #[cfg(windows)]
+            let expected_inode: Option<(u64, u64)> = Some(windows_file_volume_index(&file)?);
+            #[cfg(not(any(unix, windows)))]
+            let expected_inode: Option<(u64, u64)> = None;
             (&*file)
                 .seek(SeekFrom::Start(0))
                 .context("seeking upload temp file for SHA-256 verification")?;
@@ -4310,20 +7844,27 @@ pub async fn finish_child_upload_stripe(
             let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
             let mut buf = vec![0u8; 64 * 1024];
             let mut hashed = 0u64;
-            while hashed < expected_size {
-                let to_read = ((expected_size - hashed) as usize).min(buf.len());
+            loop {
                 let n = (&*file)
-                    .read(&mut buf[..to_read])
+                    .read(&mut buf)
                     .context("reading upload temp file for SHA-256")?;
                 if n == 0 {
                     break;
                 }
+                hashed = hashed.saturating_add(n as u64);
+                if hashed > expected_size {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(anyhow!(
+                        "upload temp file exceeded declared size ({hashed} > {expected_size})"
+                    ));
+                }
                 ctx.update(&buf[..n]);
-                hashed += n as u64;
             }
-            drop(file);
-
+            // Keep `file` OPEN across `publish_staged_no_replace` on BOTH Unix
+            // and Windows so the OS can never recycle `expected_inode`!
             if hashed != expected_size {
+                drop(file);
                 let _ = std::fs::remove_file(&temp_path);
                 return Err(anyhow!(
                     "upload temp file short read during SHA-256 verification ({hashed}/{expected_size})"
@@ -4337,61 +7878,85 @@ pub async fn finish_child_upload_stripe(
                 let _ = write!(&mut computed_sha256, "{b:02x}");
             }
             if computed_sha256 != expected_sha256 {
+                drop(file);
                 let _ = std::fs::remove_file(&temp_path);
                 return Err(anyhow!(
                     "upload SHA-256 verification failed: expected {expected_sha256}, got {computed_sha256}"
                 ));
             }
-
-            ensure_no_symlink_chain(&final_parent_dir, &final_parent_dir)?;
-            let actual_final_path = if std::fs::symlink_metadata(&reserved_final_path).is_err() {
-                reserved_final_path
-            } else {
-                unique_path_no_symlink(&final_parent_dir, &filename)?
-            };
-
-            #[cfg(unix)]
-            {
-                if let Err(e) = std::fs::hard_link(&temp_path, &actual_final_path) {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(anyhow::Error::from(e).context(format!(
-                        "atomic hard_link {} -> {}",
-                        temp_path.display(),
-                        actual_final_path.display()
-                    )));
-                }
+            if aborted.load(Ordering::Acquire) {
+                drop(file);
                 let _ = std::fs::remove_file(&temp_path);
-                if let Ok(dir_f) = std::fs::File::open(&final_parent_dir) {
-                    let _ = dir_f.sync_all();
-                }
+                return Err(anyhow!("child upload was aborted before publication"));
             }
-            #[cfg(windows)]
-            {
-                if std::fs::symlink_metadata(&actual_final_path).is_ok() {
+
+            let src_dir = temp_path
+                .parent()
+                .ok_or_else(|| anyhow!("temp_path has no parent"))?;
+            let src_name = temp_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| anyhow!("temp_path has no filename"))?;
+            let preferred_leaf = reserved_final_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&filename);
+            let pub_res = publish_staged_no_replace(
+                src_dir,
+                src_name,
+                &final_parent_dir,
+                &[],
+                preferred_leaf,
+                &tid_for_pub,
+                expected_inode,
+                Some(file.as_ref()),
+            );
+            drop(file);
+            let actual_final_path = match pub_res {
+                Ok(p) => {
+                    #[cfg(windows)]
                     let _ = std::fs::remove_file(&temp_path);
-                    return Err(anyhow!(
-                        "refusing to overwrite existing file at {}",
-                        actual_final_path.display()
-                    ));
+                    p
                 }
-                if let Err(e) = std::fs::rename(&temp_path, &actual_final_path) {
+                Err(e) => {
                     let _ = std::fs::remove_file(&temp_path);
-                    return Err(anyhow::Error::from(e).context(format!(
-                        "atomic rename {} -> {}",
-                        temp_path.display(),
-                        actual_final_path.display()
-                    )));
+                    return Err(e);
                 }
-            }
+            };
 
             Ok((actual_final_path, computed_sha256))
         })
         .await;
 
+    let mut sess = session_arc.lock().await;
+    sess.committing = false;
     match commit_result {
         Ok((final_path, computed_sha256)) => {
             sess.committed = true;
-            sess.cleanup_now();
+            sess.temp_removed = true;
+            sess.release_locks_and_take_temp();
+            // Record committed receipt BEFORE removing from `CHILD_UPLOAD_SESSIONS`
+            // so no retry can observe an empty map without a matching receipt.
+            record_x14_committed_receipt(
+                session_id,
+                transfer_id.to_string(),
+                final_path.clone(),
+                expected_size,
+                computed_sha256.clone(),
+                receipt_name,
+                receipt_rel_path,
+                receipt_dest_path,
+            );
+            drop(sess);
+            {
+                let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+                if sessions
+                    .get(&key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+                {
+                    sessions.remove(&key);
+                }
+            }
             Ok(ChildUploadEofOutcome::Completed {
                 transfer_id: transfer_id.to_string(),
                 final_path,
@@ -4400,20 +7965,151 @@ pub async fn finish_child_upload_stripe(
             })
         }
         Err(e) => {
-            sess.cleanup_now();
+            // Do NOT set `sess.temp_removed = true` before cleanup so flush/sync/read
+            // failures inside `commit_result` still remove the temp `.part` file!
+            sess.expired = true;
+            sess.aborted.store(true, Ordering::Release);
+            sess.cleanup_async().await;
+            drop(sess);
+            {
+                let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+                if sessions
+                    .get(&key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+                {
+                    sessions.remove(&key);
+                }
+            }
             Err(e)
         }
     }
 }
 
-/// Immediately abort a single child upload transfer, deleting its temporary
-/// `.part` file from disk and releasing its target-path lock.
+/// Idle TTL for abandoned multi-stripe child upload sessions whose retryable
+/// stripes dropped and never returned.
+pub const CHILD_UPLOAD_STALE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Drop ONLY a single unfinished stripe when its child DataChannel closes
+/// unexpectedly, leaving completed stripes and the backing temp file intact so
+/// the browser can retry that exact `(stripe_index, offset, length)` on a new
+/// child connection. Drains any in-flight positioned writes on the retired
+/// stripe before returning so a replacement stripe can never race old I/O.
+pub async fn drop_child_upload_stripe(
+    session_id: bson::oid::ObjectId,
+    transfer_id: &str,
+    stripe_id: Option<&str>,
+) -> bool {
+    let Some(stripe_id) = stripe_id else {
+        return false;
+    };
+    let key = (session_id, transfer_id.to_string());
+    let session_arc = {
+        let sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        sessions.get(&key).cloned()
+    };
+    let Some(session_arc) = session_arc else {
+        return false;
+    };
+    // Retire `stripe_id` first while KEEPING it in `sess.stripes` until AFTER
+    // the exclusive `io_rwlock.write()` barrier completes, so a replacement
+    // `begin_child_upload_stripe` cannot register and start positioned I/O before
+    // this stripe's in-flight writes have fully drained!
+    let io_rwlock = {
+        let mut sess = session_arc.lock().await;
+        match sess.stripes.get(stripe_id) {
+            Some(existing) if !existing.eof_seen => {
+                sess.retired_stripes.insert(stripe_id.to_string());
+                sess.last_activity = std::time::Instant::now();
+                sess.io_rwlock.clone()
+            }
+            _ => return false,
+        }
+    };
+    let _drain = io_rwlock.write().await;
+    let mut sess = session_arc.lock().await;
+    if let Some(removed) = sess.stripes.remove(stripe_id) {
+        sess.total_received = sess.total_received.saturating_sub(removed.written_bytes);
+        sess.last_activity = std::time::Instant::now();
+        true
+    } else {
+        false
+    }
+}
+
+/// Reap abandoned child upload sessions that have been idle for at least `ttl`,
+/// deleting their temporary `.part` files and releasing target-path locks.
+/// Skips sessions with active positioned writes or in-flight finalization so a
+/// healthy slow write is never reaped prematurely.
+pub async fn sweep_stale_child_uploads(ttl: std::time::Duration) -> u32 {
+    let mut to_cleanup: Vec<Arc<tokio::sync::Mutex<ChildUploadSession>>> = Vec::new();
+    {
+        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        let mut remove_keys = Vec::new();
+        for (k, arc) in sessions.iter() {
+            if let Ok(mut sess) = arc.try_lock()
+                && !sess.committed
+                && !sess.expired
+                && !sess.committing
+                && sess.active_writes == 0
+                && sess.last_activity.elapsed() >= ttl
+            {
+                // Mark expired WHILE still holding BOTH the session lock and
+                // registry map ownership so no concurrent activity can revive
+                // this session after we select it for removal.
+                sess.expired = true;
+                sess.aborted.store(true, Ordering::Release);
+                remove_keys.push(k.clone());
+            }
+        }
+        for k in remove_keys {
+            if let Some(arc) = sessions.remove(&k) {
+                to_cleanup.push(arc);
+            }
+        }
+    }
+    let mut reaped = 0u32;
+    for arc in to_cleanup {
+        let io_rwlock = {
+            let sess = arc.lock().await;
+            sess.io_rwlock.clone()
+        };
+        let _drain = io_rwlock.write().await;
+        let mut sess = arc.lock().await;
+        if !sess.committed {
+            sess.cleanup_async().await;
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
+/// Immediately abort a single child upload transfer, signalling any pending
+/// publication to abort, draining in-flight I/O or commit, deleting its
+/// temporary `.part` file under `who`, and releasing its target-path lock.
 pub async fn abort_child_upload(session_id: bson::oid::ObjectId, transfer_id: &str) -> bool {
     let key = (session_id, transfer_id.to_string());
-    let removed = CHILD_UPLOAD_SESSIONS.lock().await.remove(&key);
-    if let Some(session_arc) = removed {
+    // Keep `key` in `CHILD_UPLOAD_SESSIONS` UNTIL AFTER `io_rwlock.write()`
+    // drains any in-flight positioned write or publication, so a concurrent
+    // teardown/abort caller ALWAYS sees and awaits the same barrier!
+    let existing = CHILD_UPLOAD_SESSIONS.lock().await.get(&key).cloned();
+    if let Some(session_arc) = existing {
+        let io_rwlock = {
+            let mut sess = session_arc.lock().await;
+            sess.expired = true;
+            sess.aborted.store(true, Ordering::Release);
+            sess.io_rwlock.clone()
+        };
+        let _drain = io_rwlock.write().await;
         let mut sess = session_arc.lock().await;
-        sess.cleanup_now();
+        sess.cleanup_async().await;
+        drop(sess);
+        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        if sessions
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+        {
+            sessions.remove(&key);
+        }
         true
     } else {
         false
@@ -4421,24 +8117,40 @@ pub async fn abort_child_upload(session_id: bson::oid::ObjectId, transfer_id: &s
 }
 
 /// Immediately abort all in-flight child uploads for `session_id` (used on
-/// `rc:file.child.revoke` and parent session close), deleting all temporary
-/// `.part` files on disk before returning.
+/// `rc:file.child.revoke` and parent session close), draining in-flight I/O
+/// and pending publication and deleting all temporary `.part` files under
+/// their staged identity before returning.
 pub async fn abort_session_child_uploads(session_id: bson::oid::ObjectId) -> u32 {
-    let drained: Vec<Arc<tokio::sync::Mutex<ChildUploadSession>>> = {
-        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
-        let keys: Vec<ChildUploadKey> = sessions
-            .keys()
-            .filter(|(sid, _)| *sid == session_id)
-            .cloned()
-            .collect();
-        keys.into_iter()
-            .filter_map(|k| sessions.remove(&k))
+    // Snapshot entries WITHOUT removing them yet so a concurrent `close()` or
+    // `revoke_file_children()` caller can NEVER observe an empty map while a
+    // publication is still draining under `io_rwlock`!
+    let targets: Vec<(ChildUploadKey, Arc<tokio::sync::Mutex<ChildUploadSession>>)> = {
+        let sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        sessions
+            .iter()
+            .filter(|((sid, _), _)| *sid == session_id)
+            .map(|(k, arc)| (k.clone(), arc.clone()))
             .collect()
     };
     let mut count = 0u32;
-    for session_arc in drained {
+    for (k, session_arc) in targets {
+        let io_rwlock = {
+            let mut sess = session_arc.lock().await;
+            sess.expired = true;
+            sess.aborted.store(true, Ordering::Release);
+            sess.io_rwlock.clone()
+        };
+        let _drain = io_rwlock.write().await;
         let mut sess = session_arc.lock().await;
-        sess.cleanup_now();
+        sess.cleanup_async().await;
+        drop(sess);
+        let mut sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+        if sessions
+            .get(&k)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc))
+        {
+            sessions.remove(&k);
+        }
         count = count.saturating_add(1);
     }
     count
@@ -4796,7 +8508,7 @@ mod tests {
     fn parse_files_end() {
         let m: FilesIncoming = serde_json::from_str(r#"{"t":"files:end","id":"abc"}"#).unwrap();
         match m {
-            FilesIncoming::End { id } => assert_eq!(id, "abc"),
+            FilesIncoming::End { id, .. } => assert_eq!(id, "abc"),
             other => panic!("unexpected: {other:?}"),
         }
     }
@@ -5263,16 +8975,18 @@ mod tests {
                 path,
                 offset,
                 length,
+                if_etag,
             } => {
                 assert_eq!(id, "d1");
                 assert_eq!(path, "C:\\report.pdf");
                 assert_eq!(offset, None);
                 assert_eq!(length, None);
+                assert_eq!(if_etag, None);
             }
             other => panic!("unexpected: {other:?}"),
         }
         let ranged: FilesIncoming = serde_json::from_str(
-            r#"{"t":"files:get","id":"d2","path":"C:\\report.pdf","offset":4096,"length":8192}"#,
+            r#"{"t":"files:get","id":"d2","path":"C:\\report.pdf","offset":4096,"length":8192,"if_etag":"16384:999"}"#,
         )
         .unwrap();
         match ranged {
@@ -5281,11 +8995,13 @@ mod tests {
                 path,
                 offset,
                 length,
+                if_etag,
             } => {
                 assert_eq!(id, "d2");
                 assert_eq!(path, "C:\\report.pdf");
                 assert_eq!(offset, Some(4096));
                 assert_eq!(length, Some(8192));
+                assert_eq!(if_etag.as_deref(), Some("16384:999"));
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -5371,6 +9087,7 @@ mod tests {
         let s = serde_json::to_string(&FilesOutgoing::Resumed {
             id: "u9",
             accepted_offset: 4_194_304,
+            prefix_sha256: None,
         })
         .unwrap();
         assert!(s.contains("\"t\":\"files:resumed\""), "got: {s}");
@@ -5386,6 +9103,7 @@ mod tests {
         let s = serde_json::to_string(&FilesOutgoing::Resumed {
             id: "u9",
             accepted_offset: 0,
+            prefix_sha256: None,
         })
         .unwrap();
         assert!(s.contains("\"accepted_offset\":0"), "got: {s}");
@@ -5411,6 +9129,8 @@ mod tests {
             name: "report.pdf",
             size: Some(1024),
             mime: Some("application/pdf"),
+            offset: None,
+            etag: None,
         })
         .unwrap();
         assert!(s.contains("\"t\":\"files:offer\""), "got: {s}");
@@ -5423,6 +9143,8 @@ mod tests {
             name: "Logs.zip",
             size: None,
             mime: None,
+            offset: None,
+            etag: None,
         })
         .unwrap();
         assert!(s2.contains("\"size\":null"), "got: {s2}");
@@ -5433,6 +9155,7 @@ mod tests {
         let s = serde_json::to_string(&FilesOutgoing::Eof {
             id: "d1",
             bytes: 1024,
+            sha256: None,
         })
         .unwrap();
         assert_eq!(s, r#"{"t":"files:eof","id":"d1","bytes":1024}"#);
@@ -5863,7 +9586,8 @@ mod tests {
         {
             let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(
-                g.get(&id).map(|e| e.meta_path.as_path()),
+                g.get(&("org".to_string(), id.clone()))
+                    .map(|e| e.meta_path.as_path()),
                 Some(meta_path.as_path())
             );
         }
@@ -5907,7 +9631,10 @@ mod tests {
         // Registry entry removed. (Block-scoped for await_holding_lock.)
         {
             let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(g.get(&id).is_none(), "registry entry leaked");
+            assert!(
+                g.get(&("org".to_string(), id.clone())).is_none(),
+                "registry entry leaked"
+            );
         }
         let _ = tokio::fs::remove_dir_all(&dest).await;
     }
@@ -6196,14 +9923,17 @@ mod tests {
         // Confirm registry has the id pre-cancel.
         {
             let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(g.contains_key(&id));
+            assert!(g.contains_key(&("org".to_string(), id.clone())));
         }
         let cleared = h.cancel_incoming(&id).await;
         assert!(cleared, "cancel_incoming should return true");
         assert!(!staging.exists(), "staging dir leaked after cancel");
         {
             let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(!g.contains_key(&id), "registry leaked entry after cancel");
+            assert!(
+                !g.contains_key(&("org".to_string(), id.clone())),
+                "registry leaked entry after cancel"
+            );
         }
         let _ = tokio::fs::remove_dir_all(&dest).await;
     }
@@ -6224,6 +9954,9 @@ mod tests {
                 reserved_final_path: dest.join(format!("{id}.bin")),
                 created_at_unix: now - age_secs,
                 rel_path: None,
+                owner_scope: default_owner_scope(),
+                data_dev: None,
+                data_ino: None,
             };
             (dir, meta)
         };
@@ -6253,7 +9986,7 @@ mod tests {
         {
             let g = PARTIAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
             assert!(
-                g.contains_key("rc19-sweep-fresh"),
+                g.contains_key(&("org".to_string(), "rc19-sweep-fresh".to_string())),
                 "fresh id missing from registry: {:?}",
                 g.keys().collect::<Vec<_>>()
             );
@@ -6386,6 +10119,9 @@ mod tests {
                 reserved_final_path: root.join(format!("{id}.bin")),
                 created_at_unix: now - age_secs,
                 rel_path: None,
+                owner_scope: default_owner_scope(),
+                data_dev: None,
+                data_ino: None,
             };
             (dir, meta)
         };
@@ -6525,13 +10261,23 @@ mod seat_user_tests {
                 .await
                 .err()
                 .expect("the share account cannot list a 0700 root folder");
-            assert!(format!("{err:#}").contains("Permission denied"), "{err:#}");
+            let err_str = format!("{err:#}");
+            assert!(
+                err_str.contains("Permission denied")
+                    || err_str.contains("refusing symlinked partial staging root"),
+                "{err_str}"
+            );
             let err = shared
                 .begin_outgoing_range("dl-secret".into(), &secret.to_string_lossy(), None, None)
                 .await
                 .err()
                 .expect("the share account cannot read root's file");
-            assert!(format!("{err:#}").contains("Permission denied"), "{err:#}");
+            let err_str = format!("{err:#}");
+            assert!(
+                err_str.contains("Permission denied")
+                    || err_str.contains("refusing symlinked partial staging root"),
+                "{err_str}"
+            );
 
             let listing = shared
                 .list(&open.path().to_string_lossy())
@@ -6578,8 +10324,9 @@ mod seat_user_tests {
                 async move {
                     let (w, mut r) = tokio::io::duplex(64 * 1024);
                     let cancel = tokio_util::sync::CancellationToken::new();
-                    let walk =
-                        tokio::spawn(async move { walk_and_zip_as(w, &root, cancel, who).await });
+                    let walk = tokio::spawn(async move {
+                        walk_and_zip_as(w, &root, cancel, who, None).await
+                    });
                     let mut out = Vec::new();
                     tokio::io::AsyncReadExt::read_to_end(&mut r, &mut out)
                         .await
@@ -6752,7 +10499,12 @@ mod seat_user_tests {
                 )
                 .await
                 .expect_err("the person cannot write where the link leads");
-            assert!(format!("{err:#}").contains("Permission denied"), "{err:#}");
+            let err_str = format!("{err:#}");
+            assert!(
+                err_str.contains("Permission denied")
+                    || err_str.contains("refusing symlinked partial staging root"),
+                "{err_str}"
+            );
             assert_eq!(
                 std::fs::read_dir(roots_only.path()).unwrap().count(),
                 0,
@@ -7404,5 +11156,791 @@ mod x14_child_upload_tests {
             payload
         );
         assert!(no_part_files_remain(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn end_verified_enforces_sha256_and_cleans_up_on_mismatch() {
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_str().unwrap();
+        let payload = b"meshharbor-0.5.1-sha256-verified-upload-payload";
+        let good_sha = sha256_hex(payload);
+        let bad_sha = "0".repeat(64);
+
+        // 1. Mismatched SHA-256 fails closed, deletes partial, removes registry, leaves dest clean.
+        let h1 = FilesHandler::new();
+        h1.begin("up-bad-sha".into(), "secret.bin".into(), payload.len() as u64, None, Some(dest.into()))
+            .await
+            .unwrap();
+        h1.chunk(payload).await.unwrap();
+        let err = h1
+            .end_verified("up-bad-sha", Some(&bad_sha))
+            .await
+            .expect_err("SHA-256 mismatch must fail closed");
+        assert!(format!("{err:#}").contains("SHA-256 verification failed"), "{err:#}");
+        assert!(!dir.path().join("secret.bin").exists());
+        assert!(!dir.path().join(".meshharbor-partial").join("up-bad-sha").exists());
+
+        // 2. Matching SHA-256 commits atomically and returns the exact digest.
+        let h2 = FilesHandler::new();
+        h2.begin("up-good-sha".into(), "secret.bin".into(), payload.len() as u64, None, Some(dest.into()))
+            .await
+            .unwrap();
+        h2.chunk(payload).await.unwrap();
+        let (path, bytes, sha256) = h2
+            .end_verified("up-good-sha", Some(&good_sha))
+            .await
+            .expect("matching SHA-256 must commit");
+        assert_eq!(sha256, good_sha);
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn resume_incoming_verified_detects_corrupt_prefix_and_returns_prefix_sha256() {
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_str().unwrap();
+        let part1: Vec<u8> = (0..(256 * 1024)).map(|i| (i & 0xff) as u8).collect();
+        let part2: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 3 + 7) & 0xff) as u8).collect();
+        let mut full = Vec::new();
+        full.extend_from_slice(&part1);
+        full.extend_from_slice(&part2);
+
+        let h1 = FilesHandler::new();
+        h1.begin("up-prefix-1".into(), "resumed.bin".into(), full.len() as u64, None, Some(dest.into()))
+            .await
+            .unwrap();
+        h1.chunk(&part1).await.unwrap();
+        h1.abort().await;
+
+        // Matching prefix SHA-256 accepts 256 KiB and echoes exact prefix_sha256.
+        let h2 = FilesHandler::new();
+        let good_prefix = sha256_hex(&part1);
+        let acc = h2
+            .resume_incoming_verified("up-prefix-1", part1.len() as u64, Some(&good_prefix))
+            .await
+            .expect("matching prefix must resume");
+        assert_eq!(acc.accepted_offset, part1.len() as u64);
+        assert_eq!(acc.prefix_sha256.as_deref(), Some(good_prefix.as_str()));
+        h2.abort().await;
+
+        // Corrupt expected prefix forces clean reset to offset 0 (no silent corruption!).
+        let h3 = FilesHandler::new();
+        let wrong_prefix = "f".repeat(64);
+        let reset = h3
+            .resume_incoming_verified("up-prefix-1", part1.len() as u64, Some(&wrong_prefix))
+            .await
+            .expect("corrupt prefix must reset cleanly to 0");
+        assert_eq!(reset.accepted_offset, 0);
+        assert!(reset.prefix_sha256.is_none());
+
+        // Re-upload whole file from 0 and verify final SHA-256.
+        h3.chunk(&full).await.unwrap();
+        let (path, _bytes, _sha) = h3
+            .end_verified("up-prefix-1", Some(&sha256_hex(&full)))
+            .await
+            .expect("re-upload after prefix reset must succeed");
+        assert_eq!(std::fs::read(&path).unwrap(), full);
+    }
+
+    #[tokio::test]
+    async fn begin_outgoing_range_checked_rejects_mutated_etag() {
+        let dir = test_upload_tempdir();
+        let path = dir.path().join("mutable.bin");
+        std::fs::write(&path, b"version-one-data").unwrap();
+
+        let h = FilesHandler::new();
+        let offer1 = h
+            .begin_outgoing_range_checked("dl-1".into(), path.to_str().unwrap(), Some(0), None, None)
+            .await
+            .unwrap();
+        let etag1 = offer1.etag.clone().expect("etag populated for regular file");
+        h.finish_outgoing("dl-1").await;
+
+        // Matching ETag resumes cleanly.
+        let offer2 = h
+            .begin_outgoing_range_checked("dl-2".into(), path.to_str().unwrap(), Some(4), None, Some(&etag1))
+            .await
+            .unwrap();
+        assert_eq!(offer2.etag.as_deref(), Some(etag1.as_str()));
+        assert_eq!(offer2.offset, 4);
+        h.finish_outgoing("dl-2").await;
+
+        // Mutate the file -> size changes -> ETag changes -> resume MUST be refused!
+        std::fs::write(&path, b"version-two-mutated-longer-data").unwrap();
+        let err = h
+            .begin_outgoing_range_checked("dl-3".into(), path.to_str().unwrap(), Some(4), None, Some(&etag1))
+            .await
+            .expect_err("mutated file must trigger etag mismatch");
+        assert!(format!("{err:#}").contains("etag mismatch"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn drop_child_upload_stripe_preserves_siblings_and_allows_retry() {
+        let _guard = FILES_DIR_TEST_LOCK.lock().await;
+        set_test_available_disk_bytes_override(None);
+        let dir = test_upload_tempdir();
+        let dest_str = dir.path().to_str().unwrap().to_string();
+        let sid = bson::oid::ObjectId::new();
+
+        let stripe_len = 64 * 1024usize;
+        let payload: Vec<u8> = (0..(stripe_len * 2))
+            .map(|i| ((i * 29 + 5) & 0xff) as u8)
+            .collect();
+        let expected_sha = sha256_hex(&payload);
+
+        // Stripe 0 completes cleanly.
+        begin_child_upload_stripe(
+            sid,
+            "tx-retry".into(),
+            "tx-retry-s0".into(),
+            0,
+            2,
+            0,
+            stripe_len as u64,
+            "retry.bin".into(),
+            payload.len() as u64,
+            expected_sha.clone(),
+            None,
+            Some(dest_str.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        write_child_upload_chunk(sid, "tx-retry", "tx-retry-s0", &payload[..stripe_len], false)
+            .await
+            .unwrap();
+        let s0_out = finish_child_upload_stripe(sid, "tx-retry", "tx-retry-s0", stripe_len as u64)
+            .await
+            .unwrap();
+        assert!(matches!(s0_out, ChildUploadEofOutcome::StripeWaiting { .. }));
+
+        // Stripe 1 starts, writes half, then its child DC drops!
+        begin_child_upload_stripe(
+            sid,
+            "tx-retry".into(),
+            "tx-retry-s1".into(),
+            1,
+            2,
+            stripe_len as u64,
+            stripe_len as u64,
+            "retry.bin".into(),
+            payload.len() as u64,
+            expected_sha.clone(),
+            None,
+            Some(dest_str.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        write_child_upload_chunk(
+            sid,
+            "tx-retry",
+            "tx-retry-s1",
+            &payload[stripe_len..stripe_len + 16 * 1024],
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Child DC closes -> drop ONLY unfinished stripe 1 (sibling stripe 0 stays intact!).
+        drop_child_upload_stripe(sid, "tx-retry", Some("tx-retry-s1")).await;
+
+        // Retrying stripe 1 with a fresh stripe_id succeeds and commits the complete file!
+        begin_child_upload_stripe(
+            sid,
+            "tx-retry".into(),
+            "tx-retry-s1-r1".into(),
+            1,
+            2,
+            stripe_len as u64,
+            stripe_len as u64,
+            "retry.bin".into(),
+            payload.len() as u64,
+            expected_sha.clone(),
+            None,
+            Some(dest_str.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        // Also prove in-flight retry supersede: if a second retry arrives BEFORE
+        // the old unfinished stripe's DC close fires, the unfinished stripe is
+        // cleanly superseded without wiping sibling stripe 0!
+        write_child_upload_chunk(
+            sid,
+            "tx-retry",
+            "tx-retry-s1-r1",
+            &payload[stripe_len..stripe_len + 8 * 1024],
+            false,
+        )
+        .await
+        .unwrap();
+        begin_child_upload_stripe(
+            sid,
+            "tx-retry".into(),
+            "tx-retry-s1-r2".into(),
+            1,
+            2,
+            stripe_len as u64,
+            stripe_len as u64,
+            "retry.bin".into(),
+            payload.len() as u64,
+            expected_sha.clone(),
+            None,
+            Some(dest_str.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        // Late chunk on superseded stripe_id MUST be rejected without killing the session!
+        assert!(
+            write_child_upload_chunk(
+                sid,
+                "tx-retry",
+                "tx-retry-s1-r1",
+                &payload[stripe_len..stripe_len + 1024],
+                false,
+            )
+            .await
+            .is_err()
+        );
+        write_child_upload_chunk(
+            sid,
+            "tx-retry",
+            "tx-retry-s1-r2",
+            &payload[stripe_len..],
+            false,
+        )
+        .await
+        .unwrap();
+        let final_out =
+            finish_child_upload_stripe(sid, "tx-retry", "tx-retry-s1-r2", stripe_len as u64)
+                .await
+                .unwrap();
+        match final_out {
+            ChildUploadEofOutcome::Completed { bytes, sha256, .. } => {
+                assert_eq!(bytes, payload.len() as u64);
+                assert_eq!(sha256, expected_sha);
+            }
+            other => panic!("expected Completed after stripe retry, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(dir.path().join("retry.bin")).unwrap(), payload);
+        assert!(no_part_files_remain(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn audit_wire_id_rejects_path_traversal_and_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().to_string_lossy().to_string();
+        let h = FilesHandler::new();
+        for bad in ["", "../escape", "a/b", "a\\b", "..", "id with spaces"] {
+            assert!(
+                h.begin(bad.into(), "ok.bin".into(), 10, None, Some(&dest))
+                    .await
+                    .is_err(),
+                "begin must reject bad id {bad:?}"
+            );
+            assert!(
+                h.resume_incoming_verified(bad, 0, None).await.is_err(),
+                "resume must reject bad id {bad:?}"
+            );
+            assert!(
+                !h.cancel_incoming(bad).await,
+                "cancel must refuse bad id {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_owner_scope_isolates_resume_cancel_and_receipts() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_string_lossy().to_string();
+        let id = format!(
+            "scope-iso-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let org_h = FilesHandler::new();
+        let share_h = FilesHandler::acting_as(FsAs::Daemon);
+
+        org_h
+            .begin(id.clone(), "secret.bin".into(), 16, None, Some(&dest))
+            .await
+            .unwrap();
+        org_h.chunk(b"01234567").await.unwrap();
+        org_h.abort().await;
+
+        // Share handler MUST NOT resume or cancel org handler's partial!
+        assert!(
+            share_h.resume_incoming_verified(&id, 0, None).await.is_err(),
+            "cross-scope resume must be refused"
+        );
+        assert!(
+            !share_h.cancel_incoming(&id).await,
+            "cross-scope cancel must be refused"
+        );
+
+        // Same-scope org handler resumes and commits cleanly.
+        let resumed = org_h.resume_incoming_verified(&id, 0, None).await.unwrap();
+        assert_eq!(resumed.accepted_offset, 0);
+        org_h.chunk(b"0123456789abcdef").await.unwrap();
+        let (path, bytes, sha) = org_h.end_verified(&id, None).await.unwrap();
+        assert_eq!(bytes, 16);
+        assert_eq!(
+            org_h.lookup_committed_receipt(&id),
+            Some((path, bytes, sha))
+        );
+        assert!(
+            share_h.lookup_committed_receipt(&id).is_none(),
+            "cross-scope committed receipt lookup must return None"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_end_verified_rejects_extra_trailing_bytes_on_disk() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_string_lossy().to_string();
+        let id = format!(
+            "exact-eof-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let h = FilesHandler::new();
+        h.begin(id.clone(), "exact.bin".into(), 8, None, Some(&dest))
+            .await
+            .unwrap();
+        h.chunk(b"12345678").await.unwrap();
+
+        // Append extra bytes behind the handler's back before end_verified
+        // (> 8 bytes so even before tokio::fs::File flushes [0..8], total length exceeds 8).
+        let data_path = partial_dir_for(dir.path(), &id).join("data");
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&data_path)
+            .unwrap();
+        f.write_all(b"TRAILING_EXTRA_BYTES").unwrap();
+        drop(f);
+
+        // Also directly assert sha256_file_exact_eof refuses trailing bytes beyond expected.
+        let exact_err = sha256_file_exact_eof(&data_path, 8).unwrap_err();
+        assert!(
+            exact_err.to_string().contains("exceeded declared size"),
+            "sha256_file_exact_eof must reject trailing bytes, got: {exact_err}"
+        );
+
+        let err = h.end_verified(&id, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("does not match declared size")
+                || err.to_string().contains("exceeded declared size"),
+            "expected trailing-bytes rejection, got: {err}"
+        );
+        assert!(!dir.path().join("exact.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_folder_upload_rejects_symlink_escape() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let outside = test_upload_tempdir();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape_link")).unwrap();
+
+        let dest = dir.path().to_string_lossy().to_string();
+        let id = format!(
+            "symlink-esc-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let h = FilesHandler::new();
+        h.begin(
+            id.clone(),
+            "pwn.txt".into(),
+            5,
+            Some("escape_link/pwn.txt"),
+            Some(&dest),
+        )
+        .await
+        .unwrap();
+        h.chunk(b"hello").await.unwrap();
+
+        let err = h.end_verified(&id, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink escape rejection, got: {err}"
+        );
+        assert!(
+            !outside.path().join("pwn.txt").exists(),
+            "file must NEVER be published outside destination via symlink"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_r2_distinct_share_grants_same_os_account_are_isolated() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_string_lossy().to_string();
+        let id = format!(
+            "grant-iso-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let grant_a = FilesHandler::acting_as_grant(FsAs::Daemon, bson::oid::ObjectId::new());
+        let grant_b = FilesHandler::acting_as_grant(FsAs::Daemon, bson::oid::ObjectId::new());
+
+        grant_a
+            .begin(id.clone(), "a.bin".into(), 8, None, Some(&dest))
+            .await
+            .unwrap();
+        grant_a.chunk(b"1234").await.unwrap();
+        grant_a.abort().await;
+
+        // Distinct share grant backed by the SAME OS account must NOT resume or cancel grant_a's partial!
+        assert!(
+            grant_b.resume_incoming_verified(&id, 0, None).await.is_err(),
+            "different share grant must not resume grant_a partial"
+        );
+        assert!(
+            !grant_b.cancel_incoming(&id).await,
+            "different share grant must not cancel grant_a partial"
+        );
+
+        grant_a.resume_incoming_verified(&id, 0, None).await.unwrap();
+        grant_a.chunk(b"12345678").await.unwrap();
+        let (path, bytes, sha) = grant_a.end_verified(&id, None).await.unwrap();
+        assert_eq!(bytes, 8);
+        assert_eq!(
+            grant_a.lookup_committed_receipt(&id),
+            Some((path, bytes, sha))
+        );
+        assert!(grant_b.lookup_committed_receipt(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn audit_r2_blank_or_whitespace_digests_fail_closed_and_rebegin_invalidates_receipt() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_string_lossy().to_string();
+        let id = format!(
+            "strict-sha-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let h = FilesHandler::new();
+        h.begin(id.clone(), "s.bin".into(), 4, None, Some(&dest))
+            .await
+            .unwrap();
+        h.chunk(b"abcd").await.unwrap();
+
+        // Blank and whitespace-only digests MUST fail closed (NOT downgrade to None).
+        for bad in ["", "   ", "\t\n"] {
+            assert!(
+                h.end_verified(&id, Some(bad)).await.is_err(),
+                "end_verified must reject blank digest {bad:?}"
+            );
+            assert!(
+                h.resume_incoming_verified(&id, 0, Some(bad)).await.is_err(),
+                "resume_incoming_verified must reject blank digest {bad:?}"
+            );
+        }
+
+        // Complete cleanly, verify receipt recorded, then re-begin same ID and
+        // confirm the stale receipt is immediately invalidated.
+        let h2 = FilesHandler::new();
+        let id2 = format!("{id}-2");
+        h2.begin(id2.clone(), "v1.bin".into(), 4, None, Some(&dest))
+            .await
+            .unwrap();
+        h2.chunk(b"1111").await.unwrap();
+        let (p1, _, _) = h2.end_verified(&id2, None).await.unwrap();
+        assert_eq!(h2.lookup_committed_receipt(&id2).unwrap().0, p1);
+
+        h2.begin(id2.clone(), "v2.bin".into(), 4, None, Some(&dest))
+            .await
+            .unwrap();
+        assert!(
+            h2.lookup_committed_receipt(&id2).is_none(),
+            "new begin with reused wire ID must invalidate stale committed receipt"
+        );
+        h2.cancel_incoming(&id2).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_r2_outgoing_get_rejects_fifo_without_blocking() {
+        let dir = test_upload_tempdir();
+        let fifo = dir.path().join("no-writer.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let h = FilesHandler::new();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            h.begin_outgoing_range_checked("fifo-1".into(), fifo.to_str().unwrap(), None, None, None),
+        )
+        .await
+        .expect("GET on FIFO with no writer MUST NOT block worker threads");
+        assert!(res.is_err(), "GET on FIFO must fail closed");
+    }
+
+    #[tokio::test]
+    async fn r3_null_digests_fail_closed_and_x14_receipt_validates_metadata() {
+        // Explicit JSON `null` for `sha256` / `sha256_prefix` MUST fail deserialization.
+        assert!(
+            serde_json::from_str::<FilesIncoming>(r#"{"t":"files:end","id":"t1","sha256":null}"#)
+                .is_err(),
+            "explicit null sha256 in files:end must fail closed"
+        );
+        assert!(
+            serde_json::from_str::<FilesIncoming>(
+                r#"{"t":"files:resume","id":"t1","offset":0,"sha256_prefix":null}"#
+            )
+            .is_err(),
+            "explicit null sha256_prefix in files:resume must fail closed"
+        );
+        // Omitted fields remain valid for legacy peers.
+        assert!(
+            serde_json::from_str::<FilesIncoming>(r#"{"t":"files:end","id":"t1"}"#).is_ok()
+        );
+        assert!(
+            serde_json::from_str::<FilesIncoming>(r#"{"t":"files:resume","id":"t1","offset":0}"#)
+                .is_ok()
+        );
+
+        // X14 committed receipt must require matching size/sha256/name/rel_path/dest_path.
+        let sid = bson::oid::ObjectId::new();
+        let sha = "a".repeat(64);
+        record_x14_committed_receipt(
+            sid,
+            "x14-r3".into(),
+            PathBuf::from("/tmp/good.bin"),
+            1024,
+            sha.clone(),
+            "good.bin".into(),
+            None,
+            Some("/tmp".into()),
+        );
+        assert!(
+            lookup_x14_committed_receipt_matching(
+                sid,
+                "x14-r3",
+                1024,
+                &sha,
+                "good.bin",
+                None,
+                Some("/tmp")
+            )
+            .is_some()
+        );
+        assert!(
+            lookup_x14_committed_receipt_matching(
+                sid,
+                "x14-r3",
+                1024,
+                &sha,
+                "different.bin",
+                None,
+                Some("/tmp")
+            )
+            .is_none(),
+            "X14 receipt replay must reject mismatched filename"
+        );
+        assert!(
+            lookup_x14_committed_receipt_matching(
+                sid,
+                "x14-r3",
+                1024,
+                &"b".repeat(64),
+                "good.bin",
+                None,
+                Some("/tmp")
+            )
+            .is_none(),
+            "X14 receipt replay must reject mismatched sha256"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_restored_meta_tampering_and_cross_grant_registry_miss_fail_closed() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let other_dir = test_upload_tempdir();
+        let dest = dir.path().to_string_lossy().to_string();
+        let id = format!(
+            "r3-meta-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let grant_a = FilesHandler::acting_as_grant(FsAs::Daemon, bson::oid::ObjectId::new());
+        grant_a
+            .begin(id.clone(), "orig.bin".into(), 16, None, Some(&dest))
+            .await
+            .unwrap();
+        grant_a.chunk(b"12345678").await.unwrap();
+        grant_a.abort().await;
+
+        // Tamper meta.json to redirect dest_dir to `other_dir` -> resume MUST reject!
+        let meta_path = partial_dir_for(dir.path(), &id).join("meta.json");
+        let mut meta: PartialMeta =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        meta.dest_dir = other_dir.path().to_path_buf();
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let err = grant_a
+            .resume_incoming_verified(&id, 0, None)
+            .await
+            .expect_err("tampered dest_dir in meta.json must be rejected on resume");
+        assert!(
+            err.to_string().contains("does not match")
+                || err.to_string().contains("destination"),
+            "unexpected error: {err}"
+        );
+        grant_a.cancel_incoming(&id).await;
+    }
+
+    #[tokio::test]
+    async fn r4_relative_folder_upload_refuses_entering_protected_agent_state() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_string_lossy().to_string();
+        let handler = FilesHandler::acting_as(FsAs::Daemon);
+
+        let protected_rel = if cfg!(windows) {
+            "ProgramData/meshharbor/evil.json"
+        } else {
+            "var/log/meshharbor/evil.json"
+        };
+        let err = handler
+            .begin(
+                "r4-rel-state-1".into(),
+                "evil.json".into(),
+                12,
+                Some(protected_rel),
+                Some(&dest),
+            )
+            .await
+            .expect_err("single-DC relative path entering protected agent state must be refused");
+        assert!(
+            err.to_string().contains("protected agent state"),
+            "unexpected error: {err}"
+        );
+
+        let sid = bson::oid::ObjectId::new();
+        let sha = "a".repeat(64);
+        let x14_err = begin_child_upload_stripe(
+            sid,
+            "r4-x14-state-1".into(),
+            "stripe-0".into(),
+            0,
+            1,
+            0,
+            12,
+            "evil.json".into(),
+            12,
+            sha,
+            Some(protected_rel.into()),
+            Some(dest),
+            false,
+        )
+        .await
+        .expect_err("X14 relative path entering .config/meshharbor must be refused");
+        assert!(
+            x14_err.to_string().contains("agent state"),
+            "unexpected X14 error: {x14_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r4_unix_resume_rejects_hard_linked_data_without_truncating_victim() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_string_lossy().to_string();
+        let victim = dir.path().join("victim.bin");
+        let victim_bytes = vec![0x5Au8; 64 * 1024];
+        std::fs::write(&victim, &victim_bytes).unwrap();
+
+        let id = format!(
+            "r4-hlink-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let handler = FilesHandler::acting_as(FsAs::Daemon);
+        handler
+            .begin(id.clone(), "upload.bin".into(), 128 * 1024, None, Some(&dest))
+            .await
+            .unwrap();
+        handler.chunk(&vec![0x11u8; 4096]).await.unwrap();
+        handler.abort().await;
+
+        // Swap staged `data` with a hard link to `victim` (`nlink == 2`).
+        let data_path = partial_dir_for(dir.path(), &id).join("data");
+        std::fs::remove_file(&data_path).unwrap();
+        std::fs::hard_link(&victim, &data_path).unwrap();
+
+        let err = handler
+            .resume_incoming_verified(&id, 0, None)
+            .await
+            .expect_err("resume must reject hard-linked data file (nlink != 1)");
+        assert!(
+            err.to_string().contains("multiply-linked"),
+            "unexpected error: {err}"
+        );
+        // Critical: `victim` must remain completely untouched (NOT truncated to 0)!
+        assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
+        handler.cancel_incoming(&id).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r4_zip_walk_skips_symlink_dir_escaping_root() {
+        let root_dir = test_upload_tempdir();
+        let outside_dir = test_upload_tempdir();
+        std::fs::write(root_dir.path().join("inside.txt"), b"inside-ok").unwrap();
+        std::fs::write(outside_dir.path().join("secret.txt"), b"outside-secret").unwrap();
+        std::os::unix::fs::symlink(outside_dir.path(), root_dir.path().join("escape_link"))
+            .unwrap();
+
+        let mut zip_buf = Vec::new();
+        let count = walk_and_zip(
+            &mut zip_buf,
+            root_dir.path(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 2, "walk visits inside.txt + skipped symlink entry");
+        let zip_str = String::from_utf8_lossy(&zip_buf);
+        assert!(zip_str.contains("inside.txt") && zip_str.contains("inside-ok"));
+        assert!(
+            !zip_str.contains("outside-secret") && !zip_str.contains("secret.txt"),
+            "symlinked directory escaping selected root must never enter ZIP stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_revoked_session_blocks_subsequent_child_upload_begin() {
+        set_remote_browse_enabled(true);
+        let dir = test_upload_tempdir();
+        let dest = dir.path().to_string_lossy().to_string();
+        let sid = bson::oid::ObjectId::new();
+        mark_session_child_uploads_revoked(sid);
+
+        let err = begin_child_upload_stripe(
+            sid,
+            "r4-revoked-1".into(),
+            "stripe-0".into(),
+            0,
+            1,
+            0,
+            16,
+            "blocked.bin".into(),
+            16,
+            "b".repeat(64),
+            None,
+            Some(dest),
+            false,
+        )
+        .await
+        .expect_err("revoked session must reject subsequent child upload begin");
+        assert!(
+            err.to_string().contains("revoked"),
+            "unexpected error: {err}"
+        );
     }
 }

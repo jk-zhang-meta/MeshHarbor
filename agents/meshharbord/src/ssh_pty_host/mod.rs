@@ -248,6 +248,12 @@ enum InternalEvent {
 }
 
 #[cfg(feature = "ssh-server")]
+enum OutboundIpc {
+    Frame(IpcFrame),
+    Flush(tokio::sync::oneshot::Sender<bool>),
+}
+
+#[cfg(feature = "ssh-server")]
 struct HostCore {
     descriptor_json: Vec<u8>,
     descriptor: SessionDescriptor,
@@ -268,12 +274,16 @@ struct HostCore {
     /// `C2sHostDedup` and freeze all subsequent typing).
     pending_stdin: std::collections::VecDeque<(u64, u64, Vec<u8>)>,
     pty_kill_tx: Option<tokio::sync::oneshot::Sender<u32>>,
+    pty_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
     child_pid: Option<u32>,
+    /// Set to `true` the instant `PtyProcess::spawn_with_env` succeeds so we
+    /// know with certainty whether a child process was ever created.
+    child_ever_spawned: bool,
     exit_status: Option<ExitStatusInfo>,
     /// Active attached daemon IPC connection (at most ONE client attached).
-    active_attach: Option<(u64, mpsc::Sender<IpcFrame>)>,
+    active_attach: Option<(u64, mpsc::Sender<OutboundIpc>)>,
     /// All currently open daemon IPC control/attach connections.
-    conns: std::collections::HashMap<u64, mpsc::Sender<IpcFrame>>,
+    conns: std::collections::HashMap<u64, mpsc::Sender<OutboundIpc>>,
     /// When the last client detached (for snapshot offline duration + detach TTL).
     detached_since: Option<Instant>,
     /// When the last daemon connection dropped (for fail-closed 10 min orphan TTL).
@@ -302,13 +312,22 @@ impl HostCore {
         let detach_ttl = Duration::from_millis(descriptor.detach_ttl_ms.min(max_ms).max(10_000));
         let orphan_ttl = Duration::from_millis(descriptor.orphan_ttl_ms.clamp(30_000, 3_600_000));
         let persist = measure_persist_status(meta.scope_unit.as_deref());
+        // Only advertise `scope_unit` when we verified our own process actually
+        // landed inside that systemd scope cgroup. If `systemd-run` failed and
+        // fell back to `setsid`, clear `scope_unit` so the daemon never relies
+        // on an inactive unit probe for an unscoped fallback process!
+        let effective_scope_unit = if persist.survives_restart {
+            meta.scope_unit
+        } else {
+            None
+        };
 
         Ok(Self {
             descriptor_json: meta.descriptor_json,
             descriptor,
             seal: meta.seal,
             persist,
-            scope_unit: meta.scope_unit,
+            scope_unit: effective_scope_unit,
             job_name: meta.job_name,
             state: HostState::AwaitingSpawn,
             ring: ByteRing::new(DEFAULT_RING_BYTES),
@@ -318,7 +337,9 @@ impl HostCore {
             stdin_tx: None,
             pending_stdin: std::collections::VecDeque::new(),
             pty_kill_tx: None,
+            pty_task: None,
             child_pid: None,
+            child_ever_spawned: false,
             exit_status: None,
             active_attach: None,
             conns: std::collections::HashMap::new(),
@@ -363,7 +384,7 @@ impl HostCore {
 
     fn send_to_conn(&self, conn_id: u64, frame: IpcFrame) {
         if let Some(tx) = self.conns.get(&conn_id) {
-            let _ = tx.try_send(frame);
+            let _ = tx.try_send(OutboundIpc::Frame(frame));
         }
     }
 
@@ -372,13 +393,21 @@ impl HostCore {
     /// frames!) so the viewer reconnects and replays losslessly from `last_rx`.
     fn send_to_active(&mut self, frame: IpcFrame) {
         if let Some((conn_id, tx)) = &self.active_attach
-            && tx.try_send(frame).is_err()
+            && tx.try_send(OutboundIpc::Frame(frame)).is_err()
         {
             let cid = *conn_id;
             self.active_attach = None;
             self.detached_since = Some(Instant::now());
             self.conns.remove(&cid);
         }
+    }
+
+    fn active_tx(&self) -> Option<mpsc::Sender<OutboundIpc>> {
+        self.active_attach.as_ref().map(|(_, tx)| tx.clone())
+    }
+
+    fn conn_tx(&self, conn_id: u64) -> Option<mpsc::Sender<OutboundIpc>> {
+        self.conns.get(&conn_id).cloned()
     }
 
     fn is_active_conn(&self, conn_id: u64) -> bool {
@@ -424,6 +453,7 @@ impl HostCore {
 
         let pid = pty.child_pid().unwrap_or(0);
         self.child_pid = Some(pid);
+        self.child_ever_spawned = true;
         let pty_handle = pty.handle();
         let write_handle = pty_handle.clone();
         self.pty_handle = Some(pty_handle);
@@ -449,7 +479,7 @@ impl HostCore {
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<u32>();
         self.pty_kill_tx = Some(kill_tx);
         let out_tx = ev_tx.clone();
-        tokio::spawn(async move {
+        let pty_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 16 * 1024];
             let exit_code: u32 = loop {
                 tokio::select! {
@@ -459,24 +489,101 @@ impl HostCore {
                         #[cfg(unix)]
                         {
                             pty.kill_group();
-                            let _ = tokio::time::timeout(
+                            match tokio::time::timeout(
                                 Duration::from_millis(u64::from(grace_ms.min(5000))),
                                 pty.wait(),
-                            ).await;
-                            break pty.terminate_and_wait().await.unwrap_or(143);
+                            ).await {
+                                Ok(code) => break code,
+                                Err(_) => {
+                                    break pty
+                                        .terminate_and_wait()
+                                        .await
+                                        .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?;
+                                }
+                            }
                         }
                         #[cfg(windows)]
                         {
                             let _ = grace_ms;
-                            break pty.terminate_and_wait().await.unwrap_or(1);
+                            break pty
+                                .terminate_and_wait()
+                                .await
+                                .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?;
                         }
                     }
                     res = pty.read(&mut buf) => {
                         match res {
-                            Ok(0) | Err(_) => break pty.wait().await,
+                            Ok(0) | Err(_) => {
+                                // Keep termination interruptible even AFTER PTY EOF: a child
+                                // that closed stdout/stderr before exiting must still respond
+                                // immediately to an incoming revoke/terminate escalation.
+                                break tokio::select! {
+                                    biased;
+                                    grace = &mut kill_rx => {
+                                        let grace_ms = grace.unwrap_or(1500);
+                                        #[cfg(unix)]
+                                        {
+                                            pty.kill_group();
+                                            match tokio::time::timeout(
+                                                Duration::from_millis(u64::from(grace_ms.min(5000))),
+                                                pty.wait(),
+                                            ).await {
+                                                Ok(code) => code,
+                                                Err(_) => {
+                                                    pty.terminate_and_wait()
+                                                        .await
+                                                        .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?
+                                                }
+                                            }
+                                        }
+                                        #[cfg(windows)]
+                                        {
+                                            let _ = grace_ms;
+                                            pty.terminate_and_wait()
+                                                .await
+                                                .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?
+                                        }
+                                    }
+                                    code = pty.wait() => code,
+                                };
+                            }
                             Ok(n) => {
-                                if out_tx.send(InternalEvent::PtyOutput(buf[..n].to_vec())).await.is_err() {
-                                    break pty.wait().await;
+                                let send_res = tokio::select! {
+                                    biased;
+                                    grace = &mut kill_rx => {
+                                        let grace_ms = grace.unwrap_or(1500);
+                                        #[cfg(unix)]
+                                        {
+                                            pty.kill_group();
+                                            match tokio::time::timeout(
+                                                Duration::from_millis(u64::from(grace_ms.min(5000))),
+                                                pty.wait(),
+                                            ).await {
+                                                Ok(code) => break code,
+                                                Err(_) => {
+                                                    break pty
+                                                        .terminate_and_wait()
+                                                        .await
+                                                        .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?;
+                                                }
+                                            }
+                                        }
+                                        #[cfg(windows)]
+                                        {
+                                            let _ = grace_ms;
+                                            break pty
+                                                .terminate_and_wait()
+                                                .await
+                                                .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?;
+                                        }
+                                    }
+                                    r = out_tx.send(InternalEvent::PtyOutput(buf[..n].to_vec())) => r,
+                                };
+                                if send_res.is_err() {
+                                    break pty
+                                        .terminate_and_wait()
+                                        .await
+                                        .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?;
                                 }
                             }
                         }
@@ -488,7 +595,9 @@ impl HostCore {
                     exit_code,
                 )))
                 .await;
+            Ok(())
         });
+        self.pty_task = Some(pty_task);
 
         self.send_to_conn(conn_id, IpcFrame::Spawned(SpawnedFrame { child_pid: pid }));
     }
@@ -502,7 +611,9 @@ impl HostCore {
         if let Some((old_id, old_tx)) = self.active_attach.take()
             && old_id != conn_id
         {
-            let _ = old_tx.try_send(IpcFrame::Wire(WireFrame::Notice(NoticeKind::Superseded)));
+            let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Notice(
+                NoticeKind::Superseded,
+            ))));
         }
 
         let offline_secs = self
@@ -534,7 +645,7 @@ impl HostCore {
                 gap_bytes,
                 c2s_acked: self.dedup.next_expected(),
             });
-        if tx.try_send(IpcFrame::Wire(attached)).is_err() {
+        if tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(attached))).is_err() {
             self.conns.remove(&conn_id);
             self.detached_since = Some(Instant::now());
             return;
@@ -545,13 +656,13 @@ impl HostCore {
                 let alt = self.vt.is_alternate_screen();
                 let (vt_cols, vt_rows) = self.vt.size();
                 if tx
-                    .try_send(IpcFrame::Wire(WireFrame::Snapshot {
+                    .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Snapshot {
                         at_seq: self.ring.head_offset(),
                         alt_screen: alt,
                         cols: vt_cols,
                         rows: vt_rows,
                         bytes,
-                    }))
+                    })))
                     .is_err()
                 {
                     self.conns.remove(&conn_id);
@@ -570,11 +681,11 @@ impl HostCore {
                     let mut seq = start;
                     for chunk in missed.chunks(MAX_DATA_CHUNK) {
                         if tx
-                            .try_send(IpcFrame::Wire(WireFrame::Data {
+                            .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Data {
                                 stream: STREAM_STDOUT,
                                 seq,
                                 bytes: chunk.to_vec(),
-                            }))
+                            })))
                             .is_err()
                         {
                             self.conns.remove(&conn_id);
@@ -595,7 +706,9 @@ impl HostCore {
 
         if let Some(status) = &self.exit_status
             && tx
-                .try_send(IpcFrame::Wire(WireFrame::Exited(status.clone())))
+                .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Exited(
+                    status.clone(),
+                ))))
                 .is_err()
         {
             self.conns.remove(&conn_id);
@@ -791,28 +904,42 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
     let mut core = HostCore::new(meta)?;
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<InternalEvent>(256);
-    let (new_conn_tx, mut new_conn_rx) = mpsc::channel::<(u64, mpsc::Sender<IpcFrame>)>(16);
+    let (new_conn_tx, mut new_conn_rx) = mpsc::channel::<(u64, mpsc::Sender<OutboundIpc>)>(16);
+    let conn_shutdown = tokio_util::sync::CancellationToken::new();
 
     #[cfg(unix)]
     let listener_task = {
         let ep = endpoint.clone();
         let ev_tx = ev_tx.clone();
         let new_conn_tx = new_conn_tx.clone();
+        let conn_shutdown = conn_shutdown.clone();
         let listener = bind_unix_socket(&ep)?;
         tokio::spawn(async move {
             let mut next_id: u64 = 1;
-            while let Ok((stream, _)) = listener.accept().await {
-                if !verify_unix_peer(&stream, allowed_uid) {
-                    continue;
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        if !verify_unix_peer(&stream, allowed_uid) {
+                            continue;
+                        }
+                        let conn_id = next_id;
+                        next_id += 1;
+                        let (out_tx, out_rx) = mpsc::channel::<OutboundIpc>(512);
+                        if new_conn_tx.send((conn_id, out_tx)).await.is_err() {
+                            break;
+                        }
+                        let ev_tx = ev_tx.clone();
+                        let shutdown = conn_shutdown.clone();
+                        tokio::spawn(pump_ipc_conn(conn_id, stream, out_rx, ev_tx, shutdown));
+                    }
+                    Err(e) => {
+                        if conn_shutdown.is_cancelled() {
+                            break;
+                        }
+                        tracing::warn!(%e, "ssh-pty-host: transient unix accept error; retrying");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
-                let conn_id = next_id;
-                next_id += 1;
-                let (out_tx, out_rx) = mpsc::channel::<IpcFrame>(512);
-                if new_conn_tx.send((conn_id, out_tx)).await.is_err() {
-                    break;
-                }
-                let ev_tx = ev_tx.clone();
-                tokio::spawn(pump_ipc_conn(conn_id, stream, out_rx, ev_tx));
             }
         })
     };
@@ -822,6 +949,7 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
         let ep = endpoint.clone();
         let ev_tx = ev_tx.clone();
         let new_conn_tx = new_conn_tx.clone();
+        let conn_shutdown = conn_shutdown.clone();
         let _ = allowed_uid;
         tokio::spawn(async move {
             use tokio::net::windows::named_pipe::ServerOptions;
@@ -841,25 +969,29 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                 }
                 let conn_id = next_id;
                 next_id += 1;
-                let (out_tx, out_rx) = mpsc::channel::<IpcFrame>(512);
+                let (out_tx, out_rx) = mpsc::channel::<OutboundIpc>(512);
                 if new_conn_tx.send((conn_id, out_tx)).await.is_err() {
                     break;
                 }
                 let ev_tx = ev_tx.clone();
-                tokio::spawn(pump_ipc_conn(conn_id, server, out_rx, ev_tx));
+                let shutdown = conn_shutdown.clone();
+                tokio::spawn(pump_ipc_conn(conn_id, server, out_rx, ev_tx, shutdown));
             }
         })
     };
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut exit_wait_budget = Duration::from_millis(2000);
+    let mut flush_terminal_frame = false;
+    let mut terminate_ack_tx: Option<mpsc::Sender<OutboundIpc>> = None;
 
     loop {
         tokio::select! {
             Some((conn_id, out_tx)) = new_conn_rx.recv() => {
                 core.orphan_since = None;
                 let hello = core.make_hello();
-                let _ = out_tx.try_send(hello);
+                let _ = out_tx.try_send(OutboundIpc::Frame(hello));
                 core.conns.insert(conn_id, out_tx);
             }
             Some(ev) = ev_rx.recv() => {
@@ -881,13 +1013,14 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                     }
                     InternalEvent::PtyExited(status) => {
                         core.state = HostState::Exited;
+                        core.child_pid = None;
                         core.exit_status = Some(status.clone());
                         core.exited_since = Some(Instant::now());
                         core.pty_handle = None;
                         core.stdin_tx = None;
                         core.send_to_active(IpcFrame::Wire(WireFrame::Exited(status)));
                         if core.terminating_for_client {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            flush_terminal_frame = true;
                             break;
                         }
                     }
@@ -914,6 +1047,9 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                     InternalEvent::ClientFrame { conn_id, frame } => {
                         match frame {
                             IpcFrame::Terminate(t) => {
+                                exit_wait_budget =
+                                    Duration::from_millis(u64::from(t.grace_ms.min(5000)) + 1500);
+                                terminate_ack_tx = core.conn_tx(conn_id);
                                 core.terminate_child(t.grace_ms);
                                 break;
                             }
@@ -939,6 +1075,7 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                             IpcFrame::Wire(wf) => {
                                 let should_exit = core.handle_wire(conn_id, wf);
                                 if should_exit {
+                                    flush_terminal_frame = true;
                                     break;
                                 }
                             }
@@ -949,9 +1086,15 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
             }
             _ = tick.tick() => {
                 if core.terminating_deadline.is_some_and(|d| Instant::now() >= d) {
+                    // Client terminate grace elapsed: force-terminate & reap child
+                    // below and still deliver `WireFrame::Exited` before closing.
+                    flush_terminal_frame = true;
+                    exit_wait_budget = Duration::from_millis(1500);
+                    core.terminate_child(0);
                     break;
                 }
                 if core.should_expire().is_some() {
+                    exit_wait_budget = Duration::from_millis(3000);
                     core.terminate_child(1500);
                     break;
                 }
@@ -959,45 +1102,200 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
         }
     }
 
+    let active_tx_for_flush = core.active_tx();
+    // Keep `listener_task` bound until AFTER `pty_task` is confirmed reaped so
+    // no second revoke can observe a premature ConnectionRefused/NotFound while
+    // the child is still exiting. Drop `ev_rx` first so a saturated output queue
+    // never blocks `pty_task` from reaching termination/reap.
+    drop(ev_rx);
+
+    // Ensure the child PTY process group is terminated and reaped solely by
+    // `pty_task` (which owns the child handle, eliminating all numeric-PID
+    // reuse races!) BEFORE sending positive termination confirmation or tearing
+    // down the listener.
+    let mut reaped_child = core.state == HostState::Exited;
+    if let Some(mut pty_task) = core.pty_task.take() {
+        if core.state != HostState::Exited && core.pty_kill_tx.is_some() {
+            core.terminate_child(500);
+        }
+        let reap_wait = exit_wait_budget.max(Duration::from_secs(10));
+        match tokio::time::timeout(reap_wait, &mut pty_task).await {
+            Ok(Ok(Ok(()))) => {
+                core.child_pid = None;
+                core.state = HostState::Exited;
+                reaped_child = true;
+            }
+            Ok(Ok(Err(reap_err))) => {
+                listener_task.abort();
+                conn_shutdown.cancel();
+                return Err(reap_err);
+            }
+            Ok(Err(join_err)) => {
+                listener_task.abort();
+                conn_shutdown.cancel();
+                return Err(format!(
+                    "child PTY waiter task panicked before confirming reap: {join_err}"
+                ));
+            }
+            Err(_) => {
+                listener_task.abort();
+                conn_shutdown.cancel();
+                return Err("child PTY process could not be reaped within escalation budget".into());
+            }
+        }
+    }
+
+    // Write a private reap-confirmation marker STRICTLY AFTER `pty_task` has
+    // positively reaped a spawned child PTY. If the host never spawned any
+    // child process at all (`!child_ever_spawned`, e.g. cancelled before Spawn),
+    // write a distinct `.nochild` marker (NEVER `.reaped`) so the daemon can
+    // confirm zero child exists and reclaim the admission slot without leaking!
+    if reaped_child {
+        let reaped_marker = crate::ssh_persist::reaped_marker_path(&endpoint, &core.descriptor.sid);
+        let _ = std::fs::write(&reaped_marker, core.descriptor.sid.to_hex().as_bytes());
+    } else if !core.child_ever_spawned {
+        let nochild_marker =
+            crate::ssh_persist::nochild_marker_path(&endpoint, &core.descriptor.sid);
+        let _ = std::fs::write(&nochild_marker, core.descriptor.sid.to_hex().as_bytes());
+    }
+
+    let final_status = core.exit_status.clone().unwrap_or(ExitStatusInfo {
+        code: Some(143),
+        signal: Some("SIGKILL".into()),
+    });
+
+    async fn flush_writer_acked(tx: &mpsc::Sender<OutboundIpc>, frame: Option<IpcFrame>) -> bool {
+        if let Some(f) = frame
+            && tokio::time::timeout(Duration::from_secs(1), tx.send(OutboundIpc::Frame(f)))
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<bool>();
+        if tokio::time::timeout(Duration::from_secs(1), tx.send(OutboundIpc::Flush(ack_tx)))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(Duration::from_secs(1), ack_rx).await,
+            Ok(Ok(true))
+        )
+    }
+
+    // Positively confirm child reap to the daemon caller that sent
+    // `IpcFrame::Terminate` BEFORE tearing down the listener or socket.
+    if let Some(ref tx) = terminate_ack_tx {
+        let _ = flush_writer_acked(
+            tx,
+            Some(IpcFrame::Wire(WireFrame::Exited(final_status.clone()))),
+        )
+        .await;
+    }
+
+    // Deliver & explicitly flush `WireFrame::Exited` to the active viewer when
+    // exiting for client termination or normal exit (always enqueueing via async
+    // send so an earlier full-queue `try_send` drop cannot lose terminal delivery).
+    let mut delivery_err: Option<String> = None;
+    if flush_terminal_frame {
+        if let Some(ref tx) = active_tx_for_flush {
+            if !flush_writer_acked(
+                tx,
+                Some(IpcFrame::Wire(WireFrame::Exited(final_status))),
+            )
+            .await
+            {
+                delivery_err = Some("failed to flush terminal Exited frame to viewer".into());
+            }
+        }
+    }
+
     listener_task.abort();
-    // Give the PTY cleanup task a brief moment to send SIGKILL and reap.
-    tokio::time::sleep(Duration::from_millis(120)).await;
     #[cfg(unix)]
     {
         let _ = std::fs::remove_file(&endpoint);
     }
+    conn_shutdown.cancel();
+    if let Some(err) = delivery_err {
+        return Err(err);
+    }
     Ok(())
+}
+
+#[cfg(all(test, feature = "ssh-server"))]
+pub(crate) async fn run_host_for_test(meta: HostBootstrapMeta) -> Result<(), String> {
+    run_host(meta).await
 }
 
 #[cfg(feature = "ssh-server")]
 async fn pump_ipc_conn<S>(
     conn_id: u64,
     stream: S,
-    mut out_rx: mpsc::Receiver<IpcFrame>,
+    mut out_rx: mpsc::Receiver<OutboundIpc>,
     ev_tx: mpsc::Sender<InternalEvent>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut rd, mut wr) = tokio::io::split(stream);
+    let writer_shutdown = shutdown.clone();
     let writer = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if frame.write_to(&mut wr).await.is_err() {
-                break;
+        use tokio::io::AsyncWriteExt;
+        loop {
+            tokio::select! {
+                _ = writer_shutdown.cancelled() => break,
+                maybe = out_rx.recv() => {
+                    let Some(msg) = maybe else { break };
+                    match msg {
+                        OutboundIpc::Frame(frame) => {
+                            if frame.write_to(&mut wr).await.is_err() {
+                                break;
+                            }
+                        }
+                        OutboundIpc::Flush(ack_tx) => {
+                            let ok = wr.flush().await.is_ok();
+                            let _ = ack_tx.send(ok);
+                            if !ok {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     });
 
-    while let Ok(Some(frame)) = IpcFrame::read_from(&mut rd).await {
-        if ev_tx
-            .send(InternalEvent::ClientFrame { conn_id, frame })
-            .await
-            .is_err()
-        {
-            break;
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            res = IpcFrame::read_from(&mut rd) => {
+                match res {
+                    Ok(Some(frame)) => {
+                        if ev_tx
+                            .send(InternalEvent::ClientFrame { conn_id, frame })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
         }
     }
 
-    writer.abort();
+    // Do NOT abort the writer immediately while a terminal frame (e.g. Exited)
+    // may still be flushing to the client; wait briefly for clean drain/shutdown.
+    let mut writer = writer;
+    if tokio::time::timeout(Duration::from_millis(600), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
     let _ = ev_tx.send(InternalEvent::ConnDropped(conn_id)).await;
 }
 

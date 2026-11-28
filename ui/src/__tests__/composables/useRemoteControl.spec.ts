@@ -5959,6 +5959,8 @@ describe('X14 — download-only child WebRTC offer proof & striped download', ()
               name: 'striped.bin',
               size: sourceBytes.length,
               mime: 'application/octet-stream',
+              offset: 0,
+              etag: `${sourceBytes.length}:1`,
             }),
           })
           parentFilesDc.onmessage?.({
@@ -6002,7 +6004,9 @@ describe('X14 — download-only child WebRTC offer proof & striped download', ()
                     t: 'files:offer',
                     id: req.id,
                     name: 'striped.bin',
-                    size: req.length,
+                    size: sourceBytes.length,
+                    offset: req.offset,
+                    etag: `${sourceBytes.length}:1`,
                   }),
                 })
                 childFilesDc.onmessage?.({ data: slice.buffer })
@@ -6773,6 +6777,27 @@ describe('X14 — download-only child WebRTC offer proof & striped download', ()
       const dlSource = new Uint8Array(80)
       for (let i = 0; i < 80; i++) dlSource[i] = (i * 19 + 7) & 0xff
 
+      const parentFilesDc = parentPc.dcs.get('files')!
+      parentFilesDc.onSend = (raw) => {
+        if (typeof raw !== 'string') return
+        const msg = JSON.parse(raw) as { t?: string; id?: string; length?: number }
+        if (msg.t === 'files:get' && msg.length === 0 && msg.id) {
+          parentFilesDc.onmessage?.({
+            data: JSON.stringify({
+              t: 'files:offer',
+              id: msg.id,
+              name: 'simultaneous.bin',
+              size: dlSource.byteLength,
+              offset: 0,
+              etag: `${dlSource.byteLength}:1`,
+            }),
+          })
+          parentFilesDc.onmessage?.({
+            data: JSON.stringify({ t: 'files:eof', id: msg.id, bytes: 0 }),
+          })
+        }
+      }
+
       const TWELVE_CHILD_IDS = Array.from({ length: 12 }, (_, i) =>
         `65f0000000000000000002${(i + 1).toString(16).padStart(2, '0')}`,
       )
@@ -6896,7 +6921,9 @@ describe('X14 — download-only child WebRTC offer proof & striped download', ()
                       t: 'files:offer',
                       id: req.id,
                       name: 'dl-4.bin',
-                      size: len,
+                      size: dlSource.byteLength,
+                      offset: off,
+                      etag: `${dlSource.byteLength}:1`,
                     }),
                   })
                   childFilesDc.onmessage?.({

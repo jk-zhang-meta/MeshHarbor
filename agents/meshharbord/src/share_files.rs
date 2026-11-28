@@ -40,8 +40,8 @@ use crate::files::FsAs;
 /// What a shared session's file channel may do on this device.
 #[derive(Debug)]
 pub(crate) enum SharedFiles {
-    /// Serve it, every filesystem step as this identity.
-    As(FsAs),
+    /// Serve it, every filesystem step as this identity, bound to its share grant.
+    As { who: FsAs, grant_id: ObjectId },
     /// Refuse it, with the reason the recipient is shown.
     Refused(String),
 }
@@ -59,9 +59,9 @@ pub(crate) enum Privilege {
     WindowsService,
 }
 
-/// Shared sessions whose lease attached in this process, and the share
-/// account each one carries.
-static SHARED: LazyLock<Mutex<HashMap<ObjectId, Option<String>>>> = LazyLock::new(Default::default);
+/// Shared sessions whose lease attached in this process: `(grant_id, account)`.
+static SHARED: LazyLock<Mutex<HashMap<ObjectId, (ObjectId, Option<String>)>>> =
+    LazyLock::new(Default::default);
 
 /// Set once at start-up from who spawned this process.
 static PRIVILEGED_SUPERVISOR: OnceLock<bool> = OnceLock::new();
@@ -85,7 +85,7 @@ pub fn note(session_id: ObjectId, lease: &SharedSessionLease) {
     SHARED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(session_id, lease.account.clone());
+        .insert(session_id, (lease.grant_id, lease.account.clone()));
 }
 
 /// The session ended.
@@ -99,12 +99,15 @@ pub fn forget(session_id: ObjectId) {
 /// `None` for a session that is not shared: its file channel is served as it
 /// always was. `Some` for a shared one: how to serve it, or why not.
 pub(crate) fn for_session(session_id: ObjectId) -> Option<SharedFiles> {
-    let account = SHARED
+    let (grant_id, account) = SHARED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&session_id)
         .cloned()?;
-    Some(decide(account.as_deref(), privilege()))
+    Some(match decide_identity(account.as_deref(), privilege()) {
+        Ok(who) => SharedFiles::As { who, grant_id },
+        Err(reason) => SharedFiles::Refused(reason),
+    })
 }
 
 /// Is `session_id` a shared session served by this process?
@@ -139,40 +142,51 @@ pub(crate) fn privilege() -> Privilege {
 }
 
 /// The rule itself, pure apart from the account lookup.
-pub(crate) fn decide(account: Option<&str>, privilege: Privilege) -> SharedFiles {
+pub(crate) fn decide_identity(account: Option<&str>, privilege: Privilege) -> Result<FsAs, String> {
     let Some(name) = account else {
         return match privilege {
             // A per-user install IS its owner: the share runs as the owner's
             // own account, exactly as an unshared session does.
-            Privilege::Unprivileged => SharedFiles::As(FsAs::Daemon),
+            Privilege::Unprivileged => Ok(FsAs::Daemon),
             #[cfg(unix)]
-            Privilege::Root => SharedFiles::Refused(
+            Privilege::Root => Err(
                 "file sharing on this device needs a share account: the owner must choose \
                  one for this share"
                     .into(),
             ),
             #[cfg(windows)]
-            Privilege::WindowsService => SharedFiles::Refused(
-                "file sharing is not available on a system-service install".into(),
-            ),
+            Privilege::WindowsService => {
+                Err("file sharing is not available on a system-service install".into())
+            }
         };
     };
     if !crate::local_accounts::valid_name(name) {
-        return SharedFiles::Refused(format!(
+        return Err(format!(
             "the share account {name:?} is not a valid account name"
         ));
     }
     as_named(name, privilege)
 }
 
+#[cfg(test)]
+pub(crate) fn decide(account: Option<&str>, privilege: Privilege) -> SharedFiles {
+    match decide_identity(account, privilege) {
+        Ok(who) => SharedFiles::As {
+            who,
+            grant_id: ObjectId::new(),
+        },
+        Err(reason) => SharedFiles::Refused(reason),
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn as_named(name: &str, privilege: Privilege) -> SharedFiles {
+fn as_named(name: &str, privilege: Privilege) -> Result<FsAs, String> {
     // `exec`'s resolution: uid 0 is refused by name, so a share can never be
     // pointed at root.
     let account = match crate::fs_identity::Account::by_name(name) {
         Ok(a) => a,
         Err(e) => {
-            return SharedFiles::Refused(format!(
+            return Err(format!(
                 "the share account {name} is not usable on this device: {e}"
             ));
         }
@@ -181,13 +195,13 @@ fn as_named(name: &str, privilege: Privilege) -> SharedFiles {
     let euid = unsafe { libc::geteuid() };
     match privilege {
         Privilege::Root if euid == 0 => match crate::exec::account_home(name) {
-            Ok(home) => SharedFiles::As(FsAs::Person { account, home }),
-            Err(e) => SharedFiles::Refused(format!(
+            Ok(home) => Ok(FsAs::Person { account, home }),
+            Err(e) => Err(format!(
                 "the share account {name} is not usable on this device: {e}"
             )),
         },
-        _ if account.uid == euid => SharedFiles::As(FsAs::Daemon),
-        _ => SharedFiles::Refused(format!(
+        _ if account.uid == euid => Ok(FsAs::Daemon),
+        _ => Err(format!(
             "this device's agent runs as a single user and cannot act as the share \
              account {name}"
         )),
@@ -195,29 +209,25 @@ fn as_named(name: &str, privilege: Privilege) -> SharedFiles {
 }
 
 #[cfg(target_os = "macos")]
-fn as_named(name: &str, privilege: Privilege) -> SharedFiles {
+fn as_named(name: &str, privilege: Privilege) -> Result<FsAs, String> {
     match privilege {
         // SAFETY: reads this process's own credentials.
         Privilege::Unprivileged if uid_of(name) == Some(unsafe { libc::geteuid() }) => {
-            SharedFiles::As(FsAs::Daemon)
+            Ok(FsAs::Daemon)
         }
-        Privilege::Unprivileged => SharedFiles::Refused(format!(
+        Privilege::Unprivileged => Err(format!(
             "this device's agent runs as a single user and cannot act as the share \
              account {name}"
         )),
-        // macOS has no per-thread filesystem identity like Linux's fsuid, and
-        // a supervisor's GUI worker is not root at all, so a step-by-step
-        // switch cannot be made here. Refused rather than served as root or
-        // as whoever sits at the screen.
-        _ => SharedFiles::Refused(
+        _ => Err(
             "file sharing as a share account is not yet available on a macOS system install".into(),
         ),
     }
 }
 
 #[cfg(windows)]
-fn as_named(_name: &str, _privilege: Privilege) -> SharedFiles {
-    SharedFiles::Refused(
+fn as_named(_name: &str, _privilege: Privilege) -> Result<FsAs, String> {
+    Err(
         "a share account applies to Linux and macOS devices; this Windows device cannot act \
          as one"
             .into(),
@@ -225,8 +235,8 @@ fn as_named(_name: &str, _privilege: Privilege) -> SharedFiles {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn as_named(name: &str, _privilege: Privilege) -> SharedFiles {
-    SharedFiles::Refused(format!(
+fn as_named(name: &str, _privilege: Privilege) -> Result<FsAs, String> {
+    Err(format!(
         "this device cannot act as the share account {name}"
     ))
 }
@@ -268,7 +278,7 @@ mod tests {
     fn refused(s: SharedFiles) -> String {
         match s {
             SharedFiles::Refused(r) => r,
-            SharedFiles::As(who) => panic!("expected a refusal, got {who:?}"),
+            SharedFiles::As { who, .. } => panic!("expected a refusal, got {who:?}"),
         }
     }
 
@@ -276,7 +286,10 @@ mod tests {
     fn no_account_runs_as_a_per_user_daemon_and_refuses_on_a_privileged_one() {
         assert!(matches!(
             decide(None, Privilege::Unprivileged),
-            SharedFiles::As(FsAs::Daemon)
+            SharedFiles::As {
+                who: FsAs::Daemon,
+                ..
+            }
         ));
         #[cfg(unix)]
         assert!(refused(decide(None, Privilege::Root)).contains("must choose"));
@@ -344,7 +357,10 @@ mod tests {
             return;
         }
         match decide(Some("nobody"), Privilege::Root) {
-            SharedFiles::As(FsAs::Person { account, .. }) => {
+            SharedFiles::As {
+                who: FsAs::Person { account, .. },
+                ..
+            } => {
                 assert_eq!(account.name, "nobody");
                 assert_ne!(account.uid, 0);
             }

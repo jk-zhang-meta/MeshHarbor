@@ -17,6 +17,8 @@
 /// duplicated crates the daemon already contains.
 pub mod cli;
 pub mod config;
+/// Resumable, integrity-verified CLI file transfer (`mh cp`) over MeshHarbor SFTP.
+pub mod cpcmd;
 /// FR-103 — the tunnel client renews its own token, and the renewal rule
 /// `meshharbord` shares.
 pub mod credential;

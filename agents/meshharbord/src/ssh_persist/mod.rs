@@ -85,14 +85,30 @@ pub struct SessionEntry {
     pub attached: bool,
     pub attach_gen: u64,
     pub last_detached_ms: u64,
+    pub revoking: bool,
+    pub failed_revoke: bool,
 }
 
 #[cfg(feature = "ssh-server")]
 #[derive(Debug, Clone)]
 struct Tombstone {
     sid: SessionId,
+    client_key_fp: String,
     reason: RefuseReason,
     deadline_ms: u64,
+    recorded_ms: u64,
+}
+
+#[cfg(feature = "ssh-server")]
+const MAX_TOMBSTONES: usize = 256;
+
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone)]
+struct PendingSpawn {
+    descriptor: SessionDescriptor,
+    revoked: Option<TerminateReason>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -101,13 +117,70 @@ struct RegistryState {
     state_dir: Option<PathBuf>,
     master: Option<MasterKey>,
     sessions: HashMap<SessionId, SessionEntry>,
+    /// In-flight `spawn_session` reservations tracked by `SessionId` +
+    /// descriptor so concurrent spawns honor `MAX_CONCURRENT_PER_AGENT` AND
+    /// revocations fence any matching session before publication.
+    pending_spawns: HashMap<SessionId, PendingSpawn>,
+    /// Per-session termination mutex serializing concurrent revoke attempts so
+    /// a second revoke never races the first host's child reap.
+    terminate_locks: HashMap<SessionId, std::sync::Arc<tokio::sync::Mutex<()>>>,
     /// Per-session supervisor IPC keepalive cancellations so healthy detached
     /// sessions keep `conns` non-empty while `meshharbord` is alive (and the
     /// 10-minute fail-closed orphan timer fires ONLY when the daemon dies).
     keepalives: HashMap<SessionId, tokio_util::sync::CancellationToken>,
-    /// Keyed by `(org_id, client_key_fp)` -> tombstone so late clients receive
-    /// an exact `Refused::Ended` / `Refused::Revoked` instead of ambiguous auth fail.
-    tombstones: HashMap<(String, String), Tombstone>,
+    /// Keyed by `(org_id, sid)` -> tombstone so concurrent/sequential sessions
+    /// using the same `client_key_fp` (e.g. `ssh_authorized_keys`) never
+    /// overwrite each other's terminal status.
+    tombstones: HashMap<(String, SessionId), Tombstone>,
+    /// Bounded set of `SessionId`s whose child termination was positively
+    /// confirmed by `terminate_entry` (so an absent entry in `sessions` is
+    /// ONLY treated as already-dead if its `sid` is in this confirmed set).
+    confirmed_dead: std::collections::HashSet<SessionId>,
+}
+
+#[cfg(feature = "ssh-server")]
+static KEY_ROTATE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+#[cfg(feature = "ssh-server")]
+fn key_rotate_lock() -> &'static tokio::sync::Mutex<()> {
+    KEY_ROTATE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(feature = "ssh-server")]
+impl RegistryState {
+    fn insert_tombstone(
+        &mut self,
+        org_id: String,
+        sid: SessionId,
+        client_key_fp: String,
+        reason: RefuseReason,
+        deadline_ms: u64,
+    ) {
+        let now = now_unix_ms();
+        self.tombstones.retain(|_, t| t.deadline_ms > now);
+        self.tombstones.insert(
+            (org_id, sid),
+            Tombstone {
+                sid,
+                client_key_fp,
+                reason,
+                deadline_ms: deadline_ms.max(now.saturating_add(60_000)),
+                recorded_ms: now,
+            },
+        );
+        while self.tombstones.len() > MAX_TOMBSTONES {
+            let oldest_key = self
+                .tombstones
+                .iter()
+                .min_by_key(|(_, t)| t.recorded_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.tombstones.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(feature = "ssh-server")]
@@ -284,7 +357,10 @@ pub fn lookup_resume_key(org_id: &str, client_key_fp: &str) -> ResumeLookup {
     }
     if let Some(t) = g
         .tombstones
-        .get(&(org_id.to_string(), client_key_fp.to_string()))
+        .iter()
+        .filter(|((org, _), t)| org == org_id && t.client_key_fp == client_key_fp)
+        .max_by_key(|(_, t)| t.recorded_ms)
+        .map(|(_, t)| t)
     {
         return ResumeLookup::Tombstone {
             sid: t.sid,
@@ -368,37 +444,122 @@ pub async fn spawn_session(
     let sessions_dir = sessions_dir_for(&base_dir);
     let _ = std::fs::create_dir_all(&sessions_dir);
 
-    // Enforce global concurrency cap (8) and per-principal detached cap (4).
-    let evict_sid: Option<SessionEntry> = {
-        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+    // Enforce per-principal detached cap (evict oldest detached FIRST and wait
+    // for confirmed termination) and global concurrent cap atomically via a
+    // tracked `pending_spawns` reservation so revocations can fence an in-flight
+    // spawn before publication.
+    struct SpawnSlotGuard {
+        slot: Option<(
+            SessionId,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+        /// Set immediately once `spawn_detached_host` launches an OS host
+        /// process and cleared on normal publication or confirmed cleanup. If
+        /// the `spawn_session` future is cancelled/dropped mid-boot, `Drop`
+        /// atomically moves this entry into `reg().sessions` (`revoking = true,
+        /// failed_revoke = true`) under the SAME lock that removes
+        /// `pending_spawns`, so no revoke can miss a cancelled spawn's host!
+        launched: Option<SessionEntry>,
+    }
+    impl Drop for SpawnSlotGuard {
+        fn drop(&mut self) {
+            if let Some((sid, finished, done)) = self.slot.take() {
+                let mut launched_for_reap = None;
+                {
+                    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                    g.pending_spawns.remove(&sid);
+                    if let Some(mut entry) = self.launched.take() {
+                        entry.attached = false;
+                        entry.revoking = true;
+                        entry.failed_revoke = true;
+                        launched_for_reap = Some(entry.clone());
+                        g.sessions.insert(sid, entry);
+                    }
+                }
+                finished.store(true, std::sync::atomic::Ordering::Release);
+                done.notify_waiters();
+                // Trigger bounded retry termination & reap for standalone
+                // cancelled spawns covering both initial socket-bind latency
+                // and the 15s AwaitingSpawn `.nochild` timeout so cancelled
+                // spawns never leak admission slots until an explicit revoke!
+                if let Some(entry) = launched_for_reap {
+                    spawn_background_terminate_retry(entry);
+                }
+            }
+        }
+    }
+    // Register `pending_spawns` FIRST — BEFORE awaiting any eviction — so a
+    // revoke arriving during eviction fences this spawn immediately instead of
+    // letting a revoked shell boot afterward!
+    let sid = descriptor.sid;
+    let mut slot_guard = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::new(tokio::sync::Notify::new());
+        g.pending_spawns.insert(
+            sid,
+            PendingSpawn {
+                descriptor: descriptor.clone(),
+                revoked: None,
+                finished: finished.clone(),
+                done: done.clone(),
+            },
+        );
+        SpawnSlotGuard {
+            slot: Some((sid, finished, done)),
+            launched: None,
+        }
+    };
+
+    let evict_target: Option<SessionEntry> = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
         let mut own_detached: Vec<&SessionEntry> = g
             .sessions
             .values()
             .filter(|e| {
-                e.descriptor.org_id == descriptor.org_id
+                !e.revoking
+                    && e.descriptor.org_id == descriptor.org_id
                     && e.descriptor.principal == descriptor.principal
                     && !e.attached
             })
             .collect();
         if own_detached.len() >= MAX_DETACHED_PER_PRINCIPAL {
             own_detached.sort_by_key(|e| e.last_detached_ms);
-            Some(own_detached[0].clone())
-        } else if g.sessions.len() >= ssh_limits::MAX_CONCURRENT_PER_AGENT {
+            let old = own_detached[0].clone();
+            if let Some(e) = g.sessions.get_mut(&old.sid) {
+                e.revoking = true;
+            }
+            Some(old)
+        } else {
+            None
+        }
+    };
+    if let Some(old) = evict_target
+        && let Err(err) = terminate_entry(&old, TerminateReason::DetachTimeout).await
+    {
+        return Err(RefuseReason::Busy {
+            detail: format!("failed to evict oldest detached SSH session: {err}"),
+        });
+    }
+    {
+        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rev_reason) = g.pending_spawns.get(&sid).and_then(|p| p.revoked) {
+            return Err(RefuseReason::Revoked {
+                detail: format!("session revoked before host launch ({rev_reason:?})"),
+            });
+        }
+        // `pending_spawns` already includes our own reservation (`<=`).
+        if g.sessions.len() + g.pending_spawns.len() > ssh_limits::MAX_CONCURRENT_PER_AGENT {
             return Err(RefuseReason::Busy {
                 detail: format!(
                     "device reached limit of {} concurrent SSH sessions",
                     ssh_limits::MAX_CONCURRENT_PER_AGENT
                 ),
             });
-        } else {
-            None
         }
-    };
-    if let Some(old) = evict_sid {
-        let _ = terminate_entry(&old, TerminateReason::DetachTimeout).await;
     }
 
-    let sid = descriptor.sid;
     let descriptor_json = serde_json::to_vec(&descriptor).map_err(|e| RefuseReason::Internal {
         detail: format!("serialize descriptor: {e}"),
     })?;
@@ -428,56 +589,75 @@ pub async fn spawn_session(
         detail: format!("write host bootstrap meta: {e}"),
     })?;
 
-    // Launch detached host process.
-    let spawn_res = spawn_detached_host(&base_dir, &meta_path, scope_unit.as_deref());
-    if let Err(e) = spawn_res {
-        let _ = std::fs::remove_file(&meta_path);
-        return Err(RefuseReason::Internal {
-            detail: format!("spawn ssh-pty-host failed: {e}"),
-        });
-    }
-
-    // Connect to host IPC (up to 3.5 s while systemd-run / process boots).
-    let mut stream = connect_host_with_retry(&endpoint, Duration::from_millis(3500))
-        .await
-        .map_err(|e| {
+    // Launch detached host process. Arm `slot_guard.launched` immediately upon
+    // successful launch so even async future cancellation/drop records the
+    // unconfirmed host into `reg().sessions` under lock before waking waiters!
+    // If `systemd-run --scope` fell back to `setsid`, clear `scope_unit` so we
+    // never trust a systemd unit query for an unscoped fallback process.
+    let mut scope_unit = scope_unit;
+    let used_systemd_run = match spawn_detached_host(&base_dir, &meta_path, scope_unit.as_deref()) {
+        Ok(used) => used,
+        Err(e) => {
             let _ = std::fs::remove_file(&meta_path);
-            RefuseReason::Internal {
-                detail: format!("connect to ssh-pty-host failed: {e}"),
-            }
-        })?;
-
-    // Read HostHello and verify seal.
-    let hello = read_host_hello(&mut stream, Duration::from_secs(2))
-        .await
-        .map_err(|e| RefuseReason::Internal { detail: e })?;
-
-    if !verify_descriptor_seal(&master, &hello.descriptor_json, &hello.seal) {
-        let _ = IpcFrame::Terminate(TerminateFrame {
-            reason: TerminateReason::Revoked,
-            grace_ms: 500,
-        })
-        .write_to(&mut stream)
-        .await;
-        return Err(RefuseReason::Internal {
-            detail: "host hello seal verification failed".into(),
-        });
+            return Err(RefuseReason::Internal {
+                detail: format!("spawn ssh-pty-host failed: {e}"),
+            });
+        }
+    };
+    if !used_systemd_run {
+        scope_unit = None;
     }
+    slot_guard.launched = Some(SessionEntry {
+        sid,
+        endpoint: endpoint.clone(),
+        descriptor: descriptor.clone(),
+        descriptor_json: descriptor_json.clone(),
+        seal,
+        persist: PersistStatus::degraded("spawn_cancelled"),
+        scope_unit: scope_unit.clone(),
+        job_name: job_name.clone(),
+        child_pid: None,
+        attached: false,
+        attach_gen: 0,
+        last_detached_ms: now_unix_ms(),
+        revoking: true,
+        failed_revoke: true,
+    });
 
-    // Ask host to spawn PTY.
-    IpcFrame::Spawn(spec)
-        .write_to(&mut stream)
-        .await
-        .map_err(|e| RefuseReason::Internal {
-            detail: format!("send Spawn to host: {e}"),
-        })?;
-
-    let child_pid =
-        match tokio::time::timeout(Duration::from_secs(5), IpcFrame::read_from(&mut stream))
+    // Helper invoked on ANY post-launch failure OR startup revocation: keeps
+    // `sid` inside `pending_spawns` WHILE attempting confirmed host termination,
+    // and atomically swaps `pending_spawns -> sessions(failed_revoke)` under
+    // the SAME lock if reap could not be confirmed so a concurrent second
+    // `terminate_all` can NEVER observe an empty gap!
+    let mut connected_stream: Option<HostIpcStream> = None;
+    let boot_res: Result<(HostHelloFrame, Option<u32>), RefuseReason> = async {
+        let mut stream = connect_host_with_retry(&endpoint, Duration::from_millis(3500))
+            .await
+            .map_err(|e| RefuseReason::Internal {
+                detail: format!("connect to ssh-pty-host failed: {e}"),
+            })?;
+        let hello = read_host_hello(&mut stream, Duration::from_secs(2))
+            .await
+            .map_err(|e| RefuseReason::Internal { detail: e })?;
+        if !verify_descriptor_seal(&master, &hello.descriptor_json, &hello.seal) {
+            connected_stream = Some(stream);
+            return Err(RefuseReason::Internal {
+                detail: "host hello seal verification failed".into(),
+            });
+        }
+        IpcFrame::Spawn(spec)
+            .write_to(&mut stream)
+            .await
+            .map_err(|e| RefuseReason::Internal {
+                detail: format!("send Spawn to host: {e}"),
+            })?;
+        let reply = tokio::time::timeout(Duration::from_secs(5), IpcFrame::read_from(&mut stream))
             .await
             .map_err(|_| RefuseReason::Internal {
                 detail: "timed out waiting for host Spawned reply".into(),
-            })?
+            });
+        connected_stream = Some(stream);
+        let child_pid = match reply?
             .map_err(|e| RefuseReason::Internal {
                 detail: format!("read Spawned from host: {e}"),
             })? {
@@ -493,6 +673,91 @@ pub async fn spawn_session(
                 });
             }
         };
+        Ok((hello, child_pid))
+    }
+    .await;
+
+    let (hello, child_pid, mut stream) = match boot_res {
+        Ok((h, pid)) => (h, pid, connected_stream.take().unwrap()),
+        Err(boot_err) => {
+            let mut confirmed = false;
+            if let Some(mut s) = connected_stream.take() {
+                if send_terminate(&mut s, TerminateReason::Revoked, 1000)
+                    .await
+                    .is_ok()
+                {
+                    confirmed = wait_terminate_confirmed(&mut s, Duration::from_secs(10)).await;
+                }
+            } else if let Ok(mut s) = connect_host_once_io(&endpoint, Duration::from_secs(1)).await
+            {
+                let _ = read_host_hello(&mut s, Duration::from_millis(300)).await;
+                if send_terminate(&mut s, TerminateReason::Revoked, 1000)
+                    .await
+                    .is_ok()
+                {
+                    confirmed = wait_terminate_confirmed(&mut s, Duration::from_secs(10)).await;
+                }
+            }
+            let os_confirmed = stop_os_handle(scope_unit.clone()).await;
+            if scope_unit.is_some() {
+                confirmed = os_confirmed;
+            } else if !confirmed
+                && (reaped_marker_path(&endpoint, &sid).is_file()
+                    || nochild_marker_path(&endpoint, &sid).is_file())
+            {
+                confirmed = true;
+            }
+            if confirmed {
+                let _ = std::fs::remove_file(&meta_path);
+                let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &sid));
+                let _ = std::fs::remove_file(nochild_marker_path(&endpoint, &sid));
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::remove_file(&endpoint);
+                }
+                let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                let taken = slot_guard.slot.take();
+                slot_guard.launched = None;
+                g.pending_spawns.remove(&sid);
+                g.confirmed_dead.insert(sid);
+                drop(g);
+                if let Some((_, f, d)) = taken {
+                    f.store(true, std::sync::atomic::Ordering::Release);
+                    d.notify_waiters();
+                }
+            } else {
+                // Keep tracked as unconfirmed revoking session atomically under the
+                // SAME lock that removes `pending_spawns`!
+                let failed_entry = SessionEntry {
+                    sid,
+                    endpoint: endpoint.clone(),
+                    descriptor,
+                    descriptor_json,
+                    seal,
+                    persist: PersistStatus::degraded("boot_failed"),
+                    scope_unit,
+                    job_name,
+                    child_pid: None,
+                    attached: false,
+                    attach_gen: 0,
+                    last_detached_ms: now_unix_ms(),
+                    revoking: true,
+                    failed_revoke: true,
+                };
+                let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                let taken = slot_guard.slot.take();
+                slot_guard.launched = None;
+                g.pending_spawns.remove(&sid);
+                g.sessions.insert(sid, failed_entry);
+                drop(g);
+                if let Some((_, f, d)) = taken {
+                    f.store(true, std::sync::atomic::Ordering::Release);
+                    d.notify_waiters();
+                }
+            }
+            return Err(boot_err);
+        }
+    };
 
     #[cfg(windows)]
     {
@@ -514,12 +779,84 @@ pub async fn spawn_session(
         attached: true,
         attach_gen: 1,
         last_detached_ms: now_unix_ms(),
+        revoking: false,
+        failed_revoke: false,
     };
-    reg()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .sessions
-        .insert(sid, entry.clone());
+    slot_guard.launched = Some(entry.clone());
+    // Check revocation while STILL keeping `sid` in `pending_spawns` if revoked!
+    // Only remove from `pending_spawns` immediately on the healthy publish path.
+    let revoked_during_spawn: Option<TerminateReason> = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rev_reason) = g.pending_spawns.get(&sid).and_then(|p| p.revoked) {
+            Some(rev_reason)
+        } else {
+            let taken = slot_guard.slot.take();
+            slot_guard.launched = None;
+            g.pending_spawns.remove(&sid);
+            g.sessions.insert(sid, entry.clone());
+            drop(g);
+            if let Some((_, f, d)) = taken {
+                f.store(true, std::sync::atomic::Ordering::Release);
+                d.notify_waiters();
+            }
+            None
+        }
+    };
+    if let Some(rev_reason) = revoked_during_spawn {
+        // Keep `sid` present in `pending_spawns` throughout termination so a
+        // concurrent second `terminate_all` ALWAYS sees it and awaits completion!
+        let mut confirmed = false;
+        if send_terminate(&mut stream, rev_reason, 1000).await.is_ok() {
+            confirmed = wait_terminate_confirmed(&mut stream, Duration::from_secs(10)).await;
+        }
+        let os_confirmed = stop_os_handle(entry.scope_unit.clone()).await;
+        if entry.scope_unit.is_some() {
+            confirmed = os_confirmed;
+        } else if !confirmed && reaped_marker_path(&endpoint, &sid).is_file() {
+            confirmed = true;
+        }
+        if confirmed {
+            let _ = std::fs::remove_file(&meta_path);
+            let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &sid));
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&endpoint);
+            }
+            #[cfg(windows)]
+            {
+                let marker = sessions_dir.join(format!("{}.pipe", sid.to_hex()));
+                let _ = std::fs::remove_file(marker);
+            }
+            let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+            let taken = slot_guard.slot.take();
+            slot_guard.launched = None;
+            g.pending_spawns.remove(&sid);
+            g.confirmed_dead.insert(sid);
+            drop(g);
+            if let Some((_, f, d)) = taken {
+                f.store(true, std::sync::atomic::Ordering::Release);
+                d.notify_waiters();
+            }
+        } else {
+            let mut failed_entry = entry;
+            failed_entry.attached = false;
+            failed_entry.revoking = true;
+            failed_entry.failed_revoke = true;
+            let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+            let taken = slot_guard.slot.take();
+            slot_guard.launched = None;
+            g.pending_spawns.remove(&sid);
+            g.sessions.insert(sid, failed_entry);
+            drop(g);
+            if let Some((_, f, d)) = taken {
+                f.store(true, std::sync::atomic::Ordering::Release);
+                d.notify_waiters();
+            }
+        }
+        return Err(RefuseReason::Revoked {
+            detail: format!("session revoked during startup ({rev_reason:?})"),
+        });
+    }
     start_keepalive_monitor(sid, endpoint);
 
     info!(
@@ -571,13 +908,20 @@ pub async fn verify_and_attach(
     }
     let now = now_unix_ms();
     let entry = {
-        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        g.tombstones.retain(|_, t| t.deadline_ms > now);
         match g.sessions.get(sid) {
-            Some(e) if e.descriptor.org_id == org_id => e.clone(),
+            Some(e) if e.descriptor.org_id == org_id => {
+                if e.revoking {
+                    return Err(RefuseReason::Revoked {
+                        detail: "session is being revoked".into(),
+                    });
+                }
+                e.clone()
+            }
             _ => {
-                if let Some(t) = g
-                    .tombstones
-                    .get(&(org_id.to_string(), client_key_fp.to_string()))
+                if let Some(t) = g.tombstones.get(&(org_id.to_string(), *sid))
+                    && t.client_key_fp == client_key_fp
                 {
                     return Err(t.reason.clone());
                 }
@@ -586,12 +930,32 @@ pub async fn verify_and_attach(
         }
     };
 
+    // Authenticate the claimant FIRST (fingerprint + cryptographic proof)
+    // BEFORE running any policy check that can terminate the session, so an
+    // unauthenticated caller can never affect or kill an existing session.
+    if entry.descriptor.client_key_fp != client_key_fp {
+        return Err(RefuseReason::BadProof);
+    }
+    let master = master_key().map_err(|e| RefuseReason::Internal { detail: e })?;
+    let secret = derive_resume_secret(&master, sid, &entry.descriptor_json);
+    if !verify_client_proof(
+        &secret,
+        sid,
+        server_nonce,
+        client_nonce,
+        host_key_fp,
+        client_key_fp,
+        client_proof,
+    ) {
+        return Err(RefuseReason::BadProof);
+    }
+
     if now >= entry.descriptor.deadline_ms {
         let _ = terminate_entry(&entry, TerminateReason::Expired).await;
         return Err(RefuseReason::Expired);
     }
 
-    // Re-check 2FA and ssh_authorized_keys membership at resume time.
+    // Re-check 2FA and ssh_authorized_keys membership AFTER claimant auth.
     if entry.descriptor.key_list_auth {
         if meshharbor_node_core::two_factor::active() {
             let _ = terminate_entry(&entry, TerminateReason::PolicyChanged).await;
@@ -607,38 +971,72 @@ pub async fn verify_and_attach(
         }
     }
 
-    // Re-check client key fingerprint matches descriptor.
-    if entry.descriptor.client_key_fp != client_key_fp {
-        return Err(RefuseReason::BadProof);
-    }
-
-    let master = master_key().map_err(|e| RefuseReason::Internal { detail: e })?;
-    let secret = derive_resume_secret(&master, sid, &entry.descriptor_json);
-    if !verify_client_proof(
-        &secret,
-        sid,
-        server_nonce,
-        client_nonce,
-        host_key_fp,
-        client_key_fp,
-        client_proof,
-    ) {
-        return Err(RefuseReason::BadProof);
-    }
-
     let server_proof = compute_server_proof(&secret, sid, client_nonce, server_nonce);
     // Always derive endpoint deterministically from state_dir + sid rather than
     // trusting any external path.
     let endpoint = endpoint_for(&state_dir(), sid);
 
-    let mut stream = connect_host_once(&endpoint, Duration::from_secs(2))
-        .await
-        .map_err(|_| {
-            // Host died unexpectedly — remove stale entry and leave a tombstone
-            // so late clients receive a clean terminal refusal.
-            remove_entry_with_reason(&entry, RefuseReason::UnknownSession);
-            RefuseReason::UnknownSession
-        })?;
+    let mut stream = match connect_host_once_io(&endpoint, Duration::from_secs(2)).await {
+        Ok(s) => s,
+        Err(kind)
+            if matches!(
+                kind,
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            // Only evict the entry from `reg().sessions` if we have POSITIVE
+            // read-only reap evidence (`<sid>.reaped` for unscoped, or read-only
+            // `systemctl show` confirming inactive/dead for scoped — NEVER send
+            // SIGKILL from attach!). Never remove the marker before locking and
+            // verifying the session is not currently revoking.
+            let confirmed_dead = if entry.scope_unit.is_some() {
+                is_os_scope_confirmed_inactive(entry.scope_unit.clone()).await
+            } else {
+                reaped_marker_path(&endpoint, sid).is_file()
+            };
+            if confirmed_dead {
+                let evicted = {
+                    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                    if g.sessions.get(sid).is_some_and(|cur| !cur.revoking) {
+                        if let Some(tok) = g.keepalives.remove(sid) {
+                            tok.cancel();
+                        }
+                        g.sessions.remove(sid);
+                        if g.confirmed_dead.len() >= 512 {
+                            g.confirmed_dead.clear();
+                        }
+                        g.confirmed_dead.insert(*sid);
+                        g.insert_tombstone(
+                            entry.descriptor.org_id.clone(),
+                            entry.sid,
+                            entry.descriptor.client_key_fp.clone(),
+                            RefuseReason::UnknownSession,
+                            entry.descriptor.deadline_ms,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if evicted {
+                    let _ = std::fs::remove_file(reaped_marker_path(&endpoint, sid));
+                    let _ = std::fs::remove_file(nochild_marker_path(&endpoint, sid));
+                    return Err(RefuseReason::UnknownSession);
+                }
+            }
+            return Err(RefuseReason::Internal {
+                detail: format!(
+                    "ssh-pty-host endpoint unavailable without reap confirmation ({kind:?})"
+                ),
+            });
+        }
+        Err(kind) => {
+            // Transient timeout/error — NEVER evict a potentially live entry!
+            return Err(RefuseReason::Internal {
+                detail: format!("connect to ssh-pty-host failed transiently ({kind:?})"),
+            });
+        }
+    };
 
     let hello = read_host_hello(&mut stream, Duration::from_secs(2))
         .await
@@ -646,13 +1044,11 @@ pub async fn verify_and_attach(
     if hello.descriptor_json != entry.descriptor_json
         || !verify_descriptor_seal(&master, &hello.descriptor_json, &hello.seal)
     {
-        let _ = IpcFrame::Terminate(TerminateFrame {
-            reason: TerminateReason::Revoked,
-            grace_ms: 500,
-        })
-        .write_to(&mut stream)
-        .await;
-        remove_entry_as_revoked(&entry, "descriptor seal mismatch");
+        drop(stream);
+        // Never record `confirmed_dead` or evict after an unconfirmed write:
+        // run full confirmed termination so any surviving host remains tracked
+        // as `revoking = true, failed_revoke = true`!
+        let _ = terminate_entry(&entry, TerminateReason::Revoked).await;
         return Err(RefuseReason::Revoked {
             detail: "descriptor seal verification failed".into(),
         });
@@ -672,14 +1068,22 @@ pub async fn verify_and_attach(
         detail: format!("send AttachStart: {e}"),
     })?;
 
+    // Re-verify under registry lock that the session was NOT revoked or removed
+    // while async connect / AttachStart was in flight!
     let attach_gen = {
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = g.sessions.get_mut(sid) {
-            e.attach_gen = e.attach_gen.saturating_add(1);
-            e.attached = true;
-            e.attach_gen
-        } else {
-            1
+        match g.sessions.get_mut(sid) {
+            Some(e) if !e.revoking => {
+                e.attach_gen = e.attach_gen.saturating_add(1);
+                e.attached = true;
+                e.attach_gen
+            }
+            _ => {
+                drop(stream);
+                return Err(RefuseReason::Revoked {
+                    detail: "session was revoked during attach".into(),
+                });
+            }
         }
     };
 
@@ -712,15 +1116,43 @@ pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::Exi
         tok.cancel();
     }
     if let Some(entry) = g.sessions.remove(sid) {
-        g.tombstones.insert(
-            (entry.descriptor.org_id, entry.descriptor.client_key_fp),
-            Tombstone {
-                sid: entry.sid,
-                reason: RefuseReason::Ended { status },
-                deadline_ms: entry.descriptor.deadline_ms,
-            },
+        g.insert_tombstone(
+            entry.descriptor.org_id,
+            entry.sid,
+            entry.descriptor.client_key_fp,
+            RefuseReason::Ended { status },
+            entry.descriptor.deadline_ms,
         );
     }
+}
+
+/// Remove `entry` ONLY if it is still live in `sessions`; if another task
+/// already removed it and wrote an exact terminal tombstone (`Ended`/`Revoked`),
+/// preserve and return that existing reason instead of overwriting it.
+#[cfg(feature = "ssh-server")]
+fn remove_live_entry_with_reason(entry: &SessionEntry, fallback: RefuseReason) -> RefuseReason {
+    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if g.sessions.remove(&entry.sid).is_some() {
+        if let Some(tok) = g.keepalives.remove(&entry.sid) {
+            tok.cancel();
+        }
+        g.insert_tombstone(
+            entry.descriptor.org_id.clone(),
+            entry.sid,
+            entry.descriptor.client_key_fp.clone(),
+            fallback.clone(),
+            entry.descriptor.deadline_ms,
+        );
+        return fallback;
+    }
+    if let Some(existing) = g
+        .tombstones
+        .get(&(entry.descriptor.org_id.clone(), entry.sid))
+        && existing.client_key_fp == entry.descriptor.client_key_fp
+    {
+        return existing.reason.clone();
+    }
+    fallback
 }
 
 #[cfg(feature = "ssh-server")]
@@ -730,16 +1162,16 @@ fn remove_entry_with_reason(entry: &SessionEntry, reason: RefuseReason) {
         tok.cancel();
     }
     g.sessions.remove(&entry.sid);
-    g.tombstones.insert(
-        (
-            entry.descriptor.org_id.clone(),
-            entry.descriptor.client_key_fp.clone(),
-        ),
-        Tombstone {
-            sid: entry.sid,
-            reason,
-            deadline_ms: entry.descriptor.deadline_ms,
-        },
+    if g.confirmed_dead.len() >= 512 {
+        g.confirmed_dead.clear();
+    }
+    g.confirmed_dead.insert(entry.sid);
+    g.insert_tombstone(
+        entry.descriptor.org_id.clone(),
+        entry.sid,
+        entry.descriptor.client_key_fp.clone(),
+        reason,
+        entry.descriptor.deadline_ms,
     );
 }
 
@@ -756,7 +1188,12 @@ fn remove_entry_as_revoked(entry: &SessionEntry, detail: &str) {
 /// Spawn a lightweight supervisor IPC keepalive connection to `endpoint` so
 /// `ssh-pty-host`'s `conns` stays non-empty while `meshharbord` is healthy.
 /// When `meshharbord` crashes or stops, the OS closes this socket and the host
-/// starts its 10-minute fail-closed orphan timer.
+/// starts its 10-minute fail-closed orphan timer. Conversely, if `ssh-pty-host`
+/// exits or crashes while detached, the keepalive observes EOF immediately,
+/// confirms the listener is gone, and evicts the dead entry so the session slot
+/// (`MAX_CONCURRENT_PER_AGENT`) is never leaked. On a transient pong miss or
+/// blip while the host is still healthy, the monitor reconnects and keeps
+/// supervising rather than abandoning the session.
 #[cfg(feature = "ssh-server")]
 fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
     let tok = tokio_util::sync::CancellationToken::new();
@@ -767,31 +1204,147 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
         }
     }
     tokio::spawn(async move {
-        let Ok(mut stream) = connect_host_once(&endpoint, Duration::from_secs(2)).await else {
-            return;
-        };
-        if read_host_hello(&mut stream, Duration::from_secs(2))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let mut iv = tokio::time::interval(Duration::from_secs(30));
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        iv.tick().await;
-        loop {
-            tokio::select! {
-                _ = tok.cancelled() => break,
-                _ = iv.tick() => {
-                    let ping = IpcFrame::Ping { t_ms: now_unix_ms() };
-                    if ping.write_to(&mut stream).await.is_err() {
-                        break;
+        let mut active_stream: Option<HostIpcStream> = None;
+
+        while !tok.is_cancelled() {
+            if active_stream.is_none() {
+                match connect_host_once_io(&endpoint, Duration::from_secs(2)).await {
+                    Ok(mut s) => {
+                        if read_host_hello(&mut s, Duration::from_secs(2)).await.is_ok() {
+                            active_stream = Some(s);
+                        } else {
+                            tokio::select! {
+                                _ = tok.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                            }
+                        }
                     }
-                    match tokio::time::timeout(Duration::from_secs(5), IpcFrame::read_from(&mut stream)).await {
-                        Ok(Ok(Some(IpcFrame::Pong { .. }))) => {}
-                        _ => break,
+                    Err(kind)
+                        if matches!(
+                            kind,
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        // Only evict from `g.sessions` when child reap is
+                        // positively evidenced via a READ-ONLY check (post-reap
+                        // marker for unscoped, or read-only `systemctl show` for
+                        // scoped — NEVER send SIGKILL from keepalive!). Also
+                        // NEVER unlink the marker before locking and verifying
+                        // `!tok.is_cancelled()` so concurrent revocation never
+                        // loses the only unscoped reap marker!
+                        let scope_opt = reg()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sessions
+                            .get(&sid)
+                            .and_then(|e| e.scope_unit.clone());
+                        let confirmed_dead = if scope_opt.is_some() {
+                            is_os_scope_confirmed_inactive(scope_opt).await
+                        } else {
+                            reaped_marker_path(&endpoint, &sid).is_file()
+                        };
+                        if confirmed_dead {
+                            let evicted = {
+                                let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                                if !tok.is_cancelled()
+                                    && g.sessions.get(&sid).is_some_and(|e| !e.revoking)
+                                {
+                                    g.keepalives.remove(&sid);
+                                    if g.confirmed_dead.len() >= 512 {
+                                        g.confirmed_dead.clear();
+                                    }
+                                    g.confirmed_dead.insert(sid);
+                                    if let Some(entry) = g.sessions.remove(&sid) {
+                                        debug!(
+                                            sid = %sid.short_hex(),
+                                            "ssh-persist: evicted confirmed-reaped ssh-pty-host from registry"
+                                        );
+                                        g.insert_tombstone(
+                                            entry.descriptor.org_id,
+                                            entry.sid,
+                                            entry.descriptor.client_key_fp,
+                                            RefuseReason::UnknownSession,
+                                            entry.descriptor.deadline_ms,
+                                        );
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if evicted {
+                                let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &sid));
+                                let _ = std::fs::remove_file(nochild_marker_path(&endpoint, &sid));
+                                #[cfg(unix)]
+                                if kind == std::io::ErrorKind::ConnectionRefused {
+                                    let _ = std::fs::remove_file(&endpoint);
+                                }
+                                break;
+                            }
+                            if tok.is_cancelled() {
+                                break;
+                            }
+                        }
+                        tokio::select! {
+                            _ = tok.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        }
+                    }
+                    Err(_) => {
+                        // Inconclusive / transient connect failure — retry while current.
+                        tokio::select! {
+                            _ = tok.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        }
                     }
                 }
+            }
+
+            let Some(stream) = active_stream.take() else {
+                continue;
+            };
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut iv = tokio::time::interval(Duration::from_secs(30));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv.tick().await;
+            let mut pong_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let pong_wait = async {
+                    match pong_deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    _ = tok.cancelled() => break,
+                    frame = IpcFrame::read_from(&mut rd) => {
+                        match frame {
+                            Ok(Some(IpcFrame::Pong { .. })) => {
+                                pong_deadline = None;
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    _ = pong_wait => break,
+                    _ = iv.tick() => {
+                        let ping = IpcFrame::Ping { t_ms: now_unix_ms() };
+                        if ping.write_to(&mut wr).await.is_err() {
+                            break;
+                        }
+                        pong_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                    }
+                }
+            }
+
+            if tok.is_cancelled() {
+                break;
+            }
+            // Brief settle window before re-probing (either reconnect to healthy
+            // host or confirm ConnectionRefused/NotFound and evict).
+            tokio::select! {
+                _ = tok.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         }
     });
@@ -934,75 +1487,256 @@ where
             }
         };
 
+        // Helper used when an adopted host fails HostHello, seal verification,
+        // descriptor parsing, or SID matching: NEVER unlink the discovery
+        // endpoint unless termination is positively confirmed; if unconfirmed,
+        // retain a revoking placeholder entry in `reg().sessions` so subsequent
+        // `terminate_all` / revoke calls STILL track and terminate it!
+        let make_unconfirmed_placeholder =
+            |sid: SessionId,
+             endpoint: String,
+             scope_unit: Option<String>,
+             job_name: Option<String>,
+             child_pid: Option<u32>,
+             reason_tag: &str| {
+                SessionEntry {
+                    sid,
+                    endpoint,
+                    descriptor: SessionDescriptor {
+                        sid,
+                        org_id: String::new(),
+                        agent_id: String::new(),
+                        principal: String::new(),
+                        grant_id: None,
+                        client_key_fp: String::new(),
+                        host_key_fp: String::new(),
+                        run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
+                        mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+                        cmd_digest: None,
+                        created_ms: now,
+                        deadline_ms: now,
+                        detach_ttl_ms: 0,
+                        orphan_ttl_ms: 0,
+                        two_factor_at_ms: None,
+                        offline_iat_ms: None,
+                        offline_exp_ms: None,
+                        via_service: false,
+                        key_list_auth: false,
+                        policy_digest: String::new(),
+                        epoch: 0,
+                    },
+                    descriptor_json: Vec::new(),
+                    seal: [0u8; 32],
+                    persist: PersistStatus::degraded(reason_tag),
+                    scope_unit,
+                    job_name,
+                    child_pid,
+                    attached: false,
+                    attach_gen: 0,
+                    last_detached_ms: now,
+                    revoking: true,
+                    failed_revoke: true,
+                }
+            };
+
         let Ok(hello) = read_host_hello(&mut stream, Duration::from_secs(2)).await else {
-            let _ = send_terminate(&mut stream, TerminateReason::HostUnresponsive, 500).await;
-            let _ = wait_stream_eof(&mut stream, Duration::from_millis(800)).await;
-            let _ = std::fs::remove_file(&path);
+            let mut confirmed = false;
+            if send_terminate(&mut stream, TerminateReason::HostUnresponsive, 500)
+                .await
+                .is_ok()
+            {
+                confirmed = wait_terminate_confirmed(&mut stream, Duration::from_secs(5)).await;
+            }
+            if !confirmed
+                && (reaped_marker_path(&endpoint, &expected_sid).is_file()
+                    || nochild_marker_path(&endpoint, &expected_sid).is_file())
+            {
+                confirmed = true;
+            }
+            if confirmed {
+                let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &expected_sid));
+                let _ = std::fs::remove_file(nochild_marker_path(&endpoint, &expected_sid));
+                let _ = std::fs::remove_file(&path);
+            } else {
+                let placeholder = make_unconfirmed_placeholder(
+                    expected_sid,
+                    endpoint.clone(),
+                    None,
+                    None,
+                    None,
+                    "adopt_hello_failed",
+                );
+                let retry_entry = placeholder.clone();
+                reg()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .insert(expected_sid, placeholder);
+                spawn_background_terminate_retry(retry_entry);
+            }
             continue;
         };
 
         // 1. Cryptographic seal verification.
         if !verify_descriptor_seal(&master, &hello.descriptor_json, &hello.seal) {
             warn!(sid = %expected_sid.short_hex(), "ssh-persist: killing host with invalid seal");
-            let _ = send_terminate(&mut stream, TerminateReason::Revoked, 500).await;
-            let _ = wait_stream_eof(&mut stream, Duration::from_millis(800)).await;
-            stop_os_handle(hello.scope_unit.clone()).await;
-            let _ = std::fs::remove_file(&path);
+            let mut confirmed = false;
+            if send_terminate(&mut stream, TerminateReason::Revoked, 500)
+                .await
+                .is_ok()
+            {
+                confirmed = wait_terminate_confirmed(&mut stream, Duration::from_secs(5)).await;
+            }
+            let os_confirmed = stop_os_handle(hello.scope_unit.clone()).await;
+            if hello.scope_unit.is_some() {
+                confirmed = os_confirmed;
+            } else if !confirmed
+                && (reaped_marker_path(&endpoint, &expected_sid).is_file()
+                    || (hello.child_pid.is_none()
+                        && nochild_marker_path(&endpoint, &expected_sid).is_file()))
+            {
+                confirmed = true;
+            }
+            if confirmed {
+                let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &expected_sid));
+                let _ = std::fs::remove_file(nochild_marker_path(&endpoint, &expected_sid));
+                let _ = std::fs::remove_file(&path);
+            } else {
+                let placeholder = make_unconfirmed_placeholder(
+                    expected_sid,
+                    endpoint.clone(),
+                    hello.scope_unit,
+                    hello.job_name,
+                    hello.child_pid,
+                    "adopt_invalid_seal",
+                );
+                let retry_entry = placeholder.clone();
+                reg()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .insert(expected_sid, placeholder);
+                spawn_background_terminate_retry(retry_entry);
+            }
             continue;
         }
 
         // 2. Parse descriptor and check sid matches filename.
-        let Ok(desc) = serde_json::from_slice::<SessionDescriptor>(&hello.descriptor_json) else {
-            let _ = send_terminate(&mut stream, TerminateReason::Revoked, 500).await;
-            let _ = wait_stream_eof(&mut stream, Duration::from_millis(800)).await;
-            stop_os_handle(hello.scope_unit.clone()).await;
-            continue;
+        let desc = match serde_json::from_slice::<SessionDescriptor>(&hello.descriptor_json) {
+            Ok(d) if d.sid == expected_sid => d,
+            _ => {
+                warn!(sid = %expected_sid.short_hex(), "ssh-persist: killing host with invalid or mismatched descriptor");
+                let mut confirmed = false;
+                if send_terminate(&mut stream, TerminateReason::Revoked, 500)
+                    .await
+                    .is_ok()
+                {
+                    confirmed = wait_terminate_confirmed(&mut stream, Duration::from_secs(5)).await;
+                }
+                let os_confirmed = stop_os_handle(hello.scope_unit.clone()).await;
+                if hello.scope_unit.is_some() {
+                    confirmed = os_confirmed;
+                } else if !confirmed
+                    && (reaped_marker_path(&endpoint, &expected_sid).is_file()
+                        || (hello.child_pid.is_none()
+                            && nochild_marker_path(&endpoint, &expected_sid).is_file()))
+                {
+                    confirmed = true;
+                }
+                if confirmed {
+                    let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &expected_sid));
+                    let _ = std::fs::remove_file(nochild_marker_path(&endpoint, &expected_sid));
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    let placeholder = make_unconfirmed_placeholder(
+                        expected_sid,
+                        endpoint.clone(),
+                        hello.scope_unit,
+                        hello.job_name,
+                        hello.child_pid,
+                        "adopt_bad_descriptor",
+                    );
+                    let retry_entry = placeholder.clone();
+                    reg()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sessions
+                        .insert(expected_sid, placeholder);
+                    spawn_background_terminate_retry(retry_entry);
+                }
+                continue;
+            }
         };
-        if desc.sid != expected_sid {
-            warn!("ssh-persist: killing host with mismatched sid/endpoint");
-            let _ = send_terminate(&mut stream, TerminateReason::Revoked, 500).await;
-            let _ = wait_stream_eof(&mut stream, Duration::from_millis(800)).await;
-            stop_os_handle(hello.scope_unit.clone()).await;
-            continue;
-        }
 
-        // 3. Deadline + device-local gate re-check (leave tombstones so returning
-        // clients stop retrying immediately with an exact reason).
-        if now >= desc.deadline_ms {
-            let _ = send_terminate(&mut stream, TerminateReason::Expired, 500).await;
-            let _ = wait_stream_eof(&mut stream, Duration::from_millis(800)).await;
-            stop_os_handle(hello.scope_unit.clone()).await;
-            reg()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .tombstones
-                .insert(
-                    (desc.org_id.clone(), desc.client_key_fp.clone()),
-                    Tombstone {
-                        sid: desc.sid,
-                        reason: RefuseReason::Expired,
-                        deadline_ms: desc.deadline_ms.max(now.saturating_add(300_000)),
-                    },
-                );
-            continue;
-        }
-        if let Err(why) = gate_allows(&desc) {
+        // 3. Deadline + device-local gate re-check: confirm termination before
+        //    recording tombstone; if confirmation fails, retain the host in
+        //    `reg().sessions` as `revoking = true, failed_revoke = true` so
+        //    subsequent revocations never lose track of a surviving child!
+        let reject_reason: Option<(TerminateReason, RefuseReason)> = if now >= desc.deadline_ms {
+            Some((TerminateReason::Expired, RefuseReason::Expired))
+        } else if let Err(why) = gate_allows(&desc) {
             warn!(sid = %desc.sid.short_hex(), %why, "ssh-persist: terminating adopted host disallowed by current policy");
-            let _ = send_terminate(&mut stream, TerminateReason::PolicyChanged, 1000).await;
-            let _ = wait_stream_eof(&mut stream, Duration::from_millis(1200)).await;
-            stop_os_handle(hello.scope_unit.clone()).await;
-            reg()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .tombstones
-                .insert(
-                    (desc.org_id.clone(), desc.client_key_fp.clone()),
-                    Tombstone {
-                        sid: desc.sid,
-                        reason: RefuseReason::Revoked { detail: why },
-                        deadline_ms: desc.deadline_ms,
-                    },
+            Some((
+                TerminateReason::PolicyChanged,
+                RefuseReason::Revoked { detail: why },
+            ))
+        } else {
+            None
+        };
+        if let Some((term_reason, refuse_reason)) = reject_reason {
+            let mut confirmed = false;
+            if send_terminate(&mut stream, term_reason, 1000).await.is_ok() {
+                confirmed = wait_terminate_confirmed(&mut stream, Duration::from_secs(5)).await;
+            }
+            let os_confirmed = stop_os_handle(hello.scope_unit.clone()).await;
+            if hello.scope_unit.is_some() {
+                confirmed = os_confirmed;
+            } else if !confirmed
+                && (reaped_marker_path(&endpoint, &desc.sid).is_file()
+                    || (hello.child_pid.is_none()
+                        && nochild_marker_path(&endpoint, &desc.sid).is_file()))
+            {
+                confirmed = true;
+            }
+            if confirmed {
+                let _ = std::fs::remove_file(reaped_marker_path(&endpoint, &desc.sid));
+                let _ = std::fs::remove_file(nochild_marker_path(&endpoint, &desc.sid));
+                let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                if g.confirmed_dead.len() >= 512 {
+                    g.confirmed_dead.clear();
+                }
+                g.confirmed_dead.insert(desc.sid);
+                g.insert_tombstone(
+                    desc.org_id.clone(),
+                    desc.sid,
+                    desc.client_key_fp.clone(),
+                    refuse_reason,
+                    desc.deadline_ms.max(now.saturating_add(300_000)),
                 );
+            } else {
+                let sid = desc.sid;
+                let failed_entry = SessionEntry {
+                    sid,
+                    endpoint: endpoint.clone(),
+                    descriptor: desc,
+                    descriptor_json: hello.descriptor_json,
+                    seal: hello.seal,
+                    persist: hello.persist,
+                    scope_unit: hello.scope_unit,
+                    job_name: hello.job_name,
+                    child_pid: hello.child_pid,
+                    attached: false,
+                    attach_gen: 0,
+                    last_detached_ms: now,
+                    revoking: true,
+                    failed_revoke: true,
+                };
+                reg()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .insert(sid, failed_entry);
+            }
             continue;
         }
 
@@ -1021,6 +1755,8 @@ where
             attached: false,
             attach_gen: 0,
             last_detached_ms: now,
+            revoking: false,
+            failed_revoke: false,
         };
         let sid = entry.sid;
         reg()
@@ -1109,24 +1845,93 @@ pub async fn announce_restart(reason: &str, eta_ms: u64, to_version: Option<Stri
 
 /// Explicitly terminate every persistent session matching `pred`.
 /// Used for org leave, `rc:goodbye`, `drop_runtime_slot`, `rc:ssh.revoke`, etc.
+/// Marks matching entries `revoking = true` immediately (blocking new attaches),
+/// waits for confirmed termination, and ONLY removes entries and increments the
+/// returned killed count when termination is positively confirmed.
+/// Spawn a bounded background reaper for an unconfirmed host (cancelled spawn
+/// or adoption rejection) covering both initial socket-bind latency and the
+/// 15s `AwaitingSpawn` `.nochild` timeout. Serializes cleanly with any explicit
+/// revocation via `reg().terminate_locks[sid]`.
+#[cfg(feature = "ssh-server")]
+fn spawn_background_terminate_retry(entry: SessionEntry) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            for delay_ms in [0u64, 200, 500, 1000, 2000, 3000, 5000, 5000, 5000] {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if terminate_entry(&entry, TerminateReason::Revoked).await.is_ok() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
 #[cfg(feature = "ssh-server")]
 pub async fn terminate_where<F>(pred: F, reason: TerminateReason) -> usize
 where
     F: Fn(&SessionDescriptor) -> bool,
 {
-    let targets: Vec<SessionEntry> = {
-        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
-        g.sessions
-            .values()
-            .filter(|e| pred(&e.descriptor))
-            .cloned()
-            .collect()
+    let (targets, pending_waiters): (
+        Vec<SessionEntry>,
+        Vec<(
+            SessionId,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+    ) = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for e in g.sessions.values_mut() {
+            // Also include unauthenticated adoption placeholders (`org_id == ""`,
+            // `failed_revoke == true`) in every revocation sweep so a surviving
+            // host whose hello/seal failed can never evade org-scoped revocation!
+            if pred(&e.descriptor) || (e.failed_revoke && e.descriptor.org_id.is_empty()) {
+                e.revoking = true;
+                out.push(e.clone());
+            }
+        }
+        let mut pending = Vec::new();
+        for (sid, p) in g.pending_spawns.iter_mut() {
+            if pred(&p.descriptor) {
+                p.revoked = Some(reason);
+                pending.push((*sid, p.finished.clone(), p.done.clone()));
+            }
+        }
+        (out, pending)
     };
-    let count = targets.len();
+    let mut killed = 0usize;
     for entry in targets {
-        let _ = terminate_entry(&entry, reason).await;
+        match terminate_entry(&entry, reason).await {
+            Ok(()) => killed += 1,
+            Err(err) => {
+                warn!(
+                    sid = %entry.sid.short_hex(),
+                    %err,
+                    "ssh-persist: termination not confirmed; keeping entry revoking for retry"
+                );
+            }
+        }
     }
-    count
+    for (sid, finished, notify) in pending_waiters {
+        let notified = notify.notified();
+        if !finished.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = tokio::time::timeout(Duration::from_secs(15), notified).await;
+        }
+        let maybe_failed = reg()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .get(&sid)
+            .cloned();
+        if let Some(entry) = maybe_failed {
+            if terminate_entry(&entry, reason).await.is_ok() {
+                killed += 1;
+            }
+        }
+    }
+    killed
 }
 
 /// Terminate all persistent sessions for a specific tenant/org.
@@ -1219,12 +2024,19 @@ pub async fn kill_session(sid_or_prefix: &str) -> Result<bool, String> {
     {
         let q = sid_or_prefix.trim().to_ascii_lowercase();
         let matched: Vec<SessionEntry> = {
-            let g = reg().lock().unwrap_or_else(|e| e.into_inner());
-            g.sessions
-                .values()
-                .filter(|e| e.sid.to_hex().starts_with(&q))
-                .cloned()
-                .collect()
+            let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for e in g.sessions.values_mut() {
+                if e.sid.to_hex().starts_with(&q) {
+                    out.push(e.clone());
+                }
+            }
+            if out.len() == 1
+                && let Some(e) = g.sessions.get_mut(&out[0].sid)
+            {
+                e.revoking = true;
+            }
+            out
         };
         if matched.is_empty() {
             return Ok(false);
@@ -1250,21 +2062,86 @@ pub async fn kill_session(sid_or_prefix: &str) -> Result<bool, String> {
 pub async fn terminate_all(reason: TerminateReason, rotate_key: bool) -> Result<usize, String> {
     #[cfg(feature = "ssh-server")]
     {
-        let targets: Vec<SessionEntry> = {
-            let g = reg().lock().unwrap_or_else(|e| e.into_inner());
-            g.sessions.values().cloned().collect()
+        let (targets, pending_waiters): (
+            Vec<SessionEntry>,
+            Vec<(
+                SessionId,
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+                std::sync::Arc<tokio::sync::Notify>,
+            )>,
+        ) = {
+            let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for e in g.sessions.values_mut() {
+                e.revoking = true;
+                out.push(e.clone());
+            }
+            let mut pending = Vec::new();
+            for (sid, p) in g.pending_spawns.iter_mut() {
+                p.revoked = Some(reason);
+                pending.push((*sid, p.finished.clone(), p.done.clone()));
+            }
+            (out, pending)
         };
         let mut killed = 0usize;
+        let mut first_err: Option<String> = None;
         for entry in targets {
-            let _ = terminate_entry(&entry, reason).await;
-            killed += 1;
+            match terminate_entry(&entry, reason).await {
+                Ok(()) => killed += 1,
+                Err(e) => {
+                    warn!(sid = %entry.sid.short_hex(), %e, "ssh-persist: terminate_all failed on session");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        for (sid, finished, notify) in pending_waiters {
+            let notified = notify.notified();
+            if !finished.load(std::sync::atomic::Ordering::Acquire)
+                && tokio::time::timeout(Duration::from_secs(15), notified)
+                    .await
+                    .is_err()
+            {
+                if first_err.is_none() {
+                    first_err = Some(format!(
+                        "timed out waiting for revoked in-flight SSH spawn {}",
+                        sid.to_hex()
+                    ));
+                }
+                continue;
+            }
+            let maybe_failed = reg()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .get(&sid)
+                .cloned();
+            if let Some(entry) = maybe_failed {
+                match terminate_entry(&entry, reason).await {
+                    Ok(()) => killed += 1,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
         }
         if rotate_key {
+            let _rot_guard = key_rotate_lock().lock().await;
             let dir = state_dir();
             let new_key = MasterKey::generate();
-            let _ = new_key.save_atomic(&dir.join("ssh-resume.key"));
+            // Persist FIRST under the rotation mutex so concurrent rotations
+            // can never invert disk-write vs in-memory key installation.
+            new_key
+                .save_atomic(&dir.join("ssh-resume.key"))
+                .map_err(|e| format!("persist rotated ssh-resume.key: {e}"))?;
             let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
             g.master = Some(new_key);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(killed)
     }
@@ -1275,26 +2152,148 @@ pub async fn terminate_all(reason: TerminateReason, rotate_key: bool) -> Result<
     }
 }
 
+/// Private reap-confirmation marker written by `ssh-pty-host` ONLY after its
+/// child PTY process group has been positively reaped by `waitpid`/job wait.
+#[cfg(feature = "ssh-server")]
+pub(crate) fn reaped_marker_path(endpoint: &str, sid: &SessionId) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let _ = sid;
+        Path::new(endpoint).with_extension("reaped")
+    }
+    #[cfg(windows)]
+    {
+        let _ = endpoint;
+        sessions_dir_for(&state_dir()).join(format!("{}.reaped", sid.to_hex()))
+    }
+}
+
+/// Distinct marker written by `ssh-pty-host` ONLY when it exited cleanly
+/// without EVER spawning a child PTY (e.g. spawn future cancelled before
+/// `IpcFrame::Spawn` arrived), allowing subsequent revokes to confirm zero
+/// child exists and reclaim the admission slot.
+#[cfg(feature = "ssh-server")]
+pub(crate) fn nochild_marker_path(endpoint: &str, sid: &SessionId) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let _ = sid;
+        Path::new(endpoint).with_extension("nochild")
+    }
+    #[cfg(windows)]
+    {
+        let _ = endpoint;
+        sessions_dir_for(&state_dir()).join(format!("{}.nochild", sid.to_hex()))
+    }
+}
+
 #[cfg(feature = "ssh-server")]
 async fn terminate_entry(entry: &SessionEntry, reason: TerminateReason) -> Result<(), String> {
     let endpoint = endpoint_for(&state_dir(), &entry.sid);
+    let reaped_marker = reaped_marker_path(&endpoint, &entry.sid);
+    let nochild_marker = nochild_marker_path(&endpoint, &entry.sid);
     let reason_wire = match reason {
         TerminateReason::Expired => RefuseReason::Expired,
         _ => RefuseReason::Revoked {
             detail: format!("{reason:?}"),
         },
     };
-    remove_entry_with_reason(entry, reason_wire);
-    if let Ok(mut stream) = connect_host_once(&endpoint, Duration::from_secs(1)).await {
-        let _ = read_host_hello(&mut stream, Duration::from_millis(500)).await;
-        let _ = send_terminate(&mut stream, reason, 1500).await;
-        // Wait briefly for host to exit cleanly before forcing OS kill / unlinking socket.
-        let _ = wait_stream_eof(&mut stream, Duration::from_secs(2)).await;
+    // Serialize concurrent termination attempts for the SAME session so a
+    // second revoke waits for the first instead of observing an intermediate
+    // socket state, and keep the entry in `reg().sessions` until termination
+    // is POSITIVELY confirmed.
+    let term_lock = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.sessions.get_mut(&entry.sid) {
+            e.revoking = true;
+        }
+        if let Some(tok) = g.keepalives.remove(&entry.sid) {
+            tok.cancel();
+        }
+        g.terminate_locks
+            .entry(entry.sid)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _term_guard = term_lock.lock().await;
+    {
+        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if !g.sessions.contains_key(&entry.sid) && g.confirmed_dead.contains(&entry.sid) {
+            // An earlier serialized revoke or confirmed reap already proved termination.
+            return Ok(());
+        }
     }
-    stop_os_handle(entry.scope_unit.clone()).await;
+
+    let mut host_confirmed_gone = false;
+    match connect_host_once_io(&endpoint, Duration::from_secs(1)).await {
+        Ok(mut stream) => {
+            let _ = read_host_hello(&mut stream, Duration::from_millis(500)).await;
+            if send_terminate(&mut stream, reason, 1500).await.is_ok() {
+                // Wait for POSITIVE `WireFrame::Exited` confirmation emitted by
+                // `ssh-pty-host` ONLY after its child PTY process group has been
+                // reaped (and while its listener is still bound!).
+                host_confirmed_gone =
+                    wait_terminate_confirmed(&mut stream, Duration::from_secs(12)).await;
+            }
+        }
+        Err(kind)
+            if matches!(
+                kind,
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            // NEVER treat a missing/refused socket alone as proof that the child
+            // PTY exited. Accept it ONLY when `<sid>.reaped` (written strictly
+            // AFTER `pty_task` confirms `waitpid` reap) is present for an
+            // unscoped session, or when `stop_os_handle` confirms systemd
+            // `"inactive"` below for a scoped session!
+            if entry.scope_unit.is_none()
+                && (reaped_marker.is_file()
+                    || (entry.child_pid.is_none() && nochild_marker.is_file()))
+            {
+                host_confirmed_gone = true;
+            }
+        }
+        Err(_) => {
+            // Inconclusive / transient connect failure — verify via stop_os_handle.
+        }
+    }
+    let os_confirmed = stop_os_handle(entry.scope_unit.clone()).await;
+    // For systemd-scoped sessions, `os_confirmed` (`systemctl show` terminal
+    // state) is authoritative over the entire cgroup — never let an IPC `Exited`
+    // alone override a failed scope check!
+    if entry.scope_unit.is_some() {
+        host_confirmed_gone = os_confirmed;
+    } else if !host_confirmed_gone
+        && (reaped_marker.is_file() || (entry.child_pid.is_none() && nochild_marker.is_file()))
+    {
+        host_confirmed_gone = true;
+    }
+
+    if !host_confirmed_gone {
+        if let Some(cur) = reg()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .get_mut(&entry.sid)
+        {
+            cur.failed_revoke = true;
+        }
+        return Err(format!(
+            "SSH session {} host did not confirm child termination",
+            entry.sid.to_hex()
+        ));
+    }
+
+    remove_entry_with_reason(entry, reason_wire);
+    {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        g.terminate_locks.remove(&entry.sid);
+    }
+
+    let _ = std::fs::remove_file(&reaped_marker);
+    let _ = std::fs::remove_file(&nochild_marker);
     #[cfg(unix)]
     {
-        // Only unlink after termination attempt; ignore NotFound if host already cleaned up.
         let _ = std::fs::remove_file(&endpoint);
     }
     #[cfg(windows)]
@@ -1305,15 +2304,22 @@ async fn terminate_entry(entry: &SessionEntry, reason: TerminateReason) -> Resul
     Ok(())
 }
 
+/// Wait for POSITIVE `IpcFrame::Wire(WireFrame::Exited(_))` confirmation sent
+/// by `ssh-pty-host` right after reaping its child process group. Never treats
+/// an arbitrary socket I/O error as confirmation.
 #[cfg(feature = "ssh-server")]
-async fn wait_stream_eof(stream: &mut HostIpcStream, budget: Duration) -> bool {
+async fn wait_terminate_confirmed(stream: &mut HostIpcStream, budget: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + budget;
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(rem, IpcFrame::read_from(stream)).await {
-            Ok(Ok(None)) | Ok(Err(_)) => return true,
+            Ok(Ok(Some(IpcFrame::Wire(
+                meshharbor_node_core::pty_resume::frame::WireFrame::Exited(_),
+            )))) => {
+                return true;
+            }
             Ok(Ok(Some(_))) => continue,
-            Err(_) => return false,
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return false,
         }
     }
     false
@@ -1448,28 +2454,102 @@ fn find_systemd_run() -> Option<&'static str> {
         .find(|p| Path::new(p).is_file())
 }
 
+#[cfg(all(target_os = "linux", feature = "ssh-server"))]
+fn is_systemd_unit_confirmed_inactive_blocking(unit: &str) -> bool {
+    let is_user = unsafe { libc::geteuid() } != 0;
+    let mut check = std::process::Command::new("systemctl");
+    if is_user {
+        check.arg("--user");
+    }
+    match check
+        .args(["show", "-p", "ActiveState", "-p", "SubState", unit])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let Ok(stdout) = std::str::from_utf8(&out.stdout) else {
+                return false;
+            };
+            let mut active_state: Option<&str> = None;
+            let mut sub_state: Option<&str> = None;
+            for line in stdout.lines() {
+                if let Some(v) = line.strip_prefix("ActiveState=") {
+                    active_state = Some(v.trim());
+                } else if let Some(v) = line.strip_prefix("SubState=") {
+                    sub_state = Some(v.trim());
+                }
+            }
+            matches!(active_state, Some("inactive" | "failed"))
+                && matches!(sub_state, Some("dead" | "failed"))
+        }
+        _ => false,
+    }
+}
+
+/// Read-only probe returning `true` ONLY when systemd positively confirms the
+/// scope unit has already reached a terminal stopped state (`ActiveState` in
+/// `{"inactive", "failed"}` AND `SubState` in `{"dead", "failed"}`). NEVER
+/// kills or disrupts a live scope (safe for attach & keepalive probes!).
 #[cfg(feature = "ssh-server")]
-async fn stop_os_handle(scope_unit: Option<String>) {
+async fn is_os_scope_confirmed_inactive(scope_unit: Option<String>) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(unit) = scope_unit {
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new("systemctl");
-            if unsafe { libc::geteuid() } != 0 {
-                cmd.arg("--user");
-            }
-            let _ = cmd
-                .args(["kill", "-s", "KILL", "--no-block", &unit])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+        return tokio::task::spawn_blocking(move || {
+            is_systemd_unit_confirmed_inactive_blocking(&unit)
         })
-        .await;
+        .await
+        .unwrap_or(false);
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = scope_unit;
     }
+    false
+}
+
+/// Explicit OS-level unit teardown (Linux systemd scope). Sends `SIGKILL` to
+/// the scope cgroup and returns `true` ONLY when systemd positively confirms
+/// via `systemctl show` (exit 0) that the scope unit reached a terminal stopped
+/// state (`ActiveState` in `{"inactive", "failed"}` AND `SubState` in
+/// `{"dead", "failed"}`).
+#[cfg(feature = "ssh-server")]
+async fn stop_os_handle(scope_unit: Option<String>) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(unit) = scope_unit {
+        return tokio::task::spawn_blocking(move || {
+            let is_user = unsafe { libc::geteuid() } != 0;
+            let mut kill_cmd = std::process::Command::new("systemctl");
+            if is_user {
+                kill_cmd.arg("--user");
+            }
+            let kill_ok = kill_cmd
+                .args(["kill", "-s", "KILL", &unit])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !kill_ok {
+                return is_systemd_unit_confirmed_inactive_blocking(&unit);
+            }
+            // Wait up to 3s for systemd to positively report the unit dead.
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if is_systemd_unit_confirmed_inactive_blocking(&unit) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = scope_unit;
+    }
+    false
 }
 
 #[cfg(feature = "ssh-server")]
@@ -1516,7 +2596,7 @@ fn spawn_detached_host(
     base_dir: &Path,
     meta_path: &Path,
     scope_unit: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let exe = if cfg!(debug_assertions)
         && let Ok(override_bin) = std::env::var("MESHHARBORD_SSH_PTY_HOST_BIN")
         && !override_bin.trim().is_empty()
@@ -1550,7 +2630,7 @@ fn spawn_detached_host(
                     std::thread::spawn(move || {
                         let _ = child.wait();
                     });
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(e) => {
                     debug!(%e, "ssh-persist: systemd-run --scope failed; falling back to setsid");
@@ -1558,13 +2638,15 @@ fn spawn_detached_host(
             }
         }
         // Fallback for non-systemd Linux, WSL, containers, or tests.
-        spawn_unix_setsid(&exe, meta_path)
+        spawn_unix_setsid(&exe, meta_path)?;
+        Ok(false)
     }
 
     #[cfg(target_os = "macos")]
     {
         let _ = (base_dir, scope_unit);
-        spawn_unix_setsid(&exe, meta_path)
+        spawn_unix_setsid(&exe, meta_path)?;
+        Ok(false)
     }
 
     #[cfg(windows)]
@@ -1596,7 +2678,7 @@ fn spawn_detached_host(
                 | CREATE_NO_WINDOW,
         )
         .or_else(|_| try_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW))
-        .map(|_| ())
+        .map(|_| false)
         .map_err(|e| format!("CreateProcess ssh-pty-host: {e}"))
     }
 }
@@ -1647,4 +2729,496 @@ fn stage_windows_host_binary(base_dir: &Path, exe: &Path) -> std::io::Result<Pat
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(dst)
+}
+
+#[cfg(all(test, unix, feature = "ssh-server"))]
+mod tests {
+    use super::*;
+    use meshharbor_node_core::pty_resume::{
+        DEFAULT_RING_BYTES, ExitStatusInfo, RunAsDescriptor, STREAM_STDIN, STREAM_STDOUT,
+        SessionMode,
+        frame::WireFrame,
+        proof::{compute_client_proof, derive_resume_secret, seal_descriptor},
+    };
+    use tokio::sync::Mutex as AsyncMutex;
+
+    /// Serialize real-PTY registry tests because `REGISTRY` is process-global.
+    static SSH_PERSIST_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+    fn make_test_descriptor(org_id: &str, client_key_fp: &str, deadline_offset_ms: u64) -> SessionDescriptor {
+        let now = now_unix_ms();
+        SessionDescriptor {
+            sid: SessionId::generate(),
+            org_id: org_id.to_string(),
+            agent_id: "69f000000000000000000001".to_string(),
+            principal: "tester@example.com".to_string(),
+            grant_id: Some(format!("grant-{}", SessionId::generate().short_hex())),
+            client_key_fp: client_key_fp.to_string(),
+            host_key_fp: "SHA256:host-fp".to_string(),
+            run_as: RunAsDescriptor::Daemon,
+            mode: SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: now,
+            deadline_ms: now.saturating_add(deadline_offset_ms),
+            detach_ttl_ms: 300_000,
+            orphan_ttl_ms: 300_000,
+            two_factor_at_ms: None,
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: String::new(),
+            epoch: 1,
+        }
+    }
+
+    /// Spawn a real `ssh_pty_host` over a real Unix domain socket inside this
+    /// test runtime, issue `Spawn`, register it in `ssh_persist`, and arm its
+    /// keepalive monitor — exercising the real IPC protocol, PTY, ByteRing,
+    /// `verify_and_attach`, `adopt_all`, and termination paths without needing
+    /// an external installed binary.
+    async fn start_real_pty_host_session(
+        desc: SessionDescriptor,
+        command: Option<String>,
+    ) -> (SessionEntry, Zeroizing<[u8; 32]>, HostIpcStream, tokio::task::JoinHandle<Result<(), String>>) {
+        let master = master_key().expect("master_key");
+        let base_dir = state_dir();
+        let sid = desc.sid;
+        let descriptor_json = serde_json::to_vec(&desc).unwrap();
+        let seal = seal_descriptor(&master, &descriptor_json);
+        let resume_secret = derive_resume_secret(&master, &sid, &descriptor_json);
+        let endpoint = endpoint_for(&base_dir, &sid);
+
+        let meta = HostBootstrapMeta {
+            endpoint: endpoint.clone(),
+            descriptor_json: descriptor_json.clone(),
+            seal,
+            scope_unit: None,
+            job_name: None,
+            allowed_uid: Some(unsafe { libc::geteuid() }),
+        };
+        let host_task = tokio::spawn(crate::ssh_pty_host::run_host_for_test(meta));
+
+        let mut stream = connect_host_with_retry(&endpoint, Duration::from_secs(3))
+            .await
+            .expect("connect to real ssh-pty-host UDS");
+        let hello = read_host_hello(&mut stream, Duration::from_secs(2))
+            .await
+            .expect("read HostHello");
+
+        let spec = SpawnSpec {
+            mode: SessionMode::Pty,
+            command,
+            term: "xterm-256color".into(),
+            cols: 80,
+            rows: 24,
+            run_as: RunAsDescriptor::Daemon,
+            env: Vec::new(),
+            ring_bytes: DEFAULT_RING_BYTES as u32,
+        };
+        IpcFrame::Spawn(spec).write_to(&mut stream).await.unwrap();
+        let child_pid = match tokio::time::timeout(Duration::from_secs(5), IpcFrame::read_from(&mut stream))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Some(IpcFrame::Spawned(s)) => Some(s.child_pid),
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+
+        let entry = SessionEntry {
+            sid,
+            endpoint: endpoint.clone(),
+            descriptor: desc,
+            descriptor_json,
+            seal,
+            persist: hello.persist,
+            scope_unit: None,
+            job_name: None,
+            child_pid,
+            attached: true,
+            attach_gen: 1,
+            last_detached_ms: now_unix_ms(),
+            revoking: false,
+            failed_revoke: false,
+        };
+        reg()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .insert(sid, entry.clone());
+        start_keepalive_monitor(sid, endpoint);
+        (entry, resume_secret, stream, host_task)
+    }
+
+    async fn read_stdout_until(
+        stream: &mut HostIpcStream,
+        needle: &[u8],
+        budget: Duration,
+    ) -> (Vec<u8>, u64) {
+        let mut collected = Vec::new();
+        let mut last_rx = 0u64;
+        let deadline = tokio::time::Instant::now() + budget;
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, IpcFrame::read_from(stream)).await {
+                Ok(Ok(Some(IpcFrame::Wire(WireFrame::Data { stream: STREAM_STDOUT, seq, bytes })))) => {
+                    last_rx = last_rx.max(seq + bytes.len() as u64);
+                    collected.extend_from_slice(&bytes);
+                    if collected.windows(needle.len()).any(|w| w == needle) {
+                        break;
+                    }
+                }
+                Ok(Ok(Some(_))) => continue,
+                _ => break,
+            }
+        }
+        (collected, last_rx)
+    }
+
+    #[tokio::test]
+    async fn real_pty_detach_daemon_restart_adopt_and_lossless_reattach() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let desc = make_test_descriptor("org-real-1", "SHA256:client-fp-alpha", 600_000);
+        let (entry, secret, mut stream1, host_task) = start_real_pty_host_session(
+            desc.clone(),
+            Some("stty -echo; while IFS= read -r line; do echo \"ECHO:$line\"; done".into()),
+        )
+        .await;
+
+        // Initial attach on stream1.
+        let s_nonce = [1u8; 32];
+        let c_nonce = [2u8; 32];
+        let server_proof = compute_server_proof(&secret, &entry.sid, &c_nonce, &s_nonce);
+        IpcFrame::AttachStart(AttachStartFrame {
+            last_rx: 0,
+            c2s_next_client: 0,
+            cols: 80,
+            rows: 24,
+            snapshot_allowed: true,
+            server_proof,
+        })
+        .write_to(&mut stream1)
+        .await
+        .unwrap();
+
+        // Send a line and verify real PTY output arrives.
+        let cmd1 = b"BEFORE_DROP\n";
+        IpcFrame::Wire(WireFrame::Data {
+            stream: STREAM_STDIN,
+            seq: 0,
+            bytes: cmd1.to_vec(),
+        })
+        .write_to(&mut stream1)
+        .await
+        .unwrap();
+        let (out1, rx1) = read_stdout_until(&mut stream1, b"ECHO:BEFORE_DROP", Duration::from_secs(4)).await;
+        assert!(
+            String::from_utf8_lossy(&out1).contains("ECHO:BEFORE_DROP"),
+            "missing initial PTY output: {}",
+            String::from_utf8_lossy(&out1)
+        );
+
+        // Send a second command BEFORE dropping stream1 so output is produced while detached!
+        let cmd2 = b"WHILE_DETACHED\n";
+        IpcFrame::Wire(WireFrame::Data {
+            stream: STREAM_STDIN,
+            seq: cmd1.len() as u64,
+            bytes: cmd2.to_vec(),
+        })
+        .write_to(&mut stream1)
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Simulate daemon restart: drop client IPC stream & wipe in-memory registry!
+        drop(stream1);
+        reset_in_memory_registry_for_restart_simulation();
+        init_state_dir(tmp.path()).unwrap();
+        assert_eq!(live_session_count(), 0);
+
+        // Boot-time adoption MUST rediscover and adopt the surviving real PTY host!
+        let adopted = adopt_all(|_| Ok(())).await;
+        assert_eq!(adopted, 1, "adopt_all must adopt the surviving real PTY host");
+        assert_eq!(live_session_count(), 1);
+
+        // Reattach via real cryptographic proof starting from `rx1` and verify lossless replay!
+        let s_nonce2 = [3u8; 32];
+        let c_nonce2 = [4u8; 32];
+        let proof2 = compute_client_proof(
+            &secret,
+            &entry.sid,
+            &s_nonce2,
+            &c_nonce2,
+            "SHA256:host-fp",
+            "SHA256:client-fp-alpha",
+        );
+        let mut attached = verify_and_attach(
+            "org-real-1",
+            &entry.sid,
+            &s_nonce2,
+            &c_nonce2,
+            &proof2,
+            "SHA256:host-fp",
+            "SHA256:client-fp-alpha",
+            true,
+            rx1,
+            (cmd1.len() + cmd2.len()) as u64,
+            80,
+            24,
+        )
+        .await
+        .expect("verify_and_attach must succeed after daemon restart + adopt_all");
+
+        let (replayed, _) =
+            read_stdout_until(&mut attached.stream, b"ECHO:WHILE_DETACHED", Duration::from_secs(4)).await;
+        assert!(
+            String::from_utf8_lossy(&replayed).contains("ECHO:WHILE_DETACHED"),
+            "lossless ring replay must deliver output produced while detached: {}",
+            String::from_utf8_lossy(&replayed)
+        );
+
+        // Live stdin continues working after reattach!
+        let cmd3 = b"AFTER_REATTACH\n";
+        IpcFrame::Wire(WireFrame::Data {
+            stream: STREAM_STDIN,
+            seq: (cmd1.len() + cmd2.len()) as u64,
+            bytes: cmd3.to_vec(),
+        })
+        .write_to(&mut attached.stream)
+        .await
+        .unwrap();
+        let (out3, _) =
+            read_stdout_until(&mut attached.stream, b"ECHO:AFTER_REATTACH", Duration::from_secs(4)).await;
+        assert!(
+            String::from_utf8_lossy(&out3).contains("ECHO:AFTER_REATTACH"),
+            "live stdin must work after reattach: {}",
+            String::from_utf8_lossy(&out3)
+        );
+
+        // Clean up host.
+        assert_eq!(
+            terminate_session_in_org("org-real-1", &entry.sid.to_hex(), TerminateReason::UserCancelled).await,
+            1
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    #[tokio::test]
+    async fn bug7_terminate_kills_and_reaps_sigterm_trapping_child_before_returning() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let desc = make_test_descriptor("org-kill-1", "SHA256:client-fp-trap", 600_000);
+        // Child explicitly ignores SIGHUP and SIGTERM — ONLY SIGKILL can end it!
+        let (entry, secret, _stream, host_task) = start_real_pty_host_session(
+            desc.clone(),
+            Some("trap '' HUP TERM; echo READY; sleep 60".into()),
+        )
+        .await;
+        let child_pid = entry.child_pid.expect("real child PID");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Confirm child is alive right now.
+        assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0, "child must be alive before revoke");
+
+        // Admin disconnect / terminate MUST wait for SIGKILL + reap BEFORE returning!
+        let killed = terminate_session_in_org(
+            "org-kill-1",
+            &entry.sid.to_hex(),
+            TerminateReason::Revoked,
+        )
+        .await;
+        assert_eq!(killed, 1);
+
+        // Child process MUST ALREADY be dead & reaped the instant revoke returns
+        // (do NOT wait on `host_task` first — proving IPC stayed open until reap!).
+        let alive = unsafe { libc::kill(child_pid as libc::pid_t, 0) };
+        let err = std::io::Error::last_os_error();
+        assert!(
+            alive != 0 && err.raw_os_error() == Some(libc::ESRCH),
+            "SIGTERM/SIGHUP-trapping child pid {child_pid} MUST be dead & reaped BEFORE terminate_session_in_org returns (kill={alive}, err={err})"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task)
+            .await
+            .expect("host task must finish cleanly");
+
+        // Subsequent attach MUST receive exact Revoked tombstone!
+        let proof = compute_client_proof(
+            &secret,
+            &entry.sid,
+            &[9u8; 32],
+            &[8u8; 32],
+            "SHA256:host",
+            "SHA256:client-fp-trap",
+        );
+        let refuse = verify_and_attach(
+            "org-kill-1",
+            &entry.sid,
+            &[9u8; 32],
+            &[8u8; 32],
+            &proof,
+            "SHA256:host",
+            "SHA256:client-fp-trap",
+            true,
+            0,
+            0,
+            80,
+            24,
+        )
+        .await
+        .err()
+        .expect("revoked session attach must be refused");
+        assert!(matches!(refuse, RefuseReason::Revoked { .. }), "got {refuse:?}");
+    }
+
+    #[tokio::test]
+    async fn bug6_same_client_key_tombstones_never_collide_and_dead_host_evicts_slot() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let shared_fp = "SHA256:shared-authorized-key";
+        let desc_a = make_test_descriptor("org-iso", shared_fp, 600_000);
+        let desc_b = make_test_descriptor("org-iso", shared_fp, 600_000);
+        let (entry_a, secret_a, _s_a, host_a) =
+            start_real_pty_host_session(desc_a.clone(), Some("sleep 30".into())).await;
+        let (entry_b, secret_b, _s_b, host_b) =
+            start_real_pty_host_session(desc_b.clone(), Some("sleep 30".into())).await;
+        assert_eq!(live_session_count(), 2);
+
+        // Mark session A ended cleanly (ExitStatus 0), while revoking session B!
+        mark_ended(&entry_a.sid, ExitStatusInfo::from_ssh_u32(0));
+        let _ = terminate_session_in_org("org-iso", &entry_b.sid.to_hex(), TerminateReason::Revoked).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_b).await;
+
+        // Session A MUST still return `Ended`, and Session B MUST return `Revoked` — zero collision!
+        let proof_a = compute_client_proof(&secret_a, &entry_a.sid, &[1u8; 32], &[2u8; 32], "h", shared_fp);
+        let ref_a = verify_and_attach("org-iso", &entry_a.sid, &[1u8; 32], &[2u8; 32], &proof_a, "h", shared_fp, true, 0, 0, 80, 24)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(ref_a, RefuseReason::Ended { .. }), "session A must keep Ended, got {ref_a:?}");
+
+        let proof_b = compute_client_proof(&secret_b, &entry_b.sid, &[1u8; 32], &[2u8; 32], "h", shared_fp);
+        let ref_b = verify_and_attach("org-iso", &entry_b.sid, &[1u8; 32], &[2u8; 32], &proof_b, "h", shared_fp, true, 0, 0, 80, 24)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(ref_b, RefuseReason::Revoked { .. }), "session B must keep Revoked, got {ref_b:?}");
+
+        // Clean up host_a.
+        if let Ok(mut s) = connect_host_once(&entry_a.endpoint, Duration::from_secs(1)).await {
+            let _ = read_host_hello(&mut s, Duration::from_secs(1)).await;
+            let _ = send_terminate(&mut s, TerminateReason::UserCancelled, 200).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_a).await;
+
+        // Bug 6 part 2: if a host dies independently, keepalive monitor MUST evict its slot automatically!
+        let desc_c = make_test_descriptor("org-iso", "SHA256:evict-key", 600_000);
+        let (entry_c, _secret_c, _s_c, host_c) =
+            start_real_pty_host_session(desc_c, Some("sleep 30".into())).await;
+        assert_eq!(live_session_count(), 1);
+        // Terminate host_c directly over IPC WITHOUT going through `terminate_entry` (simulates crash/self-exit).
+        {
+            let mut raw = connect_host_once(&entry_c.endpoint, Duration::from_secs(1)).await.unwrap();
+            let _ = read_host_hello(&mut raw, Duration::from_secs(1)).await.unwrap();
+            send_terminate(&mut raw, TerminateReason::OrphanTimeout, 100).await.unwrap();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_c).await;
+        // Keepalive observes EOF immediately, probes endpoint, and evicts the dead session!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while live_session_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            live_session_count(),
+            0,
+            "keepalive monitor must evict dead ssh-pty-host slot automatically"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_remove_live_entry_preserves_revoked_tombstone() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let desc = make_test_descriptor("org-tomb", "SHA256:tomb-key", 600_000);
+        let (entry, _secret, _s, host_task) =
+            start_real_pty_host_session(desc, Some("sleep 30".into())).await;
+
+        // Explicitly revoke the session first (writes Revoked tombstone).
+        let _ = terminate_session_in_org("org-tomb", &entry.sid.to_hex(), TerminateReason::Revoked)
+            .await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+
+        // A stale attach attempt calling remove_live_entry_with_reason(..., UnknownSession)
+        // MUST preserve and return the Revoked tombstone instead of overwriting it!
+        let reason = remove_live_entry_with_reason(&entry, RefuseReason::UnknownSession);
+        assert!(
+            matches!(reason, RefuseReason::Revoked { .. }),
+            "expected preserved Revoked tombstone, got {reason:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_unauthenticated_attach_cannot_kill_live_session_and_terminate_confirms_exit() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let desc = make_test_descriptor("org-auth", "SHA256:real-owner-key", 600_000);
+        let (entry, _secret, _s, host_task) =
+            start_real_pty_host_session(desc, Some("sleep 30".into())).await;
+        assert_eq!(live_session_count(), 1);
+
+        // An unauthenticated caller passing a WRONG fingerprint + key_still_authorized=false
+        // MUST fail with ProofFailed WITHOUT terminating the live session!
+        let bad_refuse = verify_and_attach(
+            "org-auth",
+            &entry.sid,
+            &[9u8; 32],
+            &[8u8; 32],
+            &[0u8; 32],
+            "h",
+            "SHA256:attacker-wrong-key",
+            false,
+            0,
+            0,
+            80,
+            24,
+        )
+        .await
+        .err()
+        .expect("wrong key must be rejected");
+        assert!(
+            matches!(bad_refuse, RefuseReason::BadProof),
+            "must reject unauthenticated claimant with BadProof before policy checks, got {bad_refuse:?}"
+        );
+        assert_eq!(
+            live_session_count(),
+            1,
+            "failed unauthenticated attach must NEVER kill the live session"
+        );
+
+        // Positive revoke MUST confirm exit and report 1 killed.
+        let killed = terminate_session_in_org(
+            "org-auth",
+            &entry.sid.to_hex(),
+            TerminateReason::Revoked,
+        )
+        .await;
+        assert_eq!(killed, 1);
+        assert_eq!(live_session_count(), 0);
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
 }

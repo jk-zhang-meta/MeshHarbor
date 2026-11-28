@@ -921,6 +921,7 @@ impl AgentPeer {
         // holds INPUT) its events flow through the single fenced injection
         // worker. Deregistration rides the control DC's on_close (the same
         // canonical teardown signal display-match restore uses).
+        let tenant_id_for_files = tenant_id.clone();
         {
             use meshharbor_remote_control::permissions::Permissions;
             crate::input::arbiter::global().session_open_with_silent_in_tenant(
@@ -1509,6 +1510,7 @@ impl AgentPeer {
             let record_ctx = record_ctx_for_callback.clone();
             let privacy_ctx = privacy_ctx_for_callback.clone();
             let session_end = session_end_for_callback.clone();
+            let tenant_id_for_files = tenant_id_for_files.clone();
             Box::pin(async move {
                 use meshharbor_remote_control::permissions::Permissions;
                 match label.as_str() {
@@ -1608,7 +1610,22 @@ impl AgentPeer {
                     "files" if !permissions.contains(Permissions::FILES) => {
                         attach_files_denied(dc, session_id, &session_end)
                     }
-                    "files" => attach_files_handler(dc, session_id, &session_end),
+                    "files" => {
+                        let tid = if tenant_id_for_files.is_empty() {
+                            "default"
+                        } else {
+                            tenant_id_for_files.as_str()
+                        };
+                        let principal = file_child_authorization
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.identity.map(|(_, uid)| uid.to_hex()));
+                        let org_scope = match principal {
+                            Some(uid) => format!("org:{tid}:user:{uid}"),
+                            None => format!("org:{tid}:session:{}", session_id.to_hex()),
+                        };
+                        attach_files_handler_scoped(dc, session_id, &session_end, Some(org_scope))
+                    }
                     // FR-85 P3b — the same attach-time gate for RECORD: the
                     // hub strips it unless the controller may record AND this
                     // device's owner opted in, and a grant without it gets a
@@ -2736,8 +2753,12 @@ impl AgentPeer {
     }
 
     pub async fn revoke_file_children(&self) -> (u32, u64) {
+        // 1. Fence admission FIRST so no already-dispatched `files:upload.begin`
+        //    can create a new child upload after revoke starts.
         close_file_child_control(&self.file_child_authorization);
-        let _ = crate::files::abort_session_child_uploads(self.session_id).await;
+        crate::files::mark_session_child_uploads_revoked(self.session_id);
+        // 2. Stop and close every child peer/DC BEFORE draining uploads so no
+        //    new messages can arrive during drain.
         let drained: Vec<ChildPeerHandle> = self
             .child_peers
             .lock()
@@ -2758,6 +2779,8 @@ impl AgentPeer {
             buffered
         });
         let results = futures::future::join_all(close_futs).await;
+        // 3. Abort & drain every active/in-flight child upload and publication.
+        let _ = crate::files::abort_session_child_uploads(self.session_id).await;
         let closed_children = results.len() as u32;
         let in_flight_buffered_bytes = results
             .into_iter()
@@ -2765,27 +2788,11 @@ impl AgentPeer {
         (closed_children, in_flight_buffered_bytes)
     }
 
-    pub fn stop_serving(&self) {
+    fn stop_serving_sync(&self) {
         // First: the channel handlers let go whatever the channels do next.
         self.session_end.cancel();
         close_file_child_control(&self.file_child_authorization);
-        let child_peers = self.child_peers.clone();
-        let session_id = self.session_id;
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _ = crate::files::abort_session_child_uploads(session_id).await;
-                let drained: Vec<ChildPeerHandle> =
-                    child_peers.lock().await.drain().map(|(_, h)| h).collect();
-                let close_futs = drained.into_iter().map(|h| async move {
-                    h.stop.cancel();
-                    if let Some(dc) = h.files_dc.lock().await.take() {
-                        let _ = tokio::time::timeout(Duration::from_secs(1), dc.close()).await;
-                    }
-                    let _ = tokio::time::timeout(Duration::from_secs(2), h.pc.close()).await;
-                });
-                let _ = futures::future::join_all(close_futs).await;
-            });
-        }
+        crate::files::mark_session_child_uploads_revoked(self.session_id);
         if let Some(pump) = &self.media_pump {
             pump.abort();
         }
@@ -2799,8 +2806,29 @@ impl AgentPeer {
         crate::input::arbiter::global().session_closed(self.session_id);
     }
 
+    pub fn stop_serving(&self) {
+        self.stop_serving_sync();
+        let child_peers = self.child_peers.clone();
+        let session_id = self.session_id;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let drained: Vec<ChildPeerHandle> =
+                    child_peers.lock().await.drain().map(|(_, h)| h).collect();
+                let close_futs = drained.into_iter().map(|h| async move {
+                    h.stop.cancel();
+                    if let Some(dc) = h.files_dc.lock().await.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), dc.close()).await;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(2), h.pc.close()).await;
+                });
+                let _ = futures::future::join_all(close_futs).await;
+                let _ = crate::files::abort_session_child_uploads(session_id).await;
+            });
+        }
+    }
+
     pub async fn close(&self) {
-        self.stop_serving();
+        self.stop_serving_sync();
         let _ = self.revoke_file_children().await;
         if let Err(e) = self.pc.close().await {
             warn!(session = %self.session_id, %e, "PC close failed");
@@ -14117,12 +14145,16 @@ fn attach_files_refusing(
 /// channel refuses with the reason (`crate::share_files`). `Err` = refuse.
 fn files_handler_for(
     session_id: bson::oid::ObjectId,
+    org_scope: Option<String>,
 ) -> Result<crate::files::FilesHandler, String> {
     match crate::share_files::for_session(session_id) {
-        None => Ok(crate::files::FilesHandler::new()),
-        Some(crate::share_files::SharedFiles::As(who)) => {
-            info!(%session_id, ?who, "files: shared session — every step runs as the share identity");
-            Ok(crate::files::FilesHandler::acting_as(who))
+        None => Ok(match org_scope {
+            Some(scope) => crate::files::FilesHandler::for_org_scope(scope),
+            None => crate::files::FilesHandler::for_org_session(session_id),
+        }),
+        Some(crate::share_files::SharedFiles::As { who, grant_id }) => {
+            info!(%session_id, %grant_id, ?who, "files: shared session — every step runs as the share identity");
+            Ok(crate::files::FilesHandler::acting_as_grant(who, grant_id))
         }
         Some(crate::share_files::SharedFiles::Refused(reason)) => {
             warn!(%session_id, %reason, "files: shared session's file channel refused");
@@ -14138,32 +14170,48 @@ pub fn attach_files_handler(
     // ends, whether or not the channel says it closed.
     session_end: &tokio_util::sync::CancellationToken,
 ) {
-    let handler = match files_handler_for(session_id) {
+    attach_files_handler_scoped(dc, session_id, session_end, None);
+}
+
+fn attach_files_handler_scoped(
+    dc: Arc<RTCDataChannel>,
+    session_id: bson::oid::ObjectId,
+    session_end: &tokio_util::sync::CancellationToken,
+    org_scope: Option<String>,
+) {
+    let handler = match files_handler_for(session_id, org_scope) {
         Ok(h) => h,
         Err(reason) => {
             attach_files_refusing(dc, session_end, reason);
             return;
         }
     };
+    let dc_cancel = tokio_util::sync::CancellationToken::new();
     let dc_for_handler = dc.clone();
     let handler_for_close = handler.clone();
+    let dc_cancel_for_close = dc_cancel.clone();
     dc.on_close(Box::new(move || {
         let h = handler_for_close.clone();
+        let cancel = dc_cancel_for_close.clone();
         Box::pin(async move {
+            cancel.cancel();
             h.abort().await;
+            h.cancel_all_outgoing().await;
         })
     }));
     let handler_for_end = handler.clone();
+    let dc_cancel_for_msg = dc_cancel.clone();
     dc.on_message(Box::new(move |msg| {
         let dc = dc_for_handler.clone();
         let handler = handler.clone();
+        let dc_cancel = dc_cancel_for_msg.clone();
         Box::pin(async move {
             // FR-101 P4b-2 — every message the controller sends here (an
             // upload's chunks, a request to browse or download) is activity
             // for the session's idle limit.
             crate::session_telemetry::counters(session_id).note_transfer();
             if msg.is_string {
-                handle_files_control(dc, handler, session_id, &msg.data).await;
+                handle_files_control(dc, handler, session_id, &msg.data, dc_cancel).await;
             } else {
                 handle_files_chunk(dc, handler, session_id, &msg.data).await;
             }
@@ -14172,6 +14220,7 @@ pub fn attach_files_handler(
     // Last, after the callbacks are in place (see `on_session_end`). An
     // upload's state goes, and a download's pump stops (`end_session`).
     on_session_end(&dc, session_end, move || async move {
+        dc_cancel.cancel();
         handler_for_end.end_session().await;
     });
 }
@@ -14192,22 +14241,29 @@ pub fn attach_child_files_handler(
         return;
     }
     let handler = crate::files::FilesHandler::new();
+    let dc_cancel = tokio_util::sync::CancellationToken::new();
     let dc_for_handler = dc.clone();
     let handler_for_close = handler.clone();
+    let dc_cancel_for_close = dc_cancel.clone();
     dc.on_close(Box::new(move || {
         let h = handler_for_close.clone();
+        let cancel = dc_cancel_for_close.clone();
         Box::pin(async move {
+            cancel.cancel();
             h.abort().await;
+            h.cancel_all_outgoing().await;
         })
     }));
     let handler_for_end = handler.clone();
+    let dc_cancel_for_msg = dc_cancel.clone();
     dc.on_message(Box::new(move |msg| {
         let dc = dc_for_handler.clone();
         let handler = handler.clone();
+        let dc_cancel = dc_cancel_for_msg.clone();
         Box::pin(async move {
             crate::session_telemetry::counters(session_id).note_transfer();
             if msg.is_string {
-                handle_child_files_control(dc, handler, session_id, &msg.data).await;
+                handle_child_files_control(dc, handler, session_id, &msg.data, dc_cancel).await;
             } else {
                 send_files_json(
                     &dc,
@@ -14221,6 +14277,7 @@ pub fn attach_child_files_handler(
         })
     }));
     on_session_end(&dc, child_end, move || async move {
+        dc_cancel.cancel();
         handler_for_end.end_session().await;
     });
 }
@@ -14230,6 +14287,7 @@ async fn handle_child_files_control(
     handler: crate::files::FilesHandler,
     session_id: bson::oid::ObjectId,
     data: &[u8],
+    dc_cancel: tokio_util::sync::CancellationToken,
 ) {
     let Ok(text) = std::str::from_utf8(data) else {
         debug!(%session_id, "child files: non-UTF8 control frame, dropped");
@@ -14248,6 +14306,7 @@ async fn handle_child_files_control(
             path,
             offset,
             length,
+            if_etag,
         } => {
             if let Err(reason) = crate::files::path_addressed_allowed() {
                 warn!(%session_id, %id, path = %path, "child files: get refused — remote browse disabled");
@@ -14277,7 +14336,9 @@ async fn handle_child_files_control(
                 path,
                 offset,
                 length,
+                if_etag,
                 crate::files::CHILD_OUTGOING_BUFFER_HIGH_BYTES,
+                dc_cancel,
             );
         }
         crate::files::FilesIncoming::Cancel { id } => {
@@ -14295,7 +14356,7 @@ async fn handle_child_files_control(
             .await;
         }
         crate::files::FilesIncoming::Begin { id, .. }
-        | crate::files::FilesIncoming::End { id }
+        | crate::files::FilesIncoming::End { id, .. }
         | crate::files::FilesIncoming::GetFolder { id, .. }
         | crate::files::FilesIncoming::Resume { id, .. }
         | crate::files::FilesIncoming::UploadBegin { id, .. }
@@ -14332,10 +14393,16 @@ pub fn attach_child_upload_files_handler(
         Arc::new(tokio::sync::Mutex::new(None));
     let dc_for_handler = dc.clone();
     let transfer_for_close = transfer_id.clone();
+    let stripe_for_close = bound_stripe_id.clone();
     dc.on_close(Box::new(move || {
         let tid = transfer_for_close.clone();
+        let stripe = stripe_for_close.clone();
         Box::pin(async move {
-            let _ = crate::files::abort_child_upload(session_id, &tid).await;
+            // Drop only this unfinished stripe so sibling stripes and the temp
+            // file survive and the browser can retry this stripe on a new child.
+            // Completed stripes (`eof_seen == true`) stay intact.
+            let sid = stripe.lock().await.clone();
+            let _ = crate::files::drop_child_upload_stripe(session_id, &tid, sid.as_deref()).await;
         })
     }));
     let transfer_for_msg = transfer_id.clone();
@@ -14400,8 +14467,16 @@ pub fn attach_child_upload_files_handler(
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        let _ = crate::files::abort_child_upload(session_id, &transfer_id).await;
                         let msg = format!("{e}");
+                        if msg.contains("retired child upload stripe") {
+                            debug!(%session_id, %transfer_id, %stripe_id, "child upload files: ignoring late chunk for retired stripe");
+                            return;
+                        }
+                        // Do NOT issue a second key-based `abort_child_upload`
+                        // here: `write_child_upload_chunk` already drained,
+                        // cleaned up, and pointer-checked removal of its own
+                        // `Arc<ChildUploadSession>` on fatal errors, so a second
+                        // lookup by key could abort a newer replacement transfer!
                         send_files_json(
                             &dc,
                             &crate::files::FilesOutgoing::Error {
@@ -14416,8 +14491,11 @@ pub fn attach_child_upload_files_handler(
         })
     }));
     let transfer_for_end = transfer_id;
+    let stripe_for_end = bound_stripe_id;
     on_session_end(&dc, child_end, move || async move {
-        let _ = crate::files::abort_child_upload(session_id, &transfer_for_end).await;
+        let sid = stripe_for_end.lock().await.clone();
+        let _ = crate::files::drop_child_upload_stripe(session_id, &transfer_for_end, sid.as_deref())
+            .await;
     });
 }
 
@@ -14461,6 +14539,33 @@ async fn handle_child_upload_files_control(
                     &crate::files::FilesOutgoing::Error {
                         id: &id,
                         message: "transfer_id does not match prepared upload child",
+                    },
+                )
+                .await;
+                return;
+            }
+            // If a prior child already committed this exact transfer (matching
+            // size, sha256, name, rel_path, and dest_path) but its
+            // `files:upload.complete` ACK was lost, replay completion idempotently.
+            if let Some((final_path, bytes, sha256)) =
+                crate::files::lookup_x14_committed_receipt_matching(
+                    session_id,
+                    &id,
+                    size,
+                    &sha256,
+                    &name,
+                    rel_path.as_deref(),
+                    dest_path.as_deref(),
+                )
+            {
+                let path_str = final_path.to_string_lossy();
+                send_files_json(
+                    &dc,
+                    &crate::files::FilesOutgoing::UploadComplete {
+                        id: &id,
+                        path: &path_str,
+                        bytes,
+                        sha256: &sha256,
                     },
                 )
                 .await;
@@ -14515,8 +14620,12 @@ async fn handle_child_upload_files_control(
                     .await;
                 }
                 Err(e) => {
-                    let _ = crate::files::abort_child_upload(session_id, bound_transfer_id).await;
                     let msg = format!("{e}");
+                    if msg.contains("retired child upload stripe") {
+                        debug!(%session_id, %id, %stripe_id, "child upload files: ignoring retired stripe begin");
+                        return;
+                    }
+                    let _ = crate::files::abort_child_upload(session_id, bound_transfer_id).await;
                     send_files_json(
                         &dc,
                         &crate::files::FilesOutgoing::Error {
@@ -14545,6 +14654,10 @@ async fn handle_child_upload_files_control(
                 .await;
                 return;
             }
+            // Finish the live stripe FIRST; only consult a committed receipt if
+            // the live session is already gone (e.g., sibling stripe committed
+            // while this EOF was in flight) so an old same-ID receipt can never
+            // preempt a fresh upload with different destination/content!
             match crate::files::finish_child_upload_stripe(session_id, &id, &stripe_id, bytes).await
             {
                 Ok(crate::files::ChildUploadEofOutcome::StripeWaiting {
@@ -14589,8 +14702,15 @@ async fn handle_child_upload_files_control(
                     .await;
                 }
                 Err(e) => {
-                    let _ = crate::files::abort_child_upload(session_id, bound_transfer_id).await;
                     let msg = format!("{e}");
+                    if msg.contains("retired child upload stripe") {
+                        debug!(%session_id, %id, %stripe_id, "child upload files: ignoring late eof for retired stripe");
+                        return;
+                    }
+                    // Do NOT issue a second key-based `abort_child_upload` here:
+                    // `finish_child_upload_stripe` already drained, cleaned up,
+                    // and pointer-checked removal of its own session Arc on
+                    // fatal errors, avoiding aborting any replacement transfer!
                     send_files_json(
                         &dc,
                         &crate::files::FilesOutgoing::Error {
@@ -14619,7 +14739,7 @@ async fn handle_child_upload_files_control(
         crate::files::FilesIncoming::Get { id, .. }
         | crate::files::FilesIncoming::GetFolder { id, .. }
         | crate::files::FilesIncoming::Begin { id, .. }
-        | crate::files::FilesIncoming::End { id }
+        | crate::files::FilesIncoming::End { id, .. }
         | crate::files::FilesIncoming::Resume { id, .. } => {
             send_files_json(
                 &dc,
@@ -14679,6 +14799,7 @@ async fn handle_files_control(
     handler: crate::files::FilesHandler,
     session_id: bson::oid::ObjectId,
     data: &[u8],
+    dc_cancel: tokio_util::sync::CancellationToken,
 ) {
     let Ok(text) = std::str::from_utf8(data) else {
         debug!(%session_id, bytes = data.len(), "files: non-UTF8 control ignored");
@@ -14737,47 +14858,51 @@ async fn handle_files_control(
                 }
             }
         }
-        crate::files::FilesIncoming::End { id } => match handler.end(&id).await {
-            Ok((path, bytes)) => {
-                info!(%session_id, %id, bytes, path = %path.display(), "files: complete");
-                // FR-101 P3 — the audit gets the name's hash, never the name.
-                crate::session_telemetry::counters(session_id).note_file(
-                    TransferDirection::ToHost,
-                    &path
-                        .file_name()
-                        .map(|n| n.to_string_lossy())
-                        .unwrap_or_default(),
-                    bytes,
-                );
-                let path_str = path.to_string_lossy();
-                send_files_json(
-                    &dc,
-                    &crate::files::FilesOutgoing::Complete {
-                        id: &id,
-                        path: &path_str,
+        crate::files::FilesIncoming::End { id, sha256 } => {
+            match handler.end_verified(&id, sha256.as_deref()).await {
+                Ok((path, bytes, computed_sha256)) => {
+                    info!(%session_id, %id, bytes, path = %path.display(), "files: complete");
+                    // FR-101 P3 — the audit gets the name's hash, never the name.
+                    crate::session_telemetry::counters(session_id).note_file(
+                        TransferDirection::ToHost,
+                        &path
+                            .file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default(),
                         bytes,
-                    },
-                )
-                .await;
+                    );
+                    let path_str = path.to_string_lossy();
+                    send_files_json(
+                        &dc,
+                        &crate::files::FilesOutgoing::Complete {
+                            id: &id,
+                            path: &path_str,
+                            bytes,
+                            sha256: Some(&computed_sha256),
+                        },
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    warn!(%session_id, %id, %e, "files: end failed");
+                    let msg = format!("{e}");
+                    send_files_json(
+                        &dc,
+                        &crate::files::FilesOutgoing::Error {
+                            id: &id,
+                            message: &msg,
+                        },
+                    )
+                    .await;
+                }
             }
-            Err(e) => {
-                warn!(%session_id, %id, %e, "files: end failed");
-                let msg = format!("{e}");
-                send_files_json(
-                    &dc,
-                    &crate::files::FilesOutgoing::Error {
-                        id: &id,
-                        message: &msg,
-                    },
-                )
-                .await;
-            }
-        },
+        }
         crate::files::FilesIncoming::Get {
             id,
             path,
             offset,
             length,
+            if_etag,
         } => {
             if let Err(reason) = crate::files::path_addressed_allowed() {
                 warn!(%session_id, %id, path = %path, "files: get refused — remote browse disabled");
@@ -14800,7 +14925,9 @@ async fn handle_files_control(
                 path,
                 offset,
                 length,
+                if_etag,
                 4 * 1024 * 1024,
+                dc_cancel,
             );
         }
         crate::files::FilesIncoming::GetFolder { id, path, format } => {
@@ -14832,7 +14959,7 @@ async fn handle_files_control(
                 return;
             }
             info!(%session_id, %id, path = %path, "files: get-folder (zip) requested");
-            spawn_outgoing_zip_pump(dc.clone(), handler, session_id, id, path);
+            spawn_outgoing_zip_pump(dc.clone(), handler, session_id, id, path, dc_cancel);
         }
         crate::files::FilesIncoming::Cancel { id } => {
             // rc.19: try both directions. cancel_outgoing flips a
@@ -14840,12 +14967,12 @@ async fn handle_files_control(
             // cancel_incoming clears upload state + removes the
             // .meshharbor-partial/<id>/ staging dir + registry entry so
             // the partial doesn't sit until the 24h orphan sweep.
-            // Browsers send files:cancel on terminal upload failure
-            // (6 reconnect attempts exhausted).
+            // Also abort any active X14 child upload staged for this transfer id.
             let out_cancelled = handler.cancel_outgoing(&id).await;
             let in_cancelled = handler.cancel_incoming(&id).await;
+            let child_aborted = crate::files::abort_child_upload(session_id, &id).await;
             info!(
-                %session_id, %id, out_cancelled, in_cancelled,
+                %session_id, %id, out_cancelled, in_cancelled, child_aborted,
                 "files: cancel requested"
             );
         }
@@ -14899,25 +15026,46 @@ async fn handle_files_control(
         crate::files::FilesIncoming::Resume {
             id,
             offset,
-            sha256_prefix: _,
+            sha256_prefix,
         } => {
-            // rc.19 P2: look up the partial in PARTIAL_REGISTRY (or
-            // on-demand stat under Downloads), truncate the data
-            // file to a 256 KiB-aligned offset, reinstall
-            // IncomingTransfer state in this DC's incoming Mutex,
-            // and reply `files:resumed { id, accepted_offset }`.
-            // sha256_prefix is reserved for v2 — v1 ignores it.
-            match handler.resume_incoming(&id, offset).await {
-                Ok(accepted_offset) => {
+            // If a previous `files:end` already committed this transfer id on
+            // the host but the `files:complete` ACK was lost when the DC
+            // dropped, replay `files:complete` idempotently instead of forcing
+            // a duplicate re-upload.
+            if let Some((path, bytes, computed_sha256)) = handler.lookup_committed_receipt(&id) {
+                info!(
+                    %session_id, %id, bytes, path = %path.display(),
+                    "files: resume replaying committed completion receipt"
+                );
+                let path_str = path.to_string_lossy();
+                send_files_json(
+                    &dc,
+                    &crate::files::FilesOutgoing::Complete {
+                        id: &id,
+                        path: &path_str,
+                        bytes,
+                        sha256: Some(&computed_sha256),
+                    },
+                )
+                .await;
+                return;
+            }
+            match handler
+                .resume_incoming_verified(&id, offset, sha256_prefix.as_deref())
+                .await
+            {
+                Ok(resumed) => {
                     info!(
                         %session_id, %id, requested = %offset,
-                        accepted_offset, "files: resume accepted"
+                        accepted_offset = resumed.accepted_offset,
+                        "files: resume accepted"
                     );
                     send_files_json(
                         &dc,
                         &crate::files::FilesOutgoing::Resumed {
                             id: &id,
-                            accepted_offset,
+                            accepted_offset: resumed.accepted_offset,
+                            prefix_sha256: resumed.prefix_sha256.as_deref(),
                         },
                     )
                     .await;
@@ -14965,35 +15113,65 @@ fn spawn_outgoing_pump_range(
     requested_path: String,
     offset: Option<u64>,
     length: Option<u64>,
+    if_etag: Option<String>,
     backpressure_high: usize,
+    dc_cancel: tokio_util::sync::CancellationToken,
 ) {
     tokio::spawn(async move {
-        // begin_outgoing_range validates the path + denylist + range, opens the
-        // file, and stashes outgoing state. Success → send `Offer`
-        // and start streaming.
-        let offer = match handler
-            .begin_outgoing_range(id.clone(), &requested_path, offset, length)
-            .await
+        if dc_cancel.is_cancelled() {
+            return;
+        }
+        let offer = match or_stopped(
+            &dc_cancel,
+            handler.begin_outgoing_range_checked(
+                id.clone(),
+                &requested_path,
+                offset,
+                length,
+                if_etag.as_deref(),
+            ),
+        )
+        .await
         {
-            Ok(o) => o,
-            Err(e) => {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                if dc_cancel.is_cancelled() {
+                    return;
+                }
                 warn!(%session_id, %id, path = %requested_path, %e, "files: begin_outgoing failed");
                 let msg = format!("{e}");
-                send_files_json(
-                    &dc,
-                    &crate::files::FilesOutgoing::Error {
-                        id: &id,
-                        message: &msg,
-                    },
+                let _ = or_stopped(
+                    &dc_cancel,
+                    send_files_json(
+                        &dc,
+                        &crate::files::FilesOutgoing::Error {
+                            id: &id,
+                            message: &msg,
+                        },
+                    ),
                 )
                 .await;
                 return;
             }
+            Err(_) => {
+                handler.finish_outgoing(&id).await;
+                return;
+            }
         };
+        if dc_cancel.is_cancelled() {
+            offer.cancel.cancel();
+            handler.finish_outgoing(&offer.id).await;
+            return;
+        }
+        let link_dc = dc_cancel.clone();
+        let link_offer = offer.cancel.clone();
+        let link_task = tokio::spawn(async move {
+            tokio::select! {
+                _ = link_dc.cancelled() => link_offer.cancel(),
+                _ = link_offer.cancelled() => {}
+            }
+        });
 
-        // #1730 — from here every message races the stop token too, and the
-        // transfer's state (with the updater's guard) goes FIRST on every
-        // exit: a last message to a peer that vanished may never be sent.
         if or_stopped(
             &offer.cancel,
             send_files_json(
@@ -15003,17 +15181,20 @@ fn spawn_outgoing_pump_range(
                     name: &offer.name,
                     size: offer.size,
                     mime: offer.mime,
+                    offset: Some(offer.offset),
+                    etag: offer.etag.as_deref(),
                 },
             ),
         )
         .await
         .is_err()
         {
+            link_task.abort();
             handler.finish_outgoing(&offer.id).await;
             return;
         }
 
-        let bytes_sent = match pump_outgoing_file_with_limit(
+        let (bytes_sent, segment_sha256) = match pump_outgoing_file_with_hash(
             &dc,
             &handler,
             &offer,
@@ -15022,17 +15203,18 @@ fn spawn_outgoing_pump_range(
         )
         .await
         {
-            Ok(n) => n,
+            Ok(v) => v,
             Err(e) => {
+                link_task.abort();
                 handler.finish_outgoing(&offer.id).await;
-                if offer.cancel.is_cancelled() {
+                if offer.cancel.is_cancelled() || dc_cancel.is_cancelled() {
                     info!(%session_id, id = %offer.id, "files: download stopped (cancelled, or the session ended)");
                     return;
                 }
                 warn!(%session_id, id = %offer.id, %e, "files: pump_outgoing failed");
                 let msg = format!("{e}");
                 let _ = or_stopped(
-                    &offer.cancel,
+                    &dc_cancel,
                     send_files_json(
                         &dc,
                         &crate::files::FilesOutgoing::Error {
@@ -15046,8 +15228,6 @@ fn spawn_outgoing_pump_range(
             }
         };
 
-        // Successful end-of-stream: clear state, then send Eof so the
-        // browser closes the writable cleanly.
         info!(
             %session_id, id = %offer.id, bytes_sent, path = %offer.path.display(),
             "files: outgoing complete"
@@ -15058,17 +15238,21 @@ fn spawn_outgoing_pump_range(
             bytes_sent,
         );
         handler.finish_outgoing(&offer.id).await;
-        let _ = or_stopped(
-            &offer.cancel,
-            send_files_json(
-                &dc,
-                &crate::files::FilesOutgoing::Eof {
-                    id: &offer.id,
-                    bytes: bytes_sent,
-                },
-            ),
-        )
-        .await;
+        link_task.abort();
+        if !offer.cancel.is_cancelled() && !dc_cancel.is_cancelled() {
+            let _ = or_stopped(
+                &dc_cancel,
+                send_files_json(
+                    &dc,
+                    &crate::files::FilesOutgoing::Eof {
+                        id: &offer.id,
+                        bytes: bytes_sent,
+                        sha256: Some(&segment_sha256),
+                    },
+                ),
+            )
+            .await;
+        }
     });
 }
 
@@ -15085,30 +15269,57 @@ fn spawn_outgoing_zip_pump(
     session_id: bson::oid::ObjectId,
     id: String,
     requested_path: String,
+    dc_cancel: tokio_util::sync::CancellationToken,
 ) {
     tokio::spawn(async move {
-        let offer = match handler
-            .begin_outgoing_zip(id.clone(), &requested_path)
-            .await
+        if dc_cancel.is_cancelled() {
+            return;
+        }
+        let offer = match or_stopped(
+            &dc_cancel,
+            handler.begin_outgoing_zip(id.clone(), &requested_path),
+        )
+        .await
         {
-            Ok(o) => o,
-            Err(e) => {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                if dc_cancel.is_cancelled() {
+                    return;
+                }
                 warn!(%session_id, %id, path = %requested_path, %e, "files: begin_outgoing_zip failed");
                 let msg = format!("{e}");
-                send_files_json(
-                    &dc,
-                    &crate::files::FilesOutgoing::Error {
-                        id: &id,
-                        message: &msg,
-                    },
+                let _ = or_stopped(
+                    &dc_cancel,
+                    send_files_json(
+                        &dc,
+                        &crate::files::FilesOutgoing::Error {
+                            id: &id,
+                            message: &msg,
+                        },
+                    ),
                 )
                 .await;
                 return;
             }
+            Err(_) => {
+                handler.finish_outgoing(&id).await;
+                return;
+            }
         };
+        if dc_cancel.is_cancelled() {
+            offer.cancel.cancel();
+            handler.finish_outgoing(&offer.id).await;
+            return;
+        }
+        let link_dc = dc_cancel.clone();
+        let link_offer = offer.cancel.clone();
+        let link_task = tokio::spawn(async move {
+            tokio::select! {
+                _ = link_dc.cancelled() => link_offer.cancel(),
+                _ = link_offer.cancelled() => {}
+            }
+        });
 
-        // #1730 — as the single-file download: every message races the stop
-        // token, and the transfer's state goes first on every exit.
         if or_stopped(
             &offer.cancel,
             send_files_json(
@@ -15118,56 +15329,60 @@ fn spawn_outgoing_zip_pump(
                     name: &offer.name,
                     size: None, // streaming — total unknown
                     mime: offer.mime,
+                    offset: None,
+                    etag: None,
                 },
             ),
         )
         .await
         .is_err()
         {
+            link_task.abort();
             handler.finish_outgoing(&offer.id).await;
             return;
         }
 
-        // Bounded duplex pipe: write side fed by async_zip; read
-        // side fed to the DC. 256 KiB buffer = ~4 of our 64 KiB
-        // chunks before async_zip's writes start blocking. Keeps
-        // memory usage low and gives backpressure-free crash
-        // protection if the DC is wedged.
         const PIPE_BUFFER: usize = 256 * 1024;
         let (writer_half, reader_half) = tokio::io::duplex(PIPE_BUFFER);
         let cancel = offer.cancel.clone();
         let path = offer.path.clone();
         let walk_cancel = cancel.clone();
-        // A shared session walks as its share identity (`None` otherwise).
         let walk_as = handler.shared_identity();
+        let walk_pinned_root = offer.pinned_root.clone();
         let walk_handle = tokio::spawn(async move {
-            crate::files::walk_and_zip_as(writer_half, &path, walk_cancel, walk_as).await
+            crate::files::walk_and_zip_as(
+                writer_half,
+                &path,
+                walk_cancel,
+                walk_as,
+                walk_pinned_root,
+            )
+            .await
         });
 
         let dc_for_pump = dc.clone();
         let pump_cancel = cancel.clone();
         let id_for_pump = offer.id.clone();
         let pump_handle = tokio::spawn(async move {
-            zip_pump_loop(dc_for_pump, reader_half, pump_cancel, id_for_pump).await
+            zip_pump_loop_with_hash(dc_for_pump, reader_half, pump_cancel, id_for_pump).await
         });
 
-        // Wait for both sides. The walk task closes the writer
-        // half; the pump task sees EOF and exits.
         let walk_res = walk_handle.await;
         let pump_res = pump_handle.await;
 
-        let total_bytes = match (walk_res, pump_res) {
-            (Ok(Ok(_count)), Ok(Ok(bytes_sent))) => bytes_sent,
+        let (total_bytes, zip_sha256) = match (walk_res, pump_res) {
+            (Ok(Ok(_count)), Ok(Ok(pair))) => pair,
             (Ok(Err(e)), _) | (_, Ok(Err(e))) => {
+                link_task.abort();
                 handler.finish_outgoing(&offer.id).await;
-                if offer.cancel.is_cancelled() {
+                if offer.cancel.is_cancelled() || dc_cancel.is_cancelled() {
                     info!(%session_id, id = %offer.id, "files: zip download stopped (cancelled, or the session ended)");
                     return;
                 }
                 warn!(%session_id, id = %offer.id, %e, "files: zip pump failed");
                 let msg = format!("{e}");
                 let _ = or_stopped(
-                    &offer.cancel,
+                    &dc_cancel,
                     send_files_json(
                         &dc,
                         &crate::files::FilesOutgoing::Error {
@@ -15180,10 +15395,11 @@ fn spawn_outgoing_zip_pump(
                 return;
             }
             (Err(je), _) | (_, Err(je)) => {
+                link_task.abort();
                 handler.finish_outgoing(&offer.id).await;
                 warn!(%session_id, id = %offer.id, %je, "files: zip pump task panicked");
                 let _ = or_stopped(
-                    &offer.cancel,
+                    &dc_cancel,
                     send_files_json(
                         &dc,
                         &crate::files::FilesOutgoing::Error {
@@ -15208,31 +15424,41 @@ fn spawn_outgoing_zip_pump(
             total_bytes,
         );
         handler.finish_outgoing(&offer.id).await;
-        let _ = or_stopped(
-            &offer.cancel,
-            send_files_json(
-                &dc,
-                &crate::files::FilesOutgoing::Eof {
-                    id: &offer.id,
-                    bytes: total_bytes,
-                },
-            ),
-        )
-        .await;
+        link_task.abort();
+        if !offer.cancel.is_cancelled() && !dc_cancel.is_cancelled() {
+            let _ = or_stopped(
+                &dc_cancel,
+                send_files_json(
+                    &dc,
+                    &crate::files::FilesOutgoing::Eof {
+                        id: &offer.id,
+                        bytes: total_bytes,
+                        sha256: Some(&zip_sha256),
+                    },
+                ),
+            )
+            .await;
+        }
     });
 }
 
-/// Pump bytes from the duplex reader to the DC, applying SCTP
-/// backpressure. Returns total bytes sent. Exits on EOF, the stop
-/// token (a cancel, or the session's end: every await races it,
-/// #1730), or DC failure. Returning drops the reader, which fails the
-/// zip writer's next write, so the walk ends too.
+#[cfg(test)]
 async fn zip_pump_loop<S: DownloadSink>(
+    dc: S,
+    reader: tokio::io::DuplexStream,
+    stop: tokio_util::sync::CancellationToken,
+    id: String,
+) -> anyhow::Result<u64> {
+    let (total, _sha) = zip_pump_loop_with_hash(dc, reader, stop, id).await?;
+    Ok(total)
+}
+
+async fn zip_pump_loop_with_hash<S: DownloadSink>(
     dc: S,
     mut reader: tokio::io::DuplexStream,
     stop: tokio_util::sync::CancellationToken,
     id: String,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<(u64, String)> {
     use tokio::io::AsyncReadExt;
     const CHUNK: usize = 64 * 1024;
     const BACKPRESSURE_HIGH: usize = 4 * 1024 * 1024;
@@ -15240,22 +15466,20 @@ async fn zip_pump_loop<S: DownloadSink>(
     let mut buf = vec![0u8; CHUNK];
     let mut total: u64 = 0;
     let mut last_progress: u64 = 0;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     loop {
         let n = match or_stopped(&stop, reader.read(&mut buf)).await? {
             Ok(0) => break, // EOF — zip writer closed
             Ok(n) => n,
             Err(e) => return Err(anyhow::anyhow!("duplex read: {e}")),
         };
-        // Backpressure on SCTP send buffer. ⚠️ After a drop the buffer
-        // never drains (only a SACK lowers it), so the channel's state ends
-        // the wait too, and the stop token ends it even when the channel
-        // never says it closed.
         while or_stopped(&stop, dc.buffered()).await? > BACKPRESSURE_HIGH {
             or_stopped(&stop, tokio::time::sleep(Duration::from_millis(20))).await?;
             if dc.gone() {
                 return Err(anyhow::anyhow!("the channel closed"));
             }
         }
+        hasher.update(&buf[..n]);
         let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
         or_stopped(&stop, dc.send_chunk(&chunk)).await??;
         total += n as u64;
@@ -15271,16 +15495,15 @@ async fn zip_pump_loop<S: DownloadSink>(
             .await?;
         }
     }
-    Ok(total)
+    let digest = hasher.finish();
+    let mut sha_hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha_hex, "{b:02x}");
+    }
+    Ok((total, sha_hex))
 }
 
-/// Pump a single open file through the DC in 64 KiB chunks. Backs
-/// off when the SCTP send buffer is over 4 MiB to avoid OOMing on
-/// large files. Every await races the offer's stop token (#1730), so
-/// a cancel or the session's end stops it wherever it waits. Returns
-/// the total bytes sent on clean stream exit. `session_id` is whose transfer
-/// it is: each progress report is activity for the session's idle limit
-/// (FR-101 P4b-2), so a long download is never ended as idle.
 #[cfg(test)]
 async fn pump_outgoing_file<S: DownloadSink>(
     dc: &S,
@@ -15291,6 +15514,7 @@ async fn pump_outgoing_file<S: DownloadSink>(
     pump_outgoing_file_with_limit(dc, handler, offer, session_id, 4 * 1024 * 1024).await
 }
 
+#[cfg(test)]
 async fn pump_outgoing_file_with_limit<S: DownloadSink>(
     dc: &S,
     handler: &crate::files::FilesHandler,
@@ -15298,13 +15522,42 @@ async fn pump_outgoing_file_with_limit<S: DownloadSink>(
     session_id: bson::oid::ObjectId,
     backpressure_high: usize,
 ) -> anyhow::Result<u64> {
+    let (total, _sha) =
+        pump_outgoing_file_with_hash(dc, handler, offer, session_id, backpressure_high).await?;
+    Ok(total)
+}
+
+async fn pump_outgoing_file_with_hash<S: DownloadSink>(
+    dc: &S,
+    handler: &crate::files::FilesHandler,
+    offer: &crate::files::OutgoingOffer,
+    session_id: bson::oid::ObjectId,
+    backpressure_high: usize,
+) -> anyhow::Result<(u64, String)> {
     use tokio::io::AsyncReadExt;
     const CHUNK: usize = 64 * 1024;
     let stop = &offer.cancel;
 
     let mut file = or_stopped(stop, handler.open_outgoing(&offer.id)).await??;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     if offer.length == Some(0) {
-        return Ok(0);
+        if let Some(expected_etag) = offer.etag.as_deref() {
+            let actual_etag = crate::files::file_etag_for_tokio_file(&file)
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to verify file version etag: {e}"))?;
+            if actual_etag != expected_etag {
+                return Err(anyhow::anyhow!(
+                    "remote file changed during download (etag mismatch)"
+                ));
+            }
+        }
+        let digest = hasher.finish();
+        let mut sha_hex = String::with_capacity(64);
+        for b in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha_hex, "{b:02x}");
+        }
+        return Ok((0, sha_hex));
     }
     let mut remaining = offer.length;
     let mut buf = vec![0u8; CHUNK];
@@ -15315,11 +15568,6 @@ async fn pump_outgoing_file_with_limit<S: DownloadSink>(
             break;
         }
         let max_read = remaining.map_or(CHUNK, |rem| (rem.min(CHUNK as u64)) as usize);
-        // Backpressure: poll buffered_amount and yield until it
-        // drops below the high-watermark.
-        // ⚠️ After a drop the buffer never drains (only a SACK lowers it):
-        // the channel's state ends the wait too, and the stop token ends
-        // it even when the channel never says it closed.
         while or_stopped(stop, dc.buffered()).await? > backpressure_high.saturating_sub(max_read) {
             or_stopped(stop, tokio::time::sleep(Duration::from_millis(20))).await?;
             if dc.gone() {
@@ -15338,10 +15586,10 @@ async fn pump_outgoing_file_with_limit<S: DownloadSink>(
         if let Some(rem) = &mut remaining {
             *rem = rem.saturating_sub(n as u64);
         }
+        hasher.update(&buf[..n]);
         let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
         or_stopped(stop, dc.send_chunk(&chunk)).await??;
         total += n as u64;
-        // Progress reports every 256 KiB
         if total - last_progress >= 256 * 1024 {
             last_progress = total;
             crate::session_telemetry::counters(session_id).note_transfer();
@@ -15355,7 +15603,26 @@ async fn pump_outgoing_file_with_limit<S: DownloadSink>(
             .await?;
         }
     }
-    Ok(total)
+    // Verify the retained handle's version ETag (dev/ino/ctime on Unix;
+    // volume/file-index/ChangeTime on Windows) did not mutate while reading.
+    // Fail closed if the version lookup itself errors.
+    if let Some(expected_etag) = offer.etag.as_deref() {
+        let actual_etag = crate::files::file_etag_for_tokio_file(&file)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to verify file version etag: {e}"))?;
+        if actual_etag != expected_etag {
+            return Err(anyhow::anyhow!(
+                "remote file changed during download (etag mismatch)"
+            ));
+        }
+    }
+    let digest = hasher.finish();
+    let mut sha_hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha_hex, "{b:02x}");
+    }
+    Ok((total, sha_hex))
 }
 
 async fn handle_files_chunk(

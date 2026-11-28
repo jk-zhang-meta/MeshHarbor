@@ -546,6 +546,33 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Copy a file to or from another device in this org with automatic
+    /// disconnect recovery, offset resume, and atomic commit (`mh cp`).
+    ///
+    /// Unlike `mh scp` (which hands off to system `scp` and aborts on any
+    /// link flap), `mh cp` runs an embedded SFTP client over MeshHarbor SSH
+    /// grants: it writes into a sibling `.meshharbor-cp-*.part` file,
+    /// automatically re-grants and resumes from the exact acknowledged byte
+    /// offset across Wi-Fi drops, DERP failovers, or daemon restarts, verifies
+    /// size & overlap integrity, and commits atomically on completion.
+    ///
+    ///   mh cp model.bin gpu-box:/data/
+    ///   mh cp gpu-box:/data/model.bin ./
+    Cp {
+        /// Source path (local path or `<device>:<remote_path>`).
+        src: String,
+        /// Destination path (`<device>:<remote_path>` or local path).
+        dst: String,
+        /// Per-attempt SSH grant lifetime in seconds. 0 = the server's ceiling.
+        #[arg(long, default_value_t = 0)]
+        session_secs: u64,
+        /// Maximum automatic reconnect attempts after transport failures.
+        #[arg(long, default_value_t = 20)]
+        max_retries: usize,
+        /// Suppress progress output on stderr.
+        #[arg(short = 'q', long)]
+        quiet: bool,
+    },
     /// Copy files to or from another device in this org with your system
     /// `scp`, over the overlay. No password and no key to set up.
     ///
@@ -1362,6 +1389,26 @@ where
                     .await?
             };
             match code {
+                0 => Ok(()),
+                code => std::process::exit(code),
+            }
+        }
+        Command::Cp {
+            src,
+            dst,
+            session_secs,
+            max_retries,
+            quiet,
+        } => {
+            match crate::cpcmd::run(crate::cpcmd::CpOptions {
+                src,
+                dst,
+                session_secs,
+                max_retries,
+                quiet,
+            })
+            .await?
+            {
                 0 => Ok(()),
                 code => std::process::exit(code),
             }
