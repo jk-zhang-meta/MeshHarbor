@@ -10687,7 +10687,12 @@ mod x14_child_upload_tests {
                     } => {
                         assert_eq!(bytes, total_size as u64);
                         assert_eq!(sha256, expected_sha);
-                        assert_eq!(final_path, dir.path().join("archive.bin"));
+                        assert_eq!(
+                            files_dir::strip_verbatim(final_path),
+                            files_dir::strip_verbatim(
+                                std::fs::canonicalize(dir.path()).unwrap().join("archive.bin")
+                            )
+                        );
                     }
                     other => panic!("expected Completed on final stripe, got {other:?}"),
                 }
@@ -10740,7 +10745,14 @@ mod x14_child_upload_tests {
         .unwrap();
         match outcome2 {
             ChildUploadEofOutcome::Completed { final_path, .. } => {
-                assert_eq!(final_path, dir.path().join("archive (2).bin"));
+                assert_eq!(
+                    files_dir::strip_verbatim(final_path),
+                    files_dir::strip_verbatim(
+                        std::fs::canonicalize(dir.path())
+                            .unwrap()
+                            .join("archive (2).bin")
+                    )
+                );
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -10969,7 +10981,8 @@ mod x14_child_upload_tests {
         .expect_err("upload to /etc must be rejected");
         assert!(
             format!("{etc_err:#}").contains("dest_path refused")
-                || format!("{etc_err:#}").contains("/etc"),
+                || format!("{etc_err:#}").contains("/etc")
+                || (cfg!(windows) && format!("{etc_err:#}").contains("must be an absolute path")),
             "{etc_err:#}"
         );
 
@@ -11145,7 +11158,14 @@ mod x14_child_upload_tests {
                     } => {
                         assert_eq!(bytes, total_size as u64);
                         assert_eq!(sha256, expected_sha);
-                        assert_eq!(final_path, dir.path().join("eight-stripes.bin"));
+                        assert_eq!(
+                            files_dir::strip_verbatim(final_path),
+                            files_dir::strip_verbatim(
+                                std::fs::canonicalize(dir.path())
+                                    .unwrap()
+                                    .join("eight-stripes.bin")
+                            )
+                        );
                     }
                     other => panic!("expected Completed on 8th stripe, got {other:?}"),
                 }

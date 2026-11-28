@@ -336,6 +336,29 @@ fn resolve(p: &Path) -> std::io::Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(p)
     };
+    // On Windows, `CreateFileW` / `GetFullPathNameW` (used by `std::fs::canonicalize`)
+    // lexically collapses `missing\..` before touching the filesystem. Verify that
+    // every prefix immediately preceding a `..` component exists as a directory
+    // so `REALPATH` matches POSIX / OpenSSH semantics on Windows too.
+    #[cfg(windows)]
+    {
+        let mut prefix = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::ParentDir => {
+                    let meta = std::fs::metadata(&prefix)?;
+                    if !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotADirectory,
+                            "path component before '..' is not a directory",
+                        ));
+                    }
+                    prefix.push(comp.as_os_str());
+                }
+                other => prefix.push(other.as_os_str()),
+            }
+        }
+    }
     match std::fs::canonicalize(&abs) {
         Ok(c) => Ok(c),
         Err(orig_err) => {

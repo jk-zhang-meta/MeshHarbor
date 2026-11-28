@@ -3633,6 +3633,7 @@ mod tests {
         commit_handle_calls: Arc<AtomicUsize>,
         remove_calls: Arc<AtomicUsize>,
         fail_writes_with_failure: bool,
+        modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
     }
 
     impl TestSftpFs {
@@ -3648,6 +3649,7 @@ mod tests {
             commit_handle_calls: Arc<AtomicUsize>,
             remove_calls: Arc<AtomicUsize>,
             fail_writes_with_failure: bool,
+            modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
         ) -> Self {
             Self {
                 root,
@@ -3662,7 +3664,29 @@ mod tests {
                 commit_handle_calls,
                 remove_calls,
                 fail_writes_with_failure,
+                modes,
             }
+        }
+
+        fn attrs_for(&self, full: &Path, meta: &std::fs::Metadata) -> FileAttributes {
+            #[allow(unused_mut)]
+            let mut attrs = FileAttributes::from(meta);
+            #[cfg(not(unix))]
+            {
+                let ftype = if meta.is_dir() { 0o040000 } else { 0o100000 };
+                let default_mode = if meta.is_dir() { 0o755 } else { 0o644 };
+                let mode = self
+                    .modes
+                    .lock()
+                    .unwrap()
+                    .get(full)
+                    .copied()
+                    .unwrap_or(default_mode);
+                attrs.permissions = Some(ftype | (mode & 0o7777));
+            }
+            #[cfg(unix)]
+            let _ = full;
+            attrs
         }
 
         fn resolve(&self, p: &str) -> PathBuf {
@@ -3761,7 +3785,7 @@ mod tests {
             id: u32,
             filename: String,
             pflags: OpenFlags,
-            _attrs: FileAttributes,
+            attrs: FileAttributes,
         ) -> std::result::Result<Handle, Self::Error> {
             let full = self.resolve(&filename);
             let opts: std::fs::OpenOptions = pflags.into();
@@ -3769,6 +3793,13 @@ mod tests {
                 .open(&full)
                 .await
                 .map_err(Self::map_err)?;
+            if let Some(perms) = attrs.permissions {
+                self.modes
+                    .lock()
+                    .unwrap()
+                    .entry(full.clone())
+                    .or_insert(perms & 0o7777);
+            }
             self.next += 1;
             let handle = self.next.to_string();
             self.handles.insert(handle.clone(), (file, full));
@@ -3836,12 +3867,11 @@ mod tests {
         }
 
         async fn stat(&mut self, id: u32, path: String) -> std::result::Result<Attrs, Self::Error> {
-            let meta = tokio::fs::metadata(self.resolve(&path))
-                .await
-                .map_err(Self::map_err)?;
+            let full = self.resolve(&path);
+            let meta = tokio::fs::metadata(&full).await.map_err(Self::map_err)?;
             Ok(Attrs {
                 id,
-                attrs: FileAttributes::from(&meta),
+                attrs: self.attrs_for(&full, &meta),
             })
         }
 
@@ -3850,12 +3880,13 @@ mod tests {
             id: u32,
             path: String,
         ) -> std::result::Result<Attrs, Self::Error> {
-            let meta = tokio::fs::symlink_metadata(self.resolve(&path))
+            let full = self.resolve(&path);
+            let meta = tokio::fs::symlink_metadata(&full)
                 .await
                 .map_err(Self::map_err)?;
             Ok(Attrs {
                 id,
-                attrs: FileAttributes::from(&meta),
+                attrs: self.attrs_for(&full, &meta),
             })
         }
 
@@ -3864,20 +3895,26 @@ mod tests {
             id: u32,
             handle: String,
         ) -> std::result::Result<Attrs, Self::Error> {
-            let (f, _) = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
+            let (f, full) = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
             let meta = f.metadata().await.map_err(Self::map_err)?;
             Ok(Attrs {
                 id,
-                attrs: FileAttributes::from(&meta),
+                attrs: self.attrs_for(full, &meta),
             })
         }
 
         async fn setstat(
             &mut self,
             id: u32,
-            _path: String,
-            _attrs: FileAttributes,
+            path: String,
+            attrs: FileAttributes,
         ) -> std::result::Result<Status, Self::Error> {
+            if let Some(perms) = attrs.permissions {
+                self.modes
+                    .lock()
+                    .unwrap()
+                    .insert(self.resolve(&path), perms & 0o7777);
+            }
             Ok(Self::ok_status(id))
         }
 
@@ -3887,16 +3924,22 @@ mod tests {
             handle: String,
             attrs: FileAttributes,
         ) -> std::result::Result<Status, Self::Error> {
-            let (f, _) = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
+            let (f, full) = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
             if let Some(size) = attrs.size {
                 f.set_len(size).await.map_err(Self::map_err)?;
             }
-            #[cfg(unix)]
             if let Some(perms) = attrs.permissions {
-                use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(std::fs::Permissions::from_mode(perms & 0o777))
-                    .await
-                    .map_err(Self::map_err)?;
+                self.modes
+                    .lock()
+                    .unwrap()
+                    .insert(full.clone(), perms & 0o7777);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    f.set_permissions(std::fs::Permissions::from_mode(perms & 0o777))
+                        .await
+                        .map_err(Self::map_err)?;
+                }
             }
             Ok(Self::ok_status(id))
         }
@@ -3907,9 +3950,11 @@ mod tests {
             filename: String,
         ) -> std::result::Result<Status, Self::Error> {
             self.remove_calls.fetch_add(1, Ordering::SeqCst);
-            tokio::fs::remove_file(self.resolve(&filename))
+            let full = self.resolve(&filename);
+            tokio::fs::remove_file(&full)
                 .await
                 .map_err(Self::map_err)?;
+            self.modes.lock().unwrap().remove(&full);
             Ok(Self::ok_status(id))
         }
 
@@ -3920,15 +3965,18 @@ mod tests {
             attrs: FileAttributes,
         ) -> std::result::Result<Status, Self::Error> {
             let full = self.resolve(&path);
-            let mut builder = std::fs::DirBuilder::new();
+            let mode = attrs.permissions.map_or(0o755, |m| m & 0o7777);
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(attrs.permissions.map_or(0o755, |m| m & 0o7777));
-            }
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(mode);
+                b
+            };
             #[cfg(not(unix))]
-            let _ = &attrs;
+            let builder = std::fs::DirBuilder::new();
             builder.create(&full).map_err(Self::map_err)?;
+            self.modes.lock().unwrap().insert(full, mode);
             Ok(Self::ok_status(id))
         }
 
@@ -4066,6 +4114,7 @@ mod tests {
         commit_handle_calls: Arc<AtomicUsize>,
         remove_calls: Arc<AtomicUsize>,
         fail_writes_with_failure: bool,
+        modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
         on_attempt_start: Option<Box<dyn Fn(usize, &Path) + Send + Sync>>,
     }
 
@@ -4084,6 +4133,7 @@ mod tests {
                 commit_handle_calls: Arc::new(AtomicUsize::new(0)),
                 remove_calls: Arc::new(AtomicUsize::new(0)),
                 fail_writes_with_failure: false,
+                modes: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 on_attempt_start: None,
             }
         }
@@ -4110,6 +4160,7 @@ mod tests {
             let commit_calls = self.commit_handle_calls.clone();
             let remove_calls = self.remove_calls.clone();
             let fail_writes = self.fail_writes_with_failure;
+            let modes = self.modes.clone();
             tokio::spawn(async move {
                 russh_sftp::server::run(
                     server_stream,
@@ -4124,6 +4175,7 @@ mod tests {
                         commit_calls,
                         remove_calls,
                         fail_writes,
+                        modes,
                     ),
                 )
                 .await;
@@ -4319,16 +4371,22 @@ mod tests {
         let clean_prefix_sha = hex::encode(Sha256::digest(&payload[..prefix_len]));
         let mut corrupt_prefix = payload[..prefix_len].to_vec();
         corrupt_prefix[40_000] ^= 0xFF;
-        tokio::fs::write(&part, &corrupt_prefix).await.unwrap();
+        {
+            use std::io::Write;
+            let mut pf = open_local_private_no_follow(&part, true, true, true).unwrap();
+            pf.write_all(&corrupt_prefix).unwrap();
+        }
         let meta = DownloadMeta {
             remote_size: payload.len() as u64,
             remote_mtime: rm_attrs.mtime,
             prefix_bytes: prefix_len as u64,
             prefix_sha256: clean_prefix_sha,
         };
-        tokio::fs::write(&meta_file, serde_json::to_vec(&meta).unwrap())
-            .await
-            .unwrap();
+        {
+            use std::io::Write;
+            let mut mf = open_local_private_no_follow(&meta_file, true, true, true).unwrap();
+            mf.write_all(&serde_json::to_vec(&meta).unwrap()).unwrap();
+        }
 
         let mut connector = FaultySftpConnector::new(remote_root, vec![None]);
         let outcome =
@@ -4365,16 +4423,22 @@ mod tests {
         ensure_local_private_stage_dir(part.parent().unwrap()).unwrap();
         let meta_file = local_meta_path(&part);
         let prefix_len = 160 * 1024usize;
-        tokio::fs::write(&part, &original[..prefix_len]).await.unwrap();
+        {
+            use std::io::Write;
+            let mut pf = open_local_private_no_follow(&part, true, true, true).unwrap();
+            pf.write_all(&original[..prefix_len]).unwrap();
+        }
         let meta = DownloadMeta {
             remote_size: mutated.len() as u64,
             remote_mtime: rm_attrs.mtime,
             prefix_bytes: prefix_len as u64,
             prefix_sha256: hex::encode(Sha256::digest(&original[..prefix_len])),
         };
-        tokio::fs::write(&meta_file, serde_json::to_vec(&meta).unwrap())
-            .await
-            .unwrap();
+        {
+            use std::io::Write;
+            let mut mf = open_local_private_no_follow(&meta_file, true, true, true).unwrap();
+            mf.write_all(&serde_json::to_vec(&meta).unwrap()).unwrap();
+        }
 
         let mut connector = FaultySftpConnector::new(remote_root, vec![None]);
         let outcome =
