@@ -28,7 +28,7 @@
         icon="mdi-arrow-left"
         variant="text"
         class="rc-tb-back"
-        :to="isExternal ? { name: 'home' } : { name: 'devices', params: { tenantId } }"
+        :to="isExternal ? { name: 'dashboard' } : { name: 'devices', params: { tenantId } }"
         :aria-label="isExternal ? t('remote.viewer.tb.backToConnect') : t('remote.viewer.tb.backToDevices')"
       />
       <v-toolbar-title class="d-flex align-center text-truncate">
@@ -5589,7 +5589,7 @@ function connectSession() {
   if (isExternal) {
     const auth = takeExternalSession()
     if (!auth) {
-      void router.replace({ name: 'home' })
+      void router.replace({ name: 'dashboard' })
       return
     }
     void rc.connectExternal(auth)

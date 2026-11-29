@@ -575,16 +575,18 @@
                 <p class="text-body-2">
                   {{ $t('mh.dev.noneHint') }}
                 </p>
-                <!-- FR-12 — the empty state is exactly where the tour helps. -->
+                <!-- Link to static docs from the empty state. -->
                 <v-btn
                   size="small"
                   variant="text"
                   color="primary"
-                  prepend-icon="mdi-school-outline"
-                  :to="{ name: 'tutorial', params: { tenantId }, hash: '#devices' }"
+                  prepend-icon="mdi-book-open-page-variant-outline"
+                  :href="appPath('/docs/')"
+                  target="_blank"
+                  rel="noopener noreferrer"
                   class="mt-2"
                 >
-                  {{ $t('mh.dev.walkThrough') }}
+                  {{ $t('mh.layout.docs') }}
                 </v-btn>
               </template>
             </div>
@@ -624,11 +626,13 @@
               size="small"
               variant="text"
               color="primary"
-              prepend-icon="mdi-school-outline"
-              :to="{ name: 'tutorial', params: { tenantId }, hash: '#devices' }"
+              prepend-icon="mdi-book-open-page-variant-outline"
+              :href="appPath('/docs/')"
+              target="_blank"
+              rel="noopener noreferrer"
               class="mt-2"
             >
-              {{ $t('mh.dev.walkThrough') }}
+              {{ $t('mh.layout.docs') }}
             </v-btn>
           </template>
         </div>
@@ -1545,6 +1549,7 @@ import {
 } from '@/stores/agents'
 import { codecChips, permissionWarnings } from './agentCodecChips'
 import { keepBusyBriefTitle } from '@/composables/keepBusy'
+import { appPath } from '@/utils/deployment'
 import { credentialChip } from '@/utils/credentialExpiry'
 import { updateStallChip } from '@/utils/updateStall'
 import { refusalShort, updateRefusal } from '@/utils/updateRefusal'
