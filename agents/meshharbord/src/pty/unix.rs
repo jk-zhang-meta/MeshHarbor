@@ -99,6 +99,45 @@ fn open_pty(size: WinSize) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
+fn is_locale_env_key(key: &str) -> bool {
+    key == "LANG" || key.starts_with("LC_")
+}
+
+/// Probe whether `value` is an installed locale on this host for `key` via
+/// thread-safe POSIX `newlocale(3)` / `freelocale(3)`.
+fn locale_is_available(key: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let Ok(c_val) = std::ffi::CString::new(value) else {
+        return false;
+    };
+    let mask = match key {
+        "LC_CTYPE" => libc::LC_CTYPE_MASK,
+        "LC_NUMERIC" => libc::LC_NUMERIC_MASK,
+        "LC_TIME" => libc::LC_TIME_MASK,
+        "LC_COLLATE" => libc::LC_COLLATE_MASK,
+        "LC_MONETARY" => libc::LC_MONETARY_MASK,
+        "LC_MESSAGES" => libc::LC_MESSAGES_MASK,
+        _ => libc::LC_ALL_MASK,
+    };
+    // SAFETY: `c_val` is NUL-terminated; `newlocale` with a null base tests the
+    // locale without mutating global process state, and we immediately free it.
+    let loc = unsafe { libc::newlocale(mask, c_val.as_ptr(), std::ptr::null_mut()) };
+    if loc.is_null() {
+        false
+    } else {
+        unsafe { libc::freelocale(loc) };
+        true
+    }
+}
+
+fn fallback_utf8_locale() -> Option<&'static str> {
+    ["C.UTF-8", "C.utf8", "en_US.UTF-8"]
+        .into_iter()
+        .find(|cand| locale_is_available("LANG", cand))
+}
+
 /// Which shell to run when the client asked for a login shell.
 ///
 /// `$SHELL` is deliberately NOT consulted: it describes the DAEMON's
@@ -185,7 +224,30 @@ impl PtyProcess {
                 term
             },
         );
+        // Strip inherited locale variables that are not installed on this host
+        // (e.g. a daemon inheriting `LANG=en_SG.UTF-8` when glibc only ships
+        // `C.UTF-8`/`en_US.UTF-8`), falling back to an installed UTF-8 locale
+        // when no valid `LANG` survives.
+        let mut lang_valid = false;
+        for (k, v) in std::env::vars() {
+            if is_locale_env_key(&k) {
+                if locale_is_available(&k, &v) {
+                    if k == "LANG" {
+                        lang_valid = true;
+                    }
+                } else {
+                    cmd.env_remove(&k);
+                }
+            }
+        }
+        if !lang_valid && let Some(fallback) = fallback_utf8_locale() {
+            cmd.env("LANG", fallback);
+        }
         for (k, v) in meshharbor_node_core::pty_resume::filter_open_env(extra_env) {
+            if is_locale_env_key(&k) && !locale_is_available(&k, &v) {
+                debug!(key = %k, value = %v, "dropping unsupported client locale");
+                continue;
+            }
             cmd.env(k, v);
         }
 
@@ -805,6 +867,104 @@ mod tests {
         assert!(
             err.contains("console_user"),
             "the refusal must name the mode, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_forwarded_locale_is_rejected_without_bash_setlocale_warning() {
+        let extra_env = vec![
+            ("LANG".to_string(), "xx_NONEXISTENT_999.UTF-8".to_string()),
+            (
+                "LC_CTYPE".to_string(),
+                "xx_NONEXISTENT_999.UTF-8".to_string(),
+            ),
+            (
+                "LC_COLLATE".to_string(),
+                "xx_NONEXISTENT_999.UTF-8".to_string(),
+            ),
+            ("LC_NUMERIC".to_string(), "C".to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+        ];
+        // Run an interactive-like bash login check that forces bash to call
+        // `setlocale()` on LANG/LC_* and prints the resulting env.
+        let mut pty = PtyProcess::spawn_with_env(
+            Some(
+                "bash -c 'printf \"LANG=%s\\nLC_CTYPE=%s\\nLC_NUMERIC=%s\\nCOLORTERM=%s\\n\" \"$LANG\" \"$LC_CTYPE\" \"$LC_NUMERIC\" \"$COLORTERM\"'",
+            ),
+            "xterm-256color",
+            WinSize { cols: 80, rows: 24 },
+            &crate::exec::RunAs::Daemon,
+            &extra_env,
+        )
+        .expect("spawn pty with unsupported forwarded locale");
+
+        let mut output = Vec::new();
+        let mut buf = [0u8; 1024];
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Ok(n) = pty.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await;
+        let _ = pty.wait().await;
+
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            !text.contains("setlocale"),
+            "shell must not emit setlocale warnings for unsupported forwarded locales; got:\n{text}"
+        );
+        assert!(
+            !text.contains("xx_NONEXISTENT_999.UTF-8"),
+            "unsupported locale value must be dropped before exec; got:\n{text}"
+        );
+        assert!(
+            text.contains("LC_NUMERIC=C"),
+            "supported locale values must still be forwarded; got:\n{text}"
+        );
+        assert!(
+            text.contains("COLORTERM=truecolor"),
+            "non-locale allowlisted env vars must still be forwarded; got:\n{text}"
+        );
+
+        // Also exercise a real login shell (`command = None`, i.e. `-bash`),
+        // which is what emits `-bash: warning: setlocale: ...` on startup.
+        let mut login_pty = PtyProcess::spawn_with_env(
+            None,
+            "xterm-256color",
+            WinSize { cols: 80, rows: 24 },
+            &crate::exec::RunAs::Daemon,
+            &extra_env,
+        )
+        .expect("spawn login pty with unsupported forwarded locale");
+        let handle = login_pty.handle();
+        handle
+            .write_all(b"echo LOGIN_LOCALE_OK; exit\n")
+            .await
+            .expect("write login probe");
+        drop(handle);
+
+        let mut login_out = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Ok(n) = login_pty.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                login_out.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await;
+        let _ = login_pty.wait().await;
+        let login_text = String::from_utf8_lossy(&login_out);
+        assert!(
+            login_text.contains("LOGIN_LOCALE_OK"),
+            "login shell should run cleanly; got:\n{login_text}"
+        );
+        assert!(
+            !login_text.contains("setlocale"),
+            "login shell must not emit setlocale warnings; got:\n{login_text}"
         );
     }
 }
