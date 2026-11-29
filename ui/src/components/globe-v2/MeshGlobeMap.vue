@@ -932,7 +932,7 @@
                 </div>
                 <div v-if="selectedNode.zoneDeviceCount != null" class="mh-gv2-fact" data-testid="globe-v2-zone-devices">
                   <dt>{{ $t('mh.backbone.zoneDevicesLabel') }}</dt>
-                  <dd class="mh-mono">{{ $t('mh.backbone.deviceCountShort', { n: selectedNode.zoneDeviceCount }) }}</dd>
+                  <dd class="mh-mono">{{ $t('mh.backbone.deviceCountShort', { n: selectedNode.zoneDeviceCount }, selectedNode.zoneDeviceCount) }}</dd>
                 </div>
                 <div v-if="selectedNode.managementEntry" class="mh-gv2-fact" data-testid="globe-v2-mgmt-entry">
                   <dt>{{ $t('mh.mesh.panel.managementEntry') }}</dt>
@@ -1115,7 +1115,7 @@
                   <div v-for="dir in selectedBackboneLinkDirections" :key="dir.label" class="mh-gv2-fact">
                     <dt>{{ dir.label }}</dt>
                     <dd class="mh-mono">
-                      {{ dir.carrier }}<template v-if="dir.rttMs != null"> · {{ dir.rttMs }} ms</template><template v-if="dir.stalled"> · {{ $t('mh.mesh.stalled') }}</template>
+                      {{ carrierLabel(dir.carrier) }}<template v-if="dir.rttMs != null"> · {{ dir.rttMs }} ms</template><template v-if="dir.stalled"> · {{ $t('mh.mesh.stalled') }}</template>
                     </dd>
                   </div>
                 </template>
@@ -1135,7 +1135,7 @@
                     {{
                       selectedBackboneArc.reports === 1
                         ? $t('mh.mesh.panel.oneSided')
-                        : $t('mh.mesh.panel.reportsCount', { n: selectedBackboneArc.reports })
+                        : $t('mh.mesh.panel.reportsCount', { n: selectedBackboneArc.reports }, selectedBackboneArc.reports)
                     }}
                   </dd>
                 </div>
@@ -2127,6 +2127,7 @@ function carrierTokenColor(cls: string): string {
 
 function carrierLabel(cls: string): string {
   if (cls === 'stalled') return t('mh.mesh.stalled')
+  if (cls === 'relay:org_relay') return t('mh.mesh.carriers.org_relay')
   const key = `mh.mesh.carriers.${cls}`
   const tr = t(key)
   return tr === key ? cls : tr
@@ -3490,7 +3491,7 @@ function handleMapMouseMove(e: maplibregl.MapMouseEvent): void {
         const zoneBits: string[] = []
         if (hitBb.zoneName) zoneBits.push(hitBb.zoneName)
         if (hitBb.zoneDeviceCount != null) {
-          zoneBits.push(t('mh.backbone.deviceCountShort', { n: hitBb.zoneDeviceCount }))
+          zoneBits.push(t('mh.backbone.deviceCountShort', { n: hitBb.zoneDeviceCount }, hitBb.zoneDeviceCount))
         }
         const entry = hitBb.node.managementEntry
         const entryTip = entry

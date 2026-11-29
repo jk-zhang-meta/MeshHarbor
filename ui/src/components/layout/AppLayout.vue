@@ -42,15 +42,18 @@
 
       <v-divider />
 
-      <!-- Organization switcher: current org + dropdown (switch orgs,
-           create a new one, back to the picker). -->
+      <!-- Organization switcher: plain title when only 1 org; dropdown switcher when > 1 orgs exist. -->
       <v-list v-if="!railActive" density="compact">
-        <v-menu @update:model-value="(open: boolean) => open && orgBadges.fetchSummary()">
+        <v-menu
+          v-if="tenantStore.tenants.length > 1"
+          @update:model-value="(open: boolean) => open && orgBadges.fetchSummary()"
+        >
           <template #activator="{ props: menuProps }">
             <v-list-item
               v-bind="menuProps"
               :title="tenantStore.current?.name || t('mh.layout.selectOrg')"
               prepend-icon="mdi-domain"
+              data-testid="org-switcher-trigger"
             >
               <template #append>
                 <!-- P4 — dot = some OTHER org has unread activity -->
@@ -67,25 +70,25 @@
           </template>
           <v-list density="compact">
             <v-list-item
-              v-for="t in tenantStore.tenants"
-              :key="t.id"
-              :title="t.name"
-              :subtitle="t.slug"
-              :active="tenantStore.current?.id === t.id"
+              v-for="tenant in tenantStore.tenants"
+              :key="tenant.id"
+              :title="tenant.name"
+              :subtitle="tenant.slug"
+              :active="tenantStore.current?.id === tenant.id"
               prepend-icon="mdi-domain"
-              @click="selectTenant(t)"
+              @click="selectTenant(tenant)"
             >
               <template #append>
                 <!-- P4 — per-org badges: unread notifications, plus an
                      amber marker when devices went offline/stale while parked -->
                 <v-badge
-                  v-if="tenantStore.current?.id !== t.id && orgBadges.badgeCount(t.id) > 0"
-                  :content="orgBadges.badgeCount(t.id)"
+                  v-if="tenantStore.current?.id !== tenant.id && orgBadges.badgeCount(tenant.id) > 0"
+                  :content="orgBadges.badgeCount(tenant.id)"
                   color="error"
                   inline
                 />
                 <v-icon
-                  v-if="tenantStore.current?.id !== t.id && orgBadges.hasDeviceEvents(t.id)"
+                  v-if="tenantStore.current?.id !== tenant.id && orgBadges.hasDeviceEvents(tenant.id)"
                   size="x-small"
                   color="warning"
                   class="ml-1"
@@ -107,198 +110,119 @@
             />
           </v-list>
         </v-menu>
+        <v-list-item
+          v-else
+          :title="tenantStore.current?.name || t('mh.layout.selectOrg')"
+          prepend-icon="mdi-domain"
+          data-testid="org-title-static"
+        />
       </v-list>
 
       <v-divider />
 
-      <!-- 0.5.0 Reorganized sidebar: clear domain sections, zero duplicate
-           icons, direct access to Live Monitoring & History, clean personal &
-           platform separation. -->
-      <v-list v-if="tenantId" v-model:opened="openGroups" density="compact" nav class="nav-main-list">
+      <!-- Calm, flat 7–8 item sidebar IA: zero collapsible sub-trees. -->
+      <v-list v-if="tenantId" density="compact" nav class="nav-main-list">
         <!-- 1. Workspace -->
         <v-list-subheader v-if="!railActive" class="nav-section-header">
-          {{ $t('nav.sectionWorkspace') }}
+          {{ t('nav.sectionWorkspace') }}
         </v-list-subheader>
         <v-list-item
           :to="`/tenant/${tenantId}`"
           prepend-icon="mdi-view-dashboard-outline"
-          :title="$t('nav.dashboard')"
+          :title="t('mh.nav.overview')"
           exact
+          data-testid="nav-overview"
         />
-        <!-- Devices-first: collapsible group listing the fleet's AGENTS. -->
-        <v-list-group v-if="showFleetNav" value="devices" class="nav-entity-group">
-          <template #activator="{ props: groupProps }">
-            <v-list-item v-bind="groupProps" prepend-icon="mdi-monitor-multiple" :title="$t('nav.devices')">
-              <template #append>
-                <v-btn
-                  icon="mdi-view-grid-outline"
-                  size="x-small"
-                  variant="text"
-                  :to="`/tenant/${tenantId}/devices`"
-                  :title="t('mh.layout.openDevices')"
-                  :aria-label="t('mh.layout.openDevices')"
-                  @click.stop
-                />
-              </template>
-            </v-list-item>
-          </template>
-          <v-text-field
-            v-if="!railActive"
-            v-model="deviceNav.query.value"
-            density="compact"
-            variant="solo-filled"
-            flat
-            hide-details
-            clearable
-            prepend-inner-icon="mdi-magnify"
-            :placeholder="$t('common.search')"
-            class="mx-2 my-1 nav-search"
-            :aria-label="t('mh.layout.searchDevices')"
-          />
-          <v-list-item
-            v-for="d in deviceNav.items.value"
-            :key="d.id"
-            :to="caps.has('remote') ? `/tenant/${tenantId}/agent/${d.id}/remote` : undefined"
-            :title="d.name"
-            :disabled="d.presence === 'offline'"
-            density="compact"
-          >
-            <template #prepend>
-              <span
-                class="mh-presence__dot mr-3"
-                :class="`mh-presence--${d.presence === 'online' || d.presence === 'stale' ? d.presence : 'offline'}`"
-                aria-hidden="true"
-              />
-            </template>
-          </v-list-item>
-          <v-list-item
-            v-if="deviceNav.searching.value"
-            density="compact"
-            :title="$t('common.loading')"
-            disabled
-          />
-          <v-list-item
-            v-else-if="deviceNav.hasMore.value"
-            density="compact"
-            class="text-medium-emphasis"
-            :title="$t('common.loadMore')"
-            prepend-icon="mdi-chevron-down"
-            @click="deviceNav.loadMore()"
-          />
-        </v-list-group>
+        <v-list-item
+          v-if="showFleetNav"
+          :to="`/tenant/${tenantId}/devices`"
+          :active="isDevicesActive"
+          prepend-icon="mdi-monitor-multiple"
+          :title="t('mh.nav.devices')"
+          data-testid="nav-devices"
+        />
         <v-list-item
           v-if="showFleetNav"
           :to="`/tenant/${tenantId}/gpu`"
           prepend-icon="mdi-expansion-card"
-          :title="$t('nav.gpuServers')"
+          :title="t('nav.gpuServers')"
           data-testid="nav-gpu-servers"
         />
-        <v-list-group v-if="showFleetNav && caps.has('network')" value="network">
-          <template #activator="{ props: groupProps }">
-            <v-list-item v-bind="groupProps" prepend-icon="mdi-lan" :title="$t('nav.network')" />
-          </template>
-          <v-list-item :to="`/tenant/${tenantId}/network/acl`" prepend-icon="mdi-shield-key" :title="$t('nav.tunnelAcl')" />
-          <v-list-item :to="`/tenant/${tenantId}/network/subnet-routes`" prepend-icon="mdi-lan-connect" :title="$t('nav.subnetRoutes')" />
-          <v-list-item :to="`/tenant/${tenantId}/network/dns`" prepend-icon="mdi-dns" :title="$t('nav.magicDns')" />
-          <v-list-item :to="`/tenant/${tenantId}/network/inventory`" prepend-icon="mdi-format-list-bulleted-type" :title="$t('nav.netInventory')" />
-          <v-list-item :to="`/tenant/${tenantId}/network/forwards`" prepend-icon="mdi-transit-connection-variant" :title="$t('nav.managedForwards')" />
-          <v-list-item :to="`/tenant/${tenantId}/network/servers`" prepend-icon="mdi-earth" :title="$t('nav.serverTopology')" />
-        </v-list-group>
+        <v-list-item
+          v-if="showFleetNav && caps.has('network')"
+          :to="`/tenant/${tenantId}/network/servers`"
+          :active="isNetworkActive"
+          prepend-icon="mdi-lan"
+          :title="t('nav.network')"
+          data-testid="nav-network"
+        />
 
-        <!-- 2. Monitoring & Audit -->
+        <!-- 2. Operations -->
         <template v-if="canSeeMonitoring || canSeeExecAudit">
           <v-divider class="my-2" />
           <v-list-subheader v-if="!railActive" class="nav-section-header">
-            {{ $t('nav.sectionMonitoring') }}
+            {{ t('mh.nav.sectionOperations') }}
           </v-list-subheader>
           <v-list-item
-            v-if="canSeeMonitoring"
-            :to="`/tenant/${tenantId}/monitoring/live`"
+            :to="monitoringTarget"
+            :active="isMonitoringActive"
             prepend-icon="mdi-radar"
-            :title="$t('nav.monitoringLive')"
-            data-testid="nav-monitoring-live"
-          />
-          <v-list-item
-            v-if="canSeeMonitoring"
-            :to="`/tenant/${tenantId}/monitoring/history`"
-            prepend-icon="mdi-history"
-            :title="$t('nav.monitoringHistory')"
-            data-testid="nav-monitoring-history"
-          />
-          <v-list-item
-            v-if="canSeeExecAudit"
-            :to="`/tenant/${tenantId}/monitoring/exec`"
-            prepend-icon="mdi-console-line"
-            :title="$t('nav.execAudit')"
+            :title="t('mh.nav.monitoring')"
+            data-testid="nav-monitoring"
           />
         </template>
-
-        <!-- 3. Organization -->
-        <v-divider class="my-2" />
-        <v-list-subheader v-if="!railActive" class="nav-section-header">
-          {{ $t('nav.sectionOrganization') }}
-        </v-list-subheader>
-        <v-list-item
-          :to="`/tenant/${tenantId}/admin/members`"
-          prepend-icon="mdi-account-group-outline"
-          :title="$t('nav.members')"
-        />
-        <v-list-item
-          :to="`/tenant/${tenantId}/admin/roles`"
-          prepend-icon="mdi-shield-account-outline"
-          :title="$t('nav.roles')"
-        />
-        <v-list-item
-          v-if="canInvite"
-          :to="`/tenant/${tenantId}/invites`"
-          prepend-icon="mdi-account-plus-outline"
-          :title="$t('nav.invites')"
-        />
-        <v-list-item
-          :to="`/tenant/${tenantId}/admin/settings`"
-          prepend-icon="mdi-tune-variant"
-          :title="$t('nav.orgSettings')"
-        />
       </v-list>
 
-      <!-- 4. Personal Space -->
+      <!-- 3. Personal -->
       <v-divider class="my-1" />
       <v-list density="compact" nav class="nav-secondary-list">
         <v-list-subheader v-if="!railActive" class="nav-section-header">
-          {{ $t('nav.sectionPersonal') }}
+          {{ t('nav.sectionPersonal') }}
         </v-list-subheader>
         <v-list-item
           :to="{ path: '/my-devices', query: route.query.desktop === '1' ? { desktop: '1' } : {} }"
+          :active="isPersonalActive"
           prepend-icon="mdi-laptop"
-          :title="$t('mh.nav.myDevices')"
+          :title="t('mh.nav.myDevices')"
           data-testid="personal-devices-nav"
-        />
-        <v-list-item
-          :to="{ path: '/device-shares', query: route.query.desktop === '1' ? { desktop: '1' } : {} }"
-          prepend-icon="mdi-share-variant-outline"
-          :title="$t('mh.nav.deviceShares')"
-          data-testid="device-shares-nav"
         />
       </v-list>
 
-      <!-- 5. Platform Operations (global; visible only to platform admins / approval owner) -->
+      <!-- 4. Admin (visible when user holds admin / member / invite / policy permissions) -->
+      <template v-if="tenantId && showAdminNav">
+        <v-divider class="my-1" />
+        <v-list density="compact" nav class="nav-secondary-list">
+          <v-list-subheader v-if="!railActive" class="nav-section-header">
+            {{ t('mh.nav.sectionAdmin') }}
+          </v-list-subheader>
+          <v-list-item
+            :to="`/tenant/${tenantId}/admin/members`"
+            :active="isOrganizationActive"
+            prepend-icon="mdi-office-building-cog-outline"
+            :title="t('mh.nav.organization')"
+            data-testid="nav-organization"
+          />
+        </v-list>
+      </template>
+
+      <!-- 5. Platform (global; visible only to platform admins / approval owner) -->
       <template v-if="isPlatformAdmin || accountApproval.isOwner">
         <v-divider class="my-1" />
         <v-list density="compact" nav class="nav-secondary-list">
           <v-list-subheader v-if="!railActive" class="nav-section-header">
-            {{ $t('nav.sectionPlatform') }}
+            {{ t('nav.sectionPlatform') }}
           </v-list-subheader>
           <v-list-item
             v-if="isPlatformAdmin"
             to="/observability"
             prepend-icon="mdi-chart-timeline-variant-shimmer"
-            :title="$t('nav.observability')"
+            :title="t('nav.observability')"
           />
           <v-list-item
             v-if="accountApproval.isOwner"
             to="/account-approval"
             prepend-icon="mdi-account-check-outline"
-            :title="$t('mh.nav.accountApprovals')"
+            :title="t('mh.nav.accountApprovals')"
             data-testid="account-approval-nav"
           />
         </v-list>
@@ -327,15 +251,6 @@
 
       <template #append>
         <v-btn icon="mdi-magnify" size="small" :aria-label="t('common.search')" @click="showSearch = true" />
-        <v-btn
-          v-if="tenantId"
-          icon="mdi-help-circle-outline"
-          size="small"
-          class="d-none d-sm-inline-flex"
-          :title="$t('nav.tutorial')"
-          :aria-label="$t('nav.tutorial')"
-          :to="{ name: 'tutorial', params: { tenantId } }"
-        />
         <v-btn
           :icon="isDark ? 'mdi-weather-sunny' : 'mdi-weather-night'"
           size="small"
@@ -391,12 +306,6 @@
           <v-list density="compact">
             <v-list-item prepend-icon="mdi-account" :title="t('mh.layout.profile')" @click="goToProfile" />
             <v-list-item
-              v-if="tenantId"
-              prepend-icon="mdi-school-outline"
-              :title="$t('nav.tutorial')"
-              :to="{ name: 'tutorial', params: { tenantId } }"
-            />
-            <v-list-item
               prepend-icon="mdi-book-open-variant"
               :title="t('mh.layout.docs')"
               :href="appPath('/docs/')"
@@ -445,8 +354,6 @@
       <keyed-router-view />
     </v-main>
 
-    <spotlight-tour v-if="!embedChromeHidden" />
-
     <!-- Global search dialog -->
     <search-dialog v-model="showSearch" />
 
@@ -491,21 +398,15 @@ import { LOCALES, setLocale } from '@/plugins/i18n'
 import { useAuth } from '@/composables/useAuth'
 import { useAccountApprovalStore } from '@/stores/accountApproval'
 import { useBrand } from '@/composables/useBrand'
-import { PRODUCT_TITLE } from '@/utils/product'
-import SpotlightTour from '@/components/tutorial/SpotlightTour.vue'
-import { useSpotlightTour } from '@/composables/useSpotlightTour'
-import { usePageViews } from '@/composables/usePageViews'
 import { useRouteTenantSync } from '@/composables/useRouteTenantSync'
 import { useTenantStore } from '@/stores/tenant'
 import {
-  canManageInvites,
   canSeeFleetNav,
   canViewExecAudit,
   canViewMonitoring,
+  hasPermission,
 } from '@/utils/permissions'
 import { useAgentStore } from '@/stores/agents'
-import { useCappedSearchList } from '@/composables/useCappedSearchList'
-import { api } from '@/api/client'
 import { useNotificationStore } from '@/stores/notification'
 import { useOrgBadgesStore } from '@/stores/orgBadges'
 import { useWsStore } from '@/stores/ws'
@@ -517,12 +418,6 @@ import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
 import { immersiveViewer } from '@/composables/useImmersiveViewer'
 import { isEmbedChromeHidden } from '@/views/network/globeEmbedParams'
-import {
-  hasSeenTour,
-  markTourSeen,
-  pushTutorialState,
-  shouldAutoOpenTour,
-} from '@/composables/useTutorialProgress'
 
 const { mobile, xs } = useDisplay()
 const { showError: showCreateOrgError } = useSnackbar()
@@ -533,26 +428,13 @@ watch(() => auth.user?.id ?? null, (id) => {
   accountApproval.reset()
   if (id) void accountApproval.loadAccess(id)
 }, { immediate: true })
-usePageViews()
 const tenantStore = useTenantStore()
 const notificationStore = useNotificationStore()
 const orgBadges = useOrgBadgesStore()
 const wsStore = useWsStore()
 const caps = useCapabilitiesStore()
+const agentStore = useAgentStore()
 const route = useRoute()
-const spotlight = useSpotlightTour()
-watch(
-  () => route.query.tour,
-  (id) => {
-    if (typeof id !== 'string' || !id) return
-    if (spotlight.start(id)) {
-      const q = { ...route.query }
-      delete q.tour
-      router.replace({ path: route.path, query: q, hash: route.hash })
-    }
-  },
-  { immediate: true },
-)
 const router = useRouter()
 const theme = useTheme()
 const { logo: brandLogo } = useBrand()
@@ -574,11 +456,10 @@ watch(
   () => route.path,
   () => mainRef.value?.$el?.scrollTo?.({ top: 0 }),
 )
-const openGroups = ref<string[]>(['devices'])
 
 // ── Resizable drawer ─────────────────────────────────────────────
 const NAV_WIDTH_KEY = 'meshharbor-nav-width'
-const NAV_WIDTH_DEFAULT = 308
+const NAV_WIDTH_DEFAULT = 260
 function loadNavWidth(): number {
   try {
     const v = Number(localStorage.getItem(NAV_WIDTH_KEY))
@@ -610,56 +491,6 @@ function startNavResize() {
   document.body.style.userSelect = 'none'
 }
 
-// ── Sidebar capped lists (first 10 + load-more, server search) ──
-const agentStore = useAgentStore()
-
-interface SidebarDevice {
-  id: string
-  name: string
-  presence: 'online' | 'stale' | 'offline'
-}
-
-const SIDEBAR_PAGE = 10
-const PRESENCE_RANK = { online: 0, stale: 1, offline: 2 } as const
-
-const deviceNav = useCappedSearchList<SidebarDevice>({
-  all: computed<SidebarDevice[]>(() =>
-    agentStore.agents
-      .map((a) => ({
-        id: a.id,
-        name: a.display_name || a.name,
-        presence: a.presence ?? ((a.is_online ? 'online' : 'offline') as SidebarDevice['presence']),
-      }))
-      .sort(
-        (x, y) =>
-          PRESENCE_RANK[x.presence] - PRESENCE_RANK[y.presence] ||
-          x.name.toLowerCase().localeCompare(y.name.toLowerCase()),
-      ),
-  ),
-  search: async (q, page) => {
-    const params = new URLSearchParams({
-      q,
-      page: String(page),
-      per_page: String(SIDEBAR_PAGE),
-      kind: 'agent',
-      sort: 'status',
-    })
-    const resp = await api.get<{
-      items: Array<{
-        id: string
-        name: string
-        display_name?: string
-        presence: 'online' | 'stale' | 'offline'
-      }>
-    }>(`/tenant/${tenantId.value}/device?${params.toString()}`)
-    return resp.items.map((r) => ({
-      id: r.id,
-      name: r.display_name || r.name,
-      presence: r.presence,
-    }))
-  },
-  pageSize: SIDEBAR_PAGE,
-})
 const showNotifications = ref(false)
 const showSearch = ref(false)
 
@@ -689,73 +520,59 @@ watch(
 const showFleetNav = computed(
   () => caps.has('fleet') && canSeeFleetNav(tenantStore.myPermissions, tenantStore.isOwner),
 )
-const canInvite = computed(() =>
-  canManageInvites(tenantStore.myPermissions, tenantStore.isOwner),
-)
 const canSeeExecAudit = computed(() =>
   canViewExecAudit(tenantStore.myPermissions, tenantStore.isOwner),
 )
 const canSeeMonitoring = computed(() =>
   canViewMonitoring(tenantStore.myPermissions, tenantStore.isOwner),
 )
+const ADMIN_NAV_BITS = [1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6] // MANAGE_ROLES, MANAGE_TENANT, KICK_MEMBERS, BAN_MEMBERS, INVITE_MEMBERS
+const showAdminNav = computed(() => {
+  if (tenantStore.isOwner) return true
+  const mask = tenantStore.myPermissions
+  if (mask === null) return false
+  return ADMIN_NAV_BITS.some((bit) => hasPermission(mask, bit))
+})
 const isPlatformAdmin = computed(() => auth.user?.is_platform_admin === true)
+
+const monitoringTarget = computed(() =>
+  canSeeMonitoring.value
+    ? `/tenant/${tenantId.value}/monitoring/live`
+    : `/tenant/${tenantId.value}/monitoring/exec`,
+)
+
+const isDevicesActive = computed(
+  () => route.name === 'devices' || route.name === 'agent-remote',
+)
+const isNetworkActive = computed(
+  () => Boolean(tenantId.value) && route.path.startsWith(`/tenant/${tenantId.value}/network`),
+)
+const isMonitoringActive = computed(
+  () => Boolean(tenantId.value) && route.path.startsWith(`/tenant/${tenantId.value}/monitoring`),
+)
+const isPersonalActive = computed(
+  () => route.name === 'my-devices' || route.name === 'device-shares' || route.name === 'shared-remote',
+)
+const isOrganizationActive = computed(
+  () =>
+    Boolean(tenantId.value) &&
+    (route.path.startsWith(`/tenant/${tenantId.value}/admin`) ||
+      route.path === `/tenant/${tenantId.value}/invites` ||
+      route.name === 'invites'),
+)
 
 watch(
   [tenantId, showFleetNav] as const,
-  ([tid, fleet], prev) => {
-    const prevTid = prev?.[0]
-    if (tid && prevTid !== undefined && prevTid !== tid) {
-      deviceNav.reset()
-    }
+  ([tid, fleet]) => {
     if (tid && fleet) void agentStore.fetchAgents(tid).catch(() => {})
   },
   { immediate: true },
 )
 
-let tourChecked = false
-async function maybeAutoOpenTour() {
-  if (tourChecked) return
-  if (embedChromeHidden.value) return
-  const tid = tenantId.value
-  const uid = auth.user?.id
-  if (!tid || !uid) return
-  if (route.name === 'tutorial') return
-  if (hasSeenTour(uid)) {
-    tourChecked = true
-    return
-  }
-  if (!showFleetNav.value) return
-  tourChecked = true
-  try {
-    await agentStore.fetchAgents(tid)
-  } catch {
-    return
-  }
-  if (
-    !shouldAutoOpenTour({
-      userId: uid,
-      devices: agentStore.total,
-    })
-  ) {
-    return
-  }
-  markTourSeen(uid)
-  pushTutorialState({ seen: true })
-  router.replace({ name: 'tutorial', params: { tenantId: tid } })
-}
-watch([tenantId, showFleetNav] as const, () => void maybeAutoOpenTour(), { immediate: true })
-
 const { t, locale: currentLocale } = useI18n()
 const pageTitle = computed(() => {
-  const name = route.name as string
-  if (name === 'my-devices') return t('mh.nav.myDevices')
-  if (name === 'device-shares' || name === 'shared-remote') return t('mh.nav.deviceShares')
-  if (name === 'account-approval') return t('mh.nav.accountApprovals')
-  if (name === 'network-globe') return t('mh.globeV2.deviceNetworkTitle')
-  if (name === 'monitoring-live') return t('nav.monitoringLive')
-  if (name === 'monitoring-history') return t('nav.monitoringHistory')
-  if (name === 'monitoring-exec') return t('nav.execAudit')
-  return (route.meta.title as string) || PRODUCT_TITLE
+  const titleKey = route.meta?.titleKey
+  return typeof titleKey === 'string' && titleKey ? t(titleKey) : t('app.name')
 })
 
 const initials = computed(() => {
@@ -832,7 +649,6 @@ function onSearchShortcut(e: KeyboardEvent) {
 async function onWsReconnected() {
   orgBadges.fetchSummary()
   if (!tenantId.value) return
-  deviceNav.reset()
   if (showFleetNav.value) void agentStore.fetchAgents(tenantId.value).catch(() => {})
 }
 
@@ -891,10 +707,6 @@ onUnmounted(() => {
 }
 .nav-resize-handle:hover {
   background: rgba(var(--v-theme-primary), 0.25);
-}
-
-.nav-entity-group :deep(.v-list-group__items .v-list-item) {
-  padding-inline-start: 20px !important;
 }
 
 .nav-section-header {

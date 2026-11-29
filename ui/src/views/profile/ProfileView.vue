@@ -29,7 +29,7 @@
           prepend-icon="mdi-pencil"
           :to="{ name: 'profile-edit' }"
         >
-          Edit
+          {{ t('mh.common.edit') }}
         </v-btn>
       </div>
 
@@ -57,7 +57,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useUserStore } from '@/stores/user'
 import { useI18n } from 'vue-i18n'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const route = useRoute()
 const authStore = useAuthStore()
@@ -81,7 +81,7 @@ const presenceColor = computed(() => {
 })
 
 function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString(undefined, {
+  return new Date(iso).toLocaleDateString(String(locale.value), {
     year: 'numeric',
     month: 'long',
     day: 'numeric',

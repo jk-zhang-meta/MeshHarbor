@@ -18,7 +18,7 @@
         <v-tab value="rejected">{{ $t('mh.approval.tab.rejected') }}</v-tab>
         <v-tab value="suspended">{{ $t('mh.approval.tab.suspended') }}</v-tab>
       </v-tabs>
-      <div class="text-caption my-2">{{ $t('mh.approval.summary', { total: approval.total, perPage: approval.perPage }) }}<span v-if="approval.tab === 'pending'">{{ $t('mh.approval.includesLegacy') }}</span></div>
+      <div class="text-caption my-2">{{ $t('mh.approval.summary', { total: approval.total, perPage: approval.perPage }, approval.total) }}<span v-if="approval.tab === 'pending'">{{ $t('mh.approval.includesLegacy') }}</span></div>
       <v-progress-linear v-if="approval.loading" indeterminate :aria-label="$t('mh.approval.loading')" />
       <v-table>
         <thead><tr><th>{{ $t('mh.approval.col.account') }}</th><th>{{ $t('mh.approval.col.email') }}</th><th>{{ $t('mh.approval.col.status') }}</th><th>{{ $t('mh.approval.col.emailVerified') }}</th><th>{{ $t('mh.approval.col.revision') }}</th><th>{{ $t('mh.approval.col.review') }}</th></tr></thead>

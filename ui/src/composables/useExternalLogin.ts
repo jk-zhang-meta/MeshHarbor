@@ -98,10 +98,13 @@ export function friendlyExtauthRefusal(reason: unknown, retryAfterSecs?: unknown
     // FR-131 P3 — in the reader's language (`remote.viewer.ext.*`).
     case 'wrong_password':
       return i18n.global.t('remote.viewer.ext.wrong_password')
-    case 'throttled':
-      return typeof retryAfterSecs === 'number'
-        ? i18n.global.t('remote.viewer.ext.throttledFor', { s: Math.ceil(retryAfterSecs) })
-        : i18n.global.t('remote.viewer.ext.throttled')
+    case 'throttled': {
+      if (typeof retryAfterSecs === 'number') {
+        const s = Math.ceil(retryAfterSecs)
+        return i18n.global.t('remote.viewer.ext.throttledFor', { s }, s)
+      }
+      return i18n.global.t('remote.viewer.ext.throttled')
+    }
     case 'rate_limited':
       return i18n.global.t('remote.viewer.ext.rate_limited')
     case 'busy':

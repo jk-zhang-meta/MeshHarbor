@@ -3,6 +3,7 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api } from '@/api/client'
+import i18n from '@/plugins/i18n'
 import { useTenantStore } from '@/stores/tenant'
 import { canManageRelays } from '@/utils/permissions'
 
@@ -262,7 +263,7 @@ export const useNetworkZonesStore = defineStore('networkZones', () => {
           loadedTenantId.value = null
           revision.value = 0
           zones.value = []
-          error.value = e instanceof Error ? e.message : 'Failed to load network zones'
+          error.value = e instanceof Error ? e.message : i18n.global.t('mh.zones.errLoadFailed')
         }
       }
       return null
@@ -280,7 +281,7 @@ export const useNetworkZonesStore = defineStore('networkZones', () => {
   ): Promise<NetworkZonesResponse> {
     const myTenantEpoch = tenantEpoch
     if (!(await mayWrite(tenantId))) {
-      throw new Error('Administrator permission is required to modify network zones.')
+      throw new Error(i18n.global.t('mh.zones.errAdminRequired'))
     }
     if (
       myTenantEpoch !== tenantEpoch ||
@@ -288,7 +289,7 @@ export const useNetworkZonesStore = defineStore('networkZones', () => {
       loadedTenantId.value !== tenantId ||
       error.value !== null
     ) {
-      throw new Error('Network zones for this organization failed to load; retry loading before saving.')
+      throw new Error(i18n.global.t('mh.zones.errNotLoaded'))
     }
     const payload = nextZones.map(normalizeZone)
     const resp = await api.put<NetworkZonesResponse>(`/tenant/${tenantId}/network-zones`, {
@@ -314,11 +315,10 @@ export const useNetworkZonesStore = defineStore('networkZones', () => {
         return { revision: revision.value, zones: zones.value }
       }
       throw new Error(
-        error.value ||
-          'A newer network zone revision exists on the server; reload network zones before editing.',
+        error.value || i18n.global.t('mh.zones.errStaleRevision'),
       )
     }
-    throw new Error('Organization changed while saving network zones.')
+    throw new Error(i18n.global.t('mh.zones.errOrgChanged'))
   }
 
   function zoneById(id?: string | null, tenantId?: string): NetworkZone | undefined {

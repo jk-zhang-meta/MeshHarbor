@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 //
-// FR-88 (#1790) §3b — `install-copy` in the app: copying an install or
-// enroll COMMAND counts, copying the bare token does not, a failed clipboard
-// write does not, and without purestat the copy still works.
+// Copy behavior & anchor box in EnrollmentDialog.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createVuetify } from 'vuetify'
@@ -12,8 +10,6 @@ import * as directives from 'vuetify/directives'
 import EnrollmentDialog from '@/components/enroll/EnrollmentDialog.vue'
 
 const vuetify = createVuetify({ components, directives })
-type W = Window & { purestat?: unknown }
-const purestat = vi.fn()
 let writeText: ReturnType<typeof vi.fn>
 
 async function open() {
@@ -42,18 +38,15 @@ beforeEach(() => {
   )
   writeText = vi.fn(() => Promise.resolve())
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
-  purestat.mockReset()
-  ;(window as W).purestat = purestat
 })
 
 afterEach(() => {
-  delete (window as W).purestat
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
 
-describe('EnrollmentDialog — install-copy (FR-88)', () => {
-  it('fires once when a command is copied', async () => {
+describe('EnrollmentDialog — clipboard copy', () => {
+  it('copies an install/enroll command and shows copied confirmation', async () => {
     const w = await open()
     const copy = buttons('Copy')
     expect(copy.length).toBeGreaterThan(0)
@@ -61,35 +54,24 @@ describe('EnrollmentDialog — install-copy (FR-88)', () => {
     await flushPromises()
     expect(writeText).toHaveBeenCalledTimes(1)
     expect(writeText.mock.calls[0]![0]).toMatch(/install\.(?:ps1|sh)|enroll --server/)
-    expect(purestat.mock.calls).toEqual([['install-copy']])
+    expect(document.body.textContent).toContain('Copied')
     w.unmount()
   })
 
-  it('does not fire for the bare token', async () => {
+  it('copies the bare token when Copy token is clicked', async () => {
     const w = await open()
     buttons('Copy token')[0]!.click()
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith('tok-123')
-    expect(purestat).not.toHaveBeenCalled()
     w.unmount()
   })
 
-  it('does not fire when the clipboard refuses', async () => {
+  it('handles clipboard refusal gracefully', async () => {
     writeText.mockRejectedValueOnce(new Error('NotAllowedError'))
     const w = await open()
     buttons('Copy')[0]!.click()
     await flushPromises()
-    expect(purestat).not.toHaveBeenCalled()
-    w.unmount()
-  })
-
-  it('still copies without purestat', async () => {
-    delete (window as W).purestat
-    const w = await open()
-    buttons('Copy')[0]!.click()
-    await flushPromises()
-    expect(writeText).toHaveBeenCalledTimes(1)
-    expect(document.body.textContent).toContain('Copied')
+    expect(document.body.textContent).not.toContain('Copied')
     w.unmount()
   })
 })

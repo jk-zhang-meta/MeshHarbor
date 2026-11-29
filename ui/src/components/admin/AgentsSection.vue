@@ -166,17 +166,12 @@
                 :aria-label="$t('mh.dev.connectTo', { name: deviceLabel(item) })"
               />
               <DeviceActionsMenu
-                :tenant-id="tenantId"
                 :row="item"
                 :agent="agentFor(item)"
                 :client="clientFor(item)"
                 :node="nodeFor(item)"
-                :network-mounted="caps.has('network')"
                 :can-manage-agents="mayManageAgents"
-                :can-assign-zone="mayAssignZoneFor(item)"
-                :is-admin="isAdmin"
                 :update-busy="updateBusy === item.id"
-                :rotate-key-busy="rotateKeyBusy === item.id"
                 :update-blocked="updateBlockedText(agentFor(item))"
                 @action="(a: DeviceAction) => onDeviceAction(item, a)"
               />
@@ -279,7 +274,7 @@
                 id: {{ shortId(item.id) }}
               </span>
               <span class="mx-1">·</span>
-              <span class="mh-mono" :title="`machine_id: ${item.machine_id}`">{{ shortId(item.machine_id) }}</span>
+              <span class="mh-mono" :title="`${$t('mh.dev.machineId')}: ${item.machine_id}`">{{ shortId(item.machine_id) }}</span>
               <span v-if="item.version" class="mh-mono"> · v{{ item.version }}</span>
               <!-- FR-27 — the companion's own version, and only when it
                    DISAGREES with the daemon's. Shown at all because the two
@@ -489,35 +484,29 @@
             <span v-else class="text-caption text-medium-emphasis">—</span>
           </template>
           <template #item.consent="{ item }">
-            <!-- FR-116 D1 — the six access controls on demand, as on a phone:
-                 the row shows the policy's summary (the card's Access line)
-                 and the chevron opens the controls in place. Every control
-                 open kept each row ~210 px tall. -->
+            <!-- Compact, scannable access-policy badge; clicking opens the calm
+                 right-hand DeviceSettingsDrawer with full access, 2FA, and mesh controls. -->
             <template v-if="item.kind === 'agent' && agentFor(item)">
-              <button
-                type="button"
-                class="consent-toggle"
-                :aria-expanded="consentOpen.has(item.id)"
-                :data-testid="`consent-toggle-${item.id}`"
-                @click="toggleConsent(item.id)"
+              <v-chip
+                size="small"
+                :color="consentChipColor(agentFor(item)!)"
+                variant="tonal"
+                :prepend-icon="consentChipIcon(agentFor(item)!)"
+                :title="consentSummary(agentFor(item)!)"
+                :aria-label="$t('mh.devDrawer.openSettingsAria', { name: deviceLabel(item) })"
+                :data-testid="`consent-chip-${item.id}`"
+                @click="openSettingsDrawer(item)"
               >
-                <span class="text-body-2">{{ consentSummary(agentFor(item)!) }}</span>
-                <v-icon size="small">{{ consentOpen.has(item.id) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}</v-icon>
-              </button>
-              <DeviceAccessPolicyFields
-                v-if="consentOpen.has(item.id)"
-                class="mt-1"
-                :agent="agentFor(item)!"
-                :busy="consentBusy === item.id"
-                :owned-by-me="isOwnedByMe(agentFor(item)!)"
-                variant="plain"
-                @consent="(m: ConsentMode) => onConsentModeChange(agentFor(item)!, m)"
-                @prompt-owner="(v: boolean) => onPromptOwnerChange(agentFor(item)!, v)"
-                @input-mode="(m: 'free' | 'exclusive') => onInputModeChange(agentFor(item)!, m)"
-                @idle-minutes="(m: number) => onIdleMinutesChange(agentFor(item)!, m)"
-                @lock-on-end="(l: LockOnEnd) => onLockOnEndChange(agentFor(item)!, l)"
-                @rc-overlay="(v: boolean) => onRcOverlayChange(agentFor(item)!, v)"
-              />
+                {{ consentBadgeLabel(agentFor(item)!) }}
+                <v-icon
+                  v-if="twoFactorOn(agentFor(item)!.capabilities)"
+                  icon="mdi-shield-check"
+                  size="14"
+                  color="success"
+                  class="ml-1"
+                  :data-testid="`consent-2fa-icon-${item.id}`"
+                />
+              </v-chip>
             </template>
             <span v-else class="text-caption text-medium-emphasis">—</span>
           </template>
@@ -725,14 +714,12 @@
                   />
                   <DeviceActionsMenu
                     v-else
-                    :tenant-id="tenantId"
                     :row="item"
                     :agent="agentFor(item)"
                     :client="clientFor(item)"
                     :node="nodeFor(item)"
-                    :network-mounted="caps.has('network')"
+                    :can-manage-agents="mayManageAgents"
                     :update-busy="updateBusy === item.id"
-                    :rotate-key-busy="rotateKeyBusy === item.id"
                     :update-blocked="updateBlockedText(agentFor(item))"
                     @action="(a: DeviceAction) => onDeviceAction(item, a)"
                   />
@@ -1059,17 +1046,12 @@
                 </v-btn>
                 <v-spacer v-else />
                 <DeviceActionsMenu
-                  :tenant-id="tenantId"
                   :row="item"
                   :agent="agentFor(item)"
                   :client="clientFor(item)"
                   :node="nodeFor(item)"
-                  :network-mounted="caps.has('network')"
                   :can-manage-agents="mayManageAgents"
-                  :can-assign-zone="mayAssignZoneFor(item)"
-                  :is-admin="isAdmin"
                   :update-busy="updateBusy === item.id"
-                  :rotate-key-busy="rotateKeyBusy === item.id"
                   :update-blocked="updateBlockedText(agentFor(item))"
                   @action="(a: DeviceAction) => onDeviceAction(item, a)"
                 />
@@ -1150,8 +1132,8 @@
 
   <!-- Overlay eviction (lifted from MachinesSection; shared by devices and
        tunnel clients — the confirm copy branches on will_rejoin). -->
-  <!-- FR-120 P3 — this dialog and the four below with real content (update
-       all, delete, another org, routes) are full screen on a phone with their
+  <!-- FR-120 P3 — this dialog and the three below with real content (update
+       all, delete, routes) are full screen on a phone with their
        own close; a question that names the device wraps, because the name is
        the one thing to read before confirming. -->
   <v-dialog v-model="evictDialogOpen" max-width="540" scrollable :fullscreen="fullscreen">
@@ -1265,20 +1247,50 @@
     :tenant-id="tenantId"
     :agent="sshPolicyTarget"
   />
+  <!-- Calm right-hand device settings drawer (access policy, 2FA, SSH/exec
+       policies, mesh/network controls, remote config, and ownership). -->
+  <DeviceSettingsDrawer
+    v-if="settingsAgent"
+    v-model="settingsDrawerOpen"
+    :tenant-id="tenantId"
+    :agent="settingsAgent"
+    :row="settingsRow"
+    :node="settingsNode"
+    :zone="settingsZone"
+    :relay-entry="settingsRelayEntry"
+    :owner-name="settingsOwnerName"
+    :network-mounted="caps.has('network')"
+    :can-manage-agents="mayManageAgents"
+    :can-assign-zone="settingsRow ? mayAssignZoneFor(settingsRow) : mayManageAgents"
+    :is-admin="isAdmin"
+    :consent-busy="consentBusy === settingsAgent.id"
+    :owned-by-me="isOwnedByMe(settingsAgent)"
+    :rotate-key-busy="rotateKeyBusy === settingsAgent.id"
+    @consent="(m: ConsentMode) => settingsAgent && onConsentModeChange(settingsAgent, m)"
+    @prompt-owner="(v: boolean) => settingsAgent && onPromptOwnerChange(settingsAgent, v)"
+    @input-mode="(m: 'free' | 'exclusive') => settingsAgent && onInputModeChange(settingsAgent, m)"
+    @idle-minutes="(m: number) => settingsAgent && onIdleMinutesChange(settingsAgent, m)"
+    @lock-on-end="(l: LockOnEnd) => settingsAgent && onLockOnEndChange(settingsAgent, l)"
+    @rc-overlay="(v: boolean) => settingsAgent && onRcOverlayChange(settingsAgent, v)"
+    @two-factor="settingsAgent && openTwoFactor(settingsAgent)"
+    @ssh-policy="settingsAgent && openSshPolicy(settingsAgent)"
+    @exec-policy="settingsAgent && openExecPolicy(settingsAgent)"
+    @zone-assignment="settingsAgent && mayManageAgents && openZoneDialog(settingsRow, settingsAgent)"
+    @peer-relay-policy="settingsAgent && isAdmin && openPeerRelayPolicy(settingsAgent)"
+    @routes="settingsAgent && openRoutes(settingsAgent)"
+    @rotate-key="settingsAgent && openRotateKey(settingsAgent)"
+    @evict="settingsNode && confirmEvict(settingsNode)"
+    @remote-config="settingsAgent && openRemoteConfig(settingsAgent)"
+    @reassign="settingsAgent && mayManageAgents && openReassign(settingsAgent)"
+  />
+
   <!-- FR-129 — the device answers each step; the dialog writes its state into
-       the agent row itself, so the menu and the viewers read it at once. -->
+       the agent row itself, so the drawer and the viewers read it at once. -->
   <TwoFactorDialog
     v-if="twoFactorTarget"
     v-model="twoFactorDialogOpen"
     :tenant-id="tenantId"
     :agent="twoFactorTarget"
-  />
-  <ExternalAccessDialog
-    v-if="externalAccessTarget"
-    v-model="externalAccessDialogOpen"
-    :tenant-id="tenantId"
-    :agent="externalAccessTarget"
-    @saved="agentStore.fetchAgents(tenantId); fetchGrid()"
   />
   <RemoteConfigDialog
     v-if="remoteConfigTarget"
@@ -1403,102 +1415,6 @@
   </v-dialog>
 
   <!-- Reassign device owner (MANAGE_AGENTS) -->
-  <!-- Multi-org — add an already-enrolled device to a second organization
-       without touching the machine. Needs MANAGE_AGENTS in both; the picker
-       only lists orgs where the caller actually has it. -->
-  <v-dialog v-model="joinOrgDialogOpen" max-width="520" scrollable :fullscreen="fullscreen">
-    <v-card>
-      <v-card-title class="d-flex align-center ga-2">
-        <span class="text-wrap" style="min-width: 0">{{ $t('mh.dev.join.title') }}</span>
-        <v-spacer />
-        <v-btn icon="mdi-close" size="small" variant="text" :aria-label="$t('common.close')" @click="joinOrgDialogOpen = false" />
-      </v-card-title>
-      <v-card-text>
-        <p class="text-body-2 mb-3">
-          <i18n-t keypath="mh.dev.join.body" tag="span">
-            <template #name><strong>{{ deviceLabel(joinOrgTarget) }}</strong></template>
-          </i18n-t>
-        </p>
-        <v-alert
-          v-if="joinOrgLoaded && !joinOrgSupported"
-          type="warning"
-          variant="tonal"
-          density="compact"
-          class="mb-3"
-          :text="$t('mh.dev.join.old')"
-        />
-        <v-alert
-          v-else-if="joinOrgLoaded && !joinOrgOnline"
-          type="warning"
-          variant="tonal"
-          density="compact"
-          class="mb-3"
-          :text="$t('mh.dev.join.offline')"
-        />
-        <v-alert
-          v-else-if="joinOrgLoaded && joinOrgItems.length === 0"
-          type="info"
-          variant="tonal"
-          density="compact"
-          class="mb-3"
-          :text="$t('mh.dev.join.none')"
-        />
-        <v-select
-          v-model="joinOrgTargetTenant"
-          :items="joinOrgSelectItems"
-          :loading="joinOrgLoading"
-          :disabled="!joinOrgSupported || !joinOrgOnline || joinOrgItems.length === 0"
-          :label="$t('mh.dev.join.org')"
-          density="compact"
-          variant="outlined"
-          class="mb-3"
-          hide-details
-        />
-        <v-select
-          v-model="joinOrgOverlayMode"
-          :items="[
-            { title: $t('mh.dev.join.meshOff'), value: 'off' },
-            { title: $t('mh.dev.join.meshTun'), value: 'tun' },
-          ]"
-          :disabled="!joinOrgSupported || !joinOrgOnline"
-          :label="$t('mh.dev.join.mesh')"
-          density="compact"
-          variant="outlined"
-          hide-details
-        />
-        <v-alert
-          v-if="joinOrgOverlayMode === 'tun' && joinOrgLoaded && !joinOrgMeshReady"
-          type="info"
-          variant="tonal"
-          density="compact"
-          class="mt-3"
-          :text="$t('mh.dev.join.restart')"
-        />
-        <v-alert
-          v-if="joinOrgError"
-          type="error"
-          variant="tonal"
-          density="compact"
-          class="mt-3"
-          :text="joinOrgError"
-        />
-      </v-card-text>
-      <v-card-actions>
-        <v-spacer />
-        <v-btn variant="text" @click="joinOrgDialogOpen = false">{{ $t('common.cancel') }}</v-btn>
-        <v-btn
-          color="primary"
-          variant="flat"
-          :loading="joinOrgBusy"
-          :disabled="!joinOrgTargetTenant || !joinOrgSupported || !joinOrgOnline"
-          @click="confirmJoinOrg"
-        >
-          {{ $t('mh.dev.join.do') }}
-        </v-btn>
-      </v-card-actions>
-    </v-card>
-  </v-dialog>
-
   <v-dialog v-model="reassignDialogOpen" max-width="440">
     <v-card>
       <v-card-title>{{ $t('mh.dev.owner.title') }}</v-card-title>
@@ -1638,7 +1554,6 @@ import DeviceConsoleDialog from './DeviceConsoleDialog.vue'
 import ExecPolicyDialog from './ExecPolicyDialog.vue'
 import SshPolicyDialog from './SshPolicyDialog.vue'
 import TwoFactorDialog from './TwoFactorDialog.vue'
-import ExternalAccessDialog from './ExternalAccessDialog.vue'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import RemoteConfigDialog from './RemoteConfigDialog.vue'
 import DeviceZoneDialog from './DeviceZoneDialog.vue'
@@ -1682,8 +1597,10 @@ import DeviceNameSyncStatus from '@/components/admin/DeviceNameSyncStatus.vue'
 import { sameNameSyncSnapshot, type NameSync } from '@/utils/nameSync'
 import { usePolling } from '@/composables/usePolling'
 import DeviceActionsMenu, { type DeviceAction } from './DeviceActionsMenu.vue'
+import DeviceSettingsDrawer from './DeviceSettingsDrawer.vue'
 import DeviceAccessPolicyFields from './DeviceAccessPolicyFields.vue'
 import { policySummary } from './devicePolicy'
+import { twoFactorOn } from '@/utils/twoFactor'
 import FactChip from '@/components/common/FactChip.vue'
 
 const props = defineProps<{ tenantId: string }>()
@@ -1710,7 +1627,8 @@ const isAdmin = computed(() =>
 // route.query.
 const route = useRoute()
 const router = useRouter()
-const { t } = useI18n()
+// `tr`, not `t`: the template already uses `t` for a tag.
+const { t: tr, locale } = useI18n()
 const snackbar = useSnackbar()
 
 // ── Unified server-driven grid state ─────────────────────────────
@@ -1751,8 +1669,6 @@ watch(gridKind, (k) => {
  *  when one is set (default ON — the machine-reported title is noise once
  *  someone has named the device). Per user+org, like the column prefs, and
  *  shared with the remote-control page's header. */
-// `tr`, not `t`: the template already uses `t` for a tag.
-const { t: tr } = useI18n()
 const hideNameWhenDisplay = useHideDeviceName(() => `${auth.user?.id ?? 'anon'}:${props.tenantId}`)
 
 const deviceHeaders = computed(() => [
@@ -1761,7 +1677,7 @@ const deviceHeaders = computed(() => [
   { title: tr('mh.dev.col.name'), key: 'name', sortable: true },
   { title: tr('mh.dev.col.kind'), key: 'kind', sortable: true },
   { title: tr('mh.dev.col.status'), key: 'status', sortable: true },
-  { title: 'OS', key: 'os', sortable: true },
+  { title: tr('mh.mine.col.os'), key: 'os', sortable: true },
   { title: tr('mh.dev.col.location'), key: 'location', sortable: false },
   { title: tr('mh.dev.col.overlay'), key: 'overlay_ip', sortable: true },
   { title: 'MagicDNS', key: 'magic_dns', sortable: true },
@@ -1918,13 +1834,14 @@ function mayAssignZoneFor(_row: DeviceRow): boolean {
   return mayManageAgents.value
 }
 
-/** The one place a menu pick becomes a dialog or a request — the grid and the
- *  cards render the same `DeviceActionsMenu`, so they cannot offer different
- *  things for the same device. */
+/** The one place a menu pick becomes the settings drawer, a dialog, or a
+ *  request — the grid and the cards render the same `DeviceActionsMenu`, so
+ *  they cannot offer different things for the same device. */
 function onDeviceAction(row: DeviceRow, action: DeviceAction) {
   const a = agentFor(row)
   const node = nodeFor(row)
   switch (action) {
+    case 'settings': return openSettingsDrawer(row)
     case 'edit': return openEdit(row)
     case 'evict': return node ? confirmEvict(node) : undefined
     case 'delete-tunnel': {
@@ -1935,21 +1852,10 @@ function onDeviceAction(row: DeviceRow, action: DeviceAction) {
   if (!a) return
   switch (action) {
     case 'update': return void triggerUpdate(a)
-    case 'rotate-key': return openRotateKey(a)
     case 'crashes': return openCrashes(a)
     case 'logs': return openLogs(a)
     case 'console': return openConsole(a)
-    case 'join-org': return void openJoinOrg(a)
-    case 'reassign': return openReassign(a)
-    case 'exec-policy': return openExecPolicy(a)
-    case 'ssh-policy': return openSshPolicy(a)
-    case 'two-factor': return openTwoFactor(a)
-    case 'external-access': return openExternalAccess(a)
-    case 'remote-config': return openRemoteConfig(a)
-    case 'zone-assignment': return mayAssignZoneFor(row) ? openZoneDialog(row, a) : undefined
-    case 'peer-relay-policy': return isAdmin.value ? openPeerRelayPolicy(a) : undefined
     case 'toggle-gpu-server': return mayManageAgents.value ? void toggleGpuServer(a) : undefined
-    case 'routes': return openRoutes(a)
     case 'delete': return confirmDelete(a)
   }
 }
@@ -2151,27 +2057,82 @@ async function performTunnelDelete() {
   }
 }
 
-// The access-policy writes. The controls and their choices live in
-// `DeviceAccessPolicyFields` / `devicePolicy.ts` (one copy for the grid and
-// the cards); each change lands here as one full-policy PUT.
-// Agent id whose consent mode is mid-update (disables + spins that row's select).
-const consentBusy = ref<string | null>(null)
-// FR-116 D1 — the grid rows whose access controls are open (all closed by
-// default: the row shows the summary). A new Set on each toggle, so the
-// template re-reads it.
-const consentOpen = ref(new Set<string>())
-function toggleConsent(id: string) {
-  const next = new Set(consentOpen.value)
-  if (next.has(id)) next.delete(id)
-  else next.add(id)
-  consentOpen.value = next
+// ── Device settings drawer (calm right-hand sheet for policy, 2FA, mesh, ownership) ──
+const settingsDrawerOpen = ref(false)
+const settingsAgentId = ref<string | null>(null)
+const settingsAgent = computed(() =>
+  settingsAgentId.value ? agentById.value.get(settingsAgentId.value) ?? null : null,
+)
+const settingsRow = computed(() =>
+  settingsAgentId.value
+    ? deviceStore.items.find((r) => r.kind === 'agent' && r.id === settingsAgentId.value) ?? null
+    : null,
+)
+const settingsNode = computed(() =>
+  settingsAgentId.value ? nodeForAgent(settingsAgentId.value) : undefined,
+)
+const settingsZone = computed(() => {
+  if (settingsRow.value) return rowZone(settingsRow.value)
+  if (!settingsAgent.value) return null
+  const a = settingsAgent.value
+  const id = a.effective_zone_id || a.pinned_zone_id
+  return formatDeviceZone(a, a, networkZonesStore.zoneById(id)?.name ?? null)
+})
+const settingsRelayEntry = computed(() =>
+  settingsRow.value ? relayEntryFor(settingsRow.value) : undefined,
+)
+const settingsOwnerName = computed(() => {
+  const ownerId = settingsAgent.value?.owner_user_id
+  if (!ownerId) return undefined
+  const m = agentStore.tenantMembers.find((x) => x.user_id === ownerId)
+  return m ? (m.display_name || m.nickname || m.user_id) : undefined
+})
+
+function openSettingsDrawer(row: DeviceRow) {
+  if (row.kind !== 'agent' || !agentFor(row)) return
+  settingsAgentId.value = row.id
+  settingsDrawerOpen.value = true
 }
-/** The card's Access line, wrapping only BETWEEN its parts ("Prompt on
- *  host · skipped for you"), so a long policy grows the row, not the column. */
+
+// The access-policy writes. The controls and their choices live in
+// `DeviceAccessPolicyFields` / `devicePolicy.ts` (rendered inside
+// `DeviceSettingsDrawer` on desktop and in the mobile card's Access panel);
+// each change lands here as one full-policy PUT.
+// Agent id whose consent mode is mid-update (disables + spins its selects).
+const consentBusy = ref<string | null>(null)
+
+function consentBadgeLabel(a: Agent): string {
+  const parts = policySummary(a.access_policy, isOwnedByMe(a))
+  const primary = parts[0] ?? '—'
+  const extraCount = parts.length - 1
+  return extraCount > 0 ? `${primary} +${extraCount}` : primary
+}
+
+function consentChipColor(a: Agent): string | undefined {
+  switch (a.access_policy?.consent_mode ?? 'prompt') {
+    case 'auto': return 'info'
+    case 'email':
+    case 'push':
+    case 'prompt_then_email': return 'primary'
+    default: return undefined
+  }
+}
+
+function consentChipIcon(a: Agent): string {
+  switch (a.access_policy?.consent_mode ?? 'prompt') {
+    case 'auto': return 'mdi-check-circle-outline'
+    case 'email': return 'mdi-email-check-outline'
+    case 'push': return 'mdi-bell-check-outline'
+    case 'prompt_then_email': return 'mdi-account-alert-outline'
+    default: return 'mdi-account-check-outline'
+  }
+}
+
+/** Full policy summary shown in the consent chip tooltip (and incl. 2FA when active). */
 function consentSummary(a: Agent): string {
-  return policySummary(a.access_policy, isOwnedByMe(a))
-    .map((p) => p.replace(/ /g, ' '))
-    .join(' · ')
+  const parts = policySummary(a.access_policy, isOwnedByMe(a))
+  if (twoFactorOn(a.capabilities)) parts.push(tr('mh.devMenu.twoFactor'))
+  return parts.join(' · ')
 }
 async function onConsentModeChange(a: Agent, mode: ConsentMode) {
   if ((a.access_policy.consent_mode ?? 'prompt') === mode) return
@@ -2536,14 +2497,6 @@ function openTwoFactor(a: Agent) {
   twoFactorDialogOpen.value = true
 }
 
-const externalAccessDialogOpen = ref(false)
-const externalAccessTarget = ref<Agent | null>(null)
-
-function openExternalAccess(a: Agent) {
-  externalAccessTarget.value = a
-  externalAccessDialogOpen.value = true
-}
-
 const remoteConfigDialogOpen = ref(false)
 const remoteConfigTarget = ref<Agent | null>(null)
 
@@ -2556,7 +2509,7 @@ const zoneDialogOpen = ref(false)
 const zoneDialogTarget = ref<Agent | null>(null)
 const zoneDialogRow = ref<DeviceRow | null>(null)
 
-function openZoneDialog(row: DeviceRow, a: Agent) {
+function openZoneDialog(row: DeviceRow | null, a: Agent) {
   zoneDialogRow.value = row
   zoneDialogTarget.value = a
   zoneDialogOpen.value = true
@@ -2639,7 +2592,7 @@ function osIcon(os: string) {
 function fmtDate(iso: string): string {
   if (!iso) return '—'
   try {
-    return new Date(iso).toLocaleString()
+    return new Date(iso).toLocaleString(String(locale.value))
   } catch {
     return iso
   }
@@ -2719,7 +2672,7 @@ function gpuDetectedHint(row: DeviceRow): string | null {
   const inv = row.gpu_inventory ?? agentFor(row)?.gpu_inventory
   if (!inv?.gpus?.length) return null
   const model = inv.gpus[0]?.name || 'GPU'
-  return t('mh.dev.gpuDetectedHint', { count: inv.gpus.length, model })
+  return tr('mh.dev.gpuDetectedHint', { count: inv.gpus.length, model })
 }
 
 async function toggleGpuServer(agent: Agent) {
@@ -2788,7 +2741,12 @@ async function performDelete() {
   if (!deleteTarget.value) return
   deleting.value = true
   try {
-    await agentStore.deleteAgent(props.tenantId, deleteTarget.value.id)
+    const deletedId = deleteTarget.value.id
+    await agentStore.deleteAgent(props.tenantId, deletedId)
+    if (settingsAgentId.value === deletedId) {
+      settingsDrawerOpen.value = false
+      settingsAgentId.value = null
+    }
     deleteDialogOpen.value = false
     deleteTarget.value = null
     fetchGrid()
@@ -2799,84 +2757,6 @@ async function performDelete() {
 
 // Owner reassignment (MANAGE_AGENTS). Resolve owner_user_id → a name via the
 // tenant members, and pick a new owner from that list.
-// Multi-org — "Add to another organization". The target list comes from the
-// server (orgs where this caller holds MANAGE_AGENTS), so the picker can
-// never offer a choice that 403s.
-const joinOrgDialogOpen = ref(false)
-const joinOrgTarget = ref<Agent | null>(null)
-const joinOrgTargetTenant = ref<string>('')
-const joinOrgOverlayMode = ref<string>('off')
-const joinOrgBusy = ref(false)
-const joinOrgLoading = ref(false)
-const joinOrgLoaded = ref(false)
-const joinOrgSupported = ref(true)
-const joinOrgOnline = ref(true)
-// Whether picking "Join the mesh" gets a mesh now or after a restart. Only
-// consulted when `tun` is selected — an `off` join never touches the TUN.
-const joinOrgMeshReady = ref(true)
-const joinOrgError = ref('')
-const joinOrgItems = ref<
-  Array<{ tenant_id: string; name: string; slug: string; already_enrolled: boolean }>
->([])
-const joinOrgSelectItems = computed(() =>
-  joinOrgItems.value.map((o) => ({
-    title: o.already_enrolled ? `${o.name} — already added` : o.name,
-    value: o.tenant_id,
-    props: { disabled: o.already_enrolled },
-  })),
-)
-async function openJoinOrg(a: Agent) {
-  joinOrgTarget.value = a
-  joinOrgTargetTenant.value = ''
-  joinOrgOverlayMode.value = 'off'
-  joinOrgError.value = ''
-  joinOrgItems.value = []
-  joinOrgLoaded.value = false
-  joinOrgDialogOpen.value = true
-  joinOrgLoading.value = true
-  try {
-    const res = await agentStore.fetchJoinTargets(props.tenantId, a.id)
-    joinOrgItems.value = res.items
-    joinOrgSupported.value = res.supported
-    joinOrgOnline.value = res.online
-    // Older servers omit the field; assume ready so we never invent a
-    // restart warning for a device that doesn't need one.
-    joinOrgMeshReady.value = res.mesh_ready !== false
-  } catch (e) {
-    joinOrgError.value = (e as Error).message
-  } finally {
-    joinOrgLoading.value = false
-    joinOrgLoaded.value = true
-  }
-}
-async function confirmJoinOrg() {
-  if (!joinOrgTarget.value || !joinOrgTargetTenant.value) return
-  joinOrgBusy.value = true
-  joinOrgError.value = ''
-  try {
-    const res = await agentStore.joinOrg(
-      props.tenantId,
-      joinOrgTarget.value.id,
-      joinOrgTargetTenant.value,
-      { overlayMode: joinOrgOverlayMode.value },
-    )
-    joinOrgDialogOpen.value = false
-    // The device enrolls itself a beat later; say what actually happened
-    // rather than implying the row is already there.
-    const base = res.already_enrolled
-      ? `${deviceLabel(joinOrgTarget.value)} was already in that organization — its enrollment was refreshed.`
-      : `${deviceLabel(joinOrgTarget.value)} is joining as "${res.label}". It appears in that organization's device list shortly.`
-    // Say the quiet part: the enrollment landed, the MESH did not.
-    updateNotice.value = res.restart_required
-      ? `${base} Mesh access is configured but starts after the device's agent restarts — the next auto-update delivers that.`
-      : base
-  } catch (e) {
-    joinOrgError.value = (e as Error).message
-  } finally {
-    joinOrgBusy.value = false
-  }
-}
-
 const reassignDialogOpen = ref(false)
 const reassignTarget = ref<Agent | null>(null)
 const reassignOwnerId = ref<string>('')
@@ -3040,6 +2920,8 @@ onMounted(() => {
 })
 
 watch(() => props.tenantId, (tid) => {
+  settingsDrawerOpen.value = false
+  settingsAgentId.value = null
   if (tid) {
     agentStore.fetchAgents(tid)
     loadNetworkStores(tid)
@@ -3052,27 +2934,6 @@ watch(() => props.tenantId, (tid) => {
 </script>
 
 <style scoped>
-/* FR-116 D1 — the Consent cell's summary is its toggle: text-styled, a focus
-   ring for the keyboard. */
-.consent-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  max-width: 240px;
-  white-space: normal;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.consent-toggle:focus-visible {
-  outline: 2px solid rgb(var(--v-theme-primary));
-  outline-offset: 2px;
-  border-radius: 4px;
-}
 /* Action column: keep it leftmost AND narrow so mid-width viewports never
    push it off-screen. Two icon buttons fit in ~96px. */
 .agents-table :deep(th.agents-actions-col),
@@ -3083,8 +2944,7 @@ watch(() => props.tenantId, (tid) => {
 }
 
 /* Never squeeze the columns into the viewport — every cell keeps its
-   natural width (max two lines per cell: e.g. name over id·version,
-   consent over input mode) and the WRAPPER scrolls horizontally.
+   natural width and the WRAPPER scrolls horizontally.
    (House rule: wide tables scroll in their own container.) */
 .agents-table :deep(.v-table__wrapper) {
   overflow-x: auto;
@@ -3096,12 +2956,6 @@ watch(() => props.tenantId, (tid) => {
 .agents-table :deep(th),
 .agents-table :deep(td) {
   white-space: nowrap;
-}
-
-/* The two stacked selects (consent / input mode) need room to render
-   their labels on one line each instead of clipping. */
-.agents-table :deep(.consent-select) {
-  min-width: 170px;
 }
 
 /* FR-27 — the companion-version skew note. Warning-toned so it reads as

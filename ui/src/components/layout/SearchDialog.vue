@@ -57,7 +57,7 @@
                   />
                 </template>
                 <v-list-item-title>{{ device.display_name || device.name }}</v-list-item-title>
-                <v-list-item-subtitle>{{ device.overlay_ip || device.kind }}</v-list-item-subtitle>
+                <v-list-item-subtitle>{{ device.overlay_ip || deviceKindLabel(device.kind) }}</v-list-item-subtitle>
               </v-list-item>
             </v-list>
           </div>
@@ -207,6 +207,12 @@ async function doSearch(q: string) {
   } finally {
     loading.value = false
   }
+}
+
+function deviceKindLabel(kind: string): string {
+  if (kind === 'agent') return t('mh.deviceKind.agent')
+  if (kind === 'tunnel_client') return t('mh.deviceKind.tunnelClient')
+  return kind
 }
 
 function goToDevice(device: SearchDeviceResult) {

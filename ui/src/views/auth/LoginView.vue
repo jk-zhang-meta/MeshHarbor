@@ -49,7 +49,7 @@
           </v-form>
 
           <div class="mh-auth-form__or">
-            <span>{{ $t('auth.orLoginWith') || 'Or login with' }}</span>
+            <span>{{ $t('auth.orLoginWith') }}</span>
           </div>
           <div class="d-flex flex-wrap justify-center ga-2 pb-2">
             <v-btn

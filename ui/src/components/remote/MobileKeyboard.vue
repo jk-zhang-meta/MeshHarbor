@@ -139,8 +139,8 @@ type SpecialKey =
   | { kind: 'mod'; label: string; title: string; mod: 'ctrl' | 'alt' | 'meta' }
 
 const specialKeys = computed<SpecialKey[]>(() => [
-  { kind: 'key', label: 'Esc', title: 'Escape', hid: HID.Escape },
-  { kind: 'key', label: 'Tab', title: 'Tab', hid: HID.Tab },
+  { kind: 'key', label: 'Esc', title: t('remote.viewer.kbd.escape'), hid: HID.Escape },
+  { kind: 'key', label: 'Tab', title: t('remote.viewer.kbd.tab'), hid: HID.Tab },
   { kind: 'mod', label: 'Ctrl', title: t('remote.viewer.kbd.sticky', { key: 'Ctrl' }), mod: 'ctrl' },
   { kind: 'mod', label: 'Alt', title: t('remote.viewer.kbd.sticky', { key: 'Alt' }), mod: 'alt' },
   { kind: 'mod', label: 'Win', title: t('remote.viewer.kbd.sticky', { key: 'Win/Cmd' }), mod: 'meta' },
@@ -148,9 +148,9 @@ const specialKeys = computed<SpecialKey[]>(() => [
   { kind: 'key', label: '↑', title: t('remote.viewer.kbd.up'), hid: HID.ArrowUp },
   { kind: 'key', label: '↓', title: t('remote.viewer.kbd.down'), hid: HID.ArrowDown },
   { kind: 'key', label: '→', title: t('remote.viewer.kbd.right'), hid: HID.ArrowRight },
-  { kind: 'key', label: 'Home', title: 'Home', hid: HID.Home },
-  { kind: 'key', label: 'End', title: 'End', hid: HID.End },
-  { kind: 'key', label: 'Del', title: 'Delete', hid: HID.Delete },
+  { kind: 'key', label: 'Home', title: t('remote.viewer.kbd.home'), hid: HID.Home },
+  { kind: 'key', label: 'End', title: t('remote.viewer.kbd.end'), hid: HID.End },
+  { kind: 'key', label: 'Del', title: t('remote.viewer.kbd.delete'), hid: HID.Delete },
 ])
 
 /** Compose the current modifier bitfield from sticky pinned mods.

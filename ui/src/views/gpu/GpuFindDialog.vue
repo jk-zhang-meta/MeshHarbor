@@ -53,7 +53,7 @@
                 {{ p.host }} · {{ p.slot }} · {{ p.name || 'GPU' }}
               </v-list-item-title>
               <v-list-item-subtitle class="text-mono text-caption">
-                {{ p.freeGb != null ? `${p.freeGb} GiB free` : '—' }} · {{ p.uuid }}
+                {{ p.freeGb != null ? t('mh.gpu.find.freeGb', { gb: p.freeGb }) : '—' }} · {{ p.uuid }}
               </v-list-item-subtitle>
             </v-list-item>
           </v-list>

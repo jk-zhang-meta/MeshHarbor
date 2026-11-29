@@ -179,6 +179,19 @@ export function patternLabel(p: KeepBusyPattern): string {
   return known ? tr(`keepBusy.pattern.${known.id}`) : p
 }
 
+function trIfKnown(key: string): string | null {
+  if (!i18n.global.te(key) && !i18n.global.te(key, 'en')) return null
+  return i18n.global.t(key)
+}
+
+export function keepBusyPhaseLabel(phase: string): string {
+  return trIfKnown(`keepBusy.phase.${phase}`) ?? phase.replace(/_/g, ' ')
+}
+
+export function keepBusyReasonLabel(reason: string): string {
+  return trIfKnown(`keepBusy.reason.${reason}`) ?? reason.replace(/_/g, ' ')
+}
+
 /** FR-92 P5b — the device list's tooltip for a device's keep-busy brief (the
  *  heartbeat's claim). Empty unless it is on: off and unknown show nothing. */
 export function keepBusyBriefTitle(
@@ -190,8 +203,8 @@ export function keepBusyBriefTitle(
   const label = b.pattern ? (isKeepBusyPattern(b.pattern) ? patternLabel(b.pattern) : b.pattern) : null
   const what = label ? label.toLowerCase() : tr('keepBusy.status.aPattern')
   const who = b.set_by ? tr('keepBusy.status.turnedOnBy', { who: b.set_by }) : ''
-  const why = b.reason ? ` (${b.reason.replace(/_/g, ' ')})` : ''
-  return tr('keepBusy.status.brief', { what, who, phase: b.phase, why })
+  const why = b.reason ? ` (${keepBusyReasonLabel(b.reason)})` : ''
+  return tr('keepBusy.status.brief', { what, who, phase: keepBusyPhaseLabel(b.phase), why })
 }
 
 /** What the viewer says about a refusal of its own request. */

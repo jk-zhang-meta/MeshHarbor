@@ -127,7 +127,7 @@ import { useOpenRows } from '@/composables/useOpenRows'
 import { usePhoneSlice } from '@/composables/usePhoneSlice'
 import { useI18n } from 'vue-i18n'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const props = defineProps<{
   tenantId: string
@@ -215,7 +215,7 @@ function resultColor(e: ExecAuditEntry): string {
 
 function fmtWhen(at: string): string {
   const d = new Date(at)
-  return Number.isNaN(d.getTime()) ? at : d.toLocaleString()
+  return Number.isNaN(d.getTime()) ? at : d.toLocaleString(String(locale.value))
 }
 
 async function load() {

@@ -48,7 +48,7 @@
               variant="tonal"
               class="mb-4"
             >
-              {{ t('mh.invite.noLongerValid', { status: info.status }) }}
+              {{ t('mh.invite.noLongerValid', { status: statusLabel }) }}
             </v-alert>
 
             <!-- Already a member -->
@@ -117,7 +117,7 @@ import { useInviteStore } from '@/stores/invite'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from 'vue-i18n'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 
 const route = useRoute()
 const router = useRouter()
@@ -126,6 +126,11 @@ const auth = useAuthStore()
 
 const code = computed(() => route.params.code as string)
 const info = computed(() => inviteStore.inviteInfo)
+const statusLabel = computed(() => {
+  const st = info.value?.status ?? ''
+  const key = `mh.invite.st.${st}`
+  return te(key) ? t(key) : st
+})
 const accepting = ref(false)
 const acceptError = ref<string | null>(null)
 

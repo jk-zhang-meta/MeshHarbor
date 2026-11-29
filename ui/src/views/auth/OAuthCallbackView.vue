@@ -19,16 +19,14 @@
 <script setup lang="ts">
 import { appPath } from '@/utils/deployment'
 import { ref, onMounted } from 'vue'
-import { useRouter, useRoute } from 'vue-router'
+import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useWsStore } from '@/stores/ws'
-import { isOAuthSignup, trackGoal } from '@/utils/goals'
 import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
 
 const router = useRouter()
-const route = useRoute()
 const auth = useAuthStore()
 const ws = useWsStore()
 const error = ref('')
@@ -36,21 +34,8 @@ const error = ref('')
 onMounted(async () => {
   // The token arrives in the URL FRAGMENT, which browsers never put on the
   // wire: it is not in the request line nginx logs, and not in `Referer`.
-  // The query-string form is still accepted so a cached older SPA (or an
-  // older API) keeps working through a deploy; drop it once both sides have
-  // rolled and nothing emits `?token=` any more.
-  // Nothing to read out of the URL and nothing to store: the session already
-  // arrived, as a Set-Cookie on the redirect that landed us here. The token
-  // this page used to lift out of the fragment went straight into
-  // localStorage, which is exactly what cookie-only sessions exist to stop.
-  //
-  // The server still appends `#token=` for older cached bundles. We ignore the
-  // value but still strip the fragment, so it does not linger in history or
-  // get copy-pasted out of the address bar.
-  //
-  // FR-88 §3b: the one thing read from the URL first is whether this callback
-  // CREATED the account (`signup=1`, set by the server).
-  const createdAccount = isOAuthSignup(window.location.hash, window.location.search)
+  // The server still appends `#token=` for older cached bundles; strip the
+  // fragment immediately so it does not linger in history or get copy-pasted.
   window.history.replaceState({}, '', window.location.pathname)
 
   // Validate with a RAW fetch, outside the api client. Rationale: on a failed
@@ -67,10 +52,6 @@ onMounted(async () => {
     auth.forgetLocalSession()
     return
   }
-
-  // ⚠️ Only now, with the URL cleaned above: purestat sends `location.href`
-  // with every event, and the fragment held the access token.
-  if (createdAccount) trackGoal('signup')
 
   try {
     // Through the STORE, never the bare hint: the store was created when this

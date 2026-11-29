@@ -464,7 +464,7 @@ const membersStore = useMembersStore()
 const { agentLabel, clientLabel } = useNodeLabel()
 const { fullscreen } = useResponsiveDialog()
 // `tr`, not `t`: the template and the helpers below already use `t` for a target.
-const { t: tr } = useI18n()
+const { t: tr, locale } = useI18n()
 
 // The pickers name devices as the Devices page does (FR-116), and roles and
 // people by name — the subject list used to show `Agent 64cd34…`.
@@ -772,7 +772,7 @@ function portRangeLabel(r: { low: number; high: number }): string {
 }
 
 function formatDate(iso: string): string {
-  try { return new Date(iso).toLocaleString() } catch { return iso }
+  try { return new Date(iso).toLocaleString(String(locale.value)) } catch { return iso }
 }
 
 function formatBytes(n: number): string {

@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { defineStore } from 'pinia'
-import {
-  seedTutorialFromServer,
-  type ServerTutorialState,
-} from '@/composables/useTutorialProgress'
 import { ref, computed } from 'vue'
 import { api } from '@/api/client'
 import { useAccountApprovalStore } from '@/stores/accountApproval'
 import router from '@/plugins/router'
+import i18n from '@/plugins/i18n'
 import { subscribePush, unsubscribePush } from '@/composables/usePush'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { markSignedIn, clearSignedIn, looksSignedIn } from '@/api/session'
@@ -23,30 +20,14 @@ export interface User {
   /** Platform-operator allowlist member (stats PR-4) — gates the
    *  Observability nav/view; the server re-checks every request. */
   is_platform_admin?: boolean
-  /** FR-12 P3 — the account's tutorial state, so progress follows the person
-   *  and not the browser profile. Absent against an older server. */
-  tutorial?: ServerTutorialState
 }
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
 
-  /**
-   * Everything that must happen the moment we learn who the caller is.
-   *
-   * FR-12 P3: the tutorial's server-side state is folded into THIS browser
-   * here rather than in a view, because "we just learned who the user is" is
-   * the actual event and any route can be the first one they land on. It sat
-   * in `AppLayout.maybeAutoOpenTour` first, which was wrong twice over: that
-   * function bails on the tutorial route itself and runs at most once per
-   * load, and neither condition has anything to do with seeding. Field-caught
-   * on prod - a browser with no local state showed `0/8 done` for an account
-   * the server said had completed a chapter.
-   */
   function adoptSession(u: User) {
     if (user.value?.id !== u.id) useAccountApprovalStore().reset()
     user.value = u
-    seedTutorialFromServer(u.id, u.tutorial)
   }
 
   const loading = ref(false)
@@ -239,8 +220,8 @@ export const useAuthStore = defineStore('auth', () => {
     } catch (e) {
       const detail = (e as Error).message
       unconfirmed = detail
-        ? `Could not confirm server sign-out (${detail}). Other signed-in browser or desktop sessions may remain active until you sign out while connected.`
-        : 'Could not confirm server sign-out. Other signed-in browser or desktop sessions may remain active until you sign out while connected.'
+        ? i18n.global.t('auth.signOutUnconfirmedDetail', { detail })
+        : i18n.global.t('auth.signOutUnconfirmed')
     }
     user.value = null
     signedIn.value = false

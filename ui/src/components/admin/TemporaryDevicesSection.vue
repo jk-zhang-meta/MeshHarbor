@@ -226,7 +226,7 @@ interface InviteRow {
 interface Created extends InviteRow { code: string; join_command: string }
 
 const props = defineProps<{ tenantId: string }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const agentStore = useAgentStore()
 const roleStore = useRoleStore()
 const { fullscreen } = useResponsiveDialog()
@@ -293,7 +293,7 @@ function secs(amount: number, unit: string): number {
 }
 function fmt(ms: number | null | undefined): string {
   if (!ms) return ''
-  return new Date(ms).toLocaleString()
+  return new Date(ms).toLocaleString(String(locale.value))
 }
 function remaining(until: number): string {
   const s = Math.max(0, Math.floor((until - Date.now()) / 1000))

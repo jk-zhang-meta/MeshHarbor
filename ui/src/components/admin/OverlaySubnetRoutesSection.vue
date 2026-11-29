@@ -94,7 +94,7 @@
                   {{ osLabel(n.os) }}
                 </v-chip>
               </div>
-              <div class="text-caption text-medium-emphasis">{{ n.kind }}</div>
+              <div class="text-caption text-medium-emphasis">{{ nodeKindLabel(n.kind) }}</div>
             </td>
             <td :data-label="$t('mh.routes.col.ip')">
               <div>{{ n.overlay_ip }}</div>
@@ -171,6 +171,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import {
   deriveOverlayV6,
   useOverlayRoutesStore,
@@ -179,7 +180,14 @@ import {
 import { useNodeLabel } from '@/composables/useNodeLabel'
 
 const props = defineProps<{ tenantId: string }>()
+const { t } = useI18n()
 const store = useOverlayRoutesStore()
+
+function nodeKindLabel(kind: string): string {
+  if (kind === 'agent') return t('mh.deviceKind.agent')
+  if (kind === 'tunnel_client') return t('mh.deviceKind.tunnelClient')
+  return kind
+}
 
 // nodeId → editable Set of approved CIDRs (seeded from the server state).
 const draft = reactive<Record<string, Set<string>>>({})

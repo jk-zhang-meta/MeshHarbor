@@ -16,27 +16,36 @@
  * `rcSays.spec.ts` reads the composable's source and fails when one drifts,
  * so a reworded message cannot silently fall back to English.
  */
-import {
-  APPS_UNAVAILABLE_NO_REASON,
-  EXTERNAL_ANSWER_UNSEALED,
-  EXTERNAL_LOGIN_GONE,
-  EXTERNAL_SESSION_ENDED,
-  PEER_AUTH_BAD_SIGNATURE,
-  ZONE_NEEDS_LOCAL_ACCESS,
-  ZONE_REQUIRES_MESH_CONTROLLER,
-} from './useRemoteControl'
-
 type Translate = (key: string, named?: Record<string, unknown>) => string
 
-/** The composable's constants, by identity. */
+/** The composable's exported constant strings, mapped to i18n keys.
+ *  Kept as self-contained strings (no runtime import from `useRemoteControl`)
+ *  so views whose unit tests mock `useRemoteControl` can still import `rcSays`.
+ *  `rcSays.spec.ts` asserts every exported constant from `useRemoteControl`
+ *  matches its entry here. */
 const CONSTANTS: ReadonlyMap<string, string> = new Map([
-  [EXTERNAL_LOGIN_GONE, 'remote.viewer.says.externalLoginGone'],
-  [EXTERNAL_ANSWER_UNSEALED, 'remote.viewer.says.externalAnswerUnsealed'],
-  [EXTERNAL_SESSION_ENDED, 'remote.viewer.says.externalSessionEnded'],
-  [PEER_AUTH_BAD_SIGNATURE, 'remote.viewer.says.peerAuthBadSignature'],
-  [ZONE_REQUIRES_MESH_CONTROLLER, 'remote.viewer.says.zoneRequiresMesh'],
-  [ZONE_NEEDS_LOCAL_ACCESS, 'remote.viewer.says.zoneNeedsLocalAccess'],
-  [APPS_UNAVAILABLE_NO_REASON, 'remote.viewer.says.appsNoReason'],
+  [
+    'This session needs a fresh login. Connect again with the device password.',
+    'remote.viewer.says.externalLoginGone',
+  ],
+  [
+    'The device could not be verified, so the session was not started. Nothing was shown or sent.',
+    'remote.viewer.says.externalAnswerUnsealed',
+  ],
+  [
+    'The session ended. A session from outside the organization cannot resume on its own: connect again with the device password.',
+    'remote.viewer.says.externalSessionEnded',
+  ],
+  [
+    "The device's answer carried a signature that does not verify for this session, so the session was not started. Nothing was shown or sent.",
+    'remote.viewer.says.peerAuthBadSignature',
+  ],
+  ['zone requires mesh controller', 'remote.viewer.says.zoneRequiresMesh'],
+  ['zone needs local access', 'remote.viewer.says.zoneNeedsLocalAccess'],
+  [
+    'Remote apps are not available on this host. This agent did not say why (agents older than FR-56 AC10 carry no reason) — run `meshharbord apps-probe` on the host.',
+    'remote.viewer.says.appsNoReason',
+  ],
 ])
 
 /** Literals set inside the composable, word for word. Exported for the drift
@@ -46,9 +55,34 @@ export const RC_LITERALS: Readonly<Record<string, string>> = {
   'peer connection failed': 'remote.viewer.says.peerFailed',
   'session setup raced teardown': 'remote.viewer.says.raced',
   'signalling error': 'remote.viewer.says.signalling',
+  'createOffer failed': 'remote.viewer.says.createOfferFailed',
+  'setRemoteDescription failed': 'remote.viewer.says.setRemoteDescFailed',
   "Rerouting to your device's server...": 'remote.viewer.says.rerouting',
   'Still reaching your device through the cluster. Retrying automatically...': 'remote.viewer.says.stillReaching',
   'apps list failed': 'remote.viewer.says.appsFailed',
+  'control DC not open — not connected to agent': 'remote.viewer.says.controlDcNotOpen',
+  'rc:logs-fetch timed out after 30 s — agent might be on rc.22 or older, or its log read is being held by the AV scanner':
+    'remote.viewer.says.logsTimedOut',
+  'malformed apps request': 'remote.viewer.says.appsMalformed',
+  'apps request timed out (10 s) — agent may predate rc:apps.*': 'remote.viewer.says.appsTimedOut',
+  'files channel not open': 'remote.viewer.says.filesChannelNotOpen',
+  'files channel closed mid-resume': 'remote.viewer.says.filesClosedMidResume',
+  'agent dir error': 'remote.viewer.says.agentDirError',
+  'list_dir timed out (5 s) — host may not support remote browse': 'remote.viewer.says.listDirTimedOut',
+  'cancelled by operator': 'remote.viewer.says.cancelledByOperator',
+  'remote session changed or disconnected while save dialog was open': 'remote.viewer.says.sessionChangedSaveDialog',
+  'Folder downloads require Chrome / Edge (need streaming disk writes — Firefox / Safari fallback would OOM on large zips)':
+    'remote.viewer.says.folderDownloadBrowser',
+  'clipboard channel not open': 'remote.viewer.says.clipboardChannelNotOpen',
+  'agent clipboard error': 'remote.viewer.says.agentClipboardError',
+  'agent did not respond to clipboard:read within 5s': 'remote.viewer.says.clipboardTimeout5s',
+  'agent did not respond to clipboard:read within 15s': 'remote.viewer.says.clipboardTimeout15s',
+  'files channel disconnected during windowed download': 'remote.viewer.says.filesDisconnectedDownload',
+  'child upload channel closed during send': 'remote.viewer.says.childUploadClosed',
+  'child upload aborted': 'remote.viewer.says.childUploadAborted',
+  'child download aborted': 'remote.viewer.says.childDownloadAborted',
+  'file size probe timed out': 'remote.viewer.says.fileSizeProbeTimedOut',
+  'download SHA-256 verification failed: malformed digest in files:eof': 'remote.viewer.says.downloadShaMalformed',
 }
 
 /** Literals with a number in them: the composable's template, as a pattern,

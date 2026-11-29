@@ -627,12 +627,11 @@ describe('useAgentStore', () => {
 
   // ── FR-82 — the org switches are never asked for without the bit ───
   //
-  // The field bug, 2026-09-08: the Devices page mounts EnrollKeysSection
-  // unconditionally, that card fetched `ephemeral-key-settings` on mount,
-  // and the route needs MANAGE_TENANT — which `DEFAULT_ADMIN` deliberately
-  // withholds. Every non-owner who opened the page collected a 403, and the
-  // api client turned that into a logout. The client no longer does; this
-  // makes sure the request is not sent in the first place.
+  // The field bug, 2026-09-08: an org-level settings fetch required
+  // MANAGE_TENANT — which `DEFAULT_ADMIN` deliberately withholds. Every
+  // non-owner who opened the page collected a 403, and the api client turned
+  // that into a logout. The client no longer does; this makes sure the
+  // request is not sent in the first place.
 
   it.each([
     ['exec', 'fetchOrgExecEnabled', 'orgExecEnabled'],

@@ -1,14 +1,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <template>
-  <v-container>
-    <h1 class="text-h5 mb-3">{{ $t('mh.shares.title') }}</h1>
+  <v-container :class="{ 'pa-0': embedded }">
+    <h1 v-if="!embedded" class="text-h5 mb-3">{{ $t('mh.shares.title') }}</h1>
     <p class="mb-3">{{ $t('mh.shares.intro') }}</p>
     <v-alert v-if="error" type="error" class="mb-3">{{ error }}</v-alert>
     <v-tabs v-model="direction"><v-tab value="received">{{ $t('mh.shares.tabReceived') }}</v-tab><v-tab value="sent">{{ $t('mh.shares.tabSent') }}</v-tab></v-tabs>
     <v-btn class="my-3" :loading="loading" @click="load">{{ $t('common.refresh') }}</v-btn>
     <v-progress-linear v-if="loading" indeterminate />
     <v-table><thead><tr><th>{{ $t('mh.shares.col.device') }}</th><th>{{ $t('mh.shares.col.parties') }}</th><th>{{ $t('mh.shares.col.services') }}</th><th>{{ $t('mh.shares.col.created') }}</th><th>{{ $t('mh.shares.col.expires') }}</th><th>{{ $t('mh.shares.col.state') }}</th><th>{{ $t('mh.shares.col.revoked') }}</th><th>{{ $t('mh.shares.col.actions') }}</th></tr></thead><tbody>
-      <tr v-for="s in items" :key="s.id"><td>{{ s.device_name ?? s.device_id }}<v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td><td>{{ serviceLabel(s) }}</td><td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : new Date(s.created_at_ms).toLocaleString() }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : new Date(s.expires_at_ms).toLocaleString() }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : new Date(s.revoked_at_ms).toLocaleString() }}</td><td>
+      <tr v-for="s in items" :key="s.id"><td>{{ s.device_name ?? s.device_id }}<v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td><td>{{ serviceLabel(s) }}</td><td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
         <v-btn v-if="direction === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
         <v-btn v-if="direction === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
         <v-btn v-if="direction === 'sent' && s.revoked_at_ms === null" size="small" color="error" :disabled="saving" @click="pendingRevoke = s">{{ $t('mh.shares.revoke') }}</v-btn>
@@ -87,7 +87,10 @@ import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { appOrigin } from '@/utils/deployment'
 import { sharedRemotePermissions, shareLive, shareRecordState, shareLifetime, sharePermanent, SHARE_UNITS, type DeviceShare, type ShareUnit } from '@/utils/deviceShare'
-const auth = useAuthStore(), route = useRoute(), { t } = useI18n()
+defineProps<{ embedded?: boolean }>()
+const auth = useAuthStore(), route = useRoute(), { t, te, locale } = useI18n()
+function fmtTs(ms: number) { return new Date(ms).toLocaleString(String(locale.value)) }
+function deviceStatusLabel(status: string) { const key = `mh.shares.deviceStatus.${status}`; return te(key) ? t(key) : status }
 const nativeDesktop = computed(() => route.query.desktop === '1')
 const now = ref(Date.now()), recordClock = setInterval(() => { now.value = Date.now() }, 1000)
 function sharedRemoteUrl(share: DeviceShare) { return `${appOrigin(window.location.origin).replace(/\/$/, '')}/device-shares/${encodeURIComponent(share.id)}/remote` }
@@ -137,7 +140,7 @@ const pendingRevoke = ref<DeviceShare | null>(null)
 // The share form picks from the devices this account owns — no one should need to know an id.
 interface OwnedDevice { id: string; name: string; status: string; os?: 'linux' | 'macos' | 'windows' }
 const owned = ref<OwnedDevice[]>([]), ownedLoading = ref(false), panel = ref<string[]>([])
-const ownedChoices = computed(() => owned.value.map(d => ({ title: `${d.name} (${d.status})`, value: d.id })))
+const ownedChoices = computed(() => owned.value.map(d => ({ title: `${d.name} (${deviceStatusLabel(d.status)})`, value: d.id })))
 const OBJECT_ID = /^[a-f\d]{24}$/i
 async function loadOwned() {
   const user = auth.user?.id; if (!user) return
@@ -172,9 +175,9 @@ async function openSsh(share: DeviceShare) {
   try {
     const device = await api.get<SharedSshDevice>(`/device-shares/${encodeURIComponent(share.id)}/ssh`)
     if (!alive || attempt !== sshGeneration || identity !== identityGeneration || auth.user?.id !== user) return
-    if (device.id !== share.device_id) throw new Error('The shared device identity changed. Refresh the share list before trying again.')
+    if (device.id !== share.device_id) throw new Error(t('mh.shares.ssh.identityChanged'))
     sshDevice.value = device
-  } catch (e) { if (alive && attempt === sshGeneration && identity === identityGeneration && auth.user?.id === user) sshError.value = (e as Error).message || 'Could not check shared SSH access.' }
+  } catch (e) { if (alive && attempt === sshGeneration && identity === identityGeneration && auth.user?.id === user) sshError.value = (e as Error).message || t('mh.shares.ssh.checkFailed') }
   finally { if (alive && attempt === sshGeneration && identity === identityGeneration && auth.user?.id === user) sshLoading.value = false }
 }
 let generation = 0, identityGeneration = 0, alive = true

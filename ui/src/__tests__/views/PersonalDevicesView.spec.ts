@@ -17,23 +17,41 @@ const empty = { active_devices: 0, active_grants: 0, total_records: 0, expired_r
 const counts = () => ({ own_devices: 1, received: { active_devices: 1, active_grants: 2, total_records: 4, expired_records: 1, revoked_records: 1 }, sent: { ...empty } })
 const page = () => ({ items: [{ id, tenant_id: tenant, name: 'My registered box', machine_name: 'registry-name-not-hostname', os: 'linux', status: 'online' }], page: 1, total: 1 })
 let wrapper: VueWrapper | undefined
-async function open(query = '') {
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }, { path: '/tenant/:tenantId/agent/:agentId/remote', name: 'agent-remote', component: { template: '<div />' } }] })
-  await router.push('/' + query); await router.isReady()
+async function open(path = '/my-devices') {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/my-devices', name: 'my-devices', component: { template: '<div />' } },
+      { path: '/device-shares', name: 'device-shares', component: { template: '<div />' } },
+      { path: '/tenant/:tenantId/agent/:agentId/remote', name: 'agent-remote', component: { template: '<div />' } },
+    ],
+  })
+  await router.push(path); await router.isReady()
   wrapper = mount(PersonalDevicesView, { global: { plugins: [vuetify, router], stubs: { DeviceSharesView: { template: '<div data-testid="sharing-records-child" />' } } } })
   await flushPromises(); return wrapper
 }
 beforeEach(() => { vi.clearAllMocks(); auth.user = { id: 'account-a' }; vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} }); vi.mocked(api.get).mockImplementation(async path => String(path).endsWith('/summary') ? counts() : page()) })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 describe('personal devices and authoritative sharing record counts', () => {
-  it('shows actual personal totals and separates distinct devices, grants and retained records', async () => {
+  it('shows actual personal totals, localized status chip, and switches cleanly to the Shares tab', async () => {
     const w = await open()
     expect(api.get).toHaveBeenCalledWith('/account/devices?page=1&per_page=25')
     expect(w.get('[data-testid="owned-device-count"]').text()).toBe('1')
     expect(w.get('[data-testid="received-device-count"]').text()).toBe('1')
     expect(w.get('[data-testid="received-record-count"]').text()).toContain('2 current grants · 4 retained records')
-    expect(w.text()).toContain('registry-name-not-hostname'); expect(w.find('[data-testid="sharing-records-child"]').exists()).toBe(true)
+    expect(w.get('[data-testid="owned-device-status"]').text()).toBe('Online')
+    expect(w.text()).toContain('registry-name-not-hostname')
     expect(w.text()).toContain('not proof that a device is online')
+    expect(w.find('[data-testid="sharing-records-child"]').exists()).toBe(false)
+
+    await w.get('[data-testid="personal-tab-shares"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="sharing-records-child"]').exists()).toBe(true)
+  })
+  it('defaults to the Device Shares tab when opened on the device-shares route', async () => {
+    const w = await open('/device-shares')
+    expect(w.find('[data-testid="sharing-records-child"]').exists()).toBe(true)
+    expect(w.find('[data-testid="owned-devices-table"]').exists()).toBe(false)
   })
   it('does not invent zero counts when the server is missing the new API', async () => {
     vi.mocked(api.get).mockRejectedValue(new Error('404 missing endpoint'))
@@ -54,7 +72,7 @@ describe('personal devices and authoritative sharing record counts', () => {
     const w = await open(); expect(w.get('[data-testid="received-device-count"]').text()).toBe('—'); expect(w.find('[data-testid="personal-devices-error"]').exists()).toBe(true)
   })
   it('uses an external viewer link only for the embedded desktop account context', async () => {
-    const w = await open('?desktop=1'); const link = w.findAll('a').find(a => a.text() === 'Open desktop')!
+    const w = await open('/my-devices?desktop=1'); const link = w.findAll('a').find(a => a.text() === 'Open desktop')!
     expect(link.attributes('target')).toBe('_blank'); expect(link.attributes('rel')).toContain('noopener'); expect(link.attributes('href')).toContain(`/tenant/${tenant}/agent/${id}/remote`)
   })
   it('renders public IP, 国家 · 省 · 市 location, and logical zone badge when returned by /account/devices', async () => {

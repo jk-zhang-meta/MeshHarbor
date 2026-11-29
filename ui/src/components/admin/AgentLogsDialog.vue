@@ -64,7 +64,7 @@
           </v-chip>
           <v-spacer />
           <span class="text-caption text-medium-emphasis">
-            {{ t('mh.logs.count', { shown: filteredLines.length, total: allLines.length }) }}
+            {{ t('mh.logs.count', { shown: filteredLines.length, total: allLines.length }, allLines.length) }}
           </span>
         </div>
       </div>

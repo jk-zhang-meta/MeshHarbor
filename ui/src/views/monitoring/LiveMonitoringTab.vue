@@ -194,11 +194,11 @@
                 </div>
 
                 <div v-if="row.kind === 'ssh'" class="text-caption text-medium-emphasis">
-                  <span v-if="row.account_mode">{{ row.account_mode }}</span>
-                  <span v-if="row.ran_as" class="ml-1">({{ row.ran_as }})</span>
+                  <span v-if="row.account_mode">{{ formatMonitoringAccountMode(row.account_mode) }}</span>
+                  <span v-if="row.ran_as" class="ml-1">({{ formatMonitoringRanAs(row.ran_as) }})</span>
                   <span v-if="row.resume_allowed" class="ml-1 text-primary">· PTY</span>
                   <span v-if="row.activity_count" class="ml-1">
-                    · {{ t('mh.monitoring.activityCount', { count: row.activity_count }) }}
+                    · {{ t('mh.monitoring.activityCount', { count: row.activity_count }, row.activity_count) }}
                   </span>
                 </div>
               </div>
@@ -313,8 +313,10 @@ import { useI18n } from 'vue-i18n'
 import {
   disconnectLiveSession,
   fetchLiveMonitoring,
+  formatMonitoringAccountMode,
   formatMonitoringBytes,
   formatMonitoringDuration,
+  formatMonitoringRanAs,
   type LiveMonitoringItem,
   type MonitoringCapabilities,
 } from '@/api/monitoring'
@@ -325,7 +327,7 @@ const props = defineProps<{
   tenantId: string
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 const { showSuccess, showError } = useSnackbar()
 
@@ -334,7 +336,10 @@ const counts = ref({ total: 0, remote: 0, ssh: 0 })
 const capabilities = ref<MonitoringCapabilities | null>(null)
 const loading = ref(false)
 const liveError = ref('')
-const lastSyncedAt = ref('')
+const lastSyncedDate = ref<Date | null>(null)
+const lastSyncedAt = computed(() =>
+  lastSyncedDate.value ? lastSyncedDate.value.toLocaleTimeString(String(locale.value)) : '',
+)
 const autoRefresh = ref(true)
 const kindFilter = ref<'all' | 'remote' | 'ssh'>('all')
 const searchQuery = ref('')
@@ -363,7 +368,7 @@ function liveDurationSecs(row: LiveMonitoringItem): number {
 function formatTime(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString()
+  return d.toLocaleString(String(locale.value))
 }
 
 function phaseColor(phase: string): string {
@@ -414,7 +419,7 @@ async function loadLive(showSpinner = false, force = false) {
     capabilities.value = res.capabilities
     serverClockOffsetMs.value = res.server_time_ms - Date.now()
     liveError.value = ''
-    lastSyncedAt.value = new Date().toLocaleTimeString()
+    lastSyncedDate.value = new Date()
   } catch (e) {
     if (seq !== requestSeq) return
     items.value = []

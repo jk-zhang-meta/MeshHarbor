@@ -2,40 +2,134 @@
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
   <v-container fluid class="pa-2 pa-md-4 pa-xl-6">
-    <h1 class="text-h5 text-md-h4 mb-2 mb-md-4">{{ $t('nav.devices') }}</h1>
-    <agents-section :tenant-id="tenantId" />
-    <!-- Admin-only Logical Network Zones designer (ADMINISTRATOR / owner). -->
-    <network-zones-section v-if="caps.has('network') && isAdmin" :tenant-id="tenantId" />
-    <!-- Admin-only organization Relay Node management (ADMINISTRATOR / owner). -->
-    <peer-relays-section v-if="caps.has('network') && isAdmin" :tenant-id="tenantId" />
-    <!-- FR-51 P4 — renders only when the org's ephemeral-key switch is ON
-         (the component fetches the switch itself and stays empty otherwise). -->
-    <enroll-keys-section :tenant-id="tenantId" />
-    <!-- Temporary devices: invitations, conversions and their history.
-         Renders nothing on a server without the feature. -->
-    <temporary-devices-section :tenant-id="tenantId" />
-    <accepted-invitations-section :tenant-id="tenantId" />
+    <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+      <div>
+        <h1 class="text-h5 text-md-h4">{{ t('mh.nav.devices') }}</h1>
+        <p class="text-body-2 text-medium-emphasis mt-1 mb-0">
+          {{ t('mh.devicesPage.subtitle') }}
+        </p>
+      </div>
+    </div>
+
+    <v-tabs
+      v-if="showTemporaryTab"
+      :model-value="activeTab"
+      color="primary"
+      density="comfortable"
+      class="mb-4"
+      data-testid="devices-tabs"
+      @update:model-value="selectTab"
+    >
+      <v-tab value="fleet" prepend-icon="mdi-monitor-multiple" data-testid="devices-tab-fleet">
+        {{ t('mh.devicesPage.tabs.fleet') }}
+      </v-tab>
+      <v-tab value="temporary" prepend-icon="mdi-timer-sand" data-testid="devices-tab-temporary">
+        {{ t('mh.devicesPage.tabs.temporary') }}
+        <v-chip
+          v-if="activeTempCount > 0"
+          size="x-small"
+          variant="tonal"
+          color="primary"
+          class="ml-2"
+          data-testid="devices-temp-count"
+        >
+          {{ activeTempCount }}
+        </v-chip>
+      </v-tab>
+    </v-tabs>
+
+    <agents-section v-if="activeTab === 'fleet' || !showTemporaryTab" :tenant-id="tenantId" />
+    <div v-else class="devices-temp-tab">
+      <temporary-devices-section :tenant-id="tenantId" />
+    </div>
   </v-container>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import AgentsSection from '@/components/admin/AgentsSection.vue'
-import NetworkZonesSection from '@/components/admin/NetworkZonesSection.vue'
-import PeerRelaysSection from '@/components/admin/PeerRelaysSection.vue'
-import EnrollKeysSection from '@/components/admin/EnrollKeysSection.vue'
 import TemporaryDevicesSection from '@/components/admin/TemporaryDevicesSection.vue'
-import AcceptedInvitationsSection from '@/components/admin/AcceptedInvitationsSection.vue'
-import { useCapabilitiesStore } from '@/stores/capabilities'
+import { ApiError, api } from '@/api/client'
 import { useTenantStore } from '@/stores/tenant'
-import { canManageRelays } from '@/utils/permissions'
+import { canManageAgents } from '@/utils/permissions'
 
+type DevicesTab = 'fleet' | 'temporary'
+
+const { t } = useI18n()
 const route = useRoute()
-const caps = useCapabilitiesStore()
+const router = useRouter()
 const tenantStore = useTenantStore()
-const tenantId = computed(() => route.params.tenantId as string)
-const isAdmin = computed(() =>
-  canManageRelays(tenantStore.myPermissions, tenantStore.isOwner),
+
+const tenantId = computed(() => String(route.params.tenantId || tenantStore.current?.id || ''))
+const canManageTemp = computed(() =>
+  canManageAgents(tenantStore.myPermissions, tenantStore.isOwner),
+)
+
+const tempAvailable = ref<boolean | null>(null)
+const activeTempCount = ref(0)
+
+const showTemporaryTab = computed(() => canManageTemp.value && tempAvailable.value !== false)
+
+const activeTab = ref<DevicesTab>(route.query.tab === 'temporary' ? 'temporary' : 'fleet')
+
+watch(
+  () => route.query.tab,
+  (q) => {
+    activeTab.value = q === 'temporary' && showTemporaryTab.value ? 'temporary' : 'fleet'
+  },
+)
+
+watch(showTemporaryTab, (allowed) => {
+  if (!allowed && activeTab.value === 'temporary') activeTab.value = 'fleet'
+})
+
+function selectTab(next: unknown) {
+  const tab: DevicesTab = next === 'temporary' ? 'temporary' : 'fleet'
+  activeTab.value = tab
+  const query = { ...route.query }
+  if (tab === 'temporary') query.tab = 'temporary'
+  else delete query.tab
+  void router.replace({ query })
+}
+
+let probeSeq = 0
+async function probeTemporaryCount(tid: string) {
+  const seq = ++probeSeq
+  if (!tid || !canManageTemp.value) {
+    tempAvailable.value = null
+    activeTempCount.value = 0
+    return
+  }
+  try {
+    const r = await api.get<{ items: Array<{ state: string }> }>(`/tenant/${tid}/device-invite`)
+    if (seq !== probeSeq) return
+    tempAvailable.value = true
+    activeTempCount.value = Array.isArray(r.items)
+      ? r.items.filter((item) => item.state !== 'ended').length
+      : 0
+  } catch (e) {
+    if (seq !== probeSeq) return
+    const status = e instanceof ApiError ? e.status : 0
+    if (status === 503 || status === 403 || status === 404) {
+      tempAvailable.value = false
+    }
+    activeTempCount.value = 0
+  }
+}
+
+watch(
+  [tenantId, canManageTemp] as const,
+  ([tid]) => {
+    void probeTemporaryCount(tid)
+  },
+  { immediate: true },
 )
 </script>
+
+<style scoped>
+.devices-temp-tab :deep(> .v-card.mt-4) {
+  margin-top: 0 !important;
+}
+</style>

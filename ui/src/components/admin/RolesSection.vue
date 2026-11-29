@@ -79,7 +79,7 @@
                 </div>
               </div>
             </td>
-            <td data-label="Permissions">
+            <td :data-label="t('mh.roles.col.permissions')">
               <v-chip
                 v-if="isAdministrator(role.permissions)"
                 size="x-small"

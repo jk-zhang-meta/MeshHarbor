@@ -22,11 +22,10 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useSnackbar } from '@/composables/useSnackbar'
-import { PRODUCT_TITLE } from '@/utils/product'
 import { onDeviceLoginPageHide, onDeviceLoginRouteChanged } from '@/utils/deviceLoginPresence'
 import { useI18n } from 'vue-i18n'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 
 const snackbar = useSnackbar()
@@ -55,6 +54,13 @@ function handlePageHide() {
   onDeviceLoginPageHide(route?.fullPath)
 }
 
+function updateDocumentTitle() {
+  const titleKey = route?.meta?.titleKey
+  const appName = t('app.name')
+  document.title =
+    typeof titleKey === 'string' && titleKey ? `${t(titleKey)} · ${appName}` : appName
+}
+
 watch(
   () => route?.fullPath,
   (fullPath) => {
@@ -63,8 +69,10 @@ watch(
   { immediate: true },
 )
 
+watch([() => route?.fullPath, () => locale.value], updateDocumentTitle, { immediate: true })
+
 onMounted(() => {
-  document.title = PRODUCT_TITLE
+  updateDocumentTitle()
   document.addEventListener('fullscreenchange', syncFullscreenTarget)
   window.addEventListener('pagehide', handlePageHide)
   syncFullscreenTarget()

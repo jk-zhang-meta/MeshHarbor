@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { api } from '@/api/client'
+import i18n from '@/plugins/i18n'
 
 export type GpuState =
   | 'free'
@@ -111,24 +112,9 @@ const FAULT_HOST_STATUSES = new Set<string>([
   'unavailable',
 ])
 
-const XID_DESCRIPTIONS: Record<number, string> = {
-  13: 'Graphics engine exception',
-  31: 'GPU memory page fault',
-  32: 'Corrupted command stream',
-  43: 'GPU stopped processing',
-  45: 'Preemptive cleanup after prior fault',
-  48: 'Double-bit ECC error (DBE)',
-  62: 'Internal micro-controller halt',
-  63: 'ECC row remapping event',
-  64: 'ECC row remapper failure',
-  74: 'NVLink error',
-  79: 'GPU fell off the bus',
-  92: 'High single-bit ECC rate',
-  94: 'Contained ECC error',
-  95: 'Uncontained ECC error (reset required)',
-  119: 'GSP RPC timeout',
-  120: 'GSP error',
-}
+const KNOWN_XIDS = new Set<number>([
+  13, 31, 32, 43, 45, 48, 62, 63, 64, 74, 79, 92, 94, 95, 119, 120,
+])
 
 const SAFE_CUDA_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
 
@@ -141,7 +127,8 @@ export function shellQuoteSingle(val: string): string {
 }
 
 export function decodeNvidiaXid(code: number): string | null {
-  return XID_DESCRIPTIONS[code] ?? null
+  if (!KNOWN_XIDS.has(code)) return null
+  return i18n.global.t(`mh.gpu.xid.${code}`)
 }
 
 export function cardRuntimeKind(
@@ -168,6 +155,8 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
   if (g.fault_reasons && g.fault_reasons.length > 0) {
     return g.fault_reasons
   }
+  const tr = (key: string, named?: Record<string, unknown>) =>
+    named ? i18n.global.t(key, named) : i18n.global.t(key)
   const reasons: GpuFaultReason[] = []
   if (g.lost) {
     reasons.push({
@@ -176,7 +165,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
       code: 'lost',
       device_uuid: g.uuid,
       device_idx: g.idx,
-      summary: 'Accelerator fell off the bus (lost)',
+      summary: tr('mh.gpu.fault.lost'),
     })
   }
   if (g.xid_errors && g.xid_errors.length > 0) {
@@ -184,7 +173,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
     const formatted = g.xid_errors
       .map((c) => {
         const desc = decodeNvidiaXid(c)
-        return desc ? `Xid ${c} (${desc})` : `Xid ${c}`
+        return desc ? tr('mh.gpu.fault.xidWithDesc', { code: c, desc }) : `Xid ${c}`
       })
       .join(', ')
     reasons.push({
@@ -203,7 +192,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
       code: 'ecc_uncorrected',
       device_uuid: g.uuid,
       device_idx: g.idx,
-      summary: `Uncorrected ECC errors: ${g.ecc_uncorrected}`,
+      summary: tr('mh.gpu.fault.eccUncorrected', { n: g.ecc_uncorrected }),
     })
   }
   if (g.remap_failure) {
@@ -213,7 +202,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
       code: 'remap_failure',
       device_uuid: g.uuid,
       device_idx: g.idx,
-      summary: 'Memory row remapping failed (hardware RMA required)',
+      summary: tr('mh.gpu.fault.remapFailure'),
     })
   } else if (g.remap_pending) {
     reasons.push({
@@ -222,7 +211,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
       code: 'remap_pending',
       device_uuid: g.uuid,
       device_idx: g.idx,
-      summary: 'Memory row remapping pending (GPU reset required)',
+      summary: tr('mh.gpu.fault.remapPending'),
     })
   } else if (g.remapped_rows != null && g.remapped_rows > 0) {
     reasons.push({
@@ -231,7 +220,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
       code: 'remapped_rows',
       device_uuid: g.uuid,
       device_idx: g.idx,
-      summary: `Remapped memory rows: ${g.remapped_rows}`,
+      summary: tr('mh.gpu.fault.remappedRows', { n: g.remapped_rows }),
     })
   }
   if (g.vendor_health && g.vendor_health.trim() && g.vendor_health.trim().toLowerCase() !== 'ok') {
@@ -243,7 +232,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
       code: 'vendor_health',
       device_uuid: g.uuid,
       device_idx: g.idx,
-      summary: `Vendor health: ${g.vendor_health}`,
+      summary: tr('mh.gpu.fault.vendorHealth', { health: g.vendor_health }),
     })
   }
   if (g.throttle && g.throttle.length > 0) {
@@ -258,7 +247,10 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
           code: 'thermal_throttle',
           device_uuid: g.uuid,
           device_idx: g.idx,
-          summary: g.temp_c != null ? `Thermal throttling (${g.temp_c}°C)` : 'Thermal throttling',
+          summary:
+            g.temp_c != null
+              ? tr('mh.gpu.fault.thermalThrottleTemp', { temp: g.temp_c })
+              : tr('mh.gpu.fault.thermalThrottle'),
         })
       } else if (low === 'hw_slowdown' && !seen.has('hw_slowdown')) {
         seen.add('hw_slowdown')
@@ -268,7 +260,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
           code: 'hw_slowdown',
           device_uuid: g.uuid,
           device_idx: g.idx,
-          summary: 'Hardware slowdown throttling',
+          summary: tr('mh.gpu.fault.hwSlowdown'),
         })
       } else if (low === 'power_brake' && !seen.has('power_brake')) {
         seen.add('power_brake')
@@ -278,7 +270,7 @@ export function cardFaultReasons(g: GpuCardView): GpuFaultReason[] {
           code: 'power_brake',
           device_uuid: g.uuid,
           device_idx: g.idx,
-          summary: 'External power-brake throttling',
+          summary: tr('mh.gpu.fault.powerBrake'),
         })
       }
     }

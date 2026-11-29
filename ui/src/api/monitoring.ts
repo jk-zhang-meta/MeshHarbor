@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { api } from '@/api/client'
+import i18n from '@/plugins/i18n'
 
 export interface MonitoringCapabilities {
   can_see_remote: boolean
@@ -214,6 +215,104 @@ export async function setMonitorTakeover(
   })
 }
 
+function trIfKnown(key: string, named?: Record<string, unknown>): string | null {
+  if (!i18n.global.te(key) && !i18n.global.te(key, 'en')) return null
+  return named ? i18n.global.t(key, named) : i18n.global.t(key)
+}
+
+/** Map verbatim server `SshDenyReason::message()` prose back to its stable snake_case code
+ *  so monitoring history can render localized denial reasons regardless of whether the
+ *  backend sends a code or the English message string. */
+const SSH_DENY_MESSAGE_TO_CODE: Readonly<Record<string, string>> = {
+  'meshharbor SSH is disabled for this organization (an admin must enable it)': 'org_disabled',
+  'you do not have the SSH_DEVICE permission in this organization': 'no_permission',
+  'this device does not accept SSH sessions (its policy is off)': 'device_disabled',
+  "this device's policy does not list you as an allowed caller": 'caller_not_allowed',
+  'the device you are calling from is not permitted to originate SSH sessions': 'origin_not_allowed',
+  'this device\'s agent does not support meshharbor SSH (needs a build with the ssh-server feature)': 'unsupported',
+  'the device is offline': 'offline',
+  'the device has no overlay address — it is not on the mesh right now': 'no_overlay_address',
+  'too many SSH requests for this device; try again shortly': 'rate_limited',
+  'the session public key is missing or not a usable ed25519 key': 'bad_public_key',
+  'meshharbor SSH is switched off on the device itself (its own ssh_enabled setting) — only someone with access to that device can turn it on': 'agent_disabled',
+  "the grant had already expired when the device received it — the device's clock is probably ahead of the server's by a minute or more": 'grant_expired_on_arrival',
+  'the device refused the session grant — its own log (`mh logs --grep ssh:` on that device) says why': 'grant_refused',
+  'the device did not confirm the grant within 10 s — its connection to the server may be slow or stale; try again, or check it with `mh exec`': 'grant_unconfirmed',
+  "the device's SYSTEM service claimed a grant that was not pending for it (unknown, already claimed, withdrawn, expired or another device's)": 'claim_refused',
+  "the agent session's SSH ticket does not hold for this request (ended, for another device or target, or the target's account changed)": 'ticket_refused',
+  'no SSH policy on this device admits agent sessions': 'session_not_allowed',
+  "this device's agent cannot hold an agent session to one command (needs a build that advertises ssh-one-command)": 'target_too_old',
+  'this device asks for a two-factor code': 'two_factor_required',
+  'the two-factor code is wrong, expired or already used': 'two_factor_invalid',
+  'too many wrong two-factor codes on this device; try later': 'two_factor_locked',
+}
+
+export function formatMonitoringReason(reason: string | undefined | null): string {
+  if (!reason) return ''
+  const trimmed = reason.trim()
+  const code = SSH_DENY_MESSAGE_TO_CODE[trimmed] ?? trimmed.toLowerCase()
+  return (
+    trIfKnown(`mh.monitoring.reason.${code}`) ??
+    trIfKnown(`mh.audit.sshDeny.${code}`) ??
+    trIfKnown(`mh.audit.deny.${code}`) ??
+    trimmed
+  )
+}
+
+export function formatMonitoringCarrier(carrier: string | undefined | null): string {
+  if (!carrier) return ''
+  const trimmed = carrier.trim()
+  const code = trimmed.toLowerCase()
+  return trIfKnown(`mh.monitoring.carrier.${code}`) ?? trimmed
+}
+
+export function formatMonitoringAccountMode(mode: string | undefined | null): string {
+  if (!mode) return ''
+  const trimmed = mode.trim()
+  if (trimmed.startsWith('named:')) {
+    const label = trIfKnown('mh.sshAs.named') ?? 'named account'
+    return `${label}: ${trimmed.slice('named:'.length)}`
+  }
+  switch (trimmed.toLowerCase()) {
+    case 'daemon':
+      return trIfKnown('mh.sshAs.agentAccount') ?? trimmed
+    case 'console_user':
+      return trIfKnown('mh.sshAs.signedIn') ?? trimmed
+    case 'named':
+      return trIfKnown('mh.sshAs.named') ?? trimmed
+    case 'system':
+      return trIfKnown('mh.monitoring.account.system') ?? trimmed
+    case 'worker':
+      return trIfKnown('mh.monitoring.account.worker') ?? trimmed
+    default:
+      return trIfKnown(`mh.monitoring.account.${trimmed.toLowerCase()}`) ?? trimmed
+  }
+}
+
+export function formatMonitoringRanAs(ranAs: string | undefined | null): string {
+  if (!ranAs) return ''
+  const trimmed = ranAs.trim()
+  switch (trimmed.toLowerCase()) {
+    case 'system':
+      return trIfKnown('mh.audit.ranAs.system') ?? 'SYSTEM'
+    case 'console_user':
+      return trIfKnown('mh.audit.ranAs.console_user') ?? trimmed
+    case 'worker':
+      return trIfKnown('mh.monitoring.account.worker') ?? trimmed
+    case 'daemon':
+      return trIfKnown('mh.sshAs.agentAccount') ?? trimmed
+    default:
+      return trimmed
+  }
+}
+
+export function formatSshActivityKind(kind: string | undefined | null): string {
+  if (!kind) return ''
+  const trimmed = kind.trim()
+  const code = trimmed.toLowerCase()
+  return trIfKnown(`mh.audit.kind.${code}`) ?? trIfKnown(`mh.monitoring.activityKind.${code}`) ?? trimmed
+}
+
 export function formatMonitoringDuration(secs: number | undefined | null): string {
   if (secs === undefined || secs === null || !Number.isFinite(secs)) return '—'
   const s = Math.max(0, Math.floor(secs))
@@ -221,10 +320,10 @@ export function formatMonitoringDuration(secs: number | undefined | null): strin
   const h = Math.floor((s % 86400) / 3600)
   const m = Math.floor((s % 3600) / 60)
   const rem = s % 60
-  if (d > 0) return `${d}d ${h}h ${m}m`
-  if (h > 0) return `${h}h ${m}m ${rem}s`
-  if (m > 0) return `${m}m ${rem}s`
-  return `${rem}s`
+  if (d > 0) return trIfKnown('mh.monitoring.dur.days', { d, h, m }) ?? `${d}d ${h}h ${m}m`
+  if (h > 0) return trIfKnown('mh.monitoring.dur.hours', { h, m, s: rem }) ?? `${h}h ${m}m ${rem}s`
+  if (m > 0) return trIfKnown('mh.monitoring.dur.minutes', { m, s: rem }) ?? `${m}m ${rem}s`
+  return trIfKnown('mh.monitoring.dur.seconds', { s: rem }) ?? `${rem}s`
 }
 
 export function formatMonitoringBytes(bytes: number | undefined | null): string {

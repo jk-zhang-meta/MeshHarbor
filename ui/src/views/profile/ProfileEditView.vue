@@ -9,7 +9,7 @@
           <v-text-field
             v-model="form.display_name"
             :label="t('mh.profile.displayName')"
-            :rules="[v => !!v || 'Required']"
+            :rules="[v => !!v || t('mh.valid.required')]"
             class="mb-3"
           />
 
@@ -18,7 +18,7 @@
             :label="t('mh.profile.bio')"
             rows="3"
             counter="500"
-            :rules="[v => !v || v.length <= 500 || 'Max 500 characters']"
+            :rules="[v => !v || v.length <= 500 || t('mh.valid.maxLength', { n: 500 })]"
             class="mb-3"
           />
 
@@ -69,7 +69,7 @@ import { useUserStore } from '@/stores/user'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useI18n } from 'vue-i18n'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const router = useRouter()
 const authStore = useAuthStore()
@@ -81,11 +81,11 @@ const form = reactive({
   display_name: '',
   bio: '',
   avatar: '',
-  locale: 'en-US',
+  locale: String(locale.value).toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US',
   timezone: 'UTC',
 })
 
-const locales = ['en-US', 'en-GB', 'de-DE', 'fr-FR', 'es-ES', 'mk-MK']
+const locales = ['zh-CN', 'en-US', 'en-GB', 'de-DE', 'fr-FR', 'es-ES', 'mk-MK']
 const timezones = [
   'UTC', 'America/New_York', 'America/Chicago', 'America/Los_Angeles',
   'Europe/London', 'Europe/Berlin', 'Europe/Paris', 'Europe/Skopje',

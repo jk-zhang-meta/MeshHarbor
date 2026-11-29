@@ -28,7 +28,7 @@
         icon="mdi-arrow-left"
         variant="text"
         class="rc-tb-back"
-        :to="isExternal ? { name: 'connect' } : { name: 'devices', params: { tenantId } }"
+        :to="isExternal ? { name: 'home' } : { name: 'devices', params: { tenantId } }"
         :aria-label="isExternal ? t('remote.viewer.tb.backToConnect') : t('remote.viewer.tb.backToDevices')"
       />
       <v-toolbar-title class="d-flex align-center text-truncate">
@@ -112,6 +112,17 @@
         {{ t('remote.viewer.takeover.chip') }}
       </v-chip>
       <v-chip
+        v-if="rc.phase.value === 'connected' && !rc.inputGranted.value && !rc.adminTakenOver.value"
+        size="small"
+        color="info"
+        variant="tonal"
+        prepend-icon="mdi-eye-outline"
+        class="mr-2 rc-tb-status"
+        data-testid="rc-view-only-chip"
+      >
+        {{ t('remote.viewer.tb.viewOnly') }}
+      </v-chip>
+      <v-chip
         v-if="rc.phase.value === 'connected' && rc.hostLocked.value"
         size="small"
         color="warning"
@@ -125,11 +136,7 @@
       <!-- Secondary chip for the SYSTEM-context worker's input-desktop
            name (agents 0.3.0+). 'Default' = normal user desktop, no chip
            shown. 'Winlogon' / 'Screen-saver' / etc. = secure desktop, the
-           operator is driving lock-screen / UAC / SAS UI. The hostLocked
-           chip above and this one render side-by-side: hostLocked is the
-           pre-0.3.0 binary lock signal, currentDesktop is the per-
-           transition name from the SYSTEM-context path. They're not
-           contradictory — on 0.3.0 perMachine MSI both fire. -->
+           operator is driving lock-screen / UAC / SAS UI. -->
       <v-chip
         v-if="rc.phase.value === 'connected' && rc.currentDesktop.value !== 'Default'"
         size="small"
@@ -143,8 +150,7 @@
       </v-chip>
       <!-- rc.227 — remote keyboard-layout chip. Self-gating: old agents /
            non-Windows hosts never send rc:layout, so remoteLayout stays
-           null and the chip doesn't render. Hidden on phones (secondary
-           status; the Settings picker remains reachable). -->
+           null and the chip doesn't render. Hidden on phones. -->
       <v-chip
         v-if="rc.phase.value === 'connected' && rc.remoteLayout.value"
         size="small"
@@ -155,67 +161,31 @@
       >
         {{ rc.remoteLayout.value.activeTag }}
       </v-chip>
-      <!-- P6 — multi-user participants rail. Self-gating: pre-P6 agents
-           never broadcast rc:control.state, so controlState stays null and
-           nothing renders. Shows everyone on the device; the star marks
-           the exclusive-mode floor holder.
-
-           FR-27 — shown from ONE participant, not two. The rail is also the
-           only place the input MODE is visible or changeable, and a solo
-           viewer arriving on an `exclusive` device could previously neither
-           see that nor do anything about it. -->
-      <v-menu v-if="rc.phase.value === 'connected' && multiUserState && multiUserState.participants.length >= 1">
-        <template #activator="{ props: railProps }">
-          <v-chip
-            v-bind="railProps"
-            size="small"
-            variant="tonal"
-            prepend-icon="mdi-account-multiple"
-            class="mr-2"
-            :title="t('remote.viewer.viewers.title', { n: multiUserState.participants.length, mode: t(`remote.viewer.viewers.mode.${multiUserState.mode}`) })"
-          >
-            {{ multiUserState.participants.length }}
-          </v-chip>
-        </template>
-        <v-list density="compact">
-          <v-list-subheader>{{ t('remote.viewer.viewers.header', { mode: t(`remote.viewer.viewers.mode.${multiUserState.mode}`) }) }}</v-list-subheader>
-          <v-list-item
-            v-for="p in multiUserState.participants"
-            :key="p.session"
-            :title="p.name || t('remote.viewer.viewers.viewer')"
-            :prepend-icon="p.input ? 'mdi-keyboard' : 'mdi-eye'"
-          >
-            <template #append>
-              <v-icon
-                v-if="multiUserState.holder === p.session"
-                size="small"
-                color="warning"
-                :title="t('remote.viewer.viewers.holds')"
-              >
-                mdi-star
-              </v-icon>
-            </template>
-          </v-list-item>
-          <v-divider />
-          <v-list-item
-            v-if="multiUserState.mode === 'free'"
-            :title="t('remote.viewer.viewers.toExclusive')"
-            prepend-icon="mdi-account-key"
-            @click="rc.setInputMode('exclusive')"
-          />
-          <v-list-item
-            v-else
-            :title="t('remote.viewer.viewers.toFree')"
-            prepend-icon="mdi-account-group"
-            @click="rc.setInputMode('free')"
-          />
-        </v-list>
-      </v-menu>
-      <!-- FR-27 — I HOLD the floor and someone is waiting for it. Until now
-           a refused request was dropped silently, so the holder never learned
-           anyone wanted control and the requester had to keep clicking until
-           one landed in an idle window. Grant hands it over immediately;
-           Ignore clears the chip (they can always ask again). -->
+      <!-- Active recording indicators stay visible on the toolbar while running/reconnecting. -->
+      <v-chip
+        v-if="rc.phase.value === 'connected' && recRunning"
+        color="error"
+        size="small"
+        variant="flat"
+        class="mr-2"
+        data-testid="rc-rec-chip"
+      >
+        <v-icon start size="x-small">mdi-record</v-icon>
+        REC {{ fmtClock(rec.durationMs.value) }}
+      </v-chip>
+      <v-chip
+        v-if="rec.state.value === 'reconnecting'"
+        color="warning"
+        size="small"
+        variant="flat"
+        class="mr-2"
+        :title="t('remote.viewer.rec.reconnectingTitle')"
+        data-testid="rc-rec-reconnecting"
+      >
+        <v-icon start size="x-small">mdi-record</v-icon>
+        {{ t('remote.viewer.rec.reconnectingChip') }}
+      </v-chip>
+      <!-- Urgent floor-control alerts (shown only when someone requests control or exclusive floor is held elsewhere). -->
       <div
         v-if="rc.phase.value === 'connected' && floorRequester && iHoldTheFloor"
         class="d-flex align-center mr-2"
@@ -234,10 +204,6 @@
         </v-btn>
         <v-btn size="small" variant="text" @click="rc.dismissControlRequest()">{{ t('remote.viewer.viewers.ignore') }}</v-btn>
       </div>
-      <!-- P6 — exclusive mode + someone else holds the floor: one-click
-           request. Auto-granted when the holder has been idle ≥2 s.
-           FR-27 — once asked, the button becomes a waiting state with a way
-           to withdraw, instead of looking like it did nothing. -->
       <v-btn
         v-if="rc.phase.value === 'connected' && multiUserState?.mode === 'exclusive' && !iHoldTheFloor"
         size="small"
@@ -254,11 +220,8 @@
       >
         {{ iAmWaitingForTheFloor ? t('remote.viewer.viewers.waiting') : t('remote.viewer.viewers.request') }}
       </v-btn>
-      <!-- Live stats (codec · bitrate · fps · resolution). Relocated here
-           from over the video (2026-07-21) so it never hides a maximized
-           remote window's caption buttons. Desktop only (md+) — the toolbar
-           has no spare width on phones; the resolution pill still carries the
-           `relay-limited (native …)` cue. Shown once media is flowing. -->
+      <!-- Subtle concise live stats (codec · bitrate · fps · resolution · scale · age).
+           Verbose hop/relay pipeline diagnostics live inside Settings → Diagnostics. -->
       <div
         v-if="rc.phase.value === 'connected' && rc.hasMedia.value && (statsCodecLabel || rc.vp9_444Active.value || rc.hevcActive.value)"
         class="stats-readout d-none d-md-flex mr-2"
@@ -266,38 +229,17 @@
         aria-live="polite"
       >
         <span v-if="metrics.codec" class="stats-pill">{{ statsCodecLabel }}</span>
-        <!-- FR-93 P2 — the Linux capture arm, under the codec toggle: DRM and
-             mutter capture without asking anyone, and the operator can see
-             that they did. Absent on Windows, macOS and older agents. -->
         <span v-if="metrics.codec && statsCaptureLabel" class="stats-pill">{{ statsCaptureLabel }}</span>
         <span v-if="metrics.bitrate" class="stats-pill">{{ statsBitrateLabel }}</span>
         <span v-if="metrics.fps" class="stats-pill">{{ statsFpsLabel }}</span>
         <span v-if="metrics.resolution && statsResolutionLabel" class="stats-pill">{{ statsResolutionLabel }}</span>
-        <!-- FR-74 P4 — the viewer's own pixel chain: screen pixels per
-             remote pixel. `1:1 pixels` is the verified Match-remote-display
-             case; anything else is a browser/FSR resample AFTER the codec,
-             which no encoder setting can undo. The title says how to reach
-             1:1 (Custom zoom 100/dpr %, or Match remote display). -->
         <span v-if="metrics.scale && statsScaleLabel" class="stats-pill" :title="statsScaleHint">{{ statsScaleLabel }}</span>
-        <!-- FR-1 P7 — end-to-end frame age (agent framing → canvas paint),
-             the RustDesk-"Delay" analogue. Appears once the rc:clock probe
-             locks; absent on old agents and the classic video-tag path. -->
         <span v-if="metrics.age && statsAgeLabel" class="stats-pill">{{ statsAgeLabel }}</span>
-        <!-- P1 — per-hop pipeline diagnostics (paint / fwd / decode ms,
-             output gap, queue, drops, main-thread long tasks). Opt-in via
-             localStorage meshharbor-rc-diag-hud=1; the numbers that decide
-             whether an fps ceiling is paint-, decode-, or main-thread-bound. -->
-        <span v-if="showDiagHud && diagLabel" class="stats-pill">{{ diagLabel }}</span>
       </div>
-      <!-- MeshHarbor (FR-122) — file transfer, one click from the toolbar.
-           It used to live only three levels down (Settings → Session →
-           Upload / Browse) and as an undiscoverable drop target, so it
-           read as "not implemented". Opens the file panel, which both
-           uploads ("Upload here") and downloads; an agent too old to list
-           its files gets the upload picker instead. -->
+      <!-- Primary high-frequency action: Files drawer (with active transfer count badge). -->
       <v-btn
         v-if="rc.phase.value === 'connected'"
-        icon="mdi-folder-swap-outline"
+        icon
         variant="text"
         size="small"
         class="mr-1"
@@ -306,476 +248,21 @@
         :disabled="!!filesRefusal"
         data-testid="rc-files-toolbar"
         @click="agentSupportsBrowse ? (filesDrawer = true) : fileInput?.click()"
-      />
-      <!-- rc.199 — Settings gear (all viewports): opens the unified
-           Settings panel (Video / Display / Session). Replaces the old
-           mobile-only bottom-sheet trigger + the desktop inline Row 2. -->
-      <v-btn
-        data-tour="viewer-settings"
-        icon="mdi-tune-variant"
-        variant="text"
-        size="small"
-        class="mr-1"
-        :aria-label="t('remote.viewer.tb.openSettings')"
-        :title="t('remote.viewer.settings.title')"
-        @click="settingsOpen = true"
-      />
-      <!-- Soft-keyboard toggle: mounts the MobileKeyboard component
-           which surfaces a hidden textarea so the OS soft keyboard
-           appears. Useful on phones AND on touch-laptops with a
-           stowed physical keyboard. Visible at every viewport
-           during a connected session — the phone use case is the
-           main driver but desktop operators have asked for it too
-           (the field-test host use case where the user types the host's
-           username during an unlock from another PC). -->
-      <v-btn
-        v-if="rc.phase.value === 'connected'"
-        icon
-        variant="text"
-        size="small"
-        class="mr-1"
-        :color="mobileKeyboardOpen ? 'primary' : undefined"
-        :aria-label="mobileKeyboardOpen ? t('remote.viewer.tb.hideKeyboard') : t('remote.viewer.tb.showKeyboard')"
-        :title="mobileKeyboardOpen ? t('remote.viewer.tb.hideKeyboard') : t('remote.viewer.tb.showKeyboard')"
-        @click="mobileKeyboardOpen = !mobileKeyboardOpen"
       >
-        <v-icon>mdi-keyboard</v-icon>
-      </v-btn>
-      <!-- Ctrl+Alt+Del: the OS intercepts this key combo before the
-           browser sees it, so expose an explicit toolbar button that
-           emits the equivalent key sequence over the input DC.
-           Visible at every viewport during a session — emergency-
-           recovery action, must not hide behind an extra tap.
-           FR-97 P0c — gone where the device says the chord means nothing
-           on its OS (a Mac), and its title carries what the keys can and
-           cannot do there. -->
-      <v-btn
-        v-if="rc.phase.value === 'connected' && sasOffered"
-        icon
-        variant="text"
-        size="small"
-        class="mr-1"
-        :disabled="rc.adminTakenOver.value"
-        :aria-label="t('remote.viewer.tb.sendCad')"
-        :title="sasTitle"
-        data-testid="rc-ctrl-alt-del"
-        @click="rc.sendCtrlAltDel()"
-      >
-        <v-icon>mdi-keyboard-outline</v-icon>
-      </v-btn>
-      <!-- FR-109 — relative mouse: Pointer Lock for an app that captures the
-           pointer (a 3D viewport, a game camera). Offered only where the
-           agent advertises `mouse-rel`; Esc releases the mouse. -->
-      <v-btn
-        v-if="rc.phase.value === 'connected' && relativeMouseOffered"
-        icon
-        variant="text"
-        size="small"
-        class="mr-1"
-        :disabled="rc.adminTakenOver.value"
-        :color="rc.relativeMouse.value ? 'primary' : undefined"
-        :aria-label="t('remote.viewer.tb.relativeMouse')"
-        :title="t('remote.viewer.tb.relativeMouseTitle')"
-        data-testid="rc-relative-mouse"
-        @click="onRelativeMouse"
-      >
-        <v-icon>mdi-cursor-move</v-icon>
-      </v-btn>
-      <!-- FR-111 P2 — on a touch screen: the finger is the pointer (direct),
-           or the screen is a trackpad that moves the pointer. Hidden where
-           there is no touch, and under the `meshharbor-rc-touch=legacy` switch. -->
-      <v-btn
-        v-if="rc.phase.value === 'connected' && touchModeOffered"
-        icon
-        variant="text"
-        size="small"
-        class="mr-1"
-        :color="rc.touchMode.value === 'trackpad' ? 'primary' : undefined"
-        :aria-label="rc.touchMode.value === 'trackpad' ? t('remote.viewer.touch.ariaTrackpad') : t('remote.viewer.touch.ariaDirect')"
-        :title="rc.touchMode.value === 'trackpad' ? t('remote.viewer.touch.titleTrackpad') : t('remote.viewer.touch.titleDirect')"
-        data-testid="rc-touch-mode"
-        @click="toggleTouchMode"
-      >
-        <v-icon>{{ rc.touchMode.value === 'trackpad' ? 'mdi-gesture-swipe' : 'mdi-gesture-tap' }}</v-icon>
-      </v-btn>
-      <!-- FR-111 P3 — on-screen controls over the stage: off, or a built-in
-           preset. Chosen per device and remembered in this browser. -->
-      <v-menu v-if="rc.phase.value === 'connected' && touchModeOffered" location="bottom">
-        <template #activator="{ props: menuProps }">
-          <v-btn
-            v-bind="menuProps"
-            icon
-            variant="text"
-            size="small"
-            class="mr-1"
-            :color="touchControlsPreset ? 'primary' : undefined"
-            :aria-label="touchControlsPreset ? t('remote.viewer.touch.controlsNamed', { name: presetName(touchControlsPreset) }) : t('remote.viewer.touch.controlsOff')"
-            :title="touchControlsPreset ? t('remote.viewer.touch.controlsNamed', { name: presetName(touchControlsPreset) }) : t('remote.viewer.touch.controls')"
-            data-testid="rc-touch-controls-menu"
-          >
-            <v-icon>mdi-gamepad-variant-outline</v-icon>
-          </v-btn>
-        </template>
-        <v-list density="compact">
-          <v-list-item
-            :active="!touchControlsPreset"
-            :title="t('remote.viewer.common.off')"
-            data-testid="rc-touch-controls-off"
-            @click="setTouchControls(null)"
-          />
-          <v-list-item
-            v-for="p in BUILTIN_PRESETS"
-            :key="p.id"
-            :active="touchControlsPreset?.id === p.id"
-            :title="presetName(p)"
-            :data-testid="`rc-touch-controls-${p.id}`"
-            @click="setTouchControls(p.id)"
-          />
-          <!-- FR-111 P4 — the org's own presets, under their own heading. -->
-          <template v-if="orgTouchList.length">
-            <v-list-subheader>{{ t('remote.viewer.touch.yourOrg') }}</v-list-subheader>
-            <v-list-item
-              v-for="p in orgTouchList"
-              :key="p.id"
-              :active="touchControlsPreset?.id === p.id"
-              :title="p.name"
-              :data-testid="`rc-touch-controls-${p.id}`"
-              @click="setTouchControls(p.id)"
-            />
-          </template>
-          <!-- FR-111 P4b-2 — this member's own, kept in this browser. -->
-          <template v-if="myTouchPresets.length">
-            <v-list-subheader>{{ t('remote.viewer.touch.thisBrowser') }}</v-list-subheader>
-            <v-list-item
-              v-for="p in myTouchPresets"
-              :key="p.id"
-              :active="touchControlsPreset?.id === p.id"
-              :title="p.name"
-              :data-testid="`rc-touch-controls-${p.id}`"
-              @click="setTouchControls(p.id)"
-            />
-          </template>
-          <v-divider />
-          <v-list-item
-            :title="t('remote.viewer.touch.editLayouts')"
-            prepend-icon="mdi-pencil-outline"
-            data-testid="rc-touch-controls-edit"
-            @click="touchEditorOpen = true"
-          />
-        </v-list>
-      </v-menu>
-      <!-- FR-111 P4b-2 — the layout editor: the built-ins (copied, never
-           changed), this member's own in this browser, the org's (changed by
-           an org admin). The keyboard types into it, never into the host. -->
-      <v-dialog v-model="touchEditorOpen" max-width="960" :fullscreen="mobile" scrollable>
-        <TouchPresetEditor
-          v-if="touchEditorOpen"
-          :builtins="BUILTIN_PRESETS"
-          :mine="myTouchPresets"
-          :org="orgTouchList"
-          :can-publish="canPublishTouch"
-          :publish="publishTouchPreset"
-          :delete-org="deleteOrgTouchPreset"
-          :ctrl-is-cmd="rc.hostIsMac.value && rc.ctrlAsCmd.value"
-          @save-mine="saveMyTouchPreset"
-          @delete-mine="deleteMyTouchPreset"
-          @close="touchEditorOpen = false"
-        />
-      </v-dialog>
-      <!-- rc.199 — clipboard send / get: frequent connected-session
-           actions, kept on the toolbar (not the Settings panel) at
-           every viewport. Relocated here from the retired Row 2.
-           Absent when the grant has no CLIPBOARD: the channel they need
-           was closed at `rc:session.created` (dropClipboardChannel). -->
-      <!-- FR-120 P1b — refused, each greys out and says why on a tap (the
-           span takes the tap a disabled button does not). -->
-      <span
-        v-if="rc.phase.value === 'connected' && rc.clipboardGranted.value"
-        class="d-inline-flex"
-        data-testid="rc-clipboard-send-wrap"
-        @click="clipboardRefusal && explainRefusal(clipboardRefusal)"
-      >
-        <v-btn
-          icon
-          variant="text"
-          size="small"
-          class="mr-1"
-          :loading="clipboardBusy"
-          :disabled="!!clipboardRefusal || rc.adminTakenOver.value"
-          :aria-label="t('remote.viewer.clip.sendAria')"
-          :title="clipboardRefusal ?? t('remote.viewer.clip.send')"
-          data-testid="rc-clipboard-send"
-          @click="onSendClipboard"
+        <v-badge
+          v-if="transfersInFlightCount > 0"
+          :content="transfersInFlightCount"
+          color="primary"
+          floating
+          location="top end"
+          offset-x="-2"
+          offset-y="-2"
         >
-          <v-icon>mdi-content-paste</v-icon>
-        </v-btn>
-      </span>
-      <span
-        v-if="rc.phase.value === 'connected' && rc.clipboardGranted.value"
-        class="d-inline-flex"
-        data-testid="rc-clipboard-get-wrap"
-        @click="clipboardRefusal && explainRefusal(clipboardRefusal)"
-      >
-        <v-btn
-          icon
-          variant="text"
-          size="small"
-          class="mr-1"
-          :loading="clipboardBusy"
-          :disabled="!!clipboardRefusal"
-          :aria-label="t('remote.viewer.clip.getAria')"
-          :title="clipboardRefusal ?? t('remote.viewer.clip.get')"
-          data-testid="rc-clipboard-get"
-          @click="onGetClipboard"
-        >
-          <v-icon>mdi-content-copy</v-icon>
-        </v-btn>
-      </span>
-      <!-- FR-85 P3c — record the remote screen. The recording is made and kept
-           on the device (a banner shows there while it runs); the menu starts
-           and stops it and downloads what this controller recorded. Offered
-           only when the session's grant holds RECORD. -->
-      <v-chip
-        v-if="rc.phase.value === 'connected' && recRunning"
-        color="error"
-        size="small"
-        variant="flat"
-        class="mr-1"
-        data-testid="rc-rec-chip"
-      >
-        <v-icon start size="x-small">mdi-record</v-icon>
-        REC {{ fmtClock(rec.durationMs.value) }}
-      </v-chip>
-      <!-- FR-85 P3b-3 — the session dropped mid-recording: the device goes on
-           recording for up to a minute, and this session's next connection
-           picks it up. -->
-      <v-chip
-        v-if="rec.state.value === 'reconnecting'"
-        color="warning"
-        size="small"
-        variant="flat"
-        class="mr-1"
-        :title="t('remote.viewer.rec.reconnectingTitle')"
-        data-testid="rc-rec-reconnecting"
-      >
-        <v-icon start size="x-small">mdi-record</v-icon>
-        {{ t('remote.viewer.rec.reconnectingChip') }}
-      </v-chip>
-      <!-- FR-92 — keep busy. The device owns the state; the menu renders
-           `rc:keep-busy.state` and asks for changes. -->
-      <KeepBusyMenu
-        v-if="rc.phase.value === 'connected' && (agentSupportsKeepBusy || rc.keepBusy.value)"
-        :state="rc.keepBusy.value"
-        :can-control="rc.inputGranted.value && !rc.adminTakenOver.value"
-        :agent-id="agentId"
-        :default-pattern="orgKeepBusyDefault"
-        @set="rc.setKeepBusy"
-      />
-      <v-menu
-        v-if="rc.phase.value === 'connected' && rc.recordGranted.value"
-        :close-on-content-click="false"
-        location="bottom end"
-      >
-        <template #activator="{ props: menuProps }">
-          <v-btn
-            v-bind="menuProps"
-            icon
-            variant="text"
-            size="small"
-            class="mr-1"
-            :color="recRunning ? 'error' : undefined"
-            :aria-label="t('remote.viewer.rec.title')"
-            :title="t('remote.viewer.rec.title')"
-            data-testid="rc-record-btn"
-            @click="rec.list()"
-          >
-            <v-icon>{{ recRunning ? 'mdi-record-circle' : 'mdi-record-circle-outline' }}</v-icon>
-          </v-btn>
-        </template>
-        <v-card min-width="320" max-width="440" data-testid="rc-record-menu">
-          <v-card-title class="text-subtitle-1">{{ t('remote.viewer.rec.title') }}</v-card-title>
-          <v-card-text>
-            <p class="text-caption mb-3">
-              {{ t('remote.viewer.rec.intro') }}
-            </p>
-            <div v-if="recRunning" class="d-flex align-center ga-2">
-              <v-chip color="error" size="small" variant="flat">
-                <v-icon start size="x-small">mdi-record</v-icon>
-                {{ fmtClock(rec.durationMs.value) }} · {{ formatFileSize(rec.bytes.value) }}
-              </v-chip>
-              <v-btn size="small" color="error" data-testid="rc-record-stop" @click="rec.stop()">
-                {{ t('remote.viewer.rec.stop') }}
-              </v-btn>
-            </div>
-            <div v-else-if="rec.state.value === 'pending_consent'" class="text-body-2">
-              {{ t('remote.viewer.rec.pendingConsent') }}
-            </div>
-            <div v-else>
-              <!-- #1760 — where the device says computer audio cannot go into
-                   a remote recording (a Mac; the owner has not allowed it),
-                   the box is greyed out, unticked, with the sentence beside
-                   it: never a box that only fails. A device older than the
-                   field says nothing, and the box is offered as before. -->
-              <v-checkbox
-                v-model="recAudio"
-                :label="t('remote.viewer.rec.includeAudio')"
-                density="compact"
-                hide-details
-                :disabled="!!rec.audioUnavailable.value"
-                data-testid="rc-record-audio"
-              />
-              <p
-                v-if="rec.audioUnavailable.value"
-                class="text-caption text-medium-emphasis mb-1"
-                data-testid="rc-record-audio-unavailable"
-              >
-                {{ describeRecordReason(rec.audioUnavailable.value) }}
-              </p>
-              <v-btn
-                size="small"
-                color="primary"
-                class="mt-1"
-                data-testid="rc-record-start"
-                @click="rec.start(recAudio)"
-              >
-                {{ t('remote.viewer.rec.start') }}
-              </v-btn>
-            </div>
-            <p
-              v-if="rec.reason.value && !recRunning"
-              class="text-caption mt-2"
-              data-testid="rc-record-reason"
-            >
-              {{ t(rec.state.value === 'stopped' ? 'remote.viewer.rec.stoppedBecause' : 'remote.viewer.rec.notRecordingBecause', { reason: describeRecordReason(rec.reason.value) }) }}
-              <!-- #1760 — the device's own words, when it sent them. The
-                   code's sentence alone read "the recorder could not start"
-                   where the device had said why. -->
-              <span
-                v-if="rec.detail.value"
-                class="d-block text-medium-emphasis rc-record-detail"
-                data-testid="rc-record-detail"
-              >{{ rec.detail.value }}</span>
-            </p>
-            <v-divider class="my-3" />
-            <div class="text-subtitle-2 mb-1">{{ t('remote.viewer.rec.yours') }}</div>
-            <v-list v-if="rec.items.value.length" density="compact" class="py-0">
-              <v-list-item
-                v-for="it in rec.items.value"
-                :key="it.name"
-                :title="it.name"
-                :subtitle="`${fmtClock(it.duration_ms)} · ${formatFileSize(it.bytes)}`"
-              >
-                <template #append>
-                  <v-btn
-                    icon
-                    size="small"
-                    variant="text"
-                    :aria-label="t('remote.viewer.files.downloadNamed', { name: it.name })"
-                    :disabled="rec.download.value?.status === 'active'"
-                    @click="onDownloadRecording(it)"
-                  >
-                    <v-icon>mdi-download</v-icon>
-                  </v-btn>
-                </template>
-              </v-list-item>
-            </v-list>
-            <p v-else class="text-caption">{{ t('remote.viewer.rec.noneYet') }}</p>
-            <div v-if="rec.download.value" class="mt-2" data-testid="rc-record-download">
-              <v-progress-linear
-                :model-value="
-                  rec.download.value.size
-                    ? (100 * rec.download.value.received) / rec.download.value.size
-                    : 0
-                "
-                :color="rec.download.value.status === 'error' ? 'error' : 'primary'"
-                height="6"
-                rounded
-              />
-              <div class="text-caption mt-1">
-                {{ rec.download.value.name }} · {{ formatFileSize(rec.download.value.received) }}
-                <template v-if="rec.download.value.size">
-                  {{ t('remote.viewer.rec.ofSize', { size: formatFileSize(rec.download.value.size) }) }}
-                </template>
-                ·
-                <template v-if="rec.download.value.status === 'done'">
-                  {{ rec.download.value.verified ? t('remote.viewer.rec.savedVerified') : t('remote.viewer.rec.saved') }}
-                </template>
-                <template v-else-if="rec.download.value.status === 'paused'">
-                  {{ t('remote.viewer.rec.paused') }}
-                </template>
-                <template v-else-if="rec.download.value.status === 'active'">{{ t('remote.viewer.rec.downloading') }}</template>
-                <template v-else>{{ describeRecordReason(rec.download.value.error) }}</template>
-              </div>
-              <div
-                v-if="rec.download.value.status === 'done' && rec.download.value.verified === null"
-                class="text-caption text-medium-emphasis"
-                style="word-break: break-all"
-              >
-                {{ t('remote.viewer.rec.sha', { sha: rec.download.value.sha256 }) }}
-              </div>
-              <v-btn
-                v-if="rec.download.value.status === 'active' || rec.download.value.status === 'paused'"
-                size="x-small"
-                variant="text"
-                class="mt-1"
-                @click="rec.cancelDownload()"
-              >
-                {{ t('remote.viewer.cancel') }}
-              </v-btn>
-            </div>
-          </v-card-text>
-        </v-card>
-      </v-menu>
-      <span
-        v-else-if="rc.phase.value === 'connected' && showsRecordRefusal(rc.recordRefused.value)"
-        :title="t('remote.viewer.rec.unavailableWhy', { reason: describeRecordReason(rc.recordRefused.value) })"
-        data-testid="rc-record-refused"
-        @click="explainRefusal(t('remote.viewer.rec.unavailableWhy', { reason: describeRecordReason(rc.recordRefused.value) }))"
-      >
-        <v-btn icon variant="text" size="small" class="mr-1" disabled :aria-label="t('remote.viewer.rec.unavailable')">
-          <v-icon>mdi-record-circle-outline</v-icon>
-        </v-btn>
-      </span>
-      <!-- FR-99 P1c — privacy mode. A toggle on a grant that holds PRIVACY:
-           the device puts the curtain up after its own gates and says why
-           when it does not. A disabled control explains the server's strip
-           reason; nothing shows where no curtain could ever be. -->
-      <!-- FR-120 P1b — not ready, it greys out and says why on a tap. -->
-      <span
-        v-if="rc.phase.value === 'connected' && rc.privacyGranted.value"
-        class="d-inline-flex"
-        data-testid="rc-privacy-wrap"
-        @click="!rc.privacy.ready.value && explainRefusal(privacyTitle)"
-      >
-        <v-btn
-          icon
-          variant="text"
-          size="small"
-          class="mr-1"
-          :color="rc.privacy.on.value ? 'primary' : undefined"
-          :loading="rc.privacy.pending.value"
-          :disabled="!rc.privacy.ready.value"
-          :aria-pressed="rc.privacy.on.value"
-          :aria-label="rc.privacy.on.value ? t('remote.viewer.privacy.uncover') : t('remote.viewer.privacy.cover')"
-          :title="privacyTitle"
-          data-testid="rc-privacy-btn"
-          @click="rc.privacy.set(!rc.privacy.on.value)"
-        >
-          <v-icon>{{ rc.privacy.on.value ? 'mdi-eye-off' : 'mdi-eye-off-outline' }}</v-icon>
-        </v-btn>
-      </span>
-      <span
-        v-else-if="rc.phase.value === 'connected' && showsPrivacyRefusal(rc.privacyRefused.value)"
-        :title="t('remote.viewer.privacy.unavailableWhy', { reason: describePrivacyReason(rc.privacyRefused.value) })"
-        data-testid="rc-privacy-refused"
-        @click="explainRefusal(t('remote.viewer.privacy.unavailableWhy', { reason: describePrivacyReason(rc.privacyRefused.value) }))"
-      >
-        <v-btn icon variant="text" size="small" class="mr-1" disabled :aria-label="t('remote.viewer.privacy.unavailable')">
-          <v-icon>mdi-eye-off-outline</v-icon>
-        </v-btn>
-      </span>
-      <!-- Transfers chip — in-progress uploads/downloads popover.
-           Conditionally rendered so it never clutters the toolbar. -->
+          <v-icon>mdi-folder-swap-outline</v-icon>
+        </v-badge>
+        <v-icon v-else>mdi-folder-swap-outline</v-icon>
+      </v-btn>
+      <!-- Transfers popover — shown only while transfers exist so progress/errors/cancel stay one click away. -->
       <v-menu
         v-if="
           (rc.phase.value === 'connected' || rc.phase.value === 'reconnecting') &&
@@ -794,18 +281,7 @@
             :aria-label="t('remote.viewer.xfer.inProgress', { n: transfersInFlightCount })"
             :title="t('remote.viewer.xfer.title', { active: transfersInFlightCount, total: rc.transfers.value.length })"
           >
-            <v-badge
-              v-if="transfersInFlightCount > 0"
-              :content="transfersInFlightCount"
-              color="primary"
-              floating
-              location="top end"
-              offset-x="-2"
-              offset-y="-2"
-            >
-              <v-icon>mdi-swap-vertical-circle-outline</v-icon>
-            </v-badge>
-            <v-icon v-else>mdi-swap-vertical-circle-outline</v-icon>
+            <v-icon>mdi-swap-vertical-circle-outline</v-icon>
           </v-btn>
         </template>
         <v-card min-width="min(380px, calc(100vw - 24px))" max-width="460">
@@ -878,10 +354,60 @@
           </v-list>
         </v-card>
       </v-menu>
-      <!-- Unmute affordance: only shown when the browser blocked
-           autoplay-with-sound for the received host-audio track (no
-           prior user gesture on the page). The click IS the gesture,
-           so it retries playback. Amber to stand out. -->
+      <!-- Primary high-frequency action: Clipboard menu (Send / Get). -->
+      <v-menu
+        v-if="rc.phase.value === 'connected' && rc.clipboardGranted.value"
+        location="bottom end"
+      >
+        <template #activator="{ props: clipMenuProps }">
+          <v-btn
+            v-bind="clipMenuProps"
+            icon
+            variant="text"
+            size="small"
+            class="mr-1"
+            :loading="clipboardBusy"
+            :aria-label="t('remote.viewer.clip.menuAria')"
+            :title="clipboardRefusal ?? t('remote.viewer.clip.menuTitle')"
+            data-testid="rc-clipboard-menu"
+          >
+            <v-icon>mdi-clipboard-text-outline</v-icon>
+          </v-btn>
+        </template>
+        <v-list density="compact" min-width="240">
+          <!-- FR-120 P1b — refused, each greys out and says why on a tap (the
+               span takes the tap a disabled control does not). -->
+          <span
+            class="d-block"
+            data-testid="rc-clipboard-send-wrap"
+            @click="clipboardRefusal && explainRefusal(clipboardRefusal)"
+          >
+            <v-list-item
+              prepend-icon="mdi-content-paste"
+              :disabled="!!clipboardRefusal || rc.adminTakenOver.value || clipboardBusy"
+              :title="t('remote.viewer.clip.send')"
+              :aria-label="t('remote.viewer.clip.sendAria')"
+              data-testid="rc-clipboard-send"
+              @click="onSendClipboard"
+            />
+          </span>
+          <span
+            class="d-block"
+            data-testid="rc-clipboard-get-wrap"
+            @click="clipboardRefusal && explainRefusal(clipboardRefusal)"
+          >
+            <v-list-item
+              prepend-icon="mdi-content-copy"
+              :disabled="!!clipboardRefusal || clipboardBusy"
+              :title="t('remote.viewer.clip.get')"
+              :aria-label="t('remote.viewer.clip.getAria')"
+              data-testid="rc-clipboard-get"
+              @click="onGetClipboard"
+            />
+          </span>
+        </v-list>
+      </v-menu>
+      <!-- Audio mute/unmute (when audio stream is active). -->
       <v-btn
         v-if="rc.audioAutoplayBlocked.value"
         color="warning"
@@ -895,6 +421,475 @@
       >
         {{ t('remote.viewer.audio.unmute') }}
       </v-btn>
+      <v-btn
+        v-else-if="rc.phase.value === 'connected' && rc.remoteAudioStream.value"
+        icon
+        variant="text"
+        size="small"
+        class="mr-1"
+        :color="audioMuted ? 'warning' : undefined"
+        :aria-label="audioMuted ? t('remote.viewer.audio.unmuteAria') : t('remote.viewer.audio.muteAria')"
+        :title="audioMuted ? t('remote.viewer.audio.unmute') : t('remote.viewer.audio.mute')"
+        data-testid="rc-audio-mute-toggle"
+        @click="toggleAudioMute"
+      >
+        <v-icon>{{ audioMuted ? 'mdi-volume-off' : 'mdi-volume-high' }}</v-icon>
+      </v-btn>
+      <!-- Quick display scale picker (Adaptive / Fill Screen / 1:1 / Custom). -->
+      <v-menu v-if="rc.phase.value === 'connected'" location="bottom end">
+        <template #activator="{ props: scaleMenuProps }">
+          <v-btn
+            v-bind="scaleMenuProps"
+            icon
+            variant="text"
+            size="small"
+            class="mr-1"
+            :color="rc.scaleMode.value === 'fill' ? 'primary' : undefined"
+            :aria-label="quickScaleTitle"
+            :title="quickScaleTitle"
+            data-testid="rc-quick-scale"
+          >
+            <v-icon>{{ rc.scaleMode.value === 'fill' ? 'mdi-fit-to-screen' : 'mdi-fit-to-screen-outline' }}</v-icon>
+          </v-btn>
+        </template>
+        <v-list density="compact">
+          <v-list-item
+            v-for="opt in scaleOptions"
+            :key="opt.value"
+            :active="scaleMode === opt.value"
+            :title="opt.title"
+            :data-testid="`rc-quick-scale-${opt.value}`"
+            @click="scaleMode = opt.value as RcScaleMode"
+          />
+        </v-list>
+      </v-menu>
+      <!-- Desktop Expand-to-Fill-Viewport (Theater Mode). -->
+      <v-btn
+        v-if="rc.phase.value === 'connected' && !coarsePointer && !isFullscreen"
+        icon
+        variant="text"
+        size="small"
+        class="mr-1"
+        :color="desktopExpanded ? 'primary' : undefined"
+        :aria-label="desktopExpanded ? t('remote.viewer.immersive.exitExpandScreen') : t('remote.viewer.immersive.expandScreen')"
+        :title="desktopExpanded ? t('remote.viewer.immersive.exitExpandScreen') : t('remote.viewer.immersive.expandScreen')"
+        data-testid="rc-expand-viewport"
+        @click="toggleDesktopExpanded"
+      >
+        <v-icon>{{ desktopExpanded ? 'mdi-arrow-collapse-all' : 'mdi-arrow-expand-all' }}</v-icon>
+      </v-btn>
+      <!-- Fullscreen toggle. -->
+      <v-btn
+        v-if="rc.phase.value === 'connected' && fullscreenEnabled"
+        icon
+        variant="text"
+        size="small"
+        class="mr-1 rc-tb-fullscreen"
+        :aria-label="isFullscreen ? t('remote.viewer.fs.exit') : t('remote.viewer.fs.enter')"
+        :title="isFullscreen ? t('remote.viewer.fs.exitTitle') : fullscreenButtonTooltip"
+        @click="toggleFullscreen"
+      >
+        <v-icon>{{ isFullscreen ? 'mdi-fullscreen-exit' : 'mdi-fullscreen' }}</v-icon>
+      </v-btn>
+      <!-- More tools menu: secondary / niche session tools grouped cleanly before Settings & Disconnect. -->
+      <v-menu
+        v-if="rc.phase.value === 'connected'"
+        v-model="moreToolsOpen"
+        :close-on-content-click="false"
+        location="bottom end"
+      >
+        <template #activator="{ props: moreProps }">
+          <v-btn
+            v-bind="moreProps"
+            icon
+            variant="text"
+            size="small"
+            class="mr-1"
+            :aria-label="t('remote.viewer.tb.moreTools')"
+            :title="t('remote.viewer.tb.moreTools')"
+            data-testid="rc-more-tools"
+          >
+            <v-badge
+              v-if="hasActiveSecondaryTool"
+              dot
+              color="primary"
+              location="top end"
+              offset-x="-1"
+              offset-y="-1"
+            >
+              <v-icon>mdi-dots-vertical</v-icon>
+            </v-badge>
+            <v-icon v-else>mdi-dots-vertical</v-icon>
+          </v-btn>
+        </template>
+        <v-card min-width="280" max-width="340" data-testid="rc-more-tools-menu">
+          <v-list density="compact" class="py-1">
+            <!-- Screen Recording -->
+            <v-menu
+              v-if="rc.recordGranted.value"
+              :close-on-content-click="false"
+              location="start top"
+            >
+              <template #activator="{ props: menuProps }">
+                <v-list-item
+                  v-bind="menuProps"
+                  :prepend-icon="recRunning ? 'mdi-record-circle' : 'mdi-record-circle-outline'"
+                  :base-color="recRunning ? 'error' : undefined"
+                  :title="t('remote.viewer.rec.title')"
+                  :subtitle="recRunning ? fmtClock(rec.durationMs.value) : undefined"
+                  append-icon="mdi-chevron-right"
+                  data-testid="rc-record-btn"
+                  @click="rec.list()"
+                />
+              </template>
+              <v-card min-width="320" max-width="440" data-testid="rc-record-menu">
+                <v-card-title class="text-subtitle-1">{{ t('remote.viewer.rec.title') }}</v-card-title>
+                <v-card-text>
+                  <p class="text-caption mb-3">
+                    {{ t('remote.viewer.rec.intro') }}
+                  </p>
+                  <div v-if="recRunning" class="d-flex align-center ga-2">
+                    <v-chip color="error" size="small" variant="flat">
+                      <v-icon start size="x-small">mdi-record</v-icon>
+                      {{ fmtClock(rec.durationMs.value) }} · {{ formatFileSize(rec.bytes.value) }}
+                    </v-chip>
+                    <v-btn size="small" color="error" data-testid="rc-record-stop" @click="rec.stop()">
+                      {{ t('remote.viewer.rec.stop') }}
+                    </v-btn>
+                  </div>
+                  <div v-else-if="rec.state.value === 'pending_consent'" class="text-body-2">
+                    {{ t('remote.viewer.rec.pendingConsent') }}
+                  </div>
+                  <div v-else>
+                    <v-checkbox
+                      v-model="recAudio"
+                      :label="t('remote.viewer.rec.includeAudio')"
+                      density="compact"
+                      hide-details
+                      :disabled="!!rec.audioUnavailable.value"
+                      data-testid="rc-record-audio"
+                    />
+                    <p
+                      v-if="rec.audioUnavailable.value"
+                      class="text-caption text-medium-emphasis mb-1"
+                      data-testid="rc-record-audio-unavailable"
+                    >
+                      {{ describeRecordReason(rec.audioUnavailable.value) }}
+                    </p>
+                    <v-btn
+                      size="small"
+                      color="primary"
+                      class="mt-1"
+                      data-testid="rc-record-start"
+                      @click="rec.start(recAudio)"
+                    >
+                      {{ t('remote.viewer.rec.start') }}
+                    </v-btn>
+                  </div>
+                  <p
+                    v-if="rec.reason.value && !recRunning"
+                    class="text-caption mt-2"
+                    data-testid="rc-record-reason"
+                  >
+                    {{ t(rec.state.value === 'stopped' ? 'remote.viewer.rec.stoppedBecause' : 'remote.viewer.rec.notRecordingBecause', { reason: describeRecordReason(rec.reason.value) }) }}
+                    <span
+                      v-if="rec.detail.value"
+                      class="d-block text-medium-emphasis rc-record-detail"
+                      data-testid="rc-record-detail"
+                    >{{ rec.detail.value }}</span>
+                  </p>
+                  <v-divider class="my-3" />
+                  <div class="text-subtitle-2 mb-1">{{ t('remote.viewer.rec.yours') }}</div>
+                  <v-list v-if="rec.items.value.length" density="compact" class="py-0">
+                    <v-list-item
+                      v-for="it in rec.items.value"
+                      :key="it.name"
+                      :title="it.name"
+                      :subtitle="`${fmtClock(it.duration_ms)} · ${formatFileSize(it.bytes)}`"
+                    >
+                      <template #append>
+                        <v-btn
+                          icon
+                          size="small"
+                          variant="text"
+                          :aria-label="t('remote.viewer.files.downloadNamed', { name: it.name })"
+                          :disabled="rec.download.value?.status === 'active'"
+                          @click="onDownloadRecording(it)"
+                        >
+                          <v-icon>mdi-download</v-icon>
+                        </v-btn>
+                      </template>
+                    </v-list-item>
+                  </v-list>
+                  <p v-else class="text-caption">{{ t('remote.viewer.rec.noneYet') }}</p>
+                  <div v-if="rec.download.value" class="mt-2" data-testid="rc-record-download">
+                    <v-progress-linear
+                      :model-value="
+                        rec.download.value.size
+                          ? (100 * rec.download.value.received) / rec.download.value.size
+                          : 0
+                      "
+                      :color="rec.download.value.status === 'error' ? 'error' : 'primary'"
+                      height="6"
+                      rounded
+                    />
+                    <div class="text-caption mt-1">
+                      {{ rec.download.value.name }} · {{ formatFileSize(rec.download.value.received) }}
+                      <template v-if="rec.download.value.size">
+                        {{ t('remote.viewer.rec.ofSize', { size: formatFileSize(rec.download.value.size) }) }}
+                      </template>
+                      ·
+                      <template v-if="rec.download.value.status === 'done'">
+                        {{ rec.download.value.verified ? t('remote.viewer.rec.savedVerified') : t('remote.viewer.rec.saved') }}
+                      </template>
+                      <template v-else-if="rec.download.value.status === 'paused'">
+                        {{ t('remote.viewer.rec.paused') }}
+                      </template>
+                      <template v-else-if="rec.download.value.status === 'active'">{{ t('remote.viewer.rec.downloading') }}</template>
+                      <template v-else>{{ describeRecordReason(rec.download.value.error) }}</template>
+                    </div>
+                    <div
+                      v-if="rec.download.value.status === 'done' && rec.download.value.verified === null"
+                      class="text-caption text-medium-emphasis"
+                      style="word-break: break-all"
+                    >
+                      {{ t('remote.viewer.rec.sha', { sha: rec.download.value.sha256 }) }}
+                    </div>
+                    <v-btn
+                      v-if="rec.download.value.status === 'active' || rec.download.value.status === 'paused'"
+                      size="x-small"
+                      variant="text"
+                      class="mt-1"
+                      @click="rec.cancelDownload()"
+                    >
+                      {{ t('remote.viewer.cancel') }}
+                    </v-btn>
+                  </div>
+                </v-card-text>
+              </v-card>
+            </v-menu>
+            <span
+              v-else-if="showsRecordRefusal(rc.recordRefused.value)"
+              class="d-block"
+              :title="t('remote.viewer.rec.unavailableWhy', { reason: describeRecordReason(rc.recordRefused.value) })"
+              data-testid="rc-record-refused"
+              @click="explainRefusal(t('remote.viewer.rec.unavailableWhy', { reason: describeRecordReason(rc.recordRefused.value) }))"
+            >
+              <v-list-item
+                disabled
+                prepend-icon="mdi-record-circle-outline"
+                :title="t('remote.viewer.rec.unavailable')"
+                :aria-label="t('remote.viewer.rec.unavailable')"
+              />
+            </span>
+            <!-- Privacy Curtain -->
+            <span
+              v-if="rc.phase.value === 'connected' && rc.privacyGranted.value"
+              class="d-block"
+              data-testid="rc-privacy-wrap"
+              @click="!rc.privacy.ready.value && explainRefusal(privacyTitle)"
+            >
+              <v-list-item
+                :prepend-icon="rc.privacy.on.value ? 'mdi-eye-off' : 'mdi-eye-off-outline'"
+                :active="rc.privacy.on.value"
+                :disabled="!rc.privacy.ready.value || rc.privacy.pending.value"
+                :aria-pressed="rc.privacy.on.value"
+                :aria-label="rc.privacy.on.value ? t('remote.viewer.privacy.uncover') : t('remote.viewer.privacy.cover')"
+                :title="rc.privacy.on.value ? t('remote.viewer.privacy.uncover') : t('remote.viewer.privacy.cover')"
+                data-testid="rc-privacy-btn"
+                @click="rc.privacy.set(!rc.privacy.on.value)"
+              />
+            </span>
+            <span
+              v-else-if="rc.phase.value === 'connected' && showsPrivacyRefusal(rc.privacyRefused.value)"
+              class="d-block"
+              :title="t('remote.viewer.privacy.unavailableWhy', { reason: describePrivacyReason(rc.privacyRefused.value) })"
+              data-testid="rc-privacy-refused"
+              @click="explainRefusal(t('remote.viewer.privacy.unavailableWhy', { reason: describePrivacyReason(rc.privacyRefused.value) }))"
+            >
+              <v-list-item
+                disabled
+                prepend-icon="mdi-eye-off-outline"
+                :title="t('remote.viewer.privacy.unavailable')"
+                :aria-label="t('remote.viewer.privacy.unavailable')"
+              />
+            </span>
+            <!-- Keep Busy -->
+            <div
+              v-if="agentSupportsKeepBusy || rc.keepBusy.value"
+              class="d-flex align-center justify-space-between px-4 py-1"
+              data-testid="rc-more-keep-busy"
+            >
+              <span class="text-body-2">{{ t('keepBusy.menu.title') }}</span>
+              <KeepBusyMenu
+                :state="rc.keepBusy.value"
+                :can-control="rc.inputGranted.value && !rc.adminTakenOver.value"
+                :agent-id="agentId"
+                :default-pattern="orgKeepBusyDefault"
+                @set="rc.setKeepBusy"
+              />
+            </div>
+            <v-divider class="my-1" />
+            <!-- Input & Recovery tools -->
+            <v-list-item
+              v-if="sasOffered"
+              prepend-icon="mdi-keyboard-outline"
+              :disabled="rc.adminTakenOver.value"
+              :title="t('remote.viewer.tb.sendCad')"
+              :aria-label="t('remote.viewer.tb.sendCad')"
+              data-testid="rc-ctrl-alt-del"
+              @click="rc.sendCtrlAltDel(); moreToolsOpen = false"
+            />
+            <v-list-item
+              prepend-icon="mdi-keyboard"
+              :active="mobileKeyboardOpen"
+              :title="mobileKeyboardOpen ? t('remote.viewer.tb.hideKeyboard') : t('remote.viewer.tb.showKeyboard')"
+              :aria-label="mobileKeyboardOpen ? t('remote.viewer.tb.hideKeyboard') : t('remote.viewer.tb.showKeyboard')"
+              @click="mobileKeyboardOpen = !mobileKeyboardOpen; moreToolsOpen = false"
+            />
+            <v-list-item
+              v-if="relativeMouseOffered"
+              prepend-icon="mdi-cursor-move"
+              :active="rc.relativeMouse.value"
+              :disabled="rc.adminTakenOver.value"
+              :title="t('remote.viewer.tb.relativeMouse')"
+              :aria-label="t('remote.viewer.tb.relativeMouse')"
+              data-testid="rc-relative-mouse"
+              @click="onRelativeMouse(); moreToolsOpen = false"
+            />
+            <v-list-item
+              v-if="touchModeOffered"
+              :prepend-icon="rc.touchMode.value === 'trackpad' ? 'mdi-gesture-swipe' : 'mdi-gesture-tap'"
+              :active="rc.touchMode.value === 'trackpad'"
+              :title="rc.touchMode.value === 'trackpad' ? t('remote.viewer.touch.ariaTrackpad') : t('remote.viewer.touch.ariaDirect')"
+              :aria-label="rc.touchMode.value === 'trackpad' ? t('remote.viewer.touch.ariaTrackpad') : t('remote.viewer.touch.ariaDirect')"
+              data-testid="rc-touch-mode"
+              @click="toggleTouchMode"
+            />
+            <v-menu v-if="touchModeOffered" location="start top">
+              <template #activator="{ props: menuProps }">
+                <v-list-item
+                  v-bind="menuProps"
+                  prepend-icon="mdi-gamepad-variant-outline"
+                  :active="!!touchControlsPreset"
+                  :title="touchControlsPreset ? t('remote.viewer.touch.controlsNamed', { name: presetName(touchControlsPreset) }) : t('remote.viewer.touch.controls')"
+                  append-icon="mdi-chevron-right"
+                  data-testid="rc-touch-controls-menu"
+                />
+              </template>
+              <v-list density="compact">
+                <v-list-item
+                  :active="!touchControlsPreset"
+                  :title="t('remote.viewer.common.off')"
+                  data-testid="rc-touch-controls-off"
+                  @click="setTouchControls(null)"
+                />
+                <v-list-item
+                  v-for="p in BUILTIN_PRESETS"
+                  :key="p.id"
+                  :active="touchControlsPreset?.id === p.id"
+                  :title="presetName(p)"
+                  :data-testid="`rc-touch-controls-${p.id}`"
+                  @click="setTouchControls(p.id)"
+                />
+                <template v-if="orgTouchList.length">
+                  <v-list-subheader>{{ t('remote.viewer.touch.yourOrg') }}</v-list-subheader>
+                  <v-list-item
+                    v-for="p in orgTouchList"
+                    :key="p.id"
+                    :active="touchControlsPreset?.id === p.id"
+                    :title="p.name"
+                    :data-testid="`rc-touch-controls-${p.id}`"
+                    @click="setTouchControls(p.id)"
+                  />
+                </template>
+                <template v-if="myTouchPresets.length">
+                  <v-list-subheader>{{ t('remote.viewer.touch.thisBrowser') }}</v-list-subheader>
+                  <v-list-item
+                    v-for="p in myTouchPresets"
+                    :key="p.id"
+                    :active="touchControlsPreset?.id === p.id"
+                    :title="p.name"
+                    :data-testid="`rc-touch-controls-${p.id}`"
+                    @click="setTouchControls(p.id)"
+                  />
+                </template>
+                <v-divider />
+                <v-list-item
+                  :title="t('remote.viewer.touch.editLayouts')"
+                  prepend-icon="mdi-pencil-outline"
+                  data-testid="rc-touch-controls-edit"
+                  @click="touchEditorOpen = true; moreToolsOpen = false"
+                />
+              </v-list>
+            </v-menu>
+            <!-- Participants & Floor Control (multi-user) -->
+            <template v-if="multiUserState && multiUserState.participants.length >= 1">
+              <v-divider class="my-1" />
+              <v-list-subheader>
+                {{ t('remote.viewer.viewers.header', { mode: t(`remote.viewer.viewers.mode.${multiUserState.mode}`) }) }}
+                ({{ multiUserState.participants.length }})
+              </v-list-subheader>
+              <v-list-item
+                v-for="p in multiUserState.participants"
+                :key="p.session"
+                :title="p.name || t('remote.viewer.viewers.viewer')"
+                :prepend-icon="p.input ? 'mdi-keyboard' : 'mdi-eye'"
+              >
+                <template #append>
+                  <v-icon
+                    v-if="multiUserState.holder === p.session"
+                    size="small"
+                    color="warning"
+                    :title="t('remote.viewer.viewers.holds')"
+                  >
+                    mdi-star
+                  </v-icon>
+                </template>
+              </v-list-item>
+              <v-list-item
+                v-if="multiUserState.mode === 'free'"
+                :title="t('remote.viewer.viewers.toExclusive')"
+                prepend-icon="mdi-account-key"
+                @click="rc.setInputMode('exclusive')"
+              />
+              <v-list-item
+                v-else
+                :title="t('remote.viewer.viewers.toFree')"
+                prepend-icon="mdi-account-group"
+                @click="rc.setInputMode('free')"
+              />
+            </template>
+            <v-divider class="my-1" />
+            <!-- Remote Apps & Live Agent Logs -->
+            <v-list-item
+              v-if="agentSupportsApps"
+              prepend-icon="mdi-apps"
+              :title="t('remote.viewer.apps.button')"
+              data-testid="rc-more-apps"
+              @click="openAppsDialog(); moreToolsOpen = false"
+            />
+            <v-list-item
+              prepend-icon="mdi-file-document-outline"
+              :title="t('remote.viewer.log.button')"
+              data-testid="rc-more-logs"
+              @click="openAgentLogDialog(); moreToolsOpen = false"
+            />
+          </v-list>
+        </v-card>
+      </v-menu>
+      <!-- Settings button -->
+      <v-btn
+        data-tour="viewer-settings"
+        icon="mdi-tune-variant"
+        variant="text"
+        size="small"
+        class="mr-1"
+        :aria-label="t('remote.viewer.tb.openSettings')"
+        :title="t('remote.viewer.settings.title')"
+        @click="settingsOpen = true"
+      />
+      <!-- Connect / Disconnect -->
       <v-btn
         v-if="rc.phase.value === 'idle' || rc.phase.value === 'closed' || rc.phase.value === 'error'"
         data-tour="viewer-connect"
@@ -918,70 +913,6 @@
       >
         <!-- Icon-only on a phone, where the row has no room for the word. -->
         <span class="d-none d-sm-inline">{{ t('remote.viewer.disconnect') }}</span>
-      </v-btn>
-      <!-- Quick display scale picker (Adaptive / Fill Screen / 1:1 / Custom):
-           one click to eliminate black letterbox bars and fill the screen. -->
-      <v-menu v-if="rc.phase.value === 'connected'" location="bottom end">
-        <template #activator="{ props: scaleMenuProps }">
-          <v-btn
-            v-bind="scaleMenuProps"
-            icon
-            variant="text"
-            size="small"
-            class="ml-1"
-            :color="rc.scaleMode.value === 'fill' ? 'primary' : undefined"
-            :aria-label="quickScaleTitle"
-            :title="quickScaleTitle"
-            data-testid="rc-quick-scale"
-          >
-            <v-icon>{{ rc.scaleMode.value === 'fill' ? 'mdi-fit-to-screen' : 'mdi-fit-to-screen-outline' }}</v-icon>
-          </v-btn>
-        </template>
-        <v-list density="compact">
-          <v-list-item
-            v-for="opt in scaleOptions"
-            :key="opt.value"
-            :active="scaleMode === opt.value"
-            :title="opt.title"
-            :data-testid="`rc-quick-scale-${opt.value}`"
-            @click="scaleMode = opt.value as RcScaleMode"
-          />
-        </v-list>
-      </v-menu>
-      <!-- Desktop Expand-to-Fill-Viewport (Theater Mode): hides left sidebar,
-           app bar, and card padding so the remote screen takes 100% of the
-           browser window; hover/click the top-center tab to reveal controls. -->
-      <v-btn
-        v-if="rc.phase.value === 'connected' && !coarsePointer && !isFullscreen"
-        icon
-        variant="text"
-        size="small"
-        class="ml-1"
-        :color="desktopExpanded ? 'primary' : undefined"
-        :aria-label="desktopExpanded ? t('remote.viewer.immersive.exitExpandScreen') : t('remote.viewer.immersive.expandScreen')"
-        :title="desktopExpanded ? t('remote.viewer.immersive.exitExpandScreen') : t('remote.viewer.immersive.expandScreen')"
-        data-testid="rc-expand-viewport"
-        @click="toggleDesktopExpanded"
-      >
-        <v-icon>{{ desktopExpanded ? 'mdi-arrow-collapse-all' : 'mdi-arrow-expand-all' }}</v-icon>
-      </v-btn>
-      <!-- Fullscreen: gated on (a) connected session AND (b) the
-           document supports the Fullscreen API. iOS Safari only
-           supports `webkitEnterFullscreen` on `<video>` elements,
-           and won't show overlay canvases (cursor / stats), so we
-           hide the button on iOS rather than pretend it works.
-           ESC exits natively. -->
-      <v-btn
-        v-if="rc.phase.value === 'connected' && fullscreenEnabled"
-        icon
-        variant="text"
-        size="small"
-        class="ml-1 rc-tb-fullscreen"
-        :aria-label="isFullscreen ? t('remote.viewer.fs.exit') : t('remote.viewer.fs.enter')"
-        :title="isFullscreen ? t('remote.viewer.fs.exitTitle') : fullscreenButtonTooltip"
-        @click="toggleFullscreen"
-      >
-        <v-icon>{{ isFullscreen ? 'mdi-fullscreen-exit' : 'mdi-fullscreen' }}</v-icon>
       </v-btn>
     </v-toolbar>
 
@@ -1163,18 +1094,6 @@
             {{ t('remote.viewer.idle') }}
           </p>
         </template>
-        <!-- FR-102 P9b — after a session of 30 s or more, at most once a day:
-             a thumb and optional reason chips, dismissible, never a dialog.
-             Mounted here and in the error ending below — two branches of this
-             one v-if chain, so at most one ever renders (locked by
-             `rcRatingMount.spec.ts`). -->
-        <session-rating-prompt
-          v-if="ratingPending"
-          :status="ratingStatus"
-          class="mt-3"
-          @submit="submitRating"
-          @dismiss="dismissRating"
-        />
         <p v-if="agent && !agent.is_online" class="text-caption text-medium-emphasis">
           {{ t('remote.viewer.offline') }}
         </p>
@@ -1331,16 +1250,6 @@
         <p v-if="rc.error.value" class="text-caption text-medium-emphasis">
           {{ rcSays(rc.error.value, t) }}
         </p>
-        <!-- FR-102 P9b — a failed attempt of 30 s or more is worth asking
-             about too ("couldn't connect" is a chip). The other branch of the
-             chain above; never both. -->
-        <session-rating-prompt
-          v-if="ratingPending"
-          :status="ratingStatus"
-          class="mt-3"
-          @submit="submitRating"
-          @dismiss="dismissRating"
-        />
         <v-btn
           color="primary"
           variant="flat"
@@ -1690,6 +1599,24 @@
       </div>
     </div>
     </v-card>
+    <!-- FR-111 P4b-2 — the touch layout editor dialog. Mounted outside the
+         More Tools menu so closing the menu never unmounts the editor. -->
+    <v-dialog v-model="touchEditorOpen" max-width="960" :fullscreen="mobile" scrollable>
+      <TouchPresetEditor
+        v-if="touchEditorOpen"
+        :builtins="BUILTIN_PRESETS"
+        :mine="myTouchPresets"
+        :org="orgTouchList"
+        :can-publish="canPublishTouch"
+        :publish="publishTouchPreset"
+        :delete-org="deleteOrgTouchPreset"
+        :ctrl-is-cmd="rc.hostIsMac.value && rc.ctrlAsCmd.value"
+        @save-mine="saveMyTouchPreset"
+        @delete-mine="deleteMyTouchPreset"
+        @close="touchEditorOpen = false"
+      />
+    </v-dialog>
+
     <!-- Custom-resolution dialog. Opened when the operator picks the
          "Custom…" option in the Resolution dropdown; submits an
          rc:resolution {mode:'custom'} message on confirm. -->
@@ -2032,7 +1959,7 @@
             density="compact"
             hide-details="auto"
             :label="t('remote.viewer.metrics.codec')"
-            :messages="statsCodecLabel || t('remote.viewer.metrics.eg', { v: 'AV1 4:2:0 HW (av1_qsv) · direct · dec HW · FSR' })"
+            :messages="statsCodecLabel || t('remote.viewer.metrics.codecEg')"
           />
           <v-checkbox
             v-model="metrics.bitrate"
@@ -2069,13 +1996,52 @@
             :label="t('remote.viewer.metrics.age')"
             :messages="statsAgeLabel || t('remote.viewer.metrics.ageEg')"
           />
-          <v-checkbox
-            v-model="metrics.paint"
-            density="compact"
-            hide-details="auto"
-            :label="t('remote.viewer.metrics.pipeline')"
-            :messages="t('remote.viewer.metrics.pipelineHint')"
-          />
+          <!-- Collapsible Diagnostics section: verbose hop/pipeline metrics and
+               corp relay assist kept out of the live toolbar. -->
+          <v-expansion-panels variant="accordion" class="mt-3" data-testid="rc-diagnostics-panel">
+            <v-expansion-panel>
+              <v-expansion-panel-title class="text-body-2 font-weight-medium">
+                <v-icon size="small" class="mr-2">mdi-stethoscope</v-icon>
+                {{ t('remote.viewer.settings.diagnostics') }}
+              </v-expansion-panel-title>
+              <v-expansion-panel-text>
+                <v-checkbox
+                  v-model="metrics.paint"
+                  density="compact"
+                  hide-details="auto"
+                  class="mb-2"
+                  :label="t('remote.viewer.metrics.pipeline')"
+                  :messages="t('remote.viewer.metrics.pipelineHint')"
+                />
+                <div
+                  v-if="showDiagHud && diagLabel"
+                  class="rc-diag-box text-caption mb-3"
+                  data-testid="rc-diag-readout"
+                >
+                  {{ diagLabel }}
+                </div>
+                <v-btn
+                  block
+                  variant="tonal"
+                  :color="localRelayOn ? 'primary' : undefined"
+                  :disabled="sessionLive"
+                  :prepend-icon="localRelayOn ? 'mdi-lan-connect' : 'mdi-lan-disconnect'"
+                  :title="localRelayTooltip"
+                  class="mb-2"
+                  @click="toggleLocalRelay"
+                >
+                  {{ t('remote.viewer.session.relay', { state: localRelayOn ? t('remote.viewer.common.onCaps') : t('remote.viewer.common.offCaps') }) }}
+                </v-btn>
+                <div
+                  v-if="sessionLive"
+                  class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
+                  data-testid="rc-local-relay-why"
+                >
+                  {{ localRelayTooltip }}
+                </div>
+              </v-expansion-panel-text>
+            </v-expansion-panel>
+          </v-expansion-panels>
           </v-tabs-window-item>
 
           <v-tabs-window-item value="session">
@@ -2102,30 +2068,6 @@
             data-testid="rc-audio-why"
           >
             {{ audioTooltip }}
-          </div>
-          <!-- loopback-TURN corp-relay assist (browser half; default-OFF).
-               Surfaces the localStorage opt-in as a one-click toggle so the
-               UDP-blocked-corp field test doesn't need DevTools. The agent
-               half is default-ON (hosts the TURN whenever an overlay IP
-               exists); this flag is what makes the browser probe + inject it. -->
-          <v-btn
-            block
-            variant="tonal"
-            :color="localRelayOn ? 'primary' : undefined"
-            :disabled="sessionLive"
-            :prepend-icon="localRelayOn ? 'mdi-lan-connect' : 'mdi-lan-disconnect'"
-            :title="localRelayTooltip"
-            class="mb-2"
-            @click="toggleLocalRelay"
-          >
-            {{ t('remote.viewer.session.relay', { state: localRelayOn ? t('remote.viewer.common.onCaps') : t('remote.viewer.common.offCaps') }) }}
-          </v-btn>
-          <div
-            v-if="sessionLive"
-            class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
-            data-testid="rc-local-relay-why"
-          >
-            {{ localRelayTooltip }}
           </div>
           <!-- Clipboard auto-sync (v2). Live-effective (not gated on
                sessionLive) — the composable subscribes/unsubscribes on
@@ -2453,7 +2395,7 @@
             v-if="rc.agentLogs.value?.ok === false"
             class="pa-3 text-error text-caption"
           >
-            {{ rc.agentLogs.value.error || 'rc:logs-fetch failed' }}
+            {{ rc.agentLogs.value.error ? rcSays(rc.agentLogs.value.error, t) : t('remote.viewer.log.failedFallback') }}
           </div>
           <div
             v-else-if="!rc.agentLogs.value?.lines?.length && !rc.agentLogsLoading.value"
@@ -2705,7 +2647,6 @@ import {
   useRemoteControl,
   nextDirPath,
   isKeyboardLockSupported,
-  diagHudEnabled,
   storedMetricToggles,
   displayScale,
   persistMetricToggles,
@@ -2787,20 +2728,6 @@ import { secondaryDeviceName, useHideDeviceName } from '@/composables/useHideDev
 import { rcSays } from '@/composables/rcSays'
 import { asSentence } from '@/utils/sentence'
 import { hostOffers, hostReason, hostSpeaks } from '@/utils/hostUnavailable'
-import { useCapabilitiesStore } from '@/stores/capabilities'
-import { api } from '@/api/client'
-import SessionRatingPrompt from '@/components/remote/SessionRatingPrompt.vue'
-import {
-  createRatingTracker,
-  markPrompted,
-  ratingPath,
-  readLastPromptDay,
-  shouldOfferRating,
-  storageOrNull,
-  utcDay,
-  type Rating,
-  type RatingReason,
-} from '@/composables/rcSessionRating'
 
 const route = useRoute()
 const router = useRouter()
@@ -2842,7 +2769,7 @@ const rc = useRemoteControl(agent, {
   external: isExternal,
   userId: () => authStore.user?.id ?? null,
 })
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const { showSuccess, showError, showSnackbar } = useSnackbar()
 /** FR-120 P1b — a greyed toolbar control's reason, on a tap. A disabled v-btn takes no
  *  pointer events, so the tap lands on the span around it, which says why: its `title`
@@ -2856,6 +2783,17 @@ const { mobile, xs, width: displayWidth, height: displayHeight } = useDisplay()
 // rc.199 — the single grouped Settings panel (gear button opens it at every
 // viewport, replacing the desktop inline Row 2 + the mobile bottom-sheet).
 const settingsOpen = ref(false)
+const moreToolsOpen = ref(false)
+const audioMuted = ref(false)
+const hasActiveSecondaryTool = computed(() =>
+  Boolean(
+    rc.keepBusy.value?.on ||
+      rc.privacy.on.value ||
+      rc.relativeMouse.value ||
+      touchControlsPreset.value ||
+      mobileKeyboardOpen.value,
+  ),
+)
 // FR-93 P1 — the input-reach warning the operator closed, by identity: the
 // next session's verdict is a new object, so it shows again.
 const dismissedInputReach = ref<object | null>(null)
@@ -3136,10 +3074,10 @@ async function onGetClipboard() {
               'text/plain': new Blob([content.text], { type: 'text/plain' }),
             }),
           ])
-          showSuccess(t('remote.viewer.clip.copiedFormatted', { n: content.text.length }))
+          showSuccess(t('remote.viewer.clip.copiedFormatted', { n: content.text.length }, content.text.length))
         } else {
           await globalThis.navigator.clipboard.writeText(content.text)
-          showSuccess(t('remote.viewer.clip.copiedText', { n: content.text.length }))
+          showSuccess(t('remote.viewer.clip.copiedText', { n: content.text.length }, content.text.length))
         }
       } else if (content.kind === 'image') {
         await globalThis.navigator.clipboard.write([
@@ -3155,12 +3093,12 @@ async function onGetClipboard() {
             'text/plain': new Blob([content.text], { type: 'text/plain' }),
           }),
         ])
-        showSuccess(t('remote.viewer.clip.copiedFormatted', { n: content.text.length }))
+        showSuccess(t('remote.viewer.clip.copiedFormatted', { n: content.text.length }, content.text.length))
       } else {
         await globalThis.navigator.clipboard.writeText(content.text)
         showSuccess(
           content.text.length > 0
-            ? t('remote.viewer.clip.copiedText', { n: content.text.length })
+            ? t('remote.viewer.clip.copiedText', { n: content.text.length }, content.text.length)
             : t('remote.viewer.clip.empty'),
         )
       }
@@ -3168,7 +3106,7 @@ async function onGetClipboard() {
       showError(t('remote.viewer.clip.writeFailed', { why: (e as Error).message }))
     }
   } catch (e) {
-    showError(t('remote.viewer.clip.remoteReadFailed', { why: (e as Error).message }))
+    showError(t('remote.viewer.clip.remoteReadFailed', { why: rcSays((e as Error).message, t) }))
   } finally {
     clipboardBusy.value = false
   }
@@ -3201,9 +3139,13 @@ const mobileKeyboardOpen = ref(false)
 watch(
   () => rc.phase.value,
   (phase) => {
-    // Auto-close the keyboard when the session ends so a new
-    // connect attempt doesn't inherit the stale toggle state.
-    if (phase !== 'connected') mobileKeyboardOpen.value = false
+    // Auto-close transient menus/keyboard when the session ends so a new
+    // connect attempt doesn't inherit stale toggle state.
+    if (phase !== 'connected') {
+      mobileKeyboardOpen.value = false
+      moreToolsOpen.value = false
+      audioMuted.value = false
+    }
   },
 )
 const uploadBusy = ref(false)
@@ -3352,7 +3294,7 @@ const appsDialog = ref(false)
 function refreshAppsSafe() {
   void rc
     .refreshApps()
-    .catch((e) => showError(t('remote.viewer.apps.failed', { why: e instanceof Error ? e.message : String(e) })))
+    .catch((e) => showError(t('remote.viewer.apps.failed', { why: rcSays(e instanceof Error ? e.message : String(e), t) })))
 }
 function openAppsDialog() {
   appsDialog.value = true
@@ -3361,9 +3303,9 @@ function openAppsDialog() {
 async function onFocusWindow(w: { window_id: string }) {
   try {
     const r = await rc.focusWindow(w.window_id)
-    if (!r.ok) showError(r.error ?? t('remote.viewer.apps.focusFailed'))
+    if (!r.ok) showError(r.error ? rcSays(r.error, t) : t('remote.viewer.apps.focusFailed'))
   } catch (e) {
-    showError(t('remote.viewer.apps.focusFailedWhy', { why: e instanceof Error ? e.message : String(e) }))
+    showError(t('remote.viewer.apps.focusFailedWhy', { why: rcSays(e instanceof Error ? e.message : String(e), t) }))
   }
 }
 async function onLaunchApp(a: { key: string; label: string }) {
@@ -3373,10 +3315,10 @@ async function onLaunchApp(a: { key: string; label: string }) {
       showSuccess(t('remote.viewer.apps.launched', { name: a.label }))
       void rc.refreshApps().catch(() => {})
     } else {
-      showError(r.error ?? t('remote.viewer.apps.launchFailed'))
+      showError(r.error ? rcSays(r.error, t) : t('remote.viewer.apps.launchFailed'))
     }
   } catch (e) {
-    showError(t('remote.viewer.apps.launchFailedWhy', { why: e instanceof Error ? e.message : String(e) }))
+    showError(t('remote.viewer.apps.launchFailedWhy', { why: rcSays(e instanceof Error ? e.message : String(e), t) }))
   }
 }
 
@@ -3401,7 +3343,7 @@ async function refreshAgentLog() {
     await nextTick()
     scrollAgentLogToBottom()
   } catch (e) {
-    showError(t('remote.viewer.log.fetchFailed', { why: e instanceof Error ? e.message : String(e) }))
+    showError(t('remote.viewer.log.fetchFailed', { why: rcSays(e instanceof Error ? e.message : String(e), t) }))
   }
 }
 
@@ -3454,7 +3396,7 @@ async function navigateTo(path: string) {
     dirPathInput.value = listing.path
     dirEntries.value = listing.entries
   } catch (e) {
-    dirError.value = (e as Error).message
+    dirError.value = rcSays((e as Error).message, t)
     dirEntries.value = []
   } finally {
     dirLoading.value = false
@@ -3552,7 +3494,7 @@ async function downloadEntry(entry: { name: string; is_dir: boolean }) {
       showSuccess(t('remote.viewer.files.downloaded', { name: r.name, size: formatFileSize(r.bytes) }))
     }
   } catch (e) {
-    showError(t('remote.viewer.files.downloadFailed', { why: (e as Error).message }))
+    showError(t('remote.viewer.files.downloadFailed', { why: rcSays((e as Error).message, t) }))
   }
 }
 
@@ -3771,15 +3713,16 @@ async function uploadMany(
       )
     } else if (ok === 0) {
       const first = failed[0] as { name: string; error: string }
+      const why = rcSays(first.error, t)
       showError(
         failed.length === 1
-          ? t('remote.viewer.files.uploadFailed', { why: first.error })
-          : t('remote.viewer.files.uploadsAllFailed', { n: failed.length, name: first.name, why: first.error })
+          ? t('remote.viewer.files.uploadFailed', { why })
+          : t('remote.viewer.files.uploadsAllFailed', { n: failed.length, name: first.name, why })
       )
     } else {
       const first = failed[0] as { name: string; error: string }
       showError(
-        t('remote.viewer.files.uploadsSomeFailed', { ok, total: items.length, failed: failed.length, name: first.name, why: first.error })
+        t('remote.viewer.files.uploadsSomeFailed', { ok, total: items.length, failed: failed.length, name: first.name, why: rcSays(first.error, t) })
       )
     }
   } finally {
@@ -4196,7 +4139,7 @@ const orgKeepBusyDefault = ref<KeepBusyPattern | null>(null)
  *  agent falls back to a hex LANGID for layouts the OS can't name). */
 function remoteLayoutLabel(tag: string): string {
   try {
-    const name = new Intl.DisplayNames([navigator.language], { type: 'language' }).of(tag)
+    const name = new Intl.DisplayNames([String(locale.value)], { type: 'language' }).of(tag)
     return name && name !== tag ? `${name} (${tag})` : tag
   } catch {
     return tag
@@ -4556,15 +4499,15 @@ const resolutionPresetValue = computed<string>({
 const resolutionButtonTitle = computed(() => {
   const s = rc.resolution.value
   const native = nativeSourceLabel.value
-  const nativeHint = native ? ` — agent native ${native}` : ''
-  if (s.mode === 'original') return `Agent streams at native monitor resolution${nativeHint}`
+  const nativeHint = native ? t('remote.viewer.res.titleNativeHint', { native }) : ''
+  if (s.mode === 'original') return t('remote.viewer.res.titleOriginal', { hint: nativeHint })
   if (s.mode === 'fit') {
-    return `Agent downscales to fit local viewport (currently ${s.width ?? '?'} × ${s.height ?? '?'})${nativeHint}`
+    return t('remote.viewer.res.titleFit', { w: s.width ?? '?', h: s.height ?? '?', hint: nativeHint })
   }
-  const capped = customTargetExceedsNative.value
-    ? ` — exceeds native ${native}, will be capped at native (no upscale)`
+  const detail = customTargetExceedsNative.value
+    ? t('remote.viewer.res.titleExceedsNative', { native })
     : nativeHint
-  return `Custom: ${s.width ?? '?'} × ${s.height ?? '?'}${capped}`
+  return t('remote.viewer.res.titleCustom', { w: s.width ?? '?', h: s.height ?? '?', detail })
 })
 
 /** rc.35 — agent's native source dims, surfaced for the resolution UI
@@ -4886,9 +4829,9 @@ const statsCodecLabel = computed(() => {
     // codec in software is now visible instead of a mystery.
     const dec =
       rc.viewerDecodeHw.value === true
-        ? ' · dec HW'
+        ? ` · ${t('remote.viewer.stats.decHw')}`
         : rc.viewerDecodeHw.value === false
-          ? ' · dec SW'
+          ? ` · ${t('remote.viewer.stats.decSw')}`
           : ''
     // P5 — the agent's shared-floor pipeline: >1 viewers on this encoded
     // stream means rate/dials are floor-merged across them, so a lower
@@ -5334,7 +5277,7 @@ const asleepWhileRedialling = computed(() => {
 })
 const mediaWaitingEnds = computed(() => {
   const w = rc.mediaWaiting.value
-  return w ? new Date(w.deadlineMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
+  return w ? new Date(w.deadlineMs).toLocaleTimeString(String(locale.value), { hour: '2-digit', minute: '2-digit' }) : ''
 })
 // FR-101 P4b-2b — the device's idle countdown. Unlike the overlay above, a
 // warning of a minute at most reads as seconds, so it gets a ticker, running
@@ -5626,59 +5569,6 @@ watch(
   },
 )
 
-// FR-102 P9b — the post-session rating. The tracker follows the attempt
-// (request → terminal phase); every gate in `shouldOfferRating` fails toward
-// not prompting; the day is recorded when the prompt is SHOWN, so a dismissal
-// counts; a new Connect withdraws the prompt without posting anything. The
-// server is the authority on who may rate what (a party, once per session,
-// not before 30 s) — this only decides whether to ask.
-const capabilitiesStore = useCapabilitiesStore()
-const ratingTracker = createRatingTracker()
-const ratingPending = ref<{ tenantId: string; sessionId: string } | null>(null)
-const ratingStatus = ref<'ask' | 'sent'>('ask')
-watch(
-  () => rc.sessionId.value,
-  (id) => ratingTracker.onSession(id),
-)
-watch(
-  () => rc.phase.value,
-  (next, prev) => {
-    if (next === 'requesting') ratingPending.value = null
-    const ended = ratingTracker.onPhase(prev, next)
-    if (!ended || !ended.sessionId) return
-    const storage = storageOrNull()
-    const nowMs = Date.now()
-    const offer = shouldOfferRating({
-      enabled: capabilitiesStore.feature('session_feedback'),
-      sessionId: ended.sessionId,
-      requestedAtMs: ended.requestedAtMs,
-      endedAtMs: nowMs,
-      lastPromptDay: readLastPromptDay(storage),
-      storageUsable: storage !== null,
-    })
-    if (!offer) return
-    // The day could not be recorded → "once a day" could not be kept → no prompt.
-    if (!markPrompted(storage, utcDay(nowMs))) return
-    ratingStatus.value = 'ask'
-    ratingPending.value = { tenantId: tenantId.value, sessionId: ended.sessionId }
-  },
-)
-async function submitRating(rating: Rating, reasons: RatingReason[]) {
-  const p = ratingPending.value
-  if (!p) return
-  ratingStatus.value = 'sent'
-  try {
-    await api.post(ratingPath(p.tenantId, p.sessionId), { rating, reasons })
-  } catch (e) {
-    // A refusal (already rated, the switch off) or a blip: the thanks line
-    // stays, nothing else happens. The server has what it accepts.
-    console.warn('[rc] session rating not stored', e)
-  }
-}
-function dismissRating() {
-  ratingPending.value = null
-}
-
 // FR-129 — a device with two-factor on asks for a code on every connection,
 // before the request and again after a refusal (`useTwoFactorPrompt`). Never on
 // an external login: that path carries no code, and the device refuses it on a
@@ -5699,7 +5589,7 @@ function connectSession() {
   if (isExternal) {
     const auth = takeExternalSession()
     if (!auth) {
-      void router.replace({ name: 'connect', query: externalCode ? { code: externalCode } : {} })
+      void router.replace({ name: 'home' })
       return
     }
     void rc.connectExternal(auth)
@@ -5819,12 +5709,13 @@ watch(
     if (!el) return
     if (!stream) {
       if (el.srcObject) el.srcObject = null
+      audioMuted.value = false
       return
     }
     if (el.srcObject !== stream) {
       el.srcObject = stream
     }
-    el.muted = false
+    el.muted = audioMuted.value
     el.play()
       .then(() => { rc.audioAutoplayBlocked.value = false })
       .catch(() => {
@@ -5839,6 +5730,7 @@ watch(
 // autoplay policy wants, so retry playback directly on the element,
 // then let the composable clear its blocked flag.
 function onUnmuteAudio() {
+  audioMuted.value = false
   const el = audioEl.value
   if (el) {
     el.muted = false
@@ -5847,6 +5739,13 @@ function onUnmuteAudio() {
       .catch(() => { /* still blocked — leave the button up */ })
   } else {
     rc.resumeAudioPlayback()
+  }
+}
+
+function toggleAudioMute() {
+  audioMuted.value = !audioMuted.value
+  if (audioEl.value) {
+    audioEl.value.muted = audioMuted.value
   }
 }
 
@@ -6487,13 +6386,19 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .stats-pill {
-  background: rgba(0, 0, 0, 0.55);
-  color: rgba(255, 255, 255, 0.9);
+  background: rgba(var(--v-theme-on-surface), 0.07);
+  color: rgba(var(--v-theme-on-surface), 0.78);
   font: 500 11px/1 ui-monospace, "SF Mono", Menlo, monospace;
-  padding: 4px 8px;
+  padding: 3px 7px;
   border-radius: 999px;
-  letter-spacing: 0.3px;
-  backdrop-filter: blur(4px);
+  letter-spacing: 0.2px;
+}
+.rc-diag-box {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  word-break: break-word;
 }
 
 /* rc.23 agent log viewer — monospace, dark background so the

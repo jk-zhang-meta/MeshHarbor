@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api } from '@/api/client'
+import i18n from '@/plugins/i18n'
 
 export type ApprovalState = 'pending' | 'approved' | 'rejected' | 'suspended' | 'legacy_unreviewed'
 export type ApprovalDecision = 'approved' | 'rejected' | 'suspended'
@@ -65,7 +66,7 @@ export const useAccountApprovalStore = defineStore('accountApproval', () => {
       access.value = { enabled: result.enabled === true, is_owner: result.is_owner === true }
       return isOwner.value
     } catch (e) {
-      if (attempt === generation) error.value = (e as Error).message || 'Could not verify approval access.'
+      if (attempt === generation) error.value = (e as Error).message || i18n.global.t('mh.approval.err.verifyAccess')
       return false
     } finally {
       if (attempt === generation) accessLoading.value = false
@@ -90,7 +91,7 @@ export const useAccountApprovalStore = defineStore('accountApproval', () => {
       return true
     } catch (e) {
       if (accountGeneration !== generation || request !== queueRequest) return false
-      error.value = (e as Error).message || 'Could not load accounts.'
+      error.value = (e as Error).message || i18n.global.t('mh.approval.err.loadAccounts')
       if ([401, 403, 404].includes((e as { status?: number }).status ?? 0)) access.value = null
       return false
     } finally {
@@ -131,11 +132,11 @@ export const useAccountApprovalStore = defineStore('accountApproval', () => {
         const refreshed = await loadQueue()
         if (attempt !== generation) return 'failed'
         error.value = refreshed
-          ? 'This account changed. The list has been reloaded; review its current state before trying again.'
-          : 'This account changed and the reload failed. Refresh successfully before reviewing it again.'
+          ? i18n.global.t('mh.approval.err.conflictReloaded')
+          : i18n.global.t('mh.approval.err.conflictReloadFailed')
         return 'conflict'
       }
-      error.value = (e as Error).message || 'The review was not applied.'
+      error.value = (e as Error).message || i18n.global.t('mh.approval.err.reviewFailed')
       if ([401, 403, 404].includes((e as { status?: number }).status ?? 0)) {
         access.value = null
         items.value = []

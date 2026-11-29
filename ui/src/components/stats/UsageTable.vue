@@ -10,14 +10,16 @@
         hide-details
         clearable
         prepend-inner-icon="mdi-magnify"
-        placeholder="Filter by user"
+        :placeholder="t('mh.stats.table.filterPlaceholder')"
         :style="xs ? 'flex: 1 1 100%' : 'max-width: 260px'"
       />
       <v-spacer />
       <span v-if="rows.length" class="text-caption text-medium-emphasis">
-        {{ rows.length }} {{ rows.length === 1 ? 'user' : 'users' }} active in this range<span
-          v-if="xs"
-        > · tap one for the breakdown</span>
+        {{
+          rows.length === 1
+            ? t('mh.stats.table.activeCountOne', { n: rows.length })
+            : t('mh.stats.table.activeCountMany', { n: rows.length })
+        }}<span v-if="xs">{{ t('mh.stats.table.tapForBreakdown') }}</span>
       </span>
     </div>
 
@@ -53,7 +55,7 @@
       <template #item.tunnel_bytes="{ item }">
         <span
           :class="{ 'text-medium-emphasis': !item.tunnel.bytes_known }"
-          :title="item.tunnel.bytes_known ? '' : 'Flows that closed before traffic accounting shipped'"
+          :title="item.tunnel.bytes_known ? '' : t('mh.stats.table.unmeasuredFlows')"
         >
           {{ item.tunnel.bytes_known ? fmtBytes(item.tunnel.bytes) : '—' }}
         </span>
@@ -69,7 +71,7 @@
 
       <template #no-data>
         <div class="py-6 text-center text-medium-emphasis text-body-2">
-          {{ emptyText }}
+          {{ emptyText || t('mh.stats.usage.emptyOrg') }}
         </div>
       </template>
     </v-data-table>
@@ -80,6 +82,7 @@
 // Per-user usage rows. Clicking a row opens that user's timeline — the
 // table answers "who used what, how much", the timeline answers "when".
 import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useDisplay } from 'vuetify'
 import { formatBytes, formatMinutes } from '@/utils/format'
 import type { UsageUserRow } from '@/stores/stats'
@@ -92,11 +95,12 @@ const props = withDefaults(
     showOrg?: boolean
     emptyText?: string
   }>(),
-  { loading: false, showOrg: false, emptyText: 'No recorded activity in this range' },
+  { loading: false, showOrg: false },
 )
 
 const emit = defineEmits<{ (e: 'select', userId: string): void }>()
 
+const { t } = useI18n()
 const search = ref('')
 const { xs } = useDisplay()
 const fmtBytes = formatBytes
@@ -110,19 +114,19 @@ const headers = computed(() => {
   // minutes and traffic are one tap away (a row opens the person's detail).
   if (xs.value) {
     return [
-      { title: 'User', key: 'name', sortable: true },
-      { title: 'Total', key: 'total_minutes' },
+      { title: t('mh.stats.table.col.user'), key: 'name', sortable: true },
+      { title: t('mh.stats.table.col.total'), key: 'total_minutes' },
     ]
   }
   const base = [
-    { title: 'User', key: 'name', sortable: true },
-    { title: 'Remote desktop', key: 'rc_minutes', value: (i: UsageUserRow) => i.rc.minutes },
+    { title: t('mh.stats.table.col.user'), key: 'name', sortable: true },
+    { title: t('mh.stats.usage.remoteDesktop'), key: 'rc_minutes', value: (i: UsageUserRow) => i.rc.minutes },
     { title: '', key: 'rc_bytes', value: (i: UsageUserRow) => i.rc.bytes, sortable: true },
-    { title: 'Tunnel', key: 'tunnel_minutes', value: (i: UsageUserRow) => i.tunnel.minutes },
+    { title: t('mh.stats.usage.tunnel'), key: 'tunnel_minutes', value: (i: UsageUserRow) => i.tunnel.minutes },
     { title: '', key: 'tunnel_bytes', value: (i: UsageUserRow) => i.tunnel.bytes, sortable: true },
-    { title: 'Total', key: 'total_minutes' },
+    { title: t('mh.stats.table.col.total'), key: 'total_minutes' },
   ]
-  if (props.showOrg) base.push({ title: 'Orgs', key: 'orgs', sortable: false })
+  if (props.showOrg) base.push({ title: t('mh.stats.table.col.orgs'), key: 'orgs', sortable: false })
   return base
 })
 

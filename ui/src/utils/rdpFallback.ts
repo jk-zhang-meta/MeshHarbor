@@ -682,11 +682,16 @@ export async function invokeDesktopOpenRdp(
 }
 
 /**
- * Format the CLI fallback command `mh rdp <设备名>` for system-browser viewers
+ * Format the CLI fallback command `mh rdp <device>` for system-browser viewers
  * where no desktop bridge is available.
  */
 export function formatMhRdpCommand(deviceNameOrId: string | null | undefined): string {
-  const raw = (deviceNameOrId ?? '').trim() || '<设备名>'
+  const placeholder =
+    i18n.global.te('remote.viewer.rdp.devicePlaceholder') ||
+    i18n.global.te('remote.viewer.rdp.devicePlaceholder', 'en')
+      ? i18n.global.t('remote.viewer.rdp.devicePlaceholder')
+      : '<device>'
+  const raw = (deviceNameOrId ?? '').trim() || placeholder
   if (/\s/.test(raw) || /["'\\]/.test(raw)) {
     return `mh rdp "${raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
   }

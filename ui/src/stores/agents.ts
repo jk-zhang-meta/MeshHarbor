@@ -3,6 +3,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '@/api/client'
+import i18n from '@/plugins/i18n'
 import { useNetworkZonesStore } from '@/stores/networkZones'
 import { usePeerRelaysStore } from '@/stores/peerRelays'
 import { useTenantStore } from '@/stores/tenant'
@@ -1409,7 +1410,7 @@ export const useAgentStore = defineStore('agents', () => {
    *  and refuses to guess one it does not. */
   async function setOrgExecRequireSystem(tenantId: string, required: boolean) {
     if (orgExecEnabled.value === null) {
-      throw new Error('The organization settings are not loaded yet')
+      throw new Error(i18n.global.t('mh.settings.errNotLoaded'))
     }
     applyOrgExecSettings(
       await api.put<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`, {

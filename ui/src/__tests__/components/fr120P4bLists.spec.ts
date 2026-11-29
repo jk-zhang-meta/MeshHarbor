@@ -94,7 +94,14 @@ describe('the usage tables and the keep-busy history: a card per row on a phone'
     const tables = all(templateOf('src/components/stats/UsagePanel.vue')).filter((e) => e.tag === 'v-table')
     expect(tables.map((t) => attr(t, 'class'))).toEqual(['table-stack-xs table-stack-xs--compact'])
     const labels = all(tables[0]).filter((e) => e.tag === 'td').map((td) => attr(td, 'data-label'))
-    expect(labels).toEqual([null, 'Org', 'From', 'Until', 'Duration', 'Traffic'])
+    expect(labels).toEqual([
+      null,
+      "t('mh.stats.usage.col.org')",
+      "t('mh.stats.usage.col.from')",
+      "t('mh.stats.usage.col.until')",
+      "t('mh.stats.usage.col.duration')",
+      "t('mh.stats.usage.col.traffic')",
+    ])
   })
 
   it('stacks the keep-busy history and explains its source chip on a tap', () => {

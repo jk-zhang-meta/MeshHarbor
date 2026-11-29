@@ -1272,11 +1272,11 @@ export function captureArmLabel(vi: RcVideoInfo | null | undefined): string {
   const arm = vi?.capture_arm
   if (!arm) return ''
   const name = arm === 'drm'
-    ? 'DRM scanout'
+    ? rcT('remote.viewer.capture.drm')
     : arm === 'mutter'
-      ? 'GNOME screencast'
+      ? rcT('remote.viewer.capture.mutter')
       : arm === 'portal'
-        ? 'desktop portal'
+        ? rcT('remote.viewer.capture.portal')
         : arm === 'x11'
           ? 'X11'
           : arm
@@ -1300,19 +1300,19 @@ export function resolutionCapAnnotation(
   const nw = vi?.native_w ?? 0
   const nh = vi?.native_h ?? 0
   if (!vi || nw <= 0 || nh <= 0 || !(w < nw || h < nh)) return ''
-  const native = `native ${nw}×${nh}`
+  const native = rcT('remote.viewer.cap.nativeDims', { w: nw, h: nh })
   switch (vi.cap_reason) {
     case 'slow-link-cap':
-      return ` · slow link${vi.cap_detail ? ` (${vi.cap_detail})` : ''} · ${native}`
+      return ` · ${rcT('remote.viewer.cap.pillSlowLink')}${vi.cap_detail ? ` (${vi.cap_detail})` : ''} · ${native}`
     case 'priority-cap':
-      return ` · Priority cap · ${native}`
+      return ` · ${rcT('remote.viewer.cap.pillPriority')} · ${native}`
     case 'soft-cap':
-      return ` · encode-bound · ${native}`
+      return ` · ${rcT('remote.viewer.cap.pillSoft')} · ${native}`
     case 'refined-cap':
-      return ` · refined cap · ${native}`
+      return ` · ${rcT('remote.viewer.cap.pillRefined')} · ${native}`
     case undefined:
       // Pre-P1 agent: the rc.199 guess, relay-only.
-      return vi.transport === 'relay' ? ` · relay-limited (${native})` : ''
+      return vi.transport === 'relay' ? ` · ${rcT('remote.viewer.cap.pillRelayLimited', { native })}` : ''
     default:
       return ` · ${vi.cap_reason} · ${native}`
   }
@@ -4178,15 +4178,14 @@ export function zoneRoutePlan(
   return desc ? 'add_local_relay' : 'no_local_agent'
 }
 
-/** FR-121 — the one sentence for a session the zones route through the mesh
- *  when this browser is on no mesh node. */
-export const ZONE_REQUIRES_MESH_CONTROLLER =
-  '这台设备和你不在同一个网络分区时，只能经网格连接：请从已登录 MeshHarbor 的设备上发起远控。'
+/** FR-121 — neutral token for a session the zones route through the mesh
+ *  when this browser is on no mesh node. Translated via `rcSays`. */
+export const ZONE_REQUIRES_MESH_CONTROLLER = 'zone requires mesh controller'
 
-/** FR-121 — the same, when the browser itself kept the page from reaching
- *  this machine's MeshHarbor (Chrome's Local Network Access permission). */
-export const ZONE_NEEDS_LOCAL_ACCESS =
-  '这台设备和你不在同一个网络分区，需要经本机的 MeshHarbor 走网格：请在浏览器地址栏左侧允许本网站访问本机设备（本地网络），然后重新连接。'
+/** FR-121 — neutral token when the browser itself kept the page from reaching
+ *  this machine's MeshHarbor (Chrome's Local Network Access permission).
+ *  Translated via `rcSays`. */
+export const ZONE_NEEDS_LOCAL_ACCESS = 'zone needs local access'
 
 /** FR-121 — Chrome's Local Network Access permission for this page to reach
  *  the loopback agent: `denied` makes every probe fail at once, `prompt`
@@ -16932,7 +16931,7 @@ export function useRemoteControl(
         suggestedName: fallbackName,
         types: [
           {
-            description: 'ZIP archive',
+            description: rcT('remote.viewer.files.zipArchive'),
             accept: { 'application/zip': ['.zip'] },
           },
         ],

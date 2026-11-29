@@ -64,7 +64,7 @@
         :style="{
           transform: `translate(${foot.dx}px, ${foot.dy}px) translate(-50%, -50%)`,
         }"
-        :aria-label="`${foot.node.name} (${foot.presence})`"
+        :aria-label="`${foot.node.name} (${presenceLabel(foot.presence)})`"
         :data-testid="`globe-spiderfy-foot-${foot.node.id}`"
         @click.stop="emit('select-node', foot.node)"
         @mouseenter="emit('hover-node', foot.node)"
@@ -177,7 +177,7 @@
             :style="{
               transform: `translate(${foot.localDx ?? 0}px, ${foot.localDy ?? 0}px) translate(-50%, -50%)`,
             }"
-            :aria-label="`${foot.node.name} (${foot.presence})`"
+            :aria-label="`${foot.node.name} (${presenceLabel(foot.presence)})`"
             :data-testid="`globe-spiderfy-foot-${foot.node.id}`"
             @click.stop="emit('select-node', foot.node)"
             @mouseenter="emit('hover-node', foot.node)"
@@ -307,6 +307,12 @@ function tr(key: string, named?: Record<string, unknown>): string {
     return t(key, named ?? {}, { locale: props.lang })
   }
   return named ? t(key, named) : t(key)
+}
+
+function presenceLabel(presence: GlobePresence): string {
+  const key = `mh.mesh.status.${presence}`
+  const localized = tr(key)
+  return localized === key ? presence : localized
 }
 
 const rootEl = ref<HTMLElement | null>(null)

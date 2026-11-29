@@ -89,7 +89,6 @@ import { useBrand } from '@/composables/useBrand'
 import { appPath } from '@/utils/deployment'
 import { PRODUCT_TITLE } from '@/utils/product'
 import { markDeviceLoginOAuthRedirect } from '@/utils/deviceLoginPresence'
-import { trackGoal } from '@/utils/goals'
 
 const auth = useAuthStore()
 const { xs } = useDisplay()
@@ -126,7 +125,6 @@ async function handleRegister() {
       displayName.value,
       inviteCode.value,
     )
-    trackGoal('signup')
     ws.connect()
     sessionStorage.removeItem('pending_invite_code')
     if (result?.invite_tenant) {

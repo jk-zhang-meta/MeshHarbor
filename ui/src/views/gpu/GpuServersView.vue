@@ -52,7 +52,7 @@
             :aria-pressed="gpuStore.requestedIntervalMs === ms"
             @click="gpuStore.setRequestedIntervalMs(ms)"
           >
-            {{ fmtCadenceNum(ms) }}s
+            {{ t('mh.gpu.age.s', { n: fmtCadenceNum(ms) }) }}
           </button>
         </div>
         <v-btn
@@ -183,6 +183,7 @@
               {{ t('mh.gpu.filter.fault') }}<template v-if="faultHostCount > 0"> ({{ faultHostCount }})</template>
             </v-chip>
             <v-chip
+              v-if="warnHostCount > 0 || stateFilter === 'warning'"
               value="warning"
               size="small"
               variant="outlined"
@@ -193,8 +194,22 @@
             <v-chip value="offline" size="small" variant="outlined">
               {{ t('mh.gpu.filter.offline') }}<template v-if="offlineHostCount > 0"> ({{ offlineHostCount }})</template>
             </v-chip>
-            <v-chip value="invited" size="small" variant="outlined">{{ t('mh.gpu.filter.invited') }}</v-chip>
-            <v-chip value="shared" size="small" variant="outlined">{{ t('mh.gpu.filter.shared') }}</v-chip>
+            <v-chip
+              v-if="invitedHostCount > 0 || stateFilter === 'invited'"
+              value="invited"
+              size="small"
+              variant="outlined"
+            >
+              {{ t('mh.gpu.filter.invited') }}<template v-if="invitedHostCount > 0"> ({{ invitedHostCount }})</template>
+            </v-chip>
+            <v-chip
+              v-if="sharedHostCount > 0 || stateFilter === 'shared'"
+              value="shared"
+              size="small"
+              variant="outlined"
+            >
+              {{ t('mh.gpu.filter.shared') }}<template v-if="sharedHostCount > 0"> ({{ sharedHostCount }})</template>
+            </v-chip>
           </v-chip-group>
           <v-spacer />
           <v-select
@@ -276,7 +291,7 @@
                 <span class="nvitop-pill text-mono" :class="hostFreshnessBadge(host).cls">
                   {{ hostFreshnessBadge(host).label }}
                   <template v-if="!isHostOffline(host) && host.interval_ms">
-                    · {{ fmtCadenceNum(host.interval_ms) }}s
+                    · {{ t('mh.gpu.age.s', { n: fmtCadenceNum(host.interval_ms) }) }}
                   </template>
                 </span>
                 <span class="nvitop-pill nvitop-pill-vendor text-mono">
@@ -339,7 +354,7 @@
             <!-- Classic nvitop Host Resource Mini-Bars -->
             <div v-if="host.host" class="nvitop-host-strip text-mono">
               <div class="nvitop-mini-gauge">
-                <span class="nvitop-mini-k">CPU</span>
+                <span class="nvitop-mini-k" :title="t('mh.gpu.hostMetric.cpuTitle')">CPU</span>
                 <div class="nvitop-mini-track">
                   <div
                     class="nvitop-mini-fill"
@@ -349,7 +364,7 @@
                 </div>
                 <span class="nvitop-mini-v">
                   {{ host.host.cpu_pct != null ? `${Math.round(host.host.cpu_pct)}%` : '—' }}
-                  <template v-if="host.host.load1 != null"> · L {{ host.host.load1.toFixed(1) }}</template>
+                  <span v-if="host.host.load1 != null" :title="t('mh.gpu.hostMetric.loadTitle')"> · {{ t('mh.gpu.hostMetric.loadShort') }} {{ host.host.load1.toFixed(1) }}</span>
                 </span>
               </div>
 
@@ -357,7 +372,7 @@
                 v-if="host.host.mem_used_mb != null && host.host.mem_total_mb != null && host.host.mem_total_mb > 0"
                 class="nvitop-mini-gauge"
               >
-                <span class="nvitop-mini-k">MEM</span>
+                <span class="nvitop-mini-k" :title="t('mh.gpu.hostMetric.memTitle')">{{ t('mh.gpu.hostMetric.mem') }}</span>
                 <div class="nvitop-mini-track">
                   <div
                     class="nvitop-mini-fill"
@@ -374,7 +389,7 @@
                 v-if="host.host.swap_total_mb != null && host.host.swap_total_mb > 0"
                 class="nvitop-mini-gauge"
               >
-                <span class="nvitop-mini-k">SWP</span>
+                <span class="nvitop-mini-k" :title="t('mh.gpu.hostMetric.swpTitle')">{{ t('mh.gpu.hostMetric.swp') }}</span>
                 <div class="nvitop-mini-track">
                   <div
                     class="nvitop-mini-fill"
@@ -388,7 +403,7 @@
               </div>
 
               <div v-if="diskUsedPct(host.host) != null" class="nvitop-mini-gauge">
-                <span class="nvitop-mini-k">DSK</span>
+                <span class="nvitop-mini-k" :title="t('mh.gpu.hostMetric.dskTitle')">{{ t('mh.gpu.hostMetric.dsk') }}</span>
                 <div class="nvitop-mini-track">
                   <div
                     class="nvitop-mini-fill"
@@ -432,7 +447,7 @@
                       <span class="nvitop-submeta text-mono">
                         <span>{{ shortCardSubmeta(g) }}</span>
                         <span v-if="g.mig" class="nvitop-tag">MIG</span>
-                        <span v-if="g.unified" class="nvitop-tag">Unified</span>
+                        <span v-if="g.unified" class="nvitop-tag">{{ t('mh.gpu.unified') }}</span>
                         <span v-if="g.presence_only" class="nvitop-tag">{{ t('mh.gpu.presenceOnly') }}</span>
                       </span>
                     </div>
@@ -448,7 +463,10 @@
                   <div class="nvitop-bars text-mono">
                     <!-- Memory / HBM Bar -->
                     <div class="nvitop-bar-group">
-                      <span class="nvitop-bar-lbl">{{ cardRuntimeKind(host, g) === 'ascend' ? 'HBM' : 'MEM' }}</span>
+                      <span
+                        class="nvitop-bar-lbl"
+                        :title="cardRuntimeKind(host, g) === 'ascend' ? 'HBM' : t('mh.gpu.col.vram')"
+                      >{{ cardRuntimeKind(host, g) === 'ascend' ? 'HBM' : t('mh.gpu.cardMem') }}</span>
                       <div class="nvitop-bar-track">
                         <div
                           class="nvitop-bar-fill"
@@ -516,7 +534,7 @@
                       <template v-else-if="g.power_w != null">{{ g.power_w }}W</template>
                       <template v-else>—</template>
                     </span>
-                    <span v-if="g.fan_pct != null" class="nvitop-fan" title="Fan">
+                    <span v-if="g.fan_pct != null" class="nvitop-fan" :title="t('mh.gpu.fan')">
                       {{ g.fan_pct }}%
                     </span>
                     <v-btn
@@ -719,6 +737,8 @@ const faultKpiSub = computed(() => {
 const faultHostCount = computed(() => gpuStore.hosts.filter((h) => hostHasFault(h)).length)
 const warnHostCount = computed(() => gpuStore.hosts.filter((h) => hostHasWarning(h)).length)
 const offlineHostCount = computed(() => gpuStore.hosts.filter((h) => isHostOffline(h)).length)
+const invitedHostCount = computed(() => gpuStore.hosts.filter((h) => h.source === 'invited').length)
+const sharedHostCount = computed(() => gpuStore.hosts.filter((h) => h.source === 'shared').length)
 
 const retryCountdownSec = computed(() => {
   if (!gpuStore.nextRetryAt) return 10
@@ -764,10 +784,10 @@ function hostTitle(h: GpuHostView): string {
 
 function fmtAgeSecs(sec: number): string {
   const s = Math.max(0, Math.floor(sec))
-  if (s < 60) return `${s}s`
-  if (s < 3600) return `${Math.floor(s / 60)}m`
-  if (s < 86400) return `${Math.floor(s / 3600)}h`
-  return `${Math.floor(s / 86400)}d`
+  if (s < 60) return t('mh.gpu.age.s', { n: s })
+  if (s < 3600) return t('mh.gpu.age.m', { n: Math.floor(s / 60) })
+  if (s < 86400) return t('mh.gpu.age.h', { n: Math.floor(s / 3600) })
+  return t('mh.gpu.age.d', { n: Math.floor(s / 86400) })
 }
 
 function fmtRelativeSecs(tsMs: number): string {
@@ -898,7 +918,7 @@ function vendorLabel(h: GpuHostView): string {
   const labelFor = (rt: string): string => {
     switch (rt) {
       case 'ascend':
-        return 'Ascend NPU'
+        return t('mh.gpu.vendor.ascend')
       case 'nvidia':
         return 'NVIDIA'
       case 'amd':
@@ -920,7 +940,7 @@ function vendorLabel(h: GpuHostView): string {
   }
   if (kinds.size > 0) return Array.from(kinds).join(' + ')
   const b = (h.backend || '').toLowerCase()
-  if (b.includes('ascend')) return 'Ascend NPU'
+  if (b.includes('ascend')) return t('mh.gpu.vendor.ascend')
   if (b.includes('tpu')) return 'Google TPU'
   if (b.includes('nvml')) return 'NVIDIA'
   if (b.includes('amd')) return 'AMD ROCm'
@@ -1020,7 +1040,7 @@ function fmtVramCompact(g: GpuCardView): string {
     return `${fmtGiB(g.mem_used_mb)}/${fmtGiB(g.mem_total_mb)}G`
   }
   if (g.mem_used_mb != null) {
-    return `${fmtGiB(g.mem_used_mb)}G${g.unified ? ' uni' : ''}`
+    return `${fmtGiB(g.mem_used_mb)}G${g.unified ? ` ${t('mh.gpu.uniShort')}` : ''}`
   }
   return '—'
 }

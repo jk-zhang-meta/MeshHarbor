@@ -28,8 +28,9 @@
           variant="tonal"
           color="primary"
           size="small"
-          :to="`/tenant/${tenantId}/devices`"
+          :to="{ name: 'network-servers', params: { tenantId }, query: { sub: 'zones' } }"
           data-testid="backbone-configure-zones-btn"
+          @click="emit('open-zones')"
         >
           {{ $t('mh.backbone.configureZones') }}
         </v-btn>
@@ -105,7 +106,8 @@
           color="primary"
           variant="flat"
           prepend-icon="mdi-earth-box"
-          :to="`/tenant/${tenantId}/devices`"
+          :to="{ name: 'network-servers', params: { tenantId }, query: { sub: 'zones' } }"
+          @click="emit('open-zones')"
         >
           {{ $t('mh.backbone.configureZones') }}
         </v-btn>
@@ -148,7 +150,7 @@
                 :aria-label="$t('mh.backbone.centreBadge')"
               />
               <span class="ml-1 text-caption opacity-80">
-                · {{ $t('mh.backbone.deviceCountShort', { n: z.device_count }) }}
+                · {{ $t('mh.backbone.deviceCountShort', { n: z.device_count }, z.device_count) }}
               </span>
             </v-chip>
           </div>
@@ -409,7 +411,7 @@
                     {{
                       l.reports === 1
                         ? $t('mh.mesh.panel.oneSided')
-                        : $t('mh.mesh.panel.reportsCount', { n: l.reports })
+                        : $t('mh.mesh.panel.reportsCount', { n: l.reports }, l.reports)
                     }}
                   </span>
                 </div>
@@ -446,6 +448,7 @@ import {
 } from './zoneBackbone'
 
 const props = defineProps<{ tenantId: string }>()
+const emit = defineEmits<{ (e: 'open-zones'): void }>()
 const store = useServerTopologyStore()
 const router = useRouter()
 const { t } = useI18n()

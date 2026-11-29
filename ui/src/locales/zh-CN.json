@@ -107,7 +107,9 @@
         "showKeyboard": "显示键盘",
         "sendCad": "向远程设备发送 Ctrl+Alt+Del",
         "relativeMouse": "3D 软件和游戏用的相对鼠标",
-        "relativeMouseTitle": "相对鼠标：适合会锁定鼠标指针的 3D 软件和游戏。按 Esc 释放鼠标。"
+        "relativeMouseTitle": "相对鼠标：适合会锁定鼠标指针的 3D 软件和游戏。按 Esc 释放鼠标。",
+        "viewOnly": "仅观看",
+        "moreTools": "更多工具"
       },
       "phase": {
         "idle": "未连接",
@@ -163,7 +165,8 @@
         "smootherHint": "降低分辨率，换取更高帧率和更低延迟",
         "sharpenOn": "始终锐化（AMD FSR），1:1 时也锐化，文字最清楚",
         "sharpenOff": "只用浏览器自带的缩放",
-        "sharpenAuto": "只有画面比窗口小时才锐化（AMD FSR）"
+        "sharpenAuto": "只有画面比窗口小时才锐化（AMD FSR）",
+        "diagnostics": "高级诊断"
       },
       "touch": {
         "ariaTrackpad": "触控：触控板模式（点按切换为直接触控）",
@@ -220,7 +223,9 @@
         "syncOn": "剪贴板自动同步：开。这个页面在前台时，两边复制的文字和图片会自动同步。关闭后只能用工具栏按钮手动同步。",
         "syncOldAgent": "设备端版本较旧：远程 → 本机的自动同步需要升级设备端，本机 → 远程仍会同步。",
         "syncBlocked": "剪贴板自动同步需要剪贴板权限：点击 Chrome 地址栏里的剪贴板图标授权，或者用工具栏按钮手动同步。",
-        "pasteBlocked": "远程剪贴板：「{text}」，浏览器阻止了自动粘贴"
+        "pasteBlocked": "远程剪贴板：「{text}」，浏览器阻止了自动粘贴",
+        "menuTitle": "剪贴板",
+        "menuAria": "剪贴板操作"
       },
       "rec": {
         "reconnectingTitle": "会话重连期间，设备会继续录制最多一分钟。",
@@ -317,7 +322,8 @@
         "uploadingOne": "正在上传 {name}…",
         "uploadingMany": "正在上传 {n} 个文件…",
         "dropToUpload": "拖放文件到这里上传",
-        "dropHere": "拖放到这里上传"
+        "dropHere": "拖放到这里上传",
+        "zipArchive": "ZIP 压缩包"
       },
       "privacy": {
         "uncover": "取消遮挡设备屏幕",
@@ -365,7 +371,9 @@
         "liveOn": "远程声音：开。断开后才能更改（下次连接时生效）",
         "liveOff": "远程声音：关。断开后才能更改（下次连接时生效）",
         "idleOn": "接收远程声音：开。设备上播放的声音会在这里播放，下次连接时生效。",
-        "idleOff": "接收远程声音：关。点击后，下次连接时就能听到设备上的声音。"
+        "idleOff": "接收远程声音：关。点击后，下次连接时就能听到设备上的声音。",
+        "mute": "静音远程声音",
+        "muteAria": "静音远程声音"
       },
       "fs": {
         "exit": "退出全屏",
@@ -425,7 +433,12 @@
         "fit": "适应本机窗口",
         "cappedNative": "（受限于原始分辨率）",
         "customNow": "自定义：{w} × {h}",
-        "customEdit": "自定义…"
+        "customEdit": "自定义…",
+        "titleNativeHint": " —— 设备原始分辨率 {native}",
+        "titleOriginal": "设备按原始屏幕分辨率传输{hint}",
+        "titleFit": "设备按本机窗口缩放传输（当前 {w} × {h}）{hint}",
+        "titleExceedsNative": " —— 超过原始分辨率 {native}，将限制为原始分辨率（不放大）",
+        "titleCustom": "自定义：{w} × {h}{detail}"
       },
       "metrics": {
         "title": "画质指标",
@@ -438,7 +451,8 @@
         "age": "画面延迟（端到端）",
         "ageEg": "例如 约 4 ms，需要设备端 0.4.9 及以上",
         "pipeline": "流水线诊断",
-        "pipelineHint": "绘制 / 转发 / 解码耗时（毫秒），用于排查帧率上不去的原因"
+        "pipelineHint": "绘制 / 转发 / 解码耗时（毫秒），用于排查帧率上不去的原因",
+        "codecEg": "例如 AV1 4:2:0 硬编 (av1_qsv) · 直连 · 硬解 · FSR"
       },
       "session": {
         "audio": "接收远程声音：{state}",
@@ -476,7 +490,8 @@
         "truncated": "只显示最后 {n} 行，更早的已省略。调大行数可以看到更多。",
         "fetchFailed": "获取设备日志失败：{why}",
         "copied": "设备日志已复制到剪贴板",
-        "copyFailed": "复制失败：{why}"
+        "copyFailed": "复制失败：{why}",
+        "failedFallback": "获取设备日志失败"
       },
       "sas": {
         "base": "发送 Ctrl+Alt+Del（在查看器里按 Ctrl+Alt+End 效果相同）。",
@@ -538,7 +553,9 @@
         "relayVpn": "中继 · VPN 接管了设备所在的局域网",
         "relay": "中继",
         "direct": "直连",
-        "shared": "共享 ×{n}"
+        "shared": "共享 ×{n}",
+        "decHw": "硬解",
+        "decSw": "软解"
       },
       "degraded": {
         "noCapture": "已连接 · 无法采集屏幕",
@@ -560,14 +577,19 @@
         "left": "左方向键",
         "up": "上方向键",
         "down": "下方向键",
-        "right": "右方向键"
+        "right": "右方向键",
+        "escape": "退出键 (Esc)",
+        "tab": "制表键 (Tab)",
+        "home": "行首键 (Home)",
+        "end": "行尾键 (End)",
+        "delete": "删除键 (Del)"
       },
       "rdp": {
         "switch": "改用 RDP",
         "switchedAuto": "已自动改用 RDP",
         "lockWarning": "RDP 会话会锁定远端电脑的本地屏幕",
-        "unpinned": "被控端未上报证书指纹，由 mstsc 自行校验证书",
-        "meshHint": "需在目标设备上开启 RDP over mesh（rdp_over_mesh = true）",
+        "unpinned": "被控端未上报证书指纹，将由远程桌面客户端自行校验证书",
+        "meshHint": "需在目标设备上开启网格 RDP（rdp_over_mesh = true）",
         "autoOpened": "远控无法显示这台设备的画面，已自动用 RDP 打开。Windows 账户只在第一次询问，保存在这台电脑上。",
         "autoRetrying": "远控连接中断，正在自动重试一次；仍然失败才会改用 RDP。",
         "resetCredential": "Windows 密码改了，或想换账户？重新输入",
@@ -582,7 +604,8 @@
         "failedCode": "远控连接失败（{code}）",
         "failed": "远控连接失败",
         "noTarget": "缺少目标设备标识",
-        "noBridgeError": "当前环境无桌面应用桥接，请在桌面应用中打开或使用 mh rdp 命令"
+        "noBridgeError": "当前环境无桌面应用桥接，请在桌面应用中打开或使用 mh rdp 命令",
+        "devicePlaceholder": "<设备名>"
       },
       "tpe": {
         "refused": {
@@ -754,7 +777,10 @@
       },
       "capture": {
         "attended": "屏幕前已同意",
-        "asksNobody": "不询问任何人"
+        "asksNobody": "不询问任何人",
+        "drm": "DRM 扫描输出",
+        "mutter": "GNOME 屏幕投射",
+        "portal": "桌面门户"
       },
       "cap": {
         "rememberedSlow": "之前记录为慢速",
@@ -762,7 +788,13 @@
         "priority": "这次会话受「优先」设置限制在 {box}，选「更清晰」可以解除。",
         "soft": "这次会话限制在 {box}：设备的编码器跟不上原始分辨率（编码瓶颈）。",
         "refined": "这次会话受静止画面清晰度优化的上限限制在 {box}。",
-        "other": "这次会话被设备端限制在 {box}（{reason}）。"
+        "other": "这次会话被设备端限制在 {box}（{reason}）。",
+        "nativeDims": "原始 {w}×{h}",
+        "pillSlowLink": "慢速链路",
+        "pillPriority": "优先策略限制",
+        "pillSoft": "编码瓶颈",
+        "pillRefined": "静止优化上限",
+        "pillRelayLimited": "中继受限（{native}）"
       },
       "dscale": {
         "later": "解码出第一帧后会显示缩放比例",
@@ -802,7 +834,7 @@
         "peerAuthBadSignature": "设备应答里的签名在这次会话中校验不通过，所以会话没有开始，没有显示或发送任何内容。",
         "zoneRequiresMesh": "这台设备和你不在同一个网络分区时，只能经网格连接：请从已登录 MeshHarbor 的设备上发起远控。",
         "zoneNeedsLocalAccess": "这台设备和你不在同一个网络分区，需要经本机的 MeshHarbor 走网格：请在浏览器地址栏左侧允许本网站访问本机设备（本地网络），然后重新连接。",
-        "appsNoReason": "这台设备上不能使用远程应用。设备端没有说明原因（早于 FR-56 AC10 的版本不带原因），请在设备上运行 `meshharbord apps-probe`。",
+        "appsNoReason": "这台设备上不能使用远程应用。设备端没有说明原因（较旧版本未上报具体原因），请在设备上运行 `meshharbord apps-probe`。",
         "timedOut": "连接超时",
         "peerFailed": "点对点连接失败",
         "raced": "会话建立时正好被关闭",
@@ -811,7 +843,30 @@
         "stillReaching": "仍在通过集群连接你的设备，正在自动重试…",
         "appsFailed": "获取应用列表失败",
         "deadAir": "试了 {n} 次都没收到这台设备的画面，每 {s} 秒重试一次。它所在的网络可能挡住了连接。",
-        "vp9Slow": "这台设备的处理器跟不上 VP9（实测 {fps} fps），正在切换到 H.264…"
+        "vp9Slow": "这台设备的处理器跟不上 VP9（实测 {fps} fps），正在切换到 H.264…",
+        "createOfferFailed": "创建 WebRTC 连接提议（Offer）失败",
+        "setRemoteDescFailed": "应用远端连接描述（SDP）失败",
+        "controlDcNotOpen": "控制通道未打开，尚未连接到设备",
+        "logsTimedOut": "获取设备日志超时（30 秒）：设备端版本可能过旧，或日志文件正被安全软件占用",
+        "appsMalformed": "远程应用请求格式无效",
+        "appsTimedOut": "获取远程应用超时（10 秒）：设备端版本可能不支持此功能",
+        "filesChannelNotOpen": "文件传输通道未打开",
+        "filesClosedMidResume": "断点续传过程中文件通道已关闭",
+        "agentDirError": "设备端读取目录失败",
+        "listDirTimedOut": "浏览远程目录超时（5 秒）：设备可能不支持远程文件浏览",
+        "cancelledByOperator": "已由操作者取消",
+        "sessionChangedSaveDialog": "保存对话框打开期间远控会话已切换或断开",
+        "folderDownloadBrowser": "文件夹下载需要 Chrome 或 Edge 浏览器（需流式写入磁盘，避免大压缩包占满内存）",
+        "clipboardChannelNotOpen": "剪贴板通道未打开",
+        "agentClipboardError": "设备端剪贴板出错",
+        "clipboardTimeout5s": "设备在 5 秒内未响应剪贴板读取请求",
+        "clipboardTimeout15s": "设备在 15 秒内未响应剪贴板读取请求",
+        "filesDisconnectedDownload": "分段下载期间文件通道已断开",
+        "childUploadClosed": "发送过程中上传子通道已关闭",
+        "childUploadAborted": "并发上传已中止",
+        "childDownloadAborted": "并发下载已中止",
+        "fileSizeProbeTimedOut": "探测文件大小超时",
+        "downloadShaMalformed": "下载校验失败：文件 SHA-256 摘要格式无效"
       },
       "timing": {
         "wait": {
@@ -836,6 +891,24 @@
         "slow": "用 {s} 连上了，比平时慢。",
         "slowMost": "用 {s} 连上了，比平时慢。大部分时间花在「{what}」上（{ws}）。"
       }
+    },
+    "shared": {
+      "backToShares": "返回共享列表",
+      "defaultTitle": "共享设备",
+      "infoNotice": "这仅是一台明确共享给你的单个设备，不代表加入对方组织或局域网。连接仍需遵循设备同意策略；共享一旦撤销，服务器实时校验会立即终止会话。",
+      "readOnlyUnsupported": "当前双向文件传输协议暂不支持只读文件传输，因此未启用文件功能。",
+      "filesHeading": "文件传输（读写）",
+      "remoteDirectory": "远程目录",
+      "browse": "浏览",
+      "uploadAria": "上传文件到共享设备",
+      "colName": "名称",
+      "colSize": "大小",
+      "colAction": "操作",
+      "openDirectory": "打开目录",
+      "download": "下载",
+      "uploadNoResult": "上传未返回结果",
+      "uploadedBytes": "已上传 {bytes} 字节到 {path}",
+      "downloadedBytes": "已下载 {bytes} 字节"
     }
   },
   "auth": {
@@ -877,7 +950,9 @@
       "failedTitle": "无法建立桌面端网页会话",
       "invalidHandoff": "此桌面会话交接链接不完整或无效，请从 MeshHarbor 桌面端重新打开。",
       "failed": "该一次性桌面交接已过期或与当前浏览器会话不匹配，请从 MeshHarbor 桌面端重新打开或在下方登录。"
-    }
+    },
+    "signOutUnconfirmedDetail": "无法确认服务端已退出登录（{detail}）。其他已登录的浏览器或桌面会话可能仍然有效，请在联网后重新退出登录。",
+    "signOutUnconfirmed": "无法确认服务端已退出登录。其他已登录的浏览器或桌面会话可能仍然有效，请在联网后重新退出登录。"
   },
   "nav": {
     "dashboard": "概览",
@@ -921,7 +996,8 @@
     "refresh": "刷新",
     "retry": "重试",
     "yes": "是",
-    "no": "否"
+    "no": "否",
+    "edit": "编辑"
   },
   "grid": {
     "columns": "列",
@@ -1022,6 +1098,33 @@
       "wander": "随意游走",
       "subtle": "轻微",
       "shuffle": "随机切换"
+    },
+    "phase": {
+      "off": "已关闭",
+      "calibrating": "校准中",
+      "running": "运行中",
+      "paused": "已暂停",
+      "locked": "已锁屏",
+      "unavailable": "不可用"
+    },
+    "reason": {
+      "user_active": "有人正在操作",
+      "cursor_contended": "指针被其他程序占用",
+      "button_held": "鼠标按键正被按住",
+      "locked": "屏幕已锁定",
+      "no_session": "无人登录",
+      "calibration_failed": "指针校准失败",
+      "not_landing": "指针移动未生效",
+      "unsupported": "当前设备不支持",
+      "portal": "门户暂不支持",
+      "wayland": "Wayland 需启用系统服务",
+      "no_idle_clock": "无法读取空闲时间",
+      "no_permission": "缺少控制权限",
+      "device_disabled": "设备上已禁用",
+      "org_denied": "组织已禁止",
+      "expired": "已到自动关闭时间",
+      "stopped_by_controller": "主控端已关闭",
+      "stopped_locally": "已在设备本机关闭"
     }
   },
   "mh": {
@@ -1031,7 +1134,13 @@
     "nav": {
       "myDevices": "我的设备与分享",
       "deviceShares": "设备分享",
-      "accountApprovals": "账号审批"
+      "accountApprovals": "账号审批",
+      "overview": "概览",
+      "devices": "设备",
+      "monitoring": "连接监控",
+      "organization": "组织管理",
+      "sectionOperations": "运维监控",
+      "sectionAdmin": "管理"
     },
     "monitoring": {
       "title": "连接监控与审计",
@@ -1133,7 +1242,9 @@
         "timelineAt": "时间",
         "timelineKind": "类型",
         "timelineDetail": "详情",
-        "timelineResult": "结果"
+        "timelineResult": "结果",
+        "resultOk": "允许",
+        "resultDeny": "拒绝"
       },
       "watch": {
         "watchingBadge": "无感监控中（只读）",
@@ -1168,7 +1279,55 @@
         "takeoverChannelNotReady": "控制通道尚未就绪，请稍候重试",
         "takeoverFailed": "切换控制权失败",
         "takeoverEnabledToast": "已接管控制权，原主控端已切换为仅观看模式",
-        "takeoverReleasedToast": "已释放控制权，原主控端已恢复操作权限"
+        "takeoverReleasedToast": "已释放控制权，原主控端已恢复操作权限",
+        "phaseReconnecting": "重连中…",
+        "phaseIdle": "未连接"
+      },
+      "dur": {
+        "days": "{d}天 {h}小时 {m}分",
+        "hours": "{h}小时 {m}分 {s}秒",
+        "minutes": "{m}分 {s}秒",
+        "seconds": "{s}秒"
+      },
+      "carrier": {
+        "direct": "直连 (P2P)",
+        "relay": "中继",
+        "turn": "TURN 中继",
+        "turn_local": "本地 TURN 中继",
+        "overlay_direct": "网格直连",
+        "overlay_turn": "网格 TURN 中继",
+        "derp": "DERP 中继",
+        "org_relay": "组织中继",
+        "ws": "WebSocket 中继",
+        "tunnel": "隧道",
+        "quic": "QUIC 中继",
+        "unknown": "未知"
+      },
+      "account": {
+        "system": "系统服务 (SYSTEM)",
+        "worker": "代理进程"
+      },
+      "reason": {
+        "controller_hangup": "主控端断开",
+        "agent_hangup": "设备端结束会话",
+        "agent_disconnect": "设备断开连接",
+        "host_disconnect": "设备前用户主动断开",
+        "user_denied": "设备前用户已拒绝",
+        "consent_denied": "未获同意",
+        "consent_timeout": "等待同意超时",
+        "no_prompt_surface": "设备无法弹出同意提示",
+        "admin_terminated": "管理员强制断开",
+        "admin_disconnect": "管理员强制断开",
+        "idle_timeout": "空闲超时断开",
+        "max_duration": "达到最长会话时长",
+        "error": "会话异常终止",
+        "no_common_codec": "无共同支持的视频编解码器",
+        "two_factor_required": "需要两步验证码",
+        "two_factor_invalid": "两步验证码无效",
+        "two_factor_locked": "两步验证已锁定",
+        "ticket_refused": "代理会话票据被拒绝",
+        "session_not_allowed": "设备策略不允许代理会话",
+        "target_too_old": "设备端版本过旧"
       }
     },
     "approval": {
@@ -1208,7 +1367,14 @@
       "confirmTitle": "确定{action}该账号？",
       "revisionNote": "服务器接受版本 {revision} 后，状态才会改变。",
       "revokeWarning": "这会撤销账号准入。已有的网络和设备会话按各自的撤销规则处理。",
-      "confirmAction": "确认{action}"
+      "confirmAction": "确认{action}",
+      "err": {
+        "verifyAccess": "无法验证审批权限。",
+        "loadAccounts": "无法加载账号列表。",
+        "conflictReloaded": "该账号状态已变更，列表已重新加载，请核对当前状态后再试。",
+        "conflictReloadFailed": "该账号状态已变更，且重新加载失败。请先成功刷新后再进行审核。",
+        "reviewFailed": "审核操作未生效。"
+      }
     },
     "mine": {
       "title": "我的设备与分享",
@@ -1303,7 +1469,9 @@
         "hostKey": "主机公钥（原生客户端会校验这个身份）：",
         "run": "在本机运行原生命令行，把其中的服务器地址和账号邮箱占位符替换成实际值：",
         "warning": "命令行仍需要本机的 SSH 客户端。使用 --login 时，在隐藏的终端提示中输入你的 MeshHarbor 账号密码，令牌只保存在进程内存中。本页面不会导出你的网页会话，也不会替你执行命令。切勿把密码或访问令牌写进命令、网址或共享剪贴板。需要多因素认证的原生访问会被拒绝，直到支持相应的多因素认证交接为止。",
-        "scope": "SSH 以设备上配置的操作系统账号运行终端和命令，不是沙箱。此分享不包括 SFTP、SSH 转发、局域网访问或组织成员身份。命令行每次连接都会重新检查授权；分享被撤销或过期后，新的访问会被拒绝，已有的分享会话也会被终止。"
+        "scope": "SSH 以设备上配置的操作系统账号运行终端和命令，不是沙箱。此分享不包括 SFTP、SSH 转发、局域网访问或组织成员身份。命令行每次连接都会重新检查授权；分享被撤销或过期后，新的访问会被拒绝，已有的分享会话也会被终止。",
+        "identityChanged": "共享设备的标识已变更，请刷新共享列表后重试。",
+        "checkFailed": "无法检查共享 SSH 访问权限。"
       },
       "revokeTitle": "撤销这条设备分享？",
       "revokeBody": "新的访问会被拒绝。服务器的实时检查会终止依赖此分享的远程会话。",
@@ -1327,7 +1495,13 @@
         "note": "新账号没有密码，只能通过 MeshHarbor 登录。设备本机没开启 SSH 时不会创建任何账号；设备禁止 root 会话时不会创建管理员账号。"
       },
       "gpuBadge": "GPU 服务器",
-      "gpuFree": "GPU 空闲 {free}/{total}"
+      "gpuFree": "GPU 空闲 {free}/{total}",
+      "deviceStatus": {
+        "online": "在线",
+        "offline": "离线",
+        "unenrolled": "已注销",
+        "quarantined": "已隔离"
+      }
     },
     "topo": {
       "title": "服务器拓扑",
@@ -1564,7 +1738,8 @@
         "sourceSel": "每个非“所有节点”的来源都需要选择具体对象。",
         "viaSel": "每个节点目标都需要选择具体节点。",
         "cidr": "每个目的地都需要填写网段。",
-        "notCidr": "“{cidr}”不是网段——单个地址也需要前缀，例如 10.0.0.5/32。"
+        "notCidr": "“{cidr}”不是网段——单个地址也需要前缀，例如 10.0.0.5/32。",
+        "invalidPortRange": "“{cidr}” 的端口范围无效。"
       }
     },
     "tp": {
@@ -2024,7 +2199,8 @@
       "removeMesh": "移出网状网络",
       "aria": "{name} 的操作",
       "markGpuServer": "标记为 GPU 服务器",
-      "unmarkGpuServer": "取消 GPU 服务器标记"
+      "unmarkGpuServer": "取消 GPU 服务器标记",
+      "settings": "设备设置"
     },
     "zoneAssign": {
       "title": "所属区域设置 — {name}",
@@ -2033,7 +2209,7 @@
       "autoMatches": "当前匹配：{zone}",
       "autoDesc": "按设备当前公网 IP 所在的国家/地区自动匹配对应逻辑区域（笔记本跨地区移动时会自动切换就近接入路由）。",
       "pinnedLabel": "固定锁定区域",
-      "pinnedDesc": "手动锁定到指定逻辑区域（如 CN 区或 SIAT 区），无论公网 GeoIP 如何变化，始终走该区域的接入路由与跨区通信策略。",
+      "pinnedDesc": "手动锁定到指定逻辑区域（如 CN 区或实验室区），无论公网 GeoIP 如何变化，始终走该区域的接入路由与跨区通信策略。",
       "selectZoneLabel": "选择锁定的区域",
       "noZonesConfigured": "当前组织尚未划分逻辑区域，请由管理员在设备页面下方创建区域后锁定。",
       "missingZone": "已移除区域",
@@ -2050,7 +2226,7 @@
       "presetNonCnName": "非 CN 区",
       "addZoneBtn": "新增区域",
       "emptyTitle": "尚未配置逻辑区域划分",
-      "emptyHint": "当前所有设备处于同一默认扁平网络。点击「一键生成 CN / 非 CN 双区域」可自动按境内外转发节点生成双区路由拓扑，也可点击「新增区域」自定义任意分区（如 cn、hk、jp、siat）。",
+      "emptyHint": "当前所有设备处于同一默认扁平网络。点击「一键生成 CN / 非 CN 双区域」可自动按境内外转发节点生成双区路由拓扑，也可点击「新增区域」自定义任意分区（如 cn、hk、jp、lab）。",
       "untitled": "未命名区域",
       "centreBadge": "中心区域",
       "centreToggle": "中心区域",
@@ -2059,9 +2235,9 @@
       "defaultFallbackShort": "其余未匹配地区",
       "deleteZoneAria": "删除区域 {name}",
       "fieldName": "区域名称",
-      "namePlaceholder": "例如：CN 区、SIAT 区、日本区",
+      "namePlaceholder": "例如：CN 区、实验室区、日本区",
       "fieldId": "区域标识 ID",
-      "idPlaceholder": "例如：cn、non-cn、siat",
+      "idPlaceholder": "例如：cn、non-cn、lab",
       "fieldCountries": "自动匹配国家 / 地区（ISO 二位代码）",
       "countriesPlaceholder": "CN、HK、JP…",
       "countriesHint": "处于「自动归区」的设备若公网 IP 属于所选国家/地区，将自动归入此区域。可输入任意二位大写代码按回车添加。",
@@ -2081,7 +2257,7 @@
       "saved": "逻辑区域配置已保存。",
       "saveFailed": "无法保存逻辑区域配置。",
       "errEmptyName": "请填写每个区域的名称。",
-      "errInvalidId": "区域标识 ID「{id}」格式无效：请使用小写字母、数字和连字符（如 cn、non-cn、siat）。",
+      "errInvalidId": "区域标识 ID「{id}」格式无效：请使用小写字母、数字和连字符（如 cn、non-cn、lab）。",
       "errDuplicateId": "区域标识 ID「{id}」重复，每个区域的 ID 必须唯一。",
       "errInvalidCountry": "「{code}」不是有效的二位 ISO 国家/地区代码（例如 CN、HK、SG、US）。",
       "errDuplicateCountry": "国家/地区代码 {code} 同时出现在「{z1}」与「{z2}」中，请保持唯一。",
@@ -2104,7 +2280,12 @@
         "FR": "法国",
         "NL": "荷兰",
         "AU": "澳大利亚"
-      }
+      },
+      "errLoadFailed": "加载逻辑网络分区失败",
+      "errAdminRequired": "需要管理员权限才能修改逻辑网络分区。",
+      "errNotLoaded": "该组织的逻辑网络分区加载失败，请重试加载后再保存。",
+      "errStaleRevision": "服务端存在更新的逻辑网络分区版本，请重新加载后再编辑。",
+      "errOrgChanged": "保存逻辑网络分区期间所属组织已切换。"
     },
     "peerRelay": {
       "sectionTitle": "转发节点管理（接入路由器）",
@@ -2148,7 +2329,7 @@
       "backboneInvalid": "请选择不同的目标转发节点并填写有效的 ip:port。",
       "linkBtn": "配置跨区路由连接",
       "linkDialogTitle": "配置双向跨区路由连接",
-      "linkDialogHint": "同区域的转发路由默认自动互相直连；不同区域之间（如 CN 区 po0-gz ↔ 非 CN 区 po0-hk 腾讯私网）请在此双向指定各自可达的私网或专线 ip:port。",
+      "linkDialogHint": "同区域的转发路由默认自动互相直连；不同区域之间（如 CN 区 gw-cn ↔ 非 CN 区 gw-hk 私网专线）请在此双向指定各自可达的私网或专线 ip:port。",
       "linkRouterA": "路由节点 A",
       "linkEndpointA": "节点 A 被对端访问的地址（B → A）",
       "linkRouterB": "路由节点 B",
@@ -2159,7 +2340,10 @@
       "sameZoneAutoMesh": "同区自动直连（{count} 台）",
       "savedEnabled": "已将 {name} 设为转发节点。",
       "savedDisabled": "已取消 {name} 的转发节点身份。",
-      "saveFailed": "无法保存转发节点策略。"
+      "saveFailed": "无法保存转发节点策略。",
+      "errLoadFailed": "加载中继设置失败",
+      "errAdminMode": "需要管理员权限才能修改中继设置。",
+      "errAdminPolicy": "需要管理员权限才能修改中继节点策略。"
     },
     "ext": {
       "title": "外部访问 — {name}",
@@ -2554,7 +2738,8 @@
         "allow": "允许在此组织中使用“保持活跃”",
         "hint": "默认开启。关闭后会停止组织内所有设备上的“保持活跃”：在线设备立即停止，其余设备在下次连接时停止。设备所有者也可以在该设备上关闭它（{setting}）。",
         "notAllowed": "不允许",
-        "allowed": "允许"
+        "allowed": "允许",
+        "historyTitle": "防休眠历史记录"
       },
       "rc": {
         "title": "远程会话功能",
@@ -2597,7 +2782,10 @@
         "maxPart": "最长 {d}",
         "idlePart": "空闲 {d}",
         "noLimits": "不限制"
-      }
+      },
+      "advancedTitle": "高级策略",
+      "advancedHint": "Windows SYSTEM 执行要求、远程会话功能策略与防休眠（Keep busy）设置。",
+      "errNotLoaded": "组织设置尚未加载完成"
     },
     "valid": {
       "required": "此项为必填项",
@@ -3082,7 +3270,7 @@
       "bidirectional": "双向",
       "unidirectional": "单向（1/2）",
       "zoneDevicesLabel": "分区设备数",
-      "mgmtPathLabel": "管理路径（FR-134）",
+      "mgmtPathLabel": "管理路径",
       "mgmtPathCentre": "控制中心（全网汇报目标）",
       "mgmtPathReadyPort": "就绪 · 入口 :{port} → 中心",
       "mgmtPathReady": "就绪 · 管理入口 → 中心",
@@ -3383,7 +3571,18 @@
         "utilMax": "峰值利用率 %",
         "vramAvg": "平均显存",
         "vramMax": "峰值显存",
-        "cards": "显卡与进程明细"
+        "cards": "显卡与进程明细",
+        "drv": "驱动",
+        "load": "负载",
+        "ram": "内存",
+        "swap": "交换分区",
+        "disk": "磁盘",
+        "net": "网络",
+        "pid": "进程",
+        "aicoreAvg": "AICore 均值",
+        "aicoreMax": "AICore 峰值",
+        "hbmAvg": "HBM 均值",
+        "hbmMax": "HBM 峰值"
       },
       "users": {
         "title": "按 Linux 用户统计 GPU 卡时",
@@ -3405,7 +3604,8 @@
         "notEnough": "需要 {need} 张符合条件的空闲 GPU，当前仅找到 {found} 张。",
         "notEnoughSameHost": "没有单台主机同时满足 {need} 张符合条件的空闲 GPU（跨主机共 {total} 张可用）。",
         "copy": "复制",
-        "copied": "已复制"
+        "copied": "已复制",
+        "freeGb": "{gb} GiB 空闲"
       },
       "alerts": {
         "rulesTitle": "我的 GPU 告警规则",
@@ -3426,7 +3626,7 @@
         "addTitle": "添加 GPU 告警机器人",
         "webhookUrl": "HTTPS Webhook 地址",
         "secret": "加签密钥（可选）",
-        "chatId": "Telegram Chat ID",
+        "chatId": "Telegram 会话 ID",
         "includeUsers": "在告警消息中包含 Linux 用户名",
         "test": "测试推送",
         "testOk": "已向 {name} 发送测试消息。",
@@ -3438,8 +3638,303 @@
           "url": "Webhook",
           "enabled": "启用",
           "actions": "操作"
+        },
+        "provider": {
+          "feishu": "飞书",
+          "dingtalk": "钉钉",
+          "wecom": "企业微信",
+          "webhook": "通用 HTTPS Webhook"
         }
+      },
+      "unified": "统一内存",
+      "uniShort": "统一",
+      "fan": "风扇",
+      "cardMem": "显存",
+      "vendor": {
+        "ascend": "昇腾 NPU"
+      },
+      "age": {
+        "s": "{n}秒",
+        "m": "{n}分",
+        "h": "{n}时",
+        "d": "{n}天"
+      },
+      "hostMetric": {
+        "cpuTitle": "宿主机 CPU",
+        "loadShort": "负载",
+        "loadTitle": "1 分钟平均负载",
+        "mem": "内存",
+        "memTitle": "系统内存",
+        "swp": "交换",
+        "swpTitle": "交换分区 (Swap)",
+        "dsk": "磁盘",
+        "dskTitle": "根分区磁盘"
+      },
+      "xid": {
+        "13": "图形引擎异常",
+        "31": "GPU 显存页错误",
+        "32": "命令流损坏",
+        "43": "GPU 停止响应",
+        "45": "前置故障后的抢占清理",
+        "48": "双比特 ECC 错误 (DBE)",
+        "62": "内部微控制器停机",
+        "63": "ECC 显存行重映射事件",
+        "64": "ECC 显存行重映射失败",
+        "74": "NVLink 错误",
+        "79": "GPU 掉卡（脱离总线）",
+        "92": "单比特 ECC 错误率过高",
+        "94": "隔离域内 ECC 错误",
+        "95": "未隔离 ECC 错误（需重置 GPU）",
+        "119": "GSP RPC 超时",
+        "120": "GSP 错误"
+      },
+      "fault": {
+        "lost": "加速卡脱离总线（掉卡）",
+        "xidWithDesc": "Xid {code}（{desc}）",
+        "eccUncorrected": "未纠正 ECC 错误：{n}",
+        "remapFailure": "显存行重映射失败（需硬件返修 RMA）",
+        "remapPending": "显存行重映射待生效（需重置 GPU）",
+        "remappedRows": "已重映射显存行：{n}",
+        "vendorHealth": "厂商健康状态：{health}",
+        "thermalThrottleTemp": "过热降频 ({temp}°C)",
+        "thermalThrottle": "过热降频",
+        "hwSlowdown": "硬件降频保护",
+        "powerBrake": "外部限功降频"
       }
+    },
+    "route": {
+      "landing": "欢迎",
+      "privacy": "隐私政策",
+      "terms": "服务条款",
+      "imprint": "法律声明",
+      "oauthCallback": "正在登录",
+      "nativeSession": "桌面端登录",
+      "remoteControl": "远程控制"
+    },
+    "devicesPage": {
+      "subtitle": "管理已注册设备、远程控制会话与临时设备邀请。",
+      "tabs": {
+        "fleet": "设备列表",
+        "temporary": "临时设备邀请"
+      }
+    },
+    "network": {
+      "subtitle": "配置逻辑分区、中继路由、子网路由、MagicDNS 与访问控制规则。",
+      "tabs": {
+        "topologyZones": "拓扑与分区",
+        "routingDns": "路由与 DNS",
+        "accessRules": "访问规则",
+        "advanced": "高级网络"
+      },
+      "sub": {
+        "topology": "骨干拓扑",
+        "zones": "逻辑分区",
+        "peerRelays": "中继节点",
+        "forwards": "托管转发",
+        "inventory": "网络清单"
+      }
+    },
+    "org": {
+      "title": "组织管理",
+      "subtitle": "管理组织成员、邀请链接、角色权限与安全策略。",
+      "tabs": {
+        "membersInvites": "成员与邀请",
+        "roles": "角色权限",
+        "policies": "安全策略"
+      },
+      "sub": {
+        "members": "成员",
+        "invites": "邀请"
+      }
+    },
+    "deviceKind": {
+      "agent": "受控设备",
+      "tunnelClient": "隧道客户端"
+    },
+    "devDrawer": {
+      "sec": {
+        "accessSecurity": "访问与安全",
+        "networkMesh": "网络与组网",
+        "systemOwnership": "系统与归属"
+      },
+      "twoFactorOff": "未开启",
+      "manage": "管理",
+      "configure": "配置",
+      "change": "更改",
+      "open": "打开",
+      "rotate": "轮换",
+      "evictAction": "驱逐",
+      "removeAction": "移出",
+      "networkZone": "网络区域",
+      "zoneUnassigned": "自动（未分配）",
+      "subnetRoutesExit": "子网路由与出口节点",
+      "routesCount": "{n} 条路由",
+      "noRoutes": "未配置",
+      "ownerLabel": "所有者",
+      "twoFactorDesc": "每次连接均需输入身份验证器的 6 位验证码。",
+      "sshPolicyDesc": "控制谁可以通过 SSH 连接到此设备。",
+      "execPolicyDesc": "控制此设备的远程命令执行权限。",
+      "peerRelayDesc": "转发中继与骨干路由策略。",
+      "overlayRoutesDesc": "管理发布的子网路由与出口节点设置。",
+      "overlayAclDesc": "查看和编辑覆盖网络访问控制规则。",
+      "rotateKeyDesc": "在此设备上重新生成 WireGuard 密钥对。",
+      "evictDesc": "释放此设备当前的覆盖网络地址。",
+      "remoteConfigDesc": "向此设备下发声明式客户端配置。",
+      "reassignDesc": "将此设备的所有权转移给其他成员。",
+      "openSettingsAria": "打开 {name} 的设备设置"
+    },
+    "obs": {
+      "title": "平台可观测性",
+      "subtitle": "中继集群与组织总览（平台视角）",
+      "adminOnly": "此页面仅限平台管理员访问。",
+      "loadError": "部分平台遥测数据加载失败，请刷新重试。",
+      "relay": {
+        "title": "中继集群（coturn + DERP）",
+        "workers": "{n} 个工作进程",
+        "st": {
+          "notMonitored": "未监控",
+          "down": "离线",
+          "busy": "繁忙",
+          "ok": "正常"
+        },
+        "metricLine1": "负载 {load} · 发送 {tx} Mbps · 接收 {rx} Mbps",
+        "metricLine2": "可用内存 {mem} · TURN 分配 {allocs} · DERP {derp}",
+        "pollRtt": "探测延迟 {rtt} ms",
+        "fleetRtt": "节点平均延迟 {rtt} ms",
+        "noStatsEndpoint": "无 /stats 接口（中心集群），TURN 服务仍正常运行",
+        "noSamples": "暂无采样数据",
+        "availTitle": "{region} — 可用性与延迟",
+        "loadTitle": "{region} — 负载与流量",
+        "series": {
+          "healthyPct": "健康率 %",
+          "pollRtt": "探测 RTT (ms)",
+          "load1": "1 分钟负载",
+          "txMbps": "发送 Mbps",
+          "rxMbps": "接收 Mbps",
+          "turnAllocs": "TURN 分配数"
+        }
+      },
+      "usage": {
+        "title": "中继使用情况",
+        "measuredOver": "统计窗口：{range}",
+        "relayedConnections": "中继连接占比",
+        "noReporters": "暂无上报节点",
+        "relayedHint": "当前经中继转发的对等连接比例（按连接数而非流量统计——直连流量有意不采集）。新建连接在打洞升级前会短暂走中继，建议关注变化趋势而非单点绝对值。",
+        "meter": {
+          "derp_bytes": "DERP 中继流量",
+          "turn_bytes": "TURN 中继流量"
+        },
+        "volumeOverRange": "{range} 内中继总流量"
+      },
+      "orgs": {
+        "title": "组织总览",
+        "countOf": "显示 {shown} / 共 {total}",
+        "showInactive": "显示不活跃组织 ({n})",
+        "col": {
+          "org": "组织",
+          "members": "成员数",
+          "machinesOnline": "在线设备",
+          "online": "在线"
+        },
+        "idle": "闲置",
+        "inspect": "查看",
+        "emptyFiltered": "暂无活跃组织，可开启“显示不活跃组织”查看其余组织",
+        "empty": "暂无组织",
+        "machinesChartTitle": "{org} — 在线设备趋势",
+        "seriesOnline": "在线数"
+      },
+      "sessions": {
+        "title": "用户与会话",
+        "connections": "连接趋势",
+        "seriesSessions": "会话数",
+        "seriesUsers": "独立用户数",
+        "emptyRange": "该时间段内暂无会话记录",
+        "lengthTitle": "会话时长分布",
+        "empty": "暂无会话",
+        "dur": {
+          "lt1m": "< 1 分钟",
+          "1to5m": "1–5 分钟",
+          "5to15m": "5–15 分钟",
+          "15to60m": "15–60 分钟",
+          "1to4h": "1–4 小时",
+          "4to24h": "4–24 小时",
+          "gt24h": "> 24 小时"
+        }
+      },
+      "people": {
+        "title": "按用户统计用量",
+        "subtitle": "跨所有组织统计每位用户的时长与流量。点击用户可查看其远程查看设备的详细时间轴。"
+      }
+    },
+    "stats": {
+      "fmt": {
+        "s": "{s}秒",
+        "m": "{m}分",
+        "hm": "{h}小时{m}分"
+      },
+      "chart": {
+        "noData": "暂无数据"
+      },
+      "usage": {
+        "disabled": "当前部署已禁用用量统计采集。",
+        "watchersIncomplete": "屏幕观看历史仅保留 90 天，早于该时间的会话仅显示主控用户。",
+        "userFallback": "用户",
+        "remoteDesktop": "远程桌面",
+        "tunnel": "隧道",
+        "devicesViewed": "查看设备数",
+        "screensViewed": "屏幕查看记录",
+        "screensViewedHint": "每台设备占一条轨道，展示该用户何时查看以及持续时长。",
+        "tunnelSessions": "隧道会话",
+        "col": {
+          "targetDevice": "目标设备",
+          "org": "组织",
+          "from": "开始时间",
+          "until": "结束时间",
+          "duration": "时长",
+          "traffic": "流量"
+        },
+        "truncated": "仅显示最近的会话记录——该时间段内记录数量超出单页展示上限。",
+        "emptyPlatform": "该时间段内各组织均无活动记录",
+        "emptyOrg": "该时间段内暂无活动记录"
+      },
+      "table": {
+        "filterPlaceholder": "按用户筛选",
+        "activeCountOne": "该时间段内共 {n} 位活跃用户",
+        "activeCountMany": "该时间段内共 {n} 位活跃用户",
+        "tapForBreakdown": " · 点击某一行查看明细",
+        "unmeasuredFlows": "在流量统计上线前已结束的会话",
+        "col": {
+          "user": "用户",
+          "total": "总计",
+          "orgs": "组织"
+        }
+      },
+      "timeline": {
+        "empty": "该时间段内暂无远程画面查看记录",
+        "controlled": "操控",
+        "watched": "观看",
+        "controlledTarget": "操控 {device}",
+        "watchedTarget": "观看 {device}",
+        "watcherRetention": "仅保留最近 90 天的观看记录",
+        "trafficNotMeasured": "未统计流量",
+        "stillOpen": "进行中"
+      }
+    },
+    "api": {
+      "httpError": "请求错误（HTTP {status}）",
+      "notAMember": "你已不再是该组织的成员。",
+      "rateLimitedRetryAfter": "请求过于频繁，请在 {sec} 秒后重试。",
+      "rateLimited": "请求过于频繁，请稍后再试。",
+      "unreachable": "无法连接到服务器，请稍后再试。",
+      "serverError": "服务器错误 ({status})"
+    },
+    "legal": {
+      "backHome": "返回首页",
+      "privacyTitle": "隐私政策",
+      "termsTitle": "服务条款",
+      "imprintTitle": "法律声明与主体信息",
+      "lastUpdatedNov2026": "最后更新：2026 年 11 月",
+      "lastUpdatedAug2026": "最后更新：2026 年 8 月"
     }
   },
   "tempDevices": {
@@ -3545,7 +4040,8 @@
     "denied": "已拒绝，设备没有被加入。",
     "notFound": "找不到这个验证码对应的请求，可能已经过期（10 分钟）。请在设备上重新运行 `mh login`。",
     "noPermission": "你没有向该组织添加设备的权限。",
-    "failed": "出了点问题，请重试。"
+    "failed": "出了点问题，请重试。",
+    "deviceSectionAria": "设备信息"
   },
   "deviceFeatures": {
     "title": "设备选择开放的功能",

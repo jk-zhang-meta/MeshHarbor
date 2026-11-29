@@ -85,7 +85,6 @@ const DIALOGS = [
   { file: AGENTS, model: 'evictDialogOpen', bound: 'fullscreen' },
   { file: AGENTS, model: 'updateAllDialogOpen', bound: 'fullscreen' },
   { file: AGENTS, model: 'deleteDialogOpen', bound: 'fullscreen' },
-  { file: AGENTS, model: 'joinOrgDialogOpen', bound: 'fullscreen' },
   { file: AGENTS, model: 'routesDialogOpen', bound: 'fullscreen' },
   { file: 'src/components/admin/MembersSection.vue', model: 'rolesDialog', bound: 'fullscreen' },
 ]

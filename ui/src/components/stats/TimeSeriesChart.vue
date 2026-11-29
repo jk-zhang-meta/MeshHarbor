@@ -3,7 +3,7 @@
 <template>
   <div ref="wrap" class="ts-chart">
     <div v-if="!hasData" class="ts-empty text-medium-emphasis text-body-2">
-      {{ emptyText }}
+      {{ emptyText || t('mh.stats.chart.noData') }}
     </div>
     <svg
       v-else
@@ -66,10 +66,10 @@
 // no d3-selection, so the chart stays reactive and jsdom-testable
 // (sizing comes from props/ResizeObserver, never getBBox).
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { bisector, extent, max } from 'd3-array'
 import { scaleLinear, scaleTime } from 'd3-scale'
 import { area as d3area, line as d3line, stack as d3stack } from 'd3-shape'
-import { timeFormat } from 'd3-time-format'
 import { useTheme } from 'vuetify'
 
 export interface SeriesDef {
@@ -99,9 +99,10 @@ const props = withDefaults(
     height: 220,
     area: false,
     stacked: false,
-    emptyText: 'No data yet',
   },
 )
+
+const { t, locale } = useI18n()
 
 // Function-typed prop defaults can't reference local declarations inside
 // withDefaults — resolve the fallback at use time instead.
@@ -185,9 +186,35 @@ const spanMs = computed(() => {
   const d = xScale.value.domain()
   return d[1].getTime() - d[0].getTime()
 })
-const xFormat = computed(() =>
-  spanMs.value > 3 * 86_400_000 ? timeFormat('%b %d') : timeFormat('%H:%M'),
+const dateTickFmt = computed(
+  () =>
+    new Intl.DateTimeFormat(String(locale.value), {
+      month: 'short',
+      day: 'numeric',
+    }),
 )
+const timeTickFmt = computed(
+  () =>
+    new Intl.DateTimeFormat(String(locale.value), {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }),
+)
+const tooltipTimeFmt = computed(
+  () =>
+    new Intl.DateTimeFormat(String(locale.value), {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }),
+)
+const xFormat = computed(() => {
+  const fmt = spanMs.value > 3 * 86_400_000 ? dateTickFmt.value : timeTickFmt.value
+  return (d: Date) => fmt.format(d)
+})
 
 interface PathDef {
   key: string
@@ -258,7 +285,7 @@ const hoverPoint = computed(() =>
 )
 const hoverDate = computed(() => new Date((hoverPoint.value?.t ?? 0) * 1000))
 const tooltipTime = computed(() =>
-  hoverPoint.value ? timeFormat('%b %d %H:%M')(new Date(hoverPoint.value.t * 1000)) : '',
+  hoverPoint.value ? tooltipTimeFmt.value.format(new Date(hoverPoint.value.t * 1000)) : '',
 )
 function tooltipValue(key: string): string {
   const v = hoverPoint.value ? num(hoverPoint.value[key]) : null

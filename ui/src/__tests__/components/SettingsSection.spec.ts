@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 //
-// FR-116 P3c — the organization Settings page on a phone.
-//
-// It was ~4 screens of warnings and captions before its last switch. Below
-// 600 px each gate is now an expansion panel titled with the gate's current
-// state, so the page reads as a list of decisions and a gate's explanation and
-// controls open on demand. From 600 px up it stays the column of cards it
-// always was. A summary is EMPTY while the state is unknown (not loaded, or
-// not readable with the caller's rights) — never a guess.
+// Core Policies visible upfront (cards on desktop, summary panels on phone) +
+// collapsed Advanced Policies section (require_system, RC session policy, Keep busy + history).
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { Ref } from 'vue'
@@ -19,8 +13,6 @@ import { createI18n } from 'vue-i18n'
 import en from '@/locales/en.json'
 
 const hoisted = vi.hoisted(() => ({
-  // A real ref, created in the mock below: a template unwraps only refs, and
-  // a plain `{ value }` object would read as truthy at every width.
   xs: null as unknown as Ref<boolean>,
   agent: {} as Record<string, unknown>,
 }))
@@ -59,18 +51,14 @@ function agentState(over: Record<string, unknown> = {}) {
     'fetchOrgSshEnabled',
     'fetchOrgKeepBusyDenied',
     'fetchOrgRcSessionPolicy',
-    'fetchOrgEphemeralKeysEnabled',
-    'fetchExternalAccess',
   ]
   return {
     orgExecEnabled: true,
-    orgExecRequireSystem: null,
+    orgExecRequireSystem: false,
     orgSshEnabled: false,
-    orgExternalAccessEnabled: null, // unknown: no summary
     orgKeepBusyDenied: false,
     orgKeepBusyDefaultPattern: null,
     orgRcSessionPolicy: { clipboard: 'on', files: 'ask', audio: 'off' },
-    orgEphemeralKeysEnabled: true,
     orgRcMaxSessionSecs: 3600,
     orgRcIdleSecs: null,
     ...Object.fromEntries(fetches.map((f) => [f, vi.fn()])),
@@ -88,10 +76,11 @@ function mountAt(width: 'phone' | 'wide', agent: Record<string, unknown> = {}) {
   })
 }
 
-/** Panel title → its summary text, NBSPs read as spaces. */
-function summaries(w: ReturnType<typeof mountAt>): Record<string, string> {
+/** Core panel title → its summary text, NBSPs read as spaces. */
+function coreSummaries(w: ReturnType<typeof mountAt>): Record<string, string> {
   const out: Record<string, string> = {}
   for (const t of w.findAll('.v-expansion-panel-title')) {
+    if (t.attributes('data-testid') === 'settings-advanced-toggle') continue
     const title = t.find('.font-weight-medium').text()
     const s = t.find('[data-testid="settings-gate-summary"]')
     out[title] = s.exists() ? s.text().replace(/ /g, ' ') : ''
@@ -103,48 +92,23 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('SettingsSection on a phone (FR-116 P3c)', () => {
-  it('is one panel per gate, each titled with its current state', () => {
+describe('SettingsSection on a phone', () => {
+  it('shows the 4 core policy gates with their state and omits removed External Access / Ephemeral Keys', () => {
     const w = mountAt('phone')
-    expect(summaries(w)).toEqual({
+    expect(coreSummaries(w)).toEqual({
       'Workspace Settings': 'Acme Labs',
       'Remote command execution': 'On',
       'MeshHarbor SSH': 'Off',
-      'External access': '', // not loaded / not readable: no guess
-      'Keep busy': 'Allowed',
-      'Remote session features': 'Files: ask · Audio: off',
-      'Ephemeral enrollment keys': 'On',
       'Remote session limits': '1 hour max',
     })
-    // Nothing of a gate's body until it is opened: that is the point.
+    expect(w.text()).not.toContain('External access')
+    expect(w.text()).not.toContain('Ephemeral enrollment keys')
+    // Nothing of a gate's body until it is opened.
     expect(w.findAll('.v-switch')).toHaveLength(0)
-    expect(w.find('[data-testid="org-keep-busy-card"]').classes()).toContain('v-expansion-panel')
+    expect(w.find('[data-testid="settings-advanced-policies"]').exists()).toBe(true)
   })
 
-  it('wraps a summary only between its parts', () => {
-    const w = mountAt('phone')
-    const s = w
-      .findAll('.v-expansion-panel-title')
-      .find((t) => t.text().includes('Remote session features'))!
-      .find('[data-testid="settings-gate-summary"]')
-      .text()
-    expect(s).toBe('Files: ask · Audio: off')
-  })
-
-  it('says so when nothing is restricted or limited', () => {
-    const w = mountAt('phone', {
-      orgRcSessionPolicy: { clipboard: 'on', files: 'on', audio: 'on' },
-      orgRcMaxSessionSecs: null,
-      orgRcIdleSecs: 15 * 60,
-      orgKeepBusyDenied: true,
-    })
-    const s = summaries(w)
-    expect(s['Remote session features']).toBe('All on')
-    expect(s['Remote session limits']).toBe('15 minutes idle')
-    expect(s['Keep busy']).toBe('Not allowed')
-  })
-
-  it('opens a gate on demand, with its controls', async () => {
+  it('opens a core gate on demand, with its controls', async () => {
     const w = mountAt('phone')
     await w
       .findAll('.v-expansion-panel-title')
@@ -157,12 +121,25 @@ describe('SettingsSection on a phone (FR-116 P3c)', () => {
 })
 
 describe('SettingsSection from 600 px up', () => {
-  it('stays the column of cards, every control in view, no summaries', () => {
+  it('shows 4 core policy cards upfront and keeps Advanced policies collapsed by default', async () => {
     const w = mountAt('wide')
-    expect(w.findAll('.v-expansion-panel')).toHaveLength(0)
-    expect(w.findAll('.v-card')).toHaveLength(8)
+    expect(w.findAll('.v-card')).toHaveLength(4)
     expect(w.find('[data-testid="settings-gate-summary"]').exists()).toBe(false)
-    expect(w.find('[data-testid="org-keep-busy-card"]').classes()).toContain('v-card')
     expect(w.text()).toContain('Allow SSH sessions in this organization')
+    expect(w.text()).not.toContain('External access')
+    expect(w.text()).not.toContain('Ephemeral enrollment keys')
+
+    // Advanced policies start collapsed.
+    expect(w.find('[data-testid="org-rc-session-card"]').exists()).toBe(false)
+    expect(w.find('[data-testid="org-keep-busy-card"]').exists()).toBe(false)
+    expect(w.find('[data-testid="exec-require-system"]').exists()).toBe(false)
+
+    // Expanding Advanced policies reveals require_system, RC session policy, and Keep busy + collapsible history.
+    await w.get('[data-testid="settings-advanced-toggle"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="exec-require-system"]').exists()).toBe(true)
+    expect(w.find('[data-testid="org-rc-session-card"]').exists()).toBe(true)
+    expect(w.find('[data-testid="org-keep-busy-card"]').exists()).toBe(true)
+    expect(w.find('[data-testid="org-keep-busy-history-panel"]').exists()).toBe(true)
   })
 })

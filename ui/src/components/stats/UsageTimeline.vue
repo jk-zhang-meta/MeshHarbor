@@ -3,7 +3,7 @@
 <template>
   <div class="tl-wrap">
     <div v-if="!lanes.length" class="tl-empty text-medium-emphasis text-body-2">
-      {{ emptyText }}
+      {{ emptyText || t('mh.stats.timeline.empty') }}
     </div>
     <template v-else>
       <div v-for="lane in lanes" :key="lane.key" class="tl-row">
@@ -62,13 +62,13 @@
 
       <div class="tl-legend text-caption">
         <span class="tl-legend-item">
-          <span class="tl-dot" :style="{ background: controllerColor }" />Controlled
+          <span class="tl-dot" :style="{ background: controllerColor }" />{{ t('mh.stats.timeline.controlled') }}
         </span>
         <span class="tl-legend-item">
-          <span class="tl-dot tl-dot--watcher" :style="{ background: watcherColor }" />Watched
+          <span class="tl-dot tl-dot--watcher" :style="{ background: watcherColor }" />{{ t('mh.stats.timeline.watched') }}
         </span>
         <span v-if="!watchersComplete" class="tl-legend-note text-medium-emphasis">
-          watcher history only goes back 90 days
+          {{ t('mh.stats.timeline.watcherRetention') }}
         </span>
       </div>
     </template>
@@ -84,8 +84,8 @@
 // Bytes exist for controller windows only (the session's stats block counts
 // the peer connection once; splitting it across watchers would be invented).
 import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { scaleTime } from 'd3-scale'
-import { timeFormat } from 'd3-time-format'
 import { useDisplay, useTheme } from 'vuetify'
 import { formatDuration, formatBytes } from '@/utils/format'
 
@@ -121,16 +121,41 @@ const props = withDefaults(
   {
     showOrg: false,
     watchersComplete: true,
-    emptyText: 'No screen-viewing sessions in this range',
   },
 )
 
+const { t, locale } = useI18n()
 const theme = useTheme()
 const { xs } = useDisplay()
 const controllerColor = computed(() => theme.current.value.colors.primary)
 const watcherColor = computed(() => theme.current.value.colors.info)
 
-const fmtTip = timeFormat('%b %d %H:%M:%S')
+const tipFmt = computed(
+  () =>
+    new Intl.DateTimeFormat(String(locale.value), {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }),
+)
+const dateTickFmt = computed(
+  () =>
+    new Intl.DateTimeFormat(String(locale.value), {
+      month: 'short',
+      day: 'numeric',
+    }),
+)
+const timeTickFmt = computed(
+  () =>
+    new Intl.DateTimeFormat(String(locale.value), {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }),
+)
 const span = computed(() => Math.max(props.to - props.from, 1))
 
 function pct(t: number): number {
@@ -186,9 +211,15 @@ const lanes = computed<Lane[]>(() => {
         w.role === 'controller'
           ? w.bytes_known
             ? ` · ${formatBytes(w.bytes ?? 0)}`
-            : ' · traffic not measured'
+            : ` · ${t('mh.stats.timeline.trafficNotMeasured')}`
           : ''
       const orgNote = w.tenant_name ? ` · ${w.tenant_name}` : ''
+      const roleHeader = t(
+        w.role === 'controller'
+          ? 'mh.stats.timeline.controlledTarget'
+          : 'mh.stats.timeline.watchedTarget',
+        { device: device || agentId },
+      )
       // Floor the width so a 5-second session is still clickable.
       const widthPct = Math.max(((e - s) / span.value) * 100, 0.35)
       bars.push({
@@ -200,9 +231,8 @@ const lanes = computed<Lane[]>(() => {
         role: w.role,
         open,
         title:
-          `${w.role === 'controller' ? 'Controlled' : 'Watched'} ${device || agentId}` +
-          `${orgNote}\n${fmtTip(new Date(w.started_at * 1000))} → ` +
-          `${open ? 'still open' : fmtTip(new Date((w.ended_at as number) * 1000))}` +
+          `${roleHeader}${orgNote}\n${tipFmt.value.format(new Date(w.started_at * 1000))} → ` +
+          `${open ? t('mh.stats.timeline.stillOpen') : tipFmt.value.format(new Date((w.ended_at as number) * 1000))}` +
           `\n${formatDuration(w.seconds)}${byteNote}`,
       })
     }
@@ -224,10 +254,10 @@ const ticks = computed(() => {
   const scale = scaleTime().domain([new Date(props.from * 1000), new Date(props.to * 1000)])
   // Fewer ticks on a wide range keeps the labels from colliding — and on a
   // phone (FR-116), where seven "Oct 14" labels ran into each other.
-  const fmt = span.value > 3 * 86_400 ? timeFormat('%b %d') : timeFormat('%H:%M')
+  const fmt = span.value > 3 * 86_400 ? dateTickFmt.value : timeTickFmt.value
   return scale.ticks(xs.value ? 3 : 5).map((d) => ({
     left: `${pct(d.getTime() / 1000)}%`,
-    label: fmt(d),
+    label: fmt.format(d),
   }))
 })
 

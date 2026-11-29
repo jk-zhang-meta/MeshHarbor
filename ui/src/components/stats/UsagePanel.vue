@@ -8,7 +8,7 @@
       variant="tonal"
       class="mb-3"
     >
-      Usage collection is disabled on this deployment.
+      {{ t('mh.stats.usage.disabled') }}
     </v-alert>
 
     <v-alert
@@ -18,8 +18,7 @@
       density="compact"
       class="mb-3"
     >
-      Screen-watching history is kept for 90 days, so sessions older than that show only
-      the person who drove them.
+      {{ t('mh.stats.usage.watchersIncomplete') }}
     </v-alert>
 
     <usage-table
@@ -35,7 +34,7 @@
     <v-dialog v-model="dialog" max-width="1100" scrollable :fullscreen="xs">
       <v-card v-if="detail">
         <v-card-title class="d-flex align-center flex-wrap" style="gap: 8px">
-          <span class="text-h6">{{ detail.user?.name || 'User' }}</span>
+          <span class="text-h6">{{ detail.user?.name || t('mh.stats.usage.userFallback') }}</span>
           <v-chip size="small" variant="tonal">{{ range }}</v-chip>
           <v-spacer />
           <v-btn icon="mdi-close" variant="text" size="small" @click="dialog = false" />
@@ -44,30 +43,30 @@
         <v-card-text>
           <v-row dense class="mb-2">
             <v-col cols="6" md="4">
-              <div class="text-caption text-medium-emphasis">Remote desktop</div>
+              <div class="text-caption text-medium-emphasis">{{ t('mh.stats.usage.remoteDesktop') }}</div>
               <div class="text-h6">{{ fmtMinutes(detail.totals?.rc_minutes) }}</div>
               <div class="text-caption text-medium-emphasis">
                 {{ detail.totals?.rc_bytes ? fmtBytes(detail.totals.rc_bytes) : '—' }}
               </div>
             </v-col>
             <v-col cols="6" md="4">
-              <div class="text-caption text-medium-emphasis">Tunnel</div>
+              <div class="text-caption text-medium-emphasis">{{ t('mh.stats.usage.tunnel') }}</div>
               <div class="text-h6">{{ fmtMinutes(detail.totals?.tunnel_minutes) }}</div>
               <div class="text-caption text-medium-emphasis">
                 {{ detail.totals?.tunnel_bytes ? fmtBytes(detail.totals.tunnel_bytes) : '—' }}
               </div>
             </v-col>
             <v-col cols="6" md="4">
-              <div class="text-caption text-medium-emphasis">Devices viewed</div>
+              <div class="text-caption text-medium-emphasis">{{ t('mh.stats.usage.devicesViewed') }}</div>
               <div class="text-h6">{{ devicesViewed }}</div>
             </v-col>
           </v-row>
 
           <v-divider class="my-3" />
 
-          <div class="text-subtitle-1 mb-1">Screens viewed</div>
+          <div class="text-subtitle-1 mb-1">{{ t('mh.stats.usage.screensViewed') }}</div>
           <p class="text-caption text-medium-emphasis mb-2">
-            One lane per device — when this person was looking at it, and for how long.
+            {{ t('mh.stats.usage.screensViewedHint') }}
           </p>
           <usage-timeline
             :windows="detail.viewing ?? []"
@@ -79,27 +78,27 @@
 
           <template v-if="(detail.tunnels ?? []).length">
             <v-divider class="my-4" />
-            <div class="text-subtitle-1 mb-2">Tunnel sessions</div>
+            <div class="text-subtitle-1 mb-2">{{ t('mh.stats.usage.tunnelSessions') }}</div>
             <v-table density="compact" class="table-stack-xs table-stack-xs--compact">
               <thead>
                 <tr>
-                  <th>Target device</th>
-                  <th v-if="scope === 'platform'">Org</th>
-                  <th>From</th>
-                  <th>Until</th>
-                  <th class="text-right">Duration</th>
-                  <th class="text-right">Traffic</th>
+                  <th>{{ t('mh.stats.usage.col.targetDevice') }}</th>
+                  <th v-if="scope === 'platform'">{{ t('mh.stats.usage.col.org') }}</th>
+                  <th>{{ t('mh.stats.usage.col.from') }}</th>
+                  <th>{{ t('mh.stats.usage.col.until') }}</th>
+                  <th class="text-right">{{ t('mh.stats.usage.col.duration') }}</th>
+                  <th class="text-right">{{ t('mh.stats.usage.col.traffic') }}</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(t, i) in detail.tunnels" :key="i">
-                  <td class="font-weight-medium">{{ t.agent_display_name || t.agent_name || t.agent_id?.slice(-6) || '—' }}</td>
-                  <td v-if="scope === 'platform'" data-label="Org">{{ t.tenant_name || '—' }}</td>
-                  <td data-label="From">{{ fmtTime(t.started_at) }}</td>
-                  <td data-label="Until">{{ fmtTime(t.ended_at) }}</td>
-                  <td data-label="Duration" class="text-right">{{ fmtDuration(t.seconds) }}</td>
-                  <td data-label="Traffic" class="text-right" :class="{ 'text-medium-emphasis': !t.bytes_known }">
-                    {{ t.bytes_known ? fmtBytes(t.bytes ?? 0) : '—' }}
+                <tr v-for="(tun, i) in detail.tunnels" :key="i">
+                  <td class="font-weight-medium">{{ tun.agent_display_name || tun.agent_name || tun.agent_id?.slice(-6) || '—' }}</td>
+                  <td v-if="scope === 'platform'" :data-label="t('mh.stats.usage.col.org')">{{ tun.tenant_name || '—' }}</td>
+                  <td :data-label="t('mh.stats.usage.col.from')">{{ fmtTime(tun.started_at) }}</td>
+                  <td :data-label="t('mh.stats.usage.col.until')">{{ fmtTime(tun.ended_at) }}</td>
+                  <td :data-label="t('mh.stats.usage.col.duration')" class="text-right">{{ fmtDuration(tun.seconds) }}</td>
+                  <td :data-label="t('mh.stats.usage.col.traffic')" class="text-right" :class="{ 'text-medium-emphasis': !tun.bytes_known }">
+                    {{ tun.bytes_known ? fmtBytes(tun.bytes ?? 0) : '—' }}
                   </td>
                 </tr>
               </tbody>
@@ -107,7 +106,7 @@
           </template>
 
           <v-alert v-if="detail.truncated" type="warning" variant="tonal" density="compact" class="mt-3">
-            Showing the most recent sessions only — this range holds more than the view can list.
+            {{ t('mh.stats.usage.truncated') }}
           </v-alert>
         </v-card-text>
       </v-card>
@@ -125,8 +124,8 @@
 // (`scope="platform"`). The two differ only in which endpoint answers and
 // whether the org column/lane-subtitle is shown, so they share this panel.
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useDisplay } from 'vuetify'
-import { timeFormat } from 'd3-time-format'
 import UsageTable from './UsageTable.vue'
 import UsageTimeline from './UsageTimeline.vue'
 import { useStatsStore } from '@/stores/stats'
@@ -140,6 +139,7 @@ const props = defineProps<{
   tenantId?: string
 }>()
 
+const { t, locale } = useI18n()
 const statsStore = useStatsStore()
 const { xs } = useDisplay()
 const payload = ref<UsagePayload | null>(null)
@@ -151,15 +151,24 @@ const selected = ref<string | null>(null)
 const fmtBytes = formatBytes
 const fmtMinutes = formatMinutes
 const fmtDuration = formatDuration
-const fmtTimeFn = timeFormat('%b %d, %H:%M')
+const timeFmt = computed(
+  () =>
+    new Intl.DateTimeFormat(String(locale.value), {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }),
+)
 function fmtTime(unixSecs: number): string {
-  return fmtTimeFn(new Date(unixSecs * 1000))
+  return timeFmt.value.format(new Date(unixSecs * 1000))
 }
 
 const emptyText = computed(() =>
   props.scope === 'platform'
-    ? 'No recorded activity across any org in this range'
-    : 'No recorded activity in this range',
+    ? t('mh.stats.usage.emptyPlatform')
+    : t('mh.stats.usage.emptyOrg'),
 )
 
 // Range → window bounds for the timeline. Mirrors range_spec() server-side;

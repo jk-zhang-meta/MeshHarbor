@@ -96,7 +96,7 @@
                     {{ ch.last_error }}
                   </v-chip>
                 </td>
-                <td><v-chip size="x-small" variant="tonal">{{ ch.kind }}</v-chip></td>
+                <td><v-chip size="x-small" variant="tonal">{{ providerLabel(ch.kind) }}</v-chip></td>
                 <td class="text-caption text-mono">{{ ch.webhook_masked }}</td>
                 <td>
                   <v-switch
@@ -201,13 +201,13 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useGpuStore } from '@/stores/gpu'
 import type { GpuAlertChannel, GpuBotKind } from '@/api/gpu'
 
 const props = defineProps<{ tenantId: string }>()
-const { t } = useI18n()
+const { t, te } = useI18n()
 const gpuStore = useGpuStore()
 
 const ruleForm = reactive({
@@ -229,12 +229,17 @@ const langChoices = [
   { value: 'en', title: 'English (en)' },
 ]
 
-const providerChoices: Array<{ value: GpuBotKind; title: string }> = [
-  { value: 'feishu', title: 'Feishu / Lark (飞书)' },
-  { value: 'dingtalk', title: 'DingTalk (钉钉)' },
-  { value: 'wecom', title: 'WeCom (企业微信)' },
-  { value: 'webhook', title: 'Generic HTTPS Webhook' },
-]
+const providerChoices = computed<Array<{ value: GpuBotKind; title: string }>>(() => [
+  { value: 'feishu', title: t('mh.gpu.bots.provider.feishu') },
+  { value: 'dingtalk', title: t('mh.gpu.bots.provider.dingtalk') },
+  { value: 'wecom', title: t('mh.gpu.bots.provider.wecom') },
+  { value: 'webhook', title: t('mh.gpu.bots.provider.webhook') },
+])
+
+function providerLabel(kind: GpuBotKind | string): string {
+  const key = `mh.gpu.bots.provider.${kind}`
+  return te(key) ? t(key) : kind
+}
 
 watch(
   () => gpuStore.alertRule,

@@ -843,10 +843,16 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
     expect(loaded?.revision).toBe(2)
     expect(zonesStore.zones.map((z) => z.id)).toEqual(['cn', 'non-cn'])
 
-    // 3. Mount AgentsSection: per FR-124, a zone is the admin's boundary, so a DEFAULT_MEMBER
-    //    without MANAGE_AGENTS cannot open Zone Assignment on EITHER a colleague's device OR
-    //    their own device (server refuses owners with 403 too).
-    wrapper = mount(AgentsSection, {
+    // 3. Mount AgentsSection inside VApp (required by VNavigationDrawer): per FR-124, a zone is
+    //    the admin's boundary, so a DEFAULT_MEMBER without MANAGE_AGENTS cannot open Zone
+    //    Assignment on EITHER a colleague's device OR their own device (server refuses owners
+    //    with 403 too).
+    const AgentsHost = {
+      components: { VApp: components.VApp, AgentsSection },
+      props: { tenantId: { type: String, required: true } },
+      template: '<VApp><AgentsSection :tenant-id="tenantId" /></VApp>',
+    }
+    wrapper = mount(AgentsHost, {
       props: { tenantId: TID },
       global: { plugins: [pinia, vuetify, router] },
       attachTo: document.body,
@@ -856,26 +862,33 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
     const menuButtons = wrapper.findAll('button[aria-label^="Actions for "]')
     expect(menuButtons).toHaveLength(2)
 
-    // Colleague's device menu -> NO menu-zone-assignment!
+    // Colleague's device -> open DeviceSettingsDrawer via menu -> NO drawer-zone-assignment-btn!
     const colleagueBtn = menuButtons.find((b) =>
       b.attributes('aria-label')?.includes('colleague-box'),
     )!
     await colleagueBtn.trigger('click')
     await flushPromises()
-    expect(document.body.querySelector('[data-testid="menu-zone-assignment"]')).toBeNull()
-
-    // Close colleague menu and open own device's menu -> ALSO NO menu-zone-assignment (FR-124)!
-    await colleagueBtn.trigger('click')
+    const settingsMenuItem = document.body.querySelector(
+      '[data-testid="menu-device-settings"]',
+    ) as HTMLElement | null
+    expect(settingsMenuItem).not.toBeNull()
+    settingsMenuItem!.click()
     await flushPromises()
-    const ownBtn = menuButtons.find((b) =>
-      b.attributes('aria-label')?.includes('my-workstation'),
-    )!
-    await ownBtn.trigger('click')
-    await flushPromises()
-    expect(document.body.querySelector('[data-testid="menu-zone-assignment"]')).toBeNull()
+    expect(document.body.querySelector('[data-testid="drawer-device-title"]')?.textContent?.trim()).toBe(
+      'colleague-box',
+    )
+    expect(document.body.querySelector('[data-testid="drawer-zone-assignment-btn"]')).toBeNull()
 
-    // Clicking the own device's zone chip also must NOT open DeviceZoneDialog for DEFAULT_MEMBER!
-    await ownBtn.trigger('click')
+    // Open own device's settings drawer via its consent summary chip -> ALSO NO drawer-zone-assignment-btn (FR-124)!
+    await wrapper.find(`[data-testid="consent-chip-${ownAgent.id}"]`).trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="drawer-device-title"]')?.textContent?.trim()).toBe(
+      'my-workstation',
+    )
+    expect(document.body.querySelector('[data-testid="drawer-zone-assignment-btn"]')).toBeNull()
+
+    // Close drawer; clicking the own device's zone chip also must NOT open DeviceZoneDialog for DEFAULT_MEMBER!
+    ;(document.body.querySelector('[data-testid="device-settings-close"]') as HTMLElement).click()
     await flushPromises()
     const zoneChips = wrapper.findAll('[data-testid="device-zone-chip"]')
     expect(zoneChips).toHaveLength(2)
@@ -884,16 +897,18 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
     expect(document.body.querySelector('[data-testid="zone-opt-pinned"]')).toBeNull()
 
     // 4. Granting MANAGE_AGENTS (DEFAULT_ADMIN, still without ADMINISTRATOR) reveals
-    //    menu-zone-assignment and opens DeviceZoneDialog with selectable zones!
+    //    drawer-zone-assignment-btn inside DeviceSettingsDrawer and opens DeviceZoneDialog
+    //    with selectable zones, while keeping Admin-only Relay policy hidden!
     tenantStore.myPermissions = DEFAULT_ADMIN
     await flushPromises()
-    await ownBtn.trigger('click')
+    await wrapper.find(`[data-testid="consent-chip-${ownAgent.id}"]`).trigger('click')
     await flushPromises()
-    const zoneMenuItem = document.body.querySelector(
-      '[data-testid="menu-zone-assignment"]',
+    const zoneDrawerBtn = document.body.querySelector(
+      '[data-testid="drawer-zone-assignment-btn"]',
     ) as HTMLElement | null
-    expect(zoneMenuItem).not.toBeNull()
-    zoneMenuItem!.click()
+    expect(zoneDrawerBtn).not.toBeNull()
+    expect(document.body.querySelector('[data-testid="drawer-peer-relay-policy-btn"]')).toBeNull()
+    zoneDrawerBtn!.click()
     await flushPromises()
 
     expect(document.body.querySelector('[data-testid="zone-opt-pinned"]')).not.toBeNull()

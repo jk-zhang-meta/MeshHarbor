@@ -215,4 +215,11 @@ describe('a recipient\'s file transfers run as a chosen account, never as root',
     expect(body.permissions).toEqual({ ...no, desktop_view: true, files_read: true, files_write: true })
     expect(body).not.toHaveProperty('ssh_account')
   })
+  it('suppresses the outer page heading when mounted with embedded=true', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: DeviceSharesView }, { path: '/device-shares/:shareId/remote', name: 'shared-remote', component: { template: '<div />' } }] })
+    await router.push('/'); await router.isReady()
+    wrapper = mount(DeviceSharesView, { props: { embedded: true }, global: { plugins: [vuetify, router], stubs: { VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' } } } })
+    await flushPromises()
+    expect(wrapper.find('h1').exists()).toBe(false)
+  })
 })

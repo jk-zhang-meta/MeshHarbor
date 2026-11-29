@@ -6,6 +6,7 @@
 // were never measured must render an em dash, not a confident zero. The
 // server signals this with `bytes_known`, and these helpers keep the
 // distinction visible rather than coercing it away.
+import i18n from '@/plugins/i18n'
 
 export function formatBytes(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
@@ -15,14 +16,16 @@ export function formatBytes(v: number | null | undefined): string {
   return `${Math.round(v)} B`
 }
 
-/** Minutes → `2h 15m` / `45m` / `38s`, so short sessions stay legible. */
+/** Minutes → `2h 15m` / `45m` / `38s` (localized), so short sessions stay legible. */
 export function formatMinutes(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
-  if (v <= 0) return '0m'
-  if (v < 1) return `${Math.round(v * 60)}s`
+  if (v <= 0) return i18n.global.t('mh.stats.fmt.m', { m: 0 })
+  if (v < 1) return i18n.global.t('mh.stats.fmt.s', { s: Math.round(v * 60) })
   const h = Math.floor(v / 60)
   const m = Math.round(v % 60)
-  return h > 0 ? `${h}h ${m}m` : `${m}m`
+  return h > 0
+    ? i18n.global.t('mh.stats.fmt.hm', { h, m })
+    : i18n.global.t('mh.stats.fmt.m', { m })
 }
 
 /** Seconds → the same shape as `formatMinutes`. */

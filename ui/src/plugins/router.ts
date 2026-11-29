@@ -26,63 +26,75 @@ declare module 'vue-router' {
     remountOn?: string
     /** T8b — route may render chrome-less (`100vw × 100dvh`) when opened with `?embed=1`. */
     allowEmbed?: boolean
+    /** Localized i18n key used for both the app-bar title and reactive `document.title`. */
+    titleKey?: string
   }
 }
+
+/** Lightweight leaf component for child routes whose tab bodies are rendered
+ *  by their parent panel (`NetworkPanel`, `OrganizationPanel`). */
+const TabRouteSlot = { render: () => null }
 
 const routes: RouteRecordRaw[] = [
   {
     path: '/landing',
     name: 'landing',
     component: () => import('@/views/LandingView.vue'),
-    meta: { guest: true },
+    meta: { guest: true, titleKey: 'mh.route.landing' },
   },
   {
     path: '/login',
     name: 'login',
     component: () => import('@/views/auth/LoginView.vue'),
-    meta: { guest: true },
+    meta: { guest: true, titleKey: 'auth.login' },
   },
   {
     path: '/register',
     name: 'register',
     component: () => import('@/views/auth/RegisterView.vue'),
-    meta: { guest: true },
+    meta: { guest: true, titleKey: 'auth.register' },
   },
   {
     path: '/verify-email-change',
     name: 'verify-email-change',
     component: () => import('@/views/auth/VerifyEmailChangeView.vue'),
+    meta: { titleKey: 'auth.emailChange.confirmTitle' },
   },
   {
     path: '/native-session-complete',
     name: 'native-session-complete',
     component: () => import('@/views/auth/NativeSessionCompleteView.vue'),
+    meta: { titleKey: 'mh.route.nativeSession' },
   },
   {
     path: '/privacy',
     name: 'privacy',
     component: () => import('@/views/legal/PrivacyPolicyView.vue'),
+    meta: { titleKey: 'mh.route.privacy' },
   },
   {
     path: '/terms',
     name: 'terms',
     component: () => import('@/views/legal/TermsView.vue'),
+    meta: { titleKey: 'mh.route.terms' },
   },
   {
     path: '/imprint',
     name: 'imprint',
     component: () => import('@/views/legal/ImprintView.vue'),
+    meta: { titleKey: 'mh.route.imprint' },
   },
   {
     path: '/oauth/callback',
     name: 'oauth-callback',
     component: () => import('@/views/auth/OAuthCallbackView.vue'),
-    meta: { guest: true },
+    meta: { guest: true, titleKey: 'mh.route.oauthCallback' },
   },
   {
     path: '/invite/:code',
     name: 'invite',
     component: () => import('@/views/invite/InviteLandingView.vue'),
+    meta: { titleKey: 'mh.invite.invited' },
   },
   {
     // Public owner-consent landing (Phase 4). No `meta.auth` — the token in the
@@ -91,7 +103,7 @@ const routes: RouteRecordRaw[] = [
     path: '/consent/:token',
     name: 'consent',
     component: () => import('@/views/remote/ConsentView.vue'),
-    meta: { module: 'fleet' },
+    meta: { module: 'fleet', titleKey: 'mh.consent.title' },
   },
   {
     // 0.5.0 — Chromeless admin silent watch & takeover viewer (100vw × 100dvh,
@@ -99,7 +111,7 @@ const routes: RouteRecordRaw[] = [
     path: '/tenant/:tenantId/monitoring/watch/:agentId',
     name: 'monitoring-watch',
     component: () => import('@/views/monitoring/MonitorWatchView.vue'),
-    meta: { auth: true, module: 'remote', remountOn: 'agentId' },
+    meta: { auth: true, module: 'remote', remountOn: 'agentId', titleKey: 'mh.monitoring.title' },
   },
   {
     path: '/',
@@ -110,35 +122,45 @@ const routes: RouteRecordRaw[] = [
         path: '',
         name: 'dashboard',
         component: () => import('@/views/dashboard/DashboardView.vue'),
+        meta: { titleKey: 'nav.dashboard' },
       },
       {
-        path: 'my-devices', name: 'my-devices',
+        path: 'my-devices',
+        name: 'my-devices',
         component: () => import('@/views/account/PersonalDevicesView.vue'),
+        meta: { titleKey: 'mh.nav.myDevices' },
       },
       {
         // `mh login` / the tray's sign-in lands here (`?code=XXXXX-XXXXX`).
-        path: 'device-login', name: 'device-login',
+        path: 'device-login',
+        name: 'device-login',
         component: () => import('@/views/account/DeviceLoginView.vue'),
+        meta: { titleKey: 'deviceLogin.title' },
       },
       {
-        path: 'device-shares', name: 'device-shares',
-        component: () => import('@/views/account/DeviceSharesView.vue'),
+        path: 'device-shares',
+        name: 'device-shares',
+        component: () => import('@/views/account/PersonalDevicesView.vue'),
+        meta: { titleKey: 'mh.nav.deviceShares' },
       },
       {
-        path: 'device-shares/:shareId/remote', name: 'shared-remote',
+        path: 'device-shares/:shareId/remote',
+        name: 'shared-remote',
         component: () => import('@/views/remote/SharedRemoteView.vue'),
-        meta: { module: 'remote', remountOn: 'shareId' },
+        meta: { module: 'remote', remountOn: 'shareId', titleKey: 'mh.nav.deviceShares' },
       },
       {
         // Global, not tenant membership. The view asks the server for owner access.
         path: 'account-approval',
         name: 'account-approval',
         component: () => import('@/views/account/AccountApprovalView.vue'),
+        meta: { titleKey: 'mh.nav.accountApprovals' },
       },
       {
         path: 'profile/edit',
         name: 'profile-edit',
         component: () => import('@/views/profile/ProfileEditView.vue'),
+        meta: { titleKey: 'mh.profile.edit' },
       },
       {
         // Stats PR-4 — platform-operator observability (relay fleet, orgs).
@@ -146,6 +168,7 @@ const routes: RouteRecordRaw[] = [
         path: 'observability',
         name: 'observability',
         component: () => import('@/views/observability/ObservabilityView.vue'),
+        meta: { titleKey: 'nav.observability' },
       },
       {
         path: 'profile/:userId',
@@ -153,26 +176,7 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/profile/ProfileView.vue'),
         // #1631 — loads its user once in onMounted; a profile→profile hop
         // must be a fresh view, not the previous user under the new URL.
-        meta: { remountOn: 'userId' },
-      },
-      {
-        // FR-52 P4e — control a device in ANOTHER organization, with its
-        // connect code and the password its owner set on it. Outside the
-        // tenant subtree on purpose: the person using it belongs to no org the
-        // device is in, and may belong to none at all.
-        path: 'connect',
-        name: 'connect',
-        component: () => import('@/views/remote/ConnectView.vue'),
-        meta: { module: 'remote' },
-      },
-      {
-        // The viewer for the session that login opened. Reached only through
-        // `connect`, which hands it the login in memory; a reload lands back
-        // on the password, by design.
-        path: 'connect/session',
-        name: 'connect-session',
-        component: () => import('@/views/remote/RemoteControl.vue'),
-        meta: { module: 'remote' },
+        meta: { remountOn: 'userId', titleKey: 'mh.layout.profile' },
       },
       {
         path: 'tenant/:tenantId',
@@ -181,20 +185,16 @@ const routes: RouteRecordRaw[] = [
             path: '',
             name: 'tenant-dashboard',
             component: () => import('@/views/dashboard/TenantDashboard.vue'),
+            meta: { titleKey: 'mh.nav.overview' },
           },
           {
             path: 'invites',
             name: 'invites',
-            component: () => import('@/views/invite/InviteManageView.vue'),
-          },
-          {
-            // FR-12 — the welcome tour. Every member can reach it forever
-            // (app-bar `?` / user menu); a fresh org auto-opens it once.
-            // The chapter lives in the URL hash, so `#devices` deep-links
-            // from the devices empty state and back/forward work.
-            path: 'tutorial',
-            name: 'tutorial',
-            component: () => import('@/views/tutorial/TutorialView.vue'),
+            redirect: (to) => ({
+              name: 'admin-members',
+              params: to.params,
+              query: { ...to.query, sub: 'invites' },
+            }),
           },
           {
             // S4 pivot — the fleet page, promoted out of Admin. The old
@@ -202,14 +202,14 @@ const routes: RouteRecordRaw[] = [
             path: 'devices',
             name: 'devices',
             component: () => import('@/views/devices/DevicesView.vue'),
-            meta: { module: 'fleet' },
+            meta: { module: 'fleet', titleKey: 'mh.nav.devices' },
           },
           {
             // FR-139 — GPU servers at a glance (fleet, history, users, alerts, bots).
             path: 'gpu',
             name: 'gpu-servers',
             component: () => import('@/views/gpu/GpuServersView.vue'),
-            meta: { module: 'fleet' },
+            meta: { module: 'fleet', titleKey: 'nav.gpuServers' },
           },
           {
             // T8b — full-page interactive 3D device globe; supports `?embed=1&lang=&theme=`
@@ -218,63 +218,47 @@ const routes: RouteRecordRaw[] = [
             name: 'network-globe',
             props: true,
             component: () => import('@/views/network/NetworkGlobeView.vue'),
-            meta: { module: 'network', allowEmbed: true },
+            meta: { module: 'network', allowEmbed: true, titleKey: 'mh.globeV2.deviceNetworkTitle' },
           },
           {
-            // S4 pivot — the overlay/tunnel network group, promoted out
-            // of Admin (Tailscale-style IA). Sections stay child routes
-            // (bookmarkable, back/forward-friendly), same pattern as
-            // Admin.
+            // Calm 4-tab Network console: Topology & Zones | Routing & DNS | Access Rules | Advanced.
             path: 'network',
-            // 2026-08-04 — machines + tunnel-clients folded into the unified
-            // Devices page (overlay address/last-seen live on the device
-            // rows now); the parent lands on ACL, the first remaining child.
-            redirect: { name: 'network-acl' },
+            redirect: { name: 'network-servers' },
             component: () => import('@/views/network/NetworkPanel.vue'),
-            meta: { module: 'network' },
+            meta: { module: 'network', titleKey: 'nav.network' },
             children: [
+              { path: 'servers',  name: 'network-servers',  component: TabRouteSlot, meta: { titleKey: 'mh.network.tabs.topologyZones' } },
+              { path: 'routing',  name: 'network-routing',  component: TabRouteSlot, meta: { titleKey: 'mh.network.tabs.routingDns' } },
+              { path: 'acl',      name: 'network-acl',      component: TabRouteSlot, meta: { titleKey: 'mh.network.tabs.accessRules' } },
+              { path: 'advanced', name: 'network-advanced', component: TabRouteSlot, meta: { titleKey: 'mh.network.tabs.advanced' } },
+              // Legacy paths preserved cleanly via redirects.
               { path: 'machines',       redirect: { name: 'devices' } },
               { path: 'tunnel-clients', redirect: { name: 'devices' } },
-              // 2026-08-04 — ONE ACL page with Overlay + Tunnel tabs
-              // (separate backends, single place); the standalone
-              // overlay-acl path lands on its tab.
-              { path: 'acl',            name: 'network-acl',            props: true, component: () => import('@/components/admin/AclSection.vue') },
-              { path: 'subnet-routes',  name: 'network-subnet-routes',  props: true, component: () => import('@/components/admin/OverlaySubnetRoutesSection.vue') },
-              { path: 'overlay-acl',    redirect: (to) => ({ name: 'network-acl', params: to.params, query: { tab: 'overlay' } }) },
-              { path: 'dns',            name: 'network-dns',            props: true, component: () => import('@/components/admin/MagicDnsSection.vue') },
-              // MeshHarbor #19 — what each node reported reading from its kernel.
-              { path: 'inventory',      name: 'network-inventory',      props: true, component: () => import('@/components/admin/NetInventorySection.vue') },
-              // MeshHarbor #20 — declared forwards, planned before any effect.
-              { path: 'forwards',       name: 'network-forwards',       props: true, component: () => import('@/components/admin/ManagedForwardSection.vue') },
-              // Server topology: zone backbone globe & gateway links.
-              { path: 'servers',        name: 'network-servers',        props: true, component: () => import('@/components/admin/ServerTopologySection.vue') },
+              { path: 'subnet-routes',  redirect: (to) => ({ name: 'network-routing', params: to.params, query: to.query }) },
+              { path: 'dns',            redirect: (to) => ({ name: 'network-routing', params: to.params, query: to.query }) },
+              { path: 'overlay-acl',    redirect: (to) => ({ name: 'network-acl', params: to.params, query: { ...to.query, tab: 'overlay' } }) },
+              { path: 'forwards',       redirect: (to) => ({ name: 'network-advanced', params: to.params, query: { ...to.query, sub: 'forwards' } }) },
+              { path: 'inventory',      redirect: (to) => ({ name: 'network-advanced', params: to.params, query: { ...to.query, sub: 'inventory' } }) },
             ],
           },
           {
+            // Calm 3-tab Organization console: Members & Invites | Roles | Policies.
             path: 'admin',
-            // Parent-level redirect: hitting `/tenant/{id}/admin` goes
-            // straight to the Settings child without leaving an
-            // intermediate history entry. Avoids the back-button loop
-            // that an empty-path child redirect would create.
-            redirect: { name: 'admin-settings' },
-            component: () => import('@/views/admin/AdminPanel.vue'),
-            // Each section is a child route — URL reflects the active
-            // tab, browser back/forward works, deep links bookmarkable.
-            // `props: true` auto-passes route params (tenantId) as
-            // component props so each section receives `tenantId`
-            // consistently with the existing AgentsSection contract.
+            redirect: { name: 'admin-members' },
+            component: () => import('@/views/admin/OrganizationPanel.vue'),
+            meta: { titleKey: 'mh.org.title' },
             children: [
-              { path: 'settings',  name: 'admin-settings',  props: true, component: () => import('@/components/admin/SettingsSection.vue') },
-              { path: 'members',   name: 'admin-members',   props: true, component: () => import('@/components/admin/MembersSection.vue') },
-              { path: 'roles',     name: 'admin-roles',     props: true, component: () => import('@/components/admin/RolesSection.vue') },
+              { path: 'members',  name: 'admin-members',  component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.membersInvites' } },
+              { path: 'roles',    name: 'admin-roles',    component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.roles' } },
+              { path: 'settings', name: 'admin-settings', component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.policies' } },
               // S4 — the fleet/network sections moved out of Admin; the
-              // old paths 301 to their new homes (named redirects keep
+              // old paths redirect to their new homes (named redirects keep
               // the :tenantId param). Old bookmarks + docs keep working.
               { path: 'agents',          redirect: { name: 'devices' } },
               { path: 'tunnel-clients',  redirect: { name: 'devices' } },
               { path: 'tunnel-policies', redirect: { name: 'network-acl' } },
-              { path: 'subnet-routes',   redirect: { name: 'network-subnet-routes' } },
-              { path: 'magic-dns',       redirect: { name: 'network-dns' } },
+              { path: 'subnet-routes',   redirect: { name: 'network-routing' } },
+              { path: 'magic-dns',       redirect: { name: 'network-routing' } },
             ],
           },
           {
@@ -283,10 +267,11 @@ const routes: RouteRecordRaw[] = [
             path: 'monitoring',
             redirect: { name: 'monitoring-live' },
             component: () => import('@/views/monitoring/MonitoringPanel.vue'),
+            meta: { titleKey: 'mh.monitoring.title' },
             children: [
-              { path: 'live',    name: 'monitoring-live',    props: true, meta: { module: 'fleet' }, component: () => import('@/views/monitoring/LiveMonitoringTab.vue') },
-              { path: 'history', name: 'monitoring-history', props: true, meta: { module: 'fleet' }, component: () => import('@/views/monitoring/MonitoringHistoryTab.vue') },
-              { path: 'exec',    name: 'monitoring-exec',    props: true, meta: { module: 'fleet' }, component: () => import('@/components/admin/ExecAuditSection.vue') },
+              { path: 'live',    name: 'monitoring-live',    props: true, meta: { module: 'fleet', titleKey: 'nav.monitoringLive' }, component: () => import('@/views/monitoring/LiveMonitoringTab.vue') },
+              { path: 'history', name: 'monitoring-history', props: true, meta: { module: 'fleet', titleKey: 'nav.monitoringHistory' }, component: () => import('@/views/monitoring/MonitoringHistoryTab.vue') },
+              { path: 'exec',    name: 'monitoring-exec',    props: true, meta: { module: 'fleet', titleKey: 'nav.execAudit' }, component: () => import('@/components/admin/ExecAuditSection.vue') },
             ],
           },
           {
@@ -308,7 +293,7 @@ const routes: RouteRecordRaw[] = [
             // view down and mount a fresh one for the new agentId, never
             // re-point the mounted one (its Connect kept dialling the old
             // device). Locked by KeyedRouterView.spec.ts on this record.
-            meta: { module: 'remote', remountOn: 'agentId' },
+            meta: { module: 'remote', remountOn: 'agentId', titleKey: 'mh.route.remoteControl' },
           },
         ],
       },
@@ -319,6 +304,7 @@ const routes: RouteRecordRaw[] = [
     path: '/:pathMatch(.*)*',
     name: 'not-found',
     component: () => import('@/views/NotFoundView.vue'),
+    meta: { titleKey: 'mh.notFound.title' },
   },
 ]
 

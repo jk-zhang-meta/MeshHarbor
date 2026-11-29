@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 //
-// The Devices page's one action menu, shared by the desktop grid and the
-// phone cards. Each used to carry its own copy: the phone's had lost "Edit
-// name & tags", and its two overlay links had lost the tenant id
-// (`/tenant//network/acl`).
+// Tests for the streamlined DeviceActionsMenu (shared by desktop grid and
+// phone cards) and the calm right-hand DeviceSettingsDrawer that now owns
+// access policy, 2FA, SSH/exec policy, mesh/network, and ownership settings.
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createVuetify } from 'vuetify'
@@ -12,7 +11,8 @@ import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import DeviceActionsMenu from '@/components/admin/DeviceActionsMenu.vue'
-import type { Agent } from '@/stores/agents'
+import DeviceSettingsDrawer from '@/components/admin/DeviceSettingsDrawer.vue'
+import type { Agent, AgentCapabilities } from '@/stores/agents'
 import type { DeviceRow } from '@/stores/devices'
 import type { OverlayNode } from '@/stores/overlayRoutes'
 import type { TunnelClient } from '@/stores/tunnelClients'
@@ -77,6 +77,42 @@ function row(over: Partial<DeviceRow> = {}): DeviceRow {
   }
 }
 
+function makeCaps(over: Partial<AgentCapabilities> = {}): AgentCapabilities {
+  return {
+    codecs: [],
+    hw_encoders: [],
+    has_input_permission: true,
+    supports_clipboard: true,
+    supports_file_transfer: true,
+    max_simultaneous_sessions: 4,
+    ...over,
+  }
+}
+
+function makeAgent(over: Partial<Agent> = {}): Agent {
+  return {
+    id: 'c00000000000000000000001',
+    tenant_id: TID,
+    owner_user_id: 'u1',
+    name: 'build-01',
+    display_name: 'Build Server',
+    machine_id: 'm1',
+    os: 'linux',
+    agent_version: '0.4.146',
+    status: 'online',
+    presence: 'online',
+    is_online: true,
+    last_seen_at: '2026-10-19T12:00:00Z',
+    access_policy: {
+      consent_mode: 'prompt',
+      allowed_role_ids: [],
+      allowed_user_ids: [],
+      auto_terminate_idle_minutes: null,
+    },
+    ...over,
+  }
+}
+
 const node = { id: 'd00000000000000000000001', name: 'build-01', will_rejoin: true } as OverlayNode
 
 interface MenuProps {
@@ -84,16 +120,14 @@ interface MenuProps {
   agent?: Agent
   client?: TunnelClient
   node?: OverlayNode
-  networkMounted?: boolean
   canManageAgents?: boolean
-  canAssignZone?: boolean
-  isAdmin?: boolean
+  updateBusy?: boolean
   updateBlocked?: string
 }
 
 async function openMenu(props: MenuProps) {
   wrapper = mount(DeviceActionsMenu, {
-    props: { tenantId: TID, ...props },
+    props,
     global: { plugins: [vuetify, router] },
     attachTo: document.body,
   })
@@ -106,113 +140,79 @@ function titles(items: HTMLElement[]): string[] {
   return items.map((i) => i.querySelector('.v-list-item-title')?.textContent?.trim() ?? '')
 }
 
+async function mountDrawer(drawerProps: Record<string, unknown>) {
+  const Host = {
+    components: { VApp: components.VApp, DeviceSettingsDrawer },
+    props: { drawerProps: { type: Object, required: true } },
+    template: '<VApp><DeviceSettingsDrawer v-bind="drawerProps" /></VApp>',
+  }
+  wrapper = mount(Host, {
+    props: {
+      drawerProps: {
+        modelValue: true,
+        tenantId: TID,
+        agent: makeAgent(),
+        row: row(),
+        ...drawerProps,
+      },
+    },
+    global: { plugins: [vuetify, router] },
+    attachTo: document.body,
+  })
+  await flushPromises()
+  return wrapper.findComponent(DeviceSettingsDrawer)
+}
+
 describe('DeviceActionsMenu', () => {
   it('names the device in its button label by the name a person knows it by', () => {
     wrapper = mount(DeviceActionsMenu, {
-      props: { tenantId: TID, row: row(), agent: { id: 'a' } as Agent },
+      props: { row: row(), agent: makeAgent() },
       global: { plugins: [vuetify, router] },
     })
     expect(wrapper.find('button').attributes('aria-label')).toBe('Actions for Build Server')
   })
 
-  it('offers an agent every standard action, Edit name & tags and Zone assignment included, while hiding Admin-only Relay policy by default', async () => {
-    const items = await openMenu({ row: row(), agent: { id: 'a' } as Agent, node, networkMounted: true })
-    expect(titles(items)).toEqual([
-      'Update now',
-      'Rotate overlay key…',
-      'Crash reports',
-      'Agent logs',
-      'Device console',
+  it('offers only streamlined primary actions, moving policies to Device settings and removing external-access and join-org', async () => {
+    const items = await openMenu({ row: row(), agent: makeAgent(), node })
+    const list = titles(items)
+    expect(list).toEqual([
+      'Device settings',
       'Edit name & tags',
+      'Device console',
+      'Agent logs',
+      'Crash reports',
+      'Update now',
       'Mark as GPU server',
-      'Add to another organization',
-      'Reassign owner',
-      'Execution policy',
-      'SSH policy',
-      'Two-factor (2FA)',
-      'External access',
-      'Device configuration',
-      'Zone assignment',
-      'Tunnel mesh routes',
-      'Evict / reassign overlay address',
-      'Overlay routes',
-      'Overlay ACL',
       'Delete device',
     ])
+    // Explicitly removed actions
+    expect(list).not.toContain('External access')
+    expect(list).not.toContain('Add to another organization')
+    // Moved into DeviceSettingsDrawer
+    expect(list).not.toContain('Two-factor (2FA)')
+    expect(list).not.toContain('Zone assignment')
+    expect(list).not.toContain('Relay node policy')
+    expect(list).not.toContain('SSH policy')
+    expect(list).not.toContain('Execution policy')
+    expect(list).not.toContain('Device configuration')
+    expect(list).not.toContain('Reassign owner')
+    expect(list).not.toContain('Rotate overlay key…')
   })
 
-  it('offers Relay node policy only to Administrators (isAdmin: true) and gates Zone assignment on canAssignZone (MANAGE_AGENTS; FR-124: never mere ownership)', async () => {
-    const adminItems = await openMenu({
+  it('hides GPU server toggle when caller lacks MANAGE_AGENTS', async () => {
+    const items = await openMenu({
       row: row(),
-      agent: { id: 'a' } as Agent,
-      node,
-      networkMounted: true,
-      isAdmin: true,
-    })
-    expect(titles(adminItems)).toContain('Zone assignment')
-    expect(titles(adminItems)).toContain('Relay node policy')
-    adminItems.find((i) => i.textContent?.includes('Zone assignment'))!.click()
-    adminItems.find((i) => i.textContent?.includes('Relay node policy'))!.click()
-    expect(wrapper!.emitted('action')).toEqual([['zone-assignment'], ['peer-relay-policy']])
-
-    // A caller the page grants `canAssignZone` without `canManageAgents`
-    // sees Zone assignment, never Relay node policy!
-    wrapper!.unmount()
-    document.body.innerHTML = ''
-    const ownerItems = await openMenu({
-      row: row(),
-      agent: { id: 'a' } as Agent,
-      node,
-      networkMounted: true,
+      agent: makeAgent(),
       canManageAgents: false,
-      canAssignZone: true,
-      isAdmin: false,
     })
-    expect(titles(ownerItems)).toContain('Zone assignment')
-    expect(titles(ownerItems)).not.toContain('Relay node policy')
-    ownerItems.find((i) => i.textContent?.includes('Zone assignment'))!.click()
-    expect(wrapper!.emitted('action')).toEqual([['zone-assignment']])
-
-    // An ordinary member (`canManageAgents: false, canAssignZone: false`), owner or not,
-    // sees neither Zone assignment nor Relay node policy!
-    wrapper!.unmount()
-    document.body.innerHTML = ''
-    const nonOwnerItems = await openMenu({
-      row: row(),
-      agent: { id: 'a' } as Agent,
-      node,
-      networkMounted: true,
-      canManageAgents: false,
-      canAssignZone: false,
-      isAdmin: false,
-    })
-    expect(titles(nonOwnerItems)).not.toContain('Zone assignment')
-    expect(titles(nonOwnerItems)).not.toContain('Relay node policy')
-  })
-
-  it('keeps the tenant id in both overlay links', async () => {
-    const items = await openMenu({ row: row(), agent: { id: 'a' } as Agent, node, networkMounted: true })
-    const hrefs = items.map((i) => i.getAttribute('href')).filter(Boolean)
-    expect(hrefs).toEqual([
-      `/tenant/${TID}/network/subnet-routes?node=${node.id}`,
-      `/tenant/${TID}/network/acl?tab=overlay`,
-    ])
-    expect(hrefs.join(' ')).not.toContain('/tenant//')
-  })
-
-  it('leaves out what the server does not mount (FR-69 P9)', async () => {
-    const items = await openMenu({ row: row(), agent: { id: 'a' } as Agent, networkMounted: false })
-    expect(titles(items)).not.toContain('Rotate overlay key…')
-    expect(titles(items)).not.toContain('SSH policy')
-    // No overlay node: nothing to evict, no node to filter the routes by.
-    expect(titles(items)).not.toContain('Evict / reassign overlay address')
-    expect(titles(items)).not.toContain('Overlay routes')
+    expect(titles(items)).not.toContain('Mark as GPU server')
+    expect(titles(items)).toContain('Device settings')
   })
 
   it('says why Update now will not take, and greys it', async () => {
     const items = await openMenu({
       row: row(),
-      agent: { id: 'a' } as Agent,
+      agent: makeAgent(),
       updateBlocked: 'auto-update is off on the device',
     })
     const update = items.find((i) => i.textContent?.includes('Update now'))!
@@ -222,7 +222,7 @@ describe('DeviceActionsMenu', () => {
 
   it('renders no menu for an agent row whose full record has not loaded', () => {
     wrapper = mount(DeviceActionsMenu, {
-      props: { tenantId: TID, row: row() },
+      props: { row: row() },
       global: { plugins: [vuetify, router] },
     })
     expect(wrapper.find('button').exists()).toBe(false)
@@ -241,51 +241,115 @@ describe('DeviceActionsMenu', () => {
     ])
   })
 
-  // FR-129 — the device checks the code, so the entry needs a device that
-  // understands two-factor; one that already has it on stays reachable.
-  it('greys Two-factor on a device that predates it, and matches the verb by equality', async () => {
+  it('says which action was picked, including settings, and nothing more', async () => {
+    const items = await openMenu({ row: row(), agent: makeAgent(), node })
+    items.find((i) => i.textContent?.includes('Device settings'))!.click()
+    items.find((i) => i.textContent?.includes('Edit name'))!.click()
+    items.find((i) => i.textContent?.includes('Delete device'))!.click()
+    expect(wrapper!.emitted('action')).toEqual([['settings'], ['edit'], ['delete']])
+  })
+})
+
+describe('DeviceSettingsDrawer', () => {
+  it('displays device header, inline access policy fields, and omits removed external-access and join-org controls', async () => {
+    await mountDrawer({
+      agent: makeAgent({ capabilities: makeCaps({ rpc: ['exec', 'two-factor'] }) }),
+      node,
+      networkMounted: true,
+    })
+
+    expect(wrapper!.find('[data-testid="drawer-device-title"]').text()).toBe('Build Server')
+    expect(wrapper!.find('[data-testid="drawer-device-canonical"]').text()).toBe('build-01')
+    expect(wrapper!.find('[data-testid="drawer-os-version-chip"]').text()).toContain('Linux')
+    expect(wrapper!.find('[data-testid="drawer-os-version-chip"]').text()).toContain('v0.4.146')
+    expect(wrapper!.find('[data-testid="drawer-access-policy"]').exists()).toBe(true)
+    expect(wrapper!.text()).not.toContain('External access')
+    expect(wrapper!.text()).not.toContain('Add to another organization')
+  })
+
+  it('keeps Two-factor (2FA) gated by capability equality and always reachable when already on (FR-129)', async () => {
     for (const rpc of [undefined, [], ['two-factor-x', 'ssh']]) {
-      const items = await openMenu({
-        row: row(),
-        agent: { id: 'a', capabilities: { rpc } } as unknown as Agent,
+      await mountDrawer({
+        agent: makeAgent({ capabilities: makeCaps({ rpc }) }),
       })
-      const tfa = items.find((i) => i.textContent?.includes('Two-factor (2FA)'))!
-      expect(tfa.className).toContain('v-list-item--disabled')
-      expect(tfa.textContent).toContain('Update the device first')
+      const btn = wrapper!.find('[data-testid="drawer-two-factor-btn"]')
+      expect(btn.attributes('disabled')).toBeDefined()
+      expect(wrapper!.find('[data-testid="drawer-two-factor"]').text()).toContain('Update the device first')
       wrapper!.unmount()
       wrapper = null
       document.body.innerHTML = ''
     }
-  })
 
-  it('opens Two-factor on a device that supports it, and says when it is on', async () => {
-    let items = await openMenu({
-      row: row(),
-      agent: { id: 'a', capabilities: { rpc: ['exec', 'two-factor'] } } as unknown as Agent,
+    const drawerCapable = await mountDrawer({
+      agent: makeAgent({ capabilities: makeCaps({ rpc: ['exec', 'two-factor'] }) }),
     })
-    let tfa = items.find((i) => i.textContent?.includes('Two-factor (2FA)'))!
-    expect(tfa.className).not.toContain('v-list-item--disabled')
-    expect(tfa.textContent).not.toContain('On')
-    tfa.click()
-    expect(wrapper!.emitted('action')).toEqual([['two-factor']])
+    const btnCapable = wrapper!.find('[data-testid="drawer-two-factor-btn"]')
+    expect(btnCapable.attributes('disabled')).toBeUndefined()
+    expect(wrapper!.find('[data-testid="drawer-2fa-status"]').text()).toBe('Off')
+    await btnCapable.trigger('click')
+    expect(drawerCapable.emitted('two-factor')).toHaveLength(1)
     wrapper!.unmount()
+    wrapper = null
     document.body.innerHTML = ''
 
-    // On, even where the verb is missing (an agent rolled back): it must stay
-    // reachable to be switched off.
-    items = await openMenu({
-      row: row(),
-      agent: { id: 'a', capabilities: { two_factor: true } } as unknown as Agent,
+    // Already on (even without the rpc verb): stays reachable so it can be switched off.
+    await mountDrawer({
+      agent: makeAgent({ capabilities: makeCaps({ two_factor: true }) }),
     })
-    tfa = items.find((i) => i.textContent?.includes('Two-factor (2FA)'))!
-    expect(tfa.className).not.toContain('v-list-item--disabled')
-    expect(tfa.textContent).toContain('On')
+    expect(wrapper!.find('[data-testid="drawer-two-factor-btn"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper!.find('[data-testid="drawer-2fa-status"]').text()).toBe('On')
   })
 
-  it('says which action was picked, and nothing more', async () => {
-    const items = await openMenu({ row: row(), agent: { id: 'a' } as Agent, node, networkMounted: true })
-    items.find((i) => i.textContent?.includes('Edit name'))!.click()
-    items.find((i) => i.textContent?.includes('Delete device'))!.click()
-    expect(wrapper!.emitted('action')).toEqual([['edit'], ['delete']])
+  it('gates Relay policy strictly on isAdmin, Zone assignment on canAssignZone (FR-124), and network items on networkMounted (FR-69 P9)', async () => {
+    const adminDrawer = await mountDrawer({
+      node,
+      networkMounted: true,
+      isAdmin: true,
+      canAssignZone: true,
+    })
+    expect(wrapper!.find('[data-testid="drawer-zone-assignment-btn"]').exists()).toBe(true)
+    expect(wrapper!.find('[data-testid="drawer-peer-relay-policy-btn"]').exists()).toBe(true)
+    await wrapper!.find('[data-testid="drawer-zone-assignment-btn"]').trigger('click')
+    await wrapper!.find('[data-testid="drawer-peer-relay-policy-btn"]').trigger('click')
+    expect(adminDrawer.emitted('zone-assignment')).toHaveLength(1)
+    expect(adminDrawer.emitted('peer-relay-policy')).toHaveLength(1)
+
+    // Overlay links preserve tenantId
+    expect(wrapper!.find('[data-testid="drawer-overlay-routes-btn"]').attributes('href')).toBe(
+      `/tenant/${TID}/network/subnet-routes?node=${node.id}`,
+    )
+    expect(wrapper!.find('[data-testid="drawer-overlay-acl-btn"]').attributes('href')).toBe(
+      `/tenant/${TID}/network/acl?tab=overlay`,
+    )
+
+    wrapper!.unmount()
+    wrapper = null
+    document.body.innerHTML = ''
+
+    // Ordinary member (canManageAgents: false, canAssignZone: false, isAdmin: false)
+    await mountDrawer({
+      node,
+      networkMounted: true,
+      canManageAgents: false,
+      canAssignZone: false,
+      isAdmin: false,
+    })
+    expect(wrapper!.find('[data-testid="drawer-zone-assignment-btn"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="drawer-peer-relay-policy-btn"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="drawer-reassign-btn"]').exists()).toBe(false)
+
+    wrapper!.unmount()
+    wrapper = null
+    document.body.innerHTML = ''
+
+    // networkMounted: false leaves out network-module items (FR-69 P9)
+    await mountDrawer({
+      networkMounted: false,
+      isAdmin: true,
+    })
+    expect(wrapper!.find('[data-testid="drawer-ssh-policy-btn"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="drawer-rotate-key-btn"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="drawer-evict-btn"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="drawer-overlay-routes-btn"]').exists()).toBe(false)
   })
 })

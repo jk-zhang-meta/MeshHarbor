@@ -436,7 +436,7 @@ const { nodeLabel, ensureLoaded } = useNodeLabel()
 const { fullscreen } = useResponsiveDialog()
 const nodeItems = computed(() =>
   nodesStore.nodes.map((n) => ({
-    title: `${nodeLabel(n) || '(unnamed)'} — ${n.overlay_ip}`,
+    title: `${nodeLabel(n) || tr('mh.routes.unnamed')} — ${n.overlay_ip}`,
     value: n.id,
   })),
 )
@@ -568,7 +568,7 @@ function validate(): string | null {
       return tr('mh.acl.v.notCidr', { cidr: d.cidr })
     }
     if (!d.port_range.low || d.port_range.high < d.port_range.low) {
-      return `"${d.cidr}" has an invalid port range.`
+      return tr('mh.acl.v.invalidPortRange', { cidr: d.cidr })
     }
   }
   return null

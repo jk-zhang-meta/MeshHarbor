@@ -27,9 +27,9 @@
           </div>
           <div class="text-caption text-medium-emphasis text-mono">
             {{ host.os }} · {{ host.backend || '—' }}
-            <template v-if="host.driver_version"> · drv {{ host.driver_version }}</template>
+            <template v-if="host.driver_version"> · {{ t('mh.gpu.drawer.drv') }} {{ host.driver_version }}</template>
             <template v-if="host.interval_ms">
-              · {{ host.interval_ms % 1000 === 0 ? host.interval_ms / 1000 : (host.interval_ms / 1000).toFixed(1) }}s
+              · {{ t('mh.gpu.age.s', { n: host.interval_ms % 1000 === 0 ? host.interval_ms / 1000 : (host.interval_ms / 1000).toFixed(1) }) }}
             </template>
           </div>
         </div>
@@ -57,19 +57,19 @@
           <div class="text-subtitle-2 mb-1">{{ t('mh.gpu.drawer.hostLoad') }}</div>
           <div class="d-flex flex-wrap ga-3 text-caption text-mono">
             <span>CPU: {{ host.host.cpu_pct != null ? Math.round(host.host.cpu_pct) : '—' }}%</span>
-            <span v-if="host.host.load1 != null">Load: {{ host.host.load1.toFixed(2) }}</span>
+            <span v-if="host.host.load1 != null">{{ t('mh.gpu.drawer.load') }}: {{ host.host.load1.toFixed(2) }}</span>
             <span v-if="host.host.mem_used_mb != null && host.host.mem_total_mb != null">
-              RAM: {{ (host.host.mem_used_mb / 1024).toFixed(1) }}/{{ (host.host.mem_total_mb / 1024).toFixed(1) }} GiB
+              {{ t('mh.gpu.drawer.ram') }}: {{ (host.host.mem_used_mb / 1024).toFixed(1) }}/{{ (host.host.mem_total_mb / 1024).toFixed(1) }} GiB
             </span>
             <span v-if="host.host.swap_total_mb">
-              Swap: {{ ((host.host.swap_used_mb ?? 0) / 1024).toFixed(1) }}/{{ (host.host.swap_total_mb / 1024).toFixed(1) }} GiB
+              {{ t('mh.gpu.drawer.swap') }}: {{ ((host.host.swap_used_mb ?? 0) / 1024).toFixed(1) }}/{{ (host.host.swap_total_mb / 1024).toFixed(1) }} GiB
             </span>
             <span v-if="host.host.disk_root_used_gb != null && host.host.disk_root_total_gb != null && host.host.disk_root_total_gb > 0">
-              Disk: {{ Math.round((host.host.disk_root_used_gb / host.host.disk_root_total_gb) * 100) }}%
+              {{ t('mh.gpu.drawer.disk') }}: {{ Math.round((host.host.disk_root_used_gb / host.host.disk_root_total_gb) * 100) }}%
               ({{ host.host.disk_root_used_gb.toFixed(0) }}/{{ host.host.disk_root_total_gb.toFixed(0) }}G)
             </span>
             <span v-if="host.host.net_rx_bps != null || host.host.net_tx_bps != null">
-              Net: ↓{{ (((host.host.net_rx_bps ?? 0) * 8) / 1e6).toFixed(1) }} ↑{{ (((host.host.net_tx_bps ?? 0) * 8) / 1e6).toFixed(1) }} Mbps
+              {{ t('mh.gpu.drawer.net') }}: ↓{{ (((host.host.net_rx_bps ?? 0) * 8) / 1e6).toFixed(1) }} ↑{{ (((host.host.net_tx_bps ?? 0) * 8) / 1e6).toFixed(1) }} Mbps
             </span>
           </div>
         </v-card>
@@ -136,7 +136,7 @@
             {{ g.uuid }}
             <template v-if="g.pci_bus"> · {{ g.pci_bus }}</template>
             <template v-if="g.sm_clock_mhz"> · SM {{ g.sm_clock_mhz }} MHz</template>
-            <template v-if="g.fan_pct != null"> · Fan {{ g.fan_pct }}%</template>
+            <template v-if="g.fan_pct != null"> · {{ t('mh.gpu.fan') }} {{ g.fan_pct }}%</template>
             <template v-if="g.vendor_health"> · {{ g.vendor_health }}</template>
           </div>
           <div
@@ -158,7 +158,7 @@
           </div>
           <div v-if="g.procs?.length">
             <div v-for="p in g.procs" :key="p.pid" class="text-caption text-mono">
-              pid {{ p.pid }} · {{ p.user || '—' }} · {{ p.mem_mb != null ? `${p.mem_mb} MiB` : '—' }} · {{ p.name || '—' }}<template v-if="p.container"> [{{ p.container }}]</template>
+              {{ t('mh.gpu.drawer.pid') }} {{ p.pid }} · {{ p.user || '—' }} · {{ p.mem_mb != null ? `${p.mem_mb} MiB` : '—' }} · {{ p.name || '—' }}<template v-if="p.container"> [{{ p.container }}]</template>
             </div>
           </div>
         </v-card>
@@ -223,18 +223,24 @@ const freshnessChipColor = computed(() => {
   return 'success'
 })
 
+function fmtAgeSecs(sec: number): string {
+  const s = Math.max(0, Math.floor(sec))
+  if (s < 60) return t('mh.gpu.age.s', { n: s })
+  if (s < 3600) return t('mh.gpu.age.m', { n: Math.floor(s / 60) })
+  if (s < 86400) return t('mh.gpu.age.h', { n: Math.floor(s / 3600) })
+  return t('mh.gpu.age.d', { n: Math.floor(s / 86400) })
+}
+
 const freshnessLabel = computed(() => {
   const h = props.host
   if (!h) return ''
   const ageS = h.age_ms != null && h.age_ms >= 0 ? Math.floor(h.age_ms / 1000) : null
-  const fmt = (s: number) =>
-    s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`
   if (!h.is_online || h.freshness === 'offline') {
-    return ageS != null ? t('mh.gpu.freshness.offlineAge', { age: fmt(ageS) }) : t('mh.gpu.freshness.offline')
+    return ageS != null ? t('mh.gpu.freshness.offlineAge', { age: fmtAgeSecs(ageS) }) : t('mh.gpu.freshness.offline')
   }
-  if (h.freshness === 'stale') return t('mh.gpu.freshness.staleAge', { age: ageS != null ? fmt(ageS) : '—' })
-  if (h.lagging) return t('mh.gpu.freshness.laggingAge', { age: ageS != null ? fmt(ageS) : '—' })
-  return ageS != null ? t('mh.gpu.freshness.freshAge', { age: fmt(ageS) }) : t('mh.gpu.freshness.fresh')
+  if (h.freshness === 'stale') return t('mh.gpu.freshness.staleAge', { age: ageS != null ? fmtAgeSecs(ageS) : '—' })
+  if (h.lagging) return t('mh.gpu.freshness.laggingAge', { age: ageS != null ? fmtAgeSecs(ageS) : '—' })
+  return ageS != null ? t('mh.gpu.freshness.freshAge', { age: fmtAgeSecs(ageS) }) : t('mh.gpu.freshness.fresh')
 })
 
 const statusLabel = computed(() => {
@@ -278,13 +284,13 @@ const gpuChoices = computed(() => [
 ])
 
 const utilSeries = computed<SeriesDef[]>(() => [
-  { key: 'util_avg', label: isAscendHost.value ? 'AICore avg' : t('mh.gpu.drawer.utilAvg'), color: '#0288d1' },
-  { key: 'util_max', label: isAscendHost.value ? 'AICore max' : t('mh.gpu.drawer.utilMax'), color: '#f57c00' },
+  { key: 'util_avg', label: isAscendHost.value ? t('mh.gpu.drawer.aicoreAvg') : t('mh.gpu.drawer.utilAvg'), color: '#0288d1' },
+  { key: 'util_max', label: isAscendHost.value ? t('mh.gpu.drawer.aicoreMax') : t('mh.gpu.drawer.utilMax'), color: '#f57c00' },
 ])
 
 const memSeries = computed<SeriesDef[]>(() => [
-  { key: 'mem_avg', label: isAscendHost.value ? 'HBM avg' : t('mh.gpu.drawer.vramAvg'), color: '#00897b' },
-  { key: 'mem_max', label: isAscendHost.value ? 'HBM max' : t('mh.gpu.drawer.vramMax'), color: '#7b1fa2' },
+  { key: 'mem_avg', label: isAscendHost.value ? t('mh.gpu.drawer.hbmAvg') : t('mh.gpu.drawer.vramAvg'), color: '#00897b' },
+  { key: 'mem_max', label: isAscendHost.value ? t('mh.gpu.drawer.hbmMax') : t('mh.gpu.drawer.vramMax'), color: '#7b1fa2' },
 ])
 
 const utilPoints = computed<SeriesPoint[]>(() =>

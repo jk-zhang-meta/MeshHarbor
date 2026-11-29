@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container fluid class="pa-2 pa-md-4 pa-xl-6">
+  <component :is="embedded ? 'div' : VContainer" :fluid="embedded ? undefined : true" :class="embedded ? undefined : 'pa-2 pa-md-4 pa-xl-6'">
     <div class="d-flex align-center flex-wrap ga-2 mb-2 mb-md-4">
-      <h2 class="text-h5">{{ t('mh.invite.title') }}</h2>
+      <h2 class="text-h6 text-md-h5">{{ t('mh.invite.title') }}</h2>
       <v-spacer />
       <!-- FR-11: server-side search over code / target email + status filter.
            FR-116: on a phone the two share a row of their own, under the
@@ -37,15 +37,6 @@
         :aria-label="t('mh.files.columns')"
         @click="colDialogOpen = true"
       />
-      <v-btn
-        variant="outlined"
-        color="primary"
-        :class="{ 'order-2 flex-grow-1': xs }"
-        @click="showBatchDialog = true"
-      >
-        <v-icon start>mdi-email-multiple</v-icon>
-        {{ t('mh.invite.batch') }}
-      </v-btn>
       <v-btn color="primary" :class="{ 'order-2 flex-grow-1': xs }" @click="showCreateDialog = true">
         <v-icon start>mdi-plus</v-icon>
         {{ t('mh.invite.create') }}
@@ -107,7 +98,7 @@
                   <div v-if="isOpen(item.id)" class="pb-2" data-testid="invite-row-details">
                     <code class="text-body-2">{{ item.code }}</code>
                     <div class="text-caption text-medium-emphasis">
-                      {{ $t('mh.phone.inviteUsage', { used: item.use_count, max: item.max_uses ?? $t('mh.invite.unlimited'), date: new Date(item.created_at).toLocaleDateString() }) }}
+                      {{ $t('mh.phone.inviteUsage', { used: item.use_count, max: item.max_uses ?? $t('mh.invite.unlimited'), date: formatCreatedAt(item.created_at) }) }}
                     </div>
                     <v-btn
                       v-if="item.status === 'active'"
@@ -154,7 +145,7 @@
               {{ item.target_email || t('mh.invite.anyone') }}
             </template>
             <template #item.created_at="{ item }">
-              {{ new Date(item.created_at).toLocaleDateString() }}
+              {{ formatCreatedAt(item.created_at) }}
             </template>
             <template #item.actions="{ item }">
               <v-btn
@@ -223,37 +214,33 @@
             </v-card-actions>
           </v-card>
         </v-dialog>
-
-    <!-- Batch invite dialog -->
-    <batch-invite-dialog
-      v-model="showBatchDialog"
-      :tenant-id="tenantId"
-      :roles="roleStore.roles"
-    />
-  </v-container>
+  </component>
 </template>
 
 <script setup lang="ts">
 import { appOrigin } from '@/utils/deployment'
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useDisplay } from 'vuetify'
+import { VContainer } from 'vuetify/components'
 import { useInviteStore } from '@/stores/invite'
-import { useRoleStore } from '@/stores/role'
 import { useAuthStore } from '@/stores/auth'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
 import { useGridColumns } from '@/composables/useGridColumns'
 import { useOpenRows } from '@/composables/useOpenRows'
 import GridColumnPickerDialog from '@/components/common/GridColumnPickerDialog.vue'
-import BatchInviteDialog from '@/components/invite/BatchInviteDialog.vue'
 import { useI18n } from 'vue-i18n'
 
-const { t } = useI18n()
+const props = defineProps<{
+  tenantId?: string
+  embedded?: boolean
+}>()
+
+const { t, locale } = useI18n()
 
 const route = useRoute()
 const inviteStore = useInviteStore()
-const roleStore = useRoleStore()
 const auth = useAuthStore()
 // FR-116 — below 600 px each invite is a stacked row (Vuetify's mobile rows,
 // from the same headers): Uses, Created and Revoke were behind a sideways
@@ -264,15 +251,19 @@ const { isOpen, toggle } = useOpenRows<string>()
 const { showSuccess, showError } = useSnackbar()
 const { rules } = useValidation()
 
-const tenantId = ref(route.params.tenantId as string)
+const tenantId = computed(() => props.tenantId || (route.params.tenantId as string) || '')
 const showCreateDialog = ref(false)
-const showBatchDialog = ref(false)
 const creating = ref(false)
 
 const inviteType = ref<'link' | 'email'>('link')
 const targetEmail = ref('')
 const maxUses = ref<number | undefined>(undefined)
 const expiresInHours = ref<number | undefined>(undefined)
+
+function formatCreatedAt(iso: string): string {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString(locale.value)
+}
 
 // ── grid state (devices-grid kit, FR-11) ───────────────────────────
 
@@ -350,10 +341,11 @@ watch(gridStatus, () => {
   else fetchGrid()
 })
 
-// Batch creation happens inside the dialog — refresh the grid when it
-// closes so new rows appear without a manual reload.
-watch(showBatchDialog, (open) => {
-  if (!open) fetchGrid()
+watch(tenantId, (tid, prev) => {
+  if (tid && prev && tid !== prev) {
+    if (gridPage.value !== 1) gridPage.value = 1
+    else fetchGrid()
+  }
 })
 
 function statusColor(status: string) {
@@ -406,12 +398,6 @@ async function handleRevoke(inviteId: string) {
     showError(e instanceof Error ? e.message : t('mh.invite.revokeFailed'))
   }
 }
-
-onMounted(() => {
-  // The grid's own fetch fires from @update:options on mount — only the
-  // roles (for the batch dialog) load here.
-  roleStore.fetchRoles(tenantId.value)
-})
 </script>
 
 <style scoped>

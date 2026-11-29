@@ -4,9 +4,9 @@
   <v-container fluid class="pa-2 pa-md-4 pa-xl-6">
     <div class="d-flex align-center flex-wrap mb-2 mb-md-4" style="gap: 12px">
       <div>
-        <h1 class="text-h5 text-md-h4">Observability</h1>
+        <h1 class="text-h5 text-md-h4">{{ t('mh.obs.title') }}</h1>
         <p class="text-subtitle-2 text-medium-emphasis mb-0">
-          Relay cluster and orgs — platform view
+          {{ t('mh.obs.subtitle') }}
         </p>
       </div>
       <v-spacer />
@@ -14,12 +14,16 @@
     </div>
 
     <v-alert v-if="!isPlatformAdmin" type="info" variant="tonal" class="mt-4">
-      This page is limited to platform operators.
+      {{ t('mh.obs.adminOnly') }}
     </v-alert>
 
     <template v-else>
+      <v-alert v-if="loadError" type="error" variant="tonal" density="compact" class="mb-4">
+        {{ t('mh.obs.loadError') }}
+      </v-alert>
+
       <!-- ── Relay fleet ─────────────────────────────────────────────── -->
-      <h2 class="text-h6 mb-2">Relay fleet (coturn + DERP)</h2>
+      <h2 class="text-h6 mb-2">{{ t('mh.obs.relay.title') }}</h2>
       <v-row dense>
         <v-col
           v-for="r in regionCards"
@@ -38,7 +42,7 @@
               <div class="d-flex align-center">
                 <span class="text-subtitle-1 font-weight-medium">{{ r.id }}</span>
                 <span v-if="r.workers > 1" class="text-caption text-medium-emphasis ml-2">
-                  {{ r.workers }} workers
+                  {{ t('mh.obs.relay.workers', { n: r.workers }) }}
                 </span>
                 <v-spacer />
                 <v-chip
@@ -46,29 +50,41 @@
                   size="x-small"
                   color="grey"
                   variant="tonal"
-                >not monitored</v-chip>
+                >{{ t('mh.obs.relay.st.notMonitored') }}</v-chip>
                 <v-chip
                   v-else-if="r.healthy === false"
                   size="x-small"
                   color="error"
-                >down</v-chip>
-                <v-chip v-else-if="r.busy" size="x-small" color="warning">busy</v-chip>
-                <v-chip v-else size="x-small" color="success" variant="tonal">ok</v-chip>
+                >{{ t('mh.obs.relay.st.down') }}</v-chip>
+                <v-chip v-else-if="r.busy" size="x-small" color="warning">{{ t('mh.obs.relay.st.busy') }}</v-chip>
+                <v-chip v-else size="x-small" color="success" variant="tonal">{{ t('mh.obs.relay.st.ok') }}</v-chip>
               </div>
               <div class="text-caption text-medium-emphasis mt-1" style="min-height: 40px">
                 <template v-if="r.monitored && r.latest">
-                  load {{ fmt(r.latest.load1) }} · tx {{ fmt(r.latest.tx_mbps) }} Mbps · rx
-                  {{ fmt(r.latest.rx_mbps) }} Mbps<br />
-                  mem free {{ fmtPct(r.latest.mem_available_pct) }} · allocs
-                  {{ fmt(r.latest.allocations) }} · derp {{ fmt(r.latest.derp_registrations) }}
+                  {{
+                    t('mh.obs.relay.metricLine1', {
+                      load: fmt(r.latest.load1),
+                      tx: fmt(r.latest.tx_mbps),
+                      rx: fmt(r.latest.rx_mbps),
+                    })
+                  }}<br />
+                  {{
+                    t('mh.obs.relay.metricLine2', {
+                      mem: fmtPct(r.latest.mem_available_pct),
+                      allocs: fmt(r.latest.allocations),
+                      derp: fmt(r.latest.derp_registrations),
+                    })
+                  }}
                   <br />
-                  poll rtt {{ fmt(r.latest.poll_rtt_ms) }} ms
-                  <template v-if="r.agentRtt"> · fleet rtt {{ fmt(r.agentRtt) }} ms</template>
+                  {{ t('mh.obs.relay.pollRtt', { rtt: fmt(r.latest.poll_rtt_ms) }) }}
+                  <template v-if="r.agentRtt">
+                    · {{ t('mh.obs.relay.fleetRtt', { rtt: fmt(r.agentRtt) }) }}
+                  </template>
                 </template>
                 <template v-else-if="!r.monitored">
-                  no /stats endpoint (central fleet) — TURN still served
+                  {{ t('mh.obs.relay.noStatsEndpoint') }}
                 </template>
-                <template v-else>no samples yet</template>
+                <template v-else>{{ t('mh.obs.relay.noSamples') }}</template>
               </div>
             </v-card-text>
           </v-card>
@@ -79,15 +95,12 @@
         <v-col cols="12" md="6">
           <v-card>
             <v-card-title class="text-subtitle-1">
-              {{ selectedRegion }} — availability &amp; latency
+              {{ t('mh.obs.relay.availTitle', { region: selectedRegion }) }}
             </v-card-title>
             <v-card-text>
               <time-series-chart
                 :points="history?.series ?? []"
-                :series="[
-                  { key: 'healthy_pct', label: 'Healthy %' },
-                  { key: 'poll_rtt_ms', label: 'Poll RTT ms' },
-                ]"
+                :series="availSeries"
               />
             </v-card-text>
           </v-card>
@@ -95,28 +108,23 @@
         <v-col cols="12" md="6">
           <v-card>
             <v-card-title class="text-subtitle-1">
-              {{ selectedRegion }} — load &amp; traffic
+              {{ t('mh.obs.relay.loadTitle', { region: selectedRegion }) }}
             </v-card-title>
             <v-card-text>
               <time-series-chart
                 :points="history?.series ?? []"
-                :series="[
-                  { key: 'load1', label: 'load1' },
-                  { key: 'tx_mbps', label: 'TX Mbps' },
-                  { key: 'rx_mbps', label: 'RX Mbps' },
-                  { key: 'allocations', label: 'TURN allocs' },
-                ]"
+                :series="loadSeries"
               />
             </v-card-text>
           </v-card>
         </v-col>
       </v-row>
 
-      <!-- ── Cost & usage (FR-20 P5) ─────────────────────────────────── -->
+      <!-- ── Relay usage ─────────────────────────────────────────────── -->
       <div class="d-flex align-center mt-6 mb-2" style="gap: 12px">
-        <h2 class="text-h6">Relay usage &amp; cost</h2>
+        <h2 class="text-h6">{{ t('mh.obs.usage.title') }}</h2>
         <span class="text-caption text-medium-emphasis">
-          measured over {{ range }}
+          {{ t('mh.obs.usage.measuredOver', { range }) }}
         </span>
       </div>
 
@@ -124,18 +132,13 @@
         <v-col cols="12" sm="6" md="4">
           <v-card>
             <v-card-text>
-              <div class="text-caption text-medium-emphasis">Relayed connections</div>
+              <div class="text-caption text-medium-emphasis">{{ t('mh.obs.usage.relayedConnections') }}</div>
               <div class="text-h5">
                 <template v-if="relayedPct !== null">{{ relayedPct }}%</template>
-                <span v-else class="text-medium-emphasis text-h6">no reporters</span>
+                <span v-else class="text-medium-emphasis text-h6">{{ t('mh.obs.usage.noReporters') }}</span>
               </div>
               <div class="text-caption text-medium-emphasis mt-1">
-                share of peer links currently <em>on</em> a relay carrier.
-                <strong>Connections, not bytes</strong> — direct traffic is
-                deliberately never measured, so a byte share is not computable.
-                Agent-reported, and it counts freshly-created pairs that
-                start relayed and are still upgrading, so read the trend
-                rather than the absolute.
+                {{ t('mh.obs.usage.relayedHint') }}
               </div>
             </v-card-text>
           </v-card>
@@ -146,53 +149,23 @@
             <v-card-text>
               <div class="text-caption text-medium-emphasis">{{ m.label }}</div>
               <div v-if="!m.monitored" class="text-h6 text-medium-emphasis">
-                not monitored
+                {{ t('mh.obs.relay.st.notMonitored') }}
               </div>
               <div v-else class="text-h5">{{ m.total }}</div>
               <div class="text-caption text-medium-emphasis mt-1">
                 <template v-if="!m.monitored">{{ m.why }}</template>
-                <template v-else-if="m.cost !== null">{{ m.cost }} over {{ range }}</template>
-                <template v-else>not priced — set it in config/relay-costs.toml</template>
+                <template v-else>{{ t('mh.obs.usage.volumeOverRange', { range }) }}</template>
               </div>
             </v-card-text>
           </v-card>
         </v-col>
       </v-row>
 
-      <v-alert
-        v-if="cost && cost.enabled && !cost.priced"
-        type="info"
-        variant="tonal"
-        density="compact"
-        class="mt-2"
-      >
-        No unit costs are configured, so every cost below reads
-        <strong>not priced</strong> rather than 0.00. Set them in
-        <code>config/relay-costs.toml</code> (or <code>MESHHARBOR__RELAY_COSTS__*</code>).
-      </v-alert>
-
-      <v-card class="mt-2">
-        <v-data-table
-          :headers="costHeaders"
-          :items="costRows"
-          :items-per-page="10"
-          density="compact"
-          class="text-body-2"
-        >
-          <template #item.relay="{ item }">{{ item.relay }}</template>
-          <template #item.cost="{ item }">
-            <span :class="item.cost === null ? 'text-medium-emphasis' : ''">
-              {{ item.cost === null ? 'not priced' : item.cost }}
-            </span>
-          </template>
-        </v-data-table>
-      </v-card>
-
       <!-- ── Orgs ────────────────────────────────────────────────────── -->
       <div class="d-flex align-center mt-6 mb-2" style="gap: 12px">
-        <h2 class="text-h6">Organizations</h2>
+        <h2 class="text-h6">{{ t('mh.obs.orgs.title') }}</h2>
         <span class="text-caption text-medium-emphasis">
-          {{ orgRows.length }} of {{ allOrgRows.length }}
+          {{ t('mh.obs.orgs.countOf', { shown: orgRows.length, total: allOrgRows.length }) }}
         </span>
         <v-spacer />
         <v-switch
@@ -200,16 +173,16 @@
           density="compact"
           hide-details
           color="primary"
-          :label="`Show inactive (${inactiveCount})`"
+          :label="t('mh.obs.orgs.showInactive', { n: inactiveCount })"
         />
       </div>
       <v-card>
         <v-table density="compact" class="table-stack-xs table-stack-xs--compact">
           <thead>
             <tr>
-              <th>Org</th>
-              <th class="text-right">Members</th>
-              <th class="text-right">Machines online</th>
+              <th>{{ t('mh.obs.orgs.col.org') }}</th>
+              <th class="text-right">{{ t('mh.obs.orgs.col.members') }}</th>
+              <th class="text-right">{{ t('mh.obs.orgs.col.machinesOnline') }}</th>
               <th />
             </tr>
           </thead>
@@ -217,24 +190,26 @@
             <tr v-for="o in orgRows" :key="o.id" :class="{ 'text-medium-emphasis': !o.active }">
               <td>
                 {{ o.name }}
-                <v-chip v-if="!o.active" size="x-small" variant="tonal" class="ml-2">idle</v-chip>
+                <v-chip v-if="!o.active" size="x-small" variant="tonal" class="ml-2">
+                  {{ t('mh.obs.orgs.idle') }}
+                </v-chip>
               </td>
-              <td class="text-right" data-label="Members">{{ o.members }}</td>
-              <td class="text-right" data-label="Online">{{ o.online }} / {{ o.total }}</td>
+              <td class="text-right" :data-label="t('mh.obs.orgs.col.members')">{{ o.members }}</td>
+              <td class="text-right" :data-label="t('mh.obs.orgs.col.online')">{{ o.online }} / {{ o.total }}</td>
               <td class="text-right">
                 <v-btn
                   size="x-small"
                   variant="tonal"
                   @click="selectOrg(o.id)"
-                >inspect</v-btn>
+                >{{ t('mh.obs.orgs.inspect') }}</v-btn>
               </td>
             </tr>
             <tr v-if="orgRows.length === 0">
               <td colspan="4" class="text-medium-emphasis">
                 {{
                   allOrgRows.length
-                    ? 'No active organizations — toggle "Show inactive" to see the rest'
-                    : 'No organizations yet'
+                    ? t('mh.obs.orgs.emptyFiltered')
+                    : t('mh.obs.orgs.empty')
                 }}
               </td>
             </tr>
@@ -246,12 +221,12 @@
         <v-col cols="12" md="6">
           <v-card>
             <v-card-title class="text-subtitle-1">
-              {{ orgName(selectedOrg) }} — machines online
+              {{ t('mh.obs.orgs.machinesChartTitle', { org: orgName(selectedOrg) }) }}
             </v-card-title>
             <v-card-text>
               <time-series-chart
                 :points="orgMachines?.series ?? []"
-                :series="[{ key: 'online', label: 'Online' }]"
+                :series="orgOnlineSeries"
                 area
               />
             </v-card-text>
@@ -260,27 +235,24 @@
       </v-row>
 
       <!-- ── Users / sessions ────────────────────────────────────────── -->
-      <h2 class="text-h6 mt-6 mb-2">Users &amp; sessions</h2>
+      <h2 class="text-h6 mt-6 mb-2">{{ t('mh.obs.sessions.title') }}</h2>
       <v-row>
         <v-col cols="12" md="8">
           <v-card>
-            <v-card-title class="text-subtitle-1">Connections</v-card-title>
+            <v-card-title class="text-subtitle-1">{{ t('mh.obs.sessions.connections') }}</v-card-title>
             <v-card-text>
               <time-series-chart
                 :points="users?.series ?? []"
-                :series="[
-                  { key: 'sessions', label: 'Sessions' },
-                  { key: 'users', label: 'Distinct users' },
-                ]"
+                :series="sessionSeries"
                 area
-                empty-text="No sessions recorded in this range"
+                :empty-text="t('mh.obs.sessions.emptyRange')"
               />
             </v-card-text>
           </v-card>
         </v-col>
         <v-col cols="12" md="4">
           <v-card>
-            <v-card-title class="text-subtitle-1">Session length</v-card-title>
+            <v-card-title class="text-subtitle-1">{{ t('mh.obs.sessions.lengthTitle') }}</v-card-title>
             <v-card-text>
               <v-table density="compact">
                 <tbody>
@@ -289,62 +261,7 @@
                     <td class="text-right">{{ d.sessions }}</td>
                   </tr>
                   <tr v-if="!durationRows.length">
-                    <td class="text-medium-emphasis">No sessions yet</td>
-                  </tr>
-                </tbody>
-              </v-table>
-            </v-card-text>
-          </v-card>
-        </v-col>
-      </v-row>
-
-      <v-row dense>
-        <v-col v-for="b in breakdowns" :key="b.title" cols="12" sm="6" md="3">
-          <v-card>
-            <v-card-title class="text-subtitle-1">
-              {{ b.title }}
-              <span
-                v-if="b.title === 'Countries' && users && users.geoip === false"
-                class="text-caption text-medium-emphasis ml-2"
-              >no GeoIP database</span>
-            </v-card-title>
-            <v-card-text class="pt-0">
-              <v-table density="compact">
-                <tbody>
-                  <tr v-for="row in b.rows" :key="row.key">
-                    <td>{{ row.key }}</td>
-                    <td class="text-right">{{ row.sessions }}</td>
-                  </tr>
-                  <tr v-if="!b.rows.length">
-                    <td class="text-medium-emphasis">—</td>
-                  </tr>
-                </tbody>
-              </v-table>
-              <div
-                v-if="b.title === 'Countries' && countryCredit"
-                class="text-caption text-medium-emphasis mt-2"
-              >
-                <a :href="countryCredit.href" target="_blank" rel="noopener noreferrer">{{
-                  countryCredit.text
-                }}</a>
-              </div>
-            </v-card-text>
-          </v-card>
-        </v-col>
-        <v-col cols="12" sm="6" md="3">
-          <v-card>
-            <v-card-title class="text-subtitle-1">Top pages</v-card-title>
-            <v-card-text class="pt-0">
-              <v-table density="compact">
-                <tbody>
-                  <tr v-for="p in users?.pages ?? []" :key="p.path">
-                    <td class="text-truncate" style="max-width: 160px" :title="p.path">
-                      {{ p.path }}
-                    </td>
-                    <td class="text-right">{{ p.views }}</td>
-                  </tr>
-                  <tr v-if="!(users?.pages ?? []).length">
-                    <td class="text-medium-emphasis">—</td>
+                    <td class="text-medium-emphasis">{{ t('mh.obs.sessions.empty') }}</td>
                   </tr>
                 </tbody>
               </v-table>
@@ -354,11 +271,10 @@
       </v-row>
 
       <!-- ── Per-user usage (every org) ──────────────────────────────── -->
-      <h2 class="text-h6 mt-6 mb-2">Usage by person</h2>
+      <h2 class="text-h6 mt-6 mb-2">{{ t('mh.obs.people.title') }}</h2>
       <v-card>
         <v-card-subtitle class="pt-3">
-          Minutes and traffic per user across every org. Select someone to see when they
-          viewed which machine, and where.
+          {{ t('mh.obs.people.subtitle') }}
         </v-card-subtitle>
         <v-card-text>
           <usage-panel scope="platform" :range="range" />
@@ -370,6 +286,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import {
   useStatsStore,
@@ -380,11 +297,11 @@ import {
   type UsersPayload,
 } from '@/stores/stats'
 import { usePolling } from '@/composables/usePolling'
-import { geoipCredit } from '@/utils/geoipCredit'
 import TimeSeriesChart from '@/components/stats/TimeSeriesChart.vue'
 import UsagePanel from '@/components/stats/UsagePanel.vue'
 import RangePicker, { type StatsRange } from '@/components/stats/RangePicker.vue'
 
+const { t, te } = useI18n()
 const authStore = useAuthStore()
 const statsStore = useStatsStore()
 
@@ -397,32 +314,48 @@ const history = ref<SeriesPayload | null>(null)
 const orgs = ref<OrgsPayload | null>(null)
 const orgMachines = ref<SeriesPayload | null>(null)
 const users = ref<UsersPayload | null>(null)
+const loadError = ref(false)
 
-const DURATION_LABELS: Record<string, string> = {
-  '0': '< 1 min',
-  '60': '1–5 min',
-  '300': '5–15 min',
-  '900': '15–60 min',
-  '3600': '1–4 h',
-  '14400': '4–24 h',
-  '86400+': '> 24 h',
+const availSeries = computed(() => [
+  { key: 'healthy_pct', label: t('mh.obs.relay.series.healthyPct') },
+  { key: 'poll_rtt_ms', label: t('mh.obs.relay.series.pollRtt') },
+])
+const loadSeries = computed(() => [
+  { key: 'load1', label: t('mh.obs.relay.series.load1') },
+  { key: 'tx_mbps', label: t('mh.obs.relay.series.txMbps') },
+  { key: 'rx_mbps', label: t('mh.obs.relay.series.rxMbps') },
+  { key: 'allocations', label: t('mh.obs.relay.series.turnAllocs') },
+])
+const orgOnlineSeries = computed(() => [{ key: 'online', label: t('mh.obs.orgs.seriesOnline') }])
+const sessionSeries = computed(() => [
+  { key: 'sessions', label: t('mh.obs.sessions.seriesSessions') },
+  { key: 'users', label: t('mh.obs.sessions.seriesUsers') },
+])
+
+const DURATION_KEYS: Record<string, string> = {
+  '0': 'mh.obs.sessions.dur.lt1m',
+  '60': 'mh.obs.sessions.dur.1to5m',
+  '300': 'mh.obs.sessions.dur.5to15m',
+  '900': 'mh.obs.sessions.dur.15to60m',
+  '3600': 'mh.obs.sessions.dur.1to4h',
+  '14400': 'mh.obs.sessions.dur.4to24h',
+  '86400+': 'mh.obs.sessions.dur.gt24h',
 }
 const durationRows = computed(() =>
   (users.value?.durations ?? []).map((d) => ({
-    label: DURATION_LABELS[d.bucket] ?? d.bucket,
+    label: DURATION_KEYS[d.bucket] ? t(DURATION_KEYS[d.bucket]) : d.bucket,
     sessions: d.sessions,
   })),
 )
-const breakdowns = computed(() => [
-  { title: 'Browsers', rows: users.value?.browsers ?? [] },
-  { title: 'Platforms', rows: users.value?.platforms ?? [] },
-  { title: 'Countries', rows: users.value?.countries ?? [] },
-])
-const countryCredit = computed(() => geoipCredit(users.value?.geoip_database))
 
 async function loadRelayCurrent() {
   if (!isPlatformAdmin.value) return
-  await statsStore.fetchRelayCurrent()
+  try {
+    await statsStore.fetchRelayCurrent()
+    loadError.value = false
+  } catch {
+    loadError.value = true
+  }
   if (!selectedRegion.value) {
     const first = regionCards.value.find((r) => r.monitored)
     if (first) selectedRegion.value = first.id
@@ -474,20 +407,7 @@ watch(
   { immediate: true },
 )
 
-const cost = ref<CostPayload | null>(null)
-
-async function loadCost() {
-  cost.value = await statsStore.fetchCost(range.value)
-}
-
-const currency = computed(() => cost.value?.currency ?? '')
-
-function money(v: number | null | undefined): string | null {
-  if (v === null || v === undefined) return null
-  if (v > 0 && v < 0.0001) return `< 0.0001 ${currency.value}`.trim()
-  const digits = v > 0 && v < 0.01 ? 4 : 2
-  return `${v.toFixed(digits)} ${currency.value}`.trim()
-}
+const relayUsage = ref<CostPayload | null>(null)
 
 function gb(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined) return '—'
@@ -495,58 +415,43 @@ function gb(bytes: number | null | undefined): string {
 }
 
 const relayedPct = computed<number | null>(() => {
-  const f = cost.value?.carrier_mix?.relayed_fraction
+  const f = relayUsage.value?.carrier_mix?.relayed_fraction
   return f === null || f === undefined ? null : Math.round(f * 1000) / 10
 })
 
-const METER_LABELS: Record<string, string> = {
-  derp_bytes: 'DERP relayed',
-  turn_bytes: 'TURN relayed',
-}
-
 const fleetMeters = computed(() =>
-  Object.entries(cost.value?.meters ?? {})
+  Object.entries(relayUsage.value?.meters ?? {})
     .filter(([key]) => key !== 'sfu_participant_seconds')
-    .map(([key, m]) => ({
-      key,
-      label: METER_LABELS[key] ?? key,
-      monitored: m.monitored !== false,
-      why: m.why ?? '',
-      total: gb(m.total),
-      cost: money(m.cost),
-    })),
+    .map(([key, m]) => {
+      const labelKey = `mh.obs.usage.meter.${key}`
+      return {
+        key,
+        label: te(labelKey) ? t(labelKey) : key,
+        monitored: m.monitored !== false,
+        why: m.why ?? '',
+        total: gb(m.total),
+      }
+    }),
 )
-
-const costHeaders = [
-  { title: 'Org', key: 'name' },
-  { title: 'Members', key: 'seats' },
-  { title: 'DERP relayed', key: 'relay' },
-  { title: 'Cost', key: 'cost' },
-]
-
-const costRows = computed(() => {
-  const p = cost.value
-  if (!p?.orgs) return []
-  return p.orgs
-    .map((o) => ({
-      name: o.name || o.slug || o.tenant_id,
-      seats: o.seats,
-      relay: gb(o.meters?.derp_bytes?.total ?? 0),
-      cost: money(o.cost),
-      _sort: o.cost ?? -1,
-    }))
-    .sort((a, b) => b._sort - a._sort)
-})
 
 watch(
   [isPlatformAdmin, range],
   async () => {
     if (!isPlatformAdmin.value) return
-    orgs.value = await statsStore.fetchOrgs().catch(() => null)
-    await loadCost().catch(() => {
-      cost.value = null
+    let failed = false
+    orgs.value = await statsStore.fetchOrgs().catch(() => {
+      failed = true
+      return null
     })
-    users.value = await statsStore.fetchUsers(range.value).catch(() => null)
+    relayUsage.value = await statsStore.fetchCost(range.value).catch(() => {
+      failed = true
+      return null
+    })
+    users.value = await statsStore.fetchUsers(range.value).catch(() => {
+      failed = true
+      return null
+    })
+    loadError.value = failed
     if (selectedOrg.value) await selectOrg(selectedOrg.value)
   },
   { immediate: true },
@@ -569,13 +474,13 @@ const allOrgRows = computed<OrgRow[]>(() => {
   const m = new Map((o.machines ?? []).map((x) => [x.tenant_id, x]))
   const mem = new Map((o.members ?? []).map((x) => [x.tenant_id, x]))
   return o.tenants
-    .map((t) => {
-      const total = m.get(t.id)?.total ?? 0
-      const members = mem.get(t.id)?.members ?? 0
+    .map((tenant) => {
+      const total = m.get(tenant.id)?.total ?? 0
+      const members = mem.get(tenant.id)?.members ?? 0
       return {
-        id: t.id,
-        name: t.name,
-        online: m.get(t.id)?.online ?? 0,
+        id: tenant.id,
+        name: tenant.name,
+        online: m.get(tenant.id)?.online ?? 0,
         total,
         members,
         active: total > 0 || members > 2,

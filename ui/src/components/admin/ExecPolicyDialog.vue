@@ -218,7 +218,7 @@ const emit = defineEmits<{
   (e: 'saved'): void
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const { fullscreen } = useResponsiveDialog()
 const open = computed({
   get: () => props.modelValue,
@@ -235,7 +235,7 @@ const anchored = computed(() => !!agent.value?.exec_anchor)
 const anchoredWhen = computed(() => {
   const at = agent.value?.exec_anchor?.anchored_at
   const d = at ? new Date(at) : null
-  return d && !Number.isNaN(d.getTime()) ? d.toLocaleDateString() : ''
+  return d && !Number.isNaN(d.getTime()) ? d.toLocaleDateString(String(locale.value)) : ''
 })
 const unanchoring = ref(false)
 const unanchorError = ref<string | null>(null)

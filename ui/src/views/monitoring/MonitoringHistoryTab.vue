@@ -187,7 +187,7 @@
                 <PartyAttributionCell :party="group.target" />
                 <div class="group-header__stats">
                   <v-chip size="x-small" color="primary" variant="tonal">
-                    {{ t('mh.monitoring.history.sessionCount', { count: group.rows.length }) }}
+                    {{ t('mh.monitoring.history.sessionCount', { count: group.rows.length }, group.rows.length) }}
                   </v-chip>
                   <v-chip v-if="group.remoteCount > 0" size="x-small" color="teal" variant="outlined">
                     {{ t('mh.monitoring.kind.remote') }} {{ group.remoteCount }}
@@ -237,10 +237,10 @@
                           {{ statusLabel(row.status) }}
                         </v-chip>
                         <span v-if="row.end_reason" class="text-caption text-medium-emphasis">
-                          {{ row.end_reason }}
+                          {{ formatMonitoringReason(row.end_reason) }}
                         </span>
                         <span v-if="row.denied_reason" class="text-caption text-error">
-                          {{ row.denied_reason }}
+                          {{ formatMonitoringReason(row.denied_reason) }}
                         </span>
                       </div>
                     </td>
@@ -257,15 +257,15 @@
                     <td>
                       <div class="d-flex flex-column ga-1 py-1 text-caption">
                         <span v-if="row.kind === 'remote' && row.carrier" class="text-medium-emphasis">
-                          {{ row.carrier }}
+                          {{ formatMonitoringCarrier(row.carrier) }}
                         </span>
                         <span v-if="row.kind === 'remote' && row.stats" class="text-medium-emphasis mono">
                           ↑{{ formatMonitoringBytes(row.stats.bytes_sent) }}
                           ↓{{ formatMonitoringBytes(row.stats.bytes_recv) }}
                         </span>
-                        <span v-if="row.kind === 'ssh' && row.account_mode" class="text-medium-emphasis">
-                          {{ row.account_mode }}
-                          <template v-if="row.ran_as">({{ row.ran_as }})</template>
+                        <span v-if="row.kind === 'ssh' && (row.account_mode || row.ran_as)" class="text-medium-emphasis">
+                          {{ formatMonitoringAccountMode(row.account_mode) }}
+                          <template v-if="row.ran_as">({{ formatMonitoringRanAs(row.ran_as) }})</template>
                         </span>
                         <v-btn
                           v-if="row.kind === 'ssh' && row.grant_id"
@@ -332,8 +332,8 @@
                 <v-chip size="x-small" variant="flat" :color="statusColor(row.status)" style="width: fit-content">
                   {{ statusLabel(row.status) }}
                 </v-chip>
-                <span v-if="row.end_reason" class="text-caption text-medium-emphasis">{{ row.end_reason }}</span>
-                <span v-if="row.denied_reason" class="text-caption text-error">{{ row.denied_reason }}</span>
+                <span v-if="row.end_reason" class="text-caption text-medium-emphasis">{{ formatMonitoringReason(row.end_reason) }}</span>
+                <span v-if="row.denied_reason" class="text-caption text-error">{{ formatMonitoringReason(row.denied_reason) }}</span>
               </div>
             </td>
             <td>
@@ -346,13 +346,14 @@
             </td>
             <td>
               <div class="d-flex flex-column ga-1 py-1 text-caption">
-                <span v-if="row.kind === 'remote' && row.carrier" class="text-medium-emphasis">{{ row.carrier }}</span>
+                <span v-if="row.kind === 'remote' && row.carrier" class="text-medium-emphasis">{{ formatMonitoringCarrier(row.carrier) }}</span>
                 <span v-if="row.kind === 'remote' && row.stats" class="text-medium-emphasis mono">
                   ↑{{ formatMonitoringBytes(row.stats.bytes_sent) }}
                   ↓{{ formatMonitoringBytes(row.stats.bytes_recv) }}
                 </span>
-                <span v-if="row.kind === 'ssh' && row.account_mode" class="text-medium-emphasis">
-                  {{ row.account_mode }}
+                <span v-if="row.kind === 'ssh' && (row.account_mode || row.ran_as)" class="text-medium-emphasis">
+                  {{ formatMonitoringAccountMode(row.account_mode) }}
+                  <template v-if="row.ran_as">({{ formatMonitoringRanAs(row.ran_as) }})</template>
                 </span>
                 <v-btn
                   v-if="row.kind === 'ssh' && row.grant_id"
@@ -417,17 +418,17 @@
               <tr v-for="ev in timelineItems" :key="ev.id || `${ev.at}-${ev.kind}`">
                 <td class="text-caption mono">{{ formatTime(ev.at) }}</td>
                 <td>
-                  <v-chip size="x-small" variant="tonal">{{ ev.kind }}</v-chip>
+                  <v-chip size="x-small" variant="tonal">{{ formatSshActivityKind(ev.kind) }}</v-chip>
                 </td>
                 <td class="text-caption mono" style="word-break: break-all">
                   {{ ev.detail || '—' }}
                   <span v-if="ev.exit_code !== undefined" class="text-medium-emphasis ml-1">
-                    (exit {{ ev.exit_code }})
+                    ({{ t('mh.audit.exit', { code: ev.exit_code }) }})
                   </span>
                 </td>
                 <td>
                   <v-chip size="x-small" :color="ev.allowed ? 'success' : 'error'" variant="flat">
-                    {{ ev.allowed ? 'OK' : 'DENY' }}
+                    {{ ev.allowed ? t('mh.monitoring.history.resultOk') : t('mh.monitoring.history.resultDeny') }}
                   </v-chip>
                 </td>
               </tr>
@@ -448,8 +449,13 @@ import { useI18n } from 'vue-i18n'
 import {
   fetchMonitoringHistory,
   fetchSshGrantActivities,
+  formatMonitoringAccountMode,
   formatMonitoringBytes,
+  formatMonitoringCarrier,
   formatMonitoringDuration,
+  formatMonitoringRanAs,
+  formatMonitoringReason,
+  formatSshActivityKind,
   type HistoryMonitoringItem,
   type PartyAttribution,
   type SshGrantActivityItem,
@@ -460,7 +466,7 @@ const props = defineProps<{
   tenantId: string
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const items = ref<HistoryMonitoringItem[]>([])
 const total = ref(0)
@@ -560,7 +566,7 @@ function toDurationSecs(raw: string): number | undefined {
 function formatTime(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString()
+  return d.toLocaleString(String(locale.value))
 }
 
 function statusColor(status: string): string {

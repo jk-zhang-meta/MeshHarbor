@@ -1,86 +1,170 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <template>
-  <v-container>
-    <h1 class="text-h5 mb-3">{{ $t('mh.mine.title') }}</h1>
-    <p class="mb-3">{{ $t('mh.mine.intro') }}</p>
-    <v-alert v-if="error" type="warning" class="mb-3" data-testid="personal-devices-error">{{ error }}</v-alert>
-    <v-btn :loading="loading" class="mb-3" data-testid="personal-refresh" @click="load">{{ $t('mh.mine.refresh') }}</v-btn>
-    <v-row>
-      <v-col cols="12" md="4"><v-card variant="tonal" class="pa-4"><h2 class="text-subtitle-1">{{ $t('mh.mine.myDevices') }}</h2><strong class="text-h4" data-testid="owned-device-count">{{ owned?.total ?? '—' }}</strong><p>{{ $t('mh.mine.ownedHint') }}</p></v-card></v-col>
-      <v-col v-for="bucket in buckets" :key="bucket.key" cols="12" md="4"><v-card variant="tonal" class="pa-4"><h2 class="text-subtitle-1">{{ $t(bucket.label) }}</h2><strong class="text-h4" :data-testid="bucket.key + '-device-count'">{{ summary?.[bucket.key].active_devices ?? '—' }}</strong><p>{{ $t('mh.mine.distinctHint') }}</p><p :data-testid="bucket.key + '-record-count'">{{ $t('mh.mine.grants', { current: summary?.[bucket.key].active_grants ?? '—', retained: summary?.[bucket.key].total_records ?? '—' }) }}</p><p>{{ $t('mh.mine.expiredRevoked', { expired: summary?.[bucket.key].expired_records ?? '—', revoked: summary?.[bucket.key].revoked_records ?? '—' }) }}</p></v-card></v-col>
-    </v-row>
-    <p class="text-body-2 my-3">{{ $t('mh.mine.countNote') }}</p>
-    <h2 class="text-h6 mt-4">{{ $t('mh.mine.ownedTable') }}</h2>
-    <v-progress-linear v-if="loading" indeterminate />
-    <v-table data-testid="owned-devices-table"><thead><tr><th>{{ $t('mh.mine.col.device') }}</th><th>{{ $t('mh.mine.col.registered') }}</th><th>{{ $t('mh.mine.col.os') }}</th><th>{{ $t('mh.mine.col.status') }}</th><th>{{ $t('mh.dev.col.location') }}</th><th>{{ $t('mh.mine.col.org') }}</th><th>{{ $t('mh.mine.col.access') }}</th></tr></thead><tbody>
-      <tr v-for="device in owned?.items ?? []" :key="device.id">
-        <td>
-          <div class="d-flex align-center flex-wrap ga-1">
-            <span>{{ device.name }}</span>
-            <v-chip
-              v-if="rowZone(device).hasZone"
-              size="x-small"
-              :color="zoneChipColor(rowZone(device))"
-              variant="tonal"
-              :prepend-icon="zoneChipIcon(rowZone(device))"
-              :title="formatZoneTooltip(rowZone(device), $t)"
-              :data-zone-source="rowZone(device).zoneSource || undefined"
-              data-testid="owned-device-zone-badge"
-            >
-              {{ formatZoneChipLabel(rowZone(device), $t) }}
-            </v-chip>
-          </div>
-          <code>{{ device.id }}</code>
-        </td>
-        <td>{{ device.machine_name }}</td>
-        <td>{{ device.os }}</td>
-        <td>{{ device.status }}</td>
-        <td>
-          <div v-if="rowLocation(device).hasAny" class="device-loc-cell" data-testid="owned-device-location-cell">
-            <div class="device-loc-primary">
-              <span v-if="rowLocation(device).countryCode" class="geo-code-pill">{{ rowLocation(device).countryCode }}</span>
-              <span class="text-caption font-weight-medium">{{ rowLocation(device).locationText || '—' }}</span>
-            </div>
-            <div
-              v-if="rowLocation(device).physicalIp"
-              class="device-loc-ip text-caption text-medium-emphasis text-mono"
-              data-testid="owned-device-physical-ip"
-            >
-              <span class="mr-1">{{ $t('mh.dev.physicalEgress') }}:</span>
-              <span>{{ rowLocation(device).physicalIp }}</span>
-            </div>
-            <div class="device-loc-ip text-caption text-medium-emphasis text-mono">
-              <span v-if="rowLocation(device).physicalIp" class="mr-1">{{ $t('mh.dev.currentEgress') }}:</span>
-              <span>{{ rowLocation(device).publicIp || '—' }}</span>
-              <v-btn
-                v-if="rowLocation(device).publicIp"
-                :icon="copiedIp === rowLocation(device).publicIp ? 'mdi-check' : 'mdi-content-copy'"
+  <v-container fluid class="pa-2 pa-md-4 pa-xl-6">
+    <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+      <div>
+        <h1 class="text-h5 text-md-h4">{{ $t('mh.mine.title') }}</h1>
+        <p class="text-body-2 text-medium-emphasis mt-1 mb-0">{{ $t('mh.mine.intro') }}</p>
+      </div>
+    </div>
+
+    <v-tabs
+      :model-value="activeTab"
+      color="primary"
+      density="comfortable"
+      class="mb-4"
+      data-testid="personal-tabs"
+      @update:model-value="selectTab"
+    >
+      <v-tab value="devices" prepend-icon="mdi-laptop" data-testid="personal-tab-devices">
+        {{ $t('mh.mine.myDevices') }}
+      </v-tab>
+      <v-tab value="shares" prepend-icon="mdi-share-variant-outline" data-testid="personal-tab-shares">
+        {{ $t('mh.shares.title') }}
+      </v-tab>
+    </v-tabs>
+
+    <template v-if="activeTab === 'devices'">
+      <v-alert v-if="error" type="warning" class="mb-3" data-testid="personal-devices-error">{{ error }}</v-alert>
+      <v-btn :loading="loading" class="mb-3" data-testid="personal-refresh" @click="load">{{ $t('mh.mine.refresh') }}</v-btn>
+      <v-row>
+        <v-col cols="12" md="4">
+          <v-card variant="tonal" class="pa-4">
+            <h2 class="text-subtitle-1">{{ $t('mh.mine.myDevices') }}</h2>
+            <strong class="text-h4" data-testid="owned-device-count">{{ owned?.total ?? '—' }}</strong>
+            <p>{{ $t('mh.mine.ownedHint') }}</p>
+          </v-card>
+        </v-col>
+        <v-col v-for="bucket in buckets" :key="bucket.key" cols="12" md="4">
+          <v-card variant="tonal" class="pa-4">
+            <h2 class="text-subtitle-1">{{ $t(bucket.label) }}</h2>
+            <strong class="text-h4" :data-testid="bucket.key + '-device-count'">{{ summary?.[bucket.key].active_devices ?? '—' }}</strong>
+            <p>{{ $t('mh.mine.distinctHint') }}</p>
+            <p :data-testid="bucket.key + '-record-count'">{{ $t('mh.mine.grants', { current: summary?.[bucket.key].active_grants ?? '—', retained: summary?.[bucket.key].total_records ?? '—' }) }}</p>
+            <p>{{ $t('mh.mine.expiredRevoked', { expired: summary?.[bucket.key].expired_records ?? '—', revoked: summary?.[bucket.key].revoked_records ?? '—' }) }}</p>
+          </v-card>
+        </v-col>
+      </v-row>
+      <p class="text-body-2 my-3">{{ $t('mh.mine.countNote') }}</p>
+      <h2 class="text-h6 mt-4">{{ $t('mh.mine.ownedTable') }}</h2>
+      <v-progress-linear v-if="loading" indeterminate />
+      <v-table data-testid="owned-devices-table">
+        <thead>
+          <tr>
+            <th>{{ $t('mh.mine.col.device') }}</th>
+            <th>{{ $t('mh.mine.col.registered') }}</th>
+            <th>{{ $t('mh.mine.col.os') }}</th>
+            <th>{{ $t('mh.mine.col.status') }}</th>
+            <th>{{ $t('mh.dev.col.location') }}</th>
+            <th>{{ $t('mh.mine.col.org') }}</th>
+            <th>{{ $t('mh.mine.col.access') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="device in owned?.items ?? []" :key="device.id">
+            <td>
+              <div class="d-flex align-center flex-wrap ga-1">
+                <span>{{ device.name }}</span>
+                <v-chip
+                  v-if="rowZone(device).hasZone"
+                  size="x-small"
+                  :color="zoneChipColor(rowZone(device))"
+                  variant="tonal"
+                  :prepend-icon="zoneChipIcon(rowZone(device))"
+                  :title="formatZoneTooltip(rowZone(device), $t)"
+                  :data-zone-source="rowZone(device).zoneSource || undefined"
+                  data-testid="owned-device-zone-badge"
+                >
+                  {{ formatZoneChipLabel(rowZone(device), $t) }}
+                </v-chip>
+              </div>
+              <code>{{ device.id }}</code>
+            </td>
+            <td>{{ device.machine_name }}</td>
+            <td>{{ device.os }}</td>
+            <td>
+              <v-chip
                 size="x-small"
-                variant="text"
-                density="compact"
-                :color="copiedIp === rowLocation(device).publicIp ? 'success' : undefined"
-                class="ml-1 device-loc-copy"
-                :aria-label="$t('mh.dev.copyIpFor', { name: device.name })"
-                :title="$t('mh.dev.copyIp')"
-                @click="copyPublicIp(rowLocation(device).publicIp)"
-              />
-            </div>
-          </div>
-          <span v-else class="text-caption text-medium-emphasis" data-testid="owned-device-location-empty">—</span>
-        </td>
-        <td><code>{{ device.tenant_id }}</code></td>
-        <td><v-btn size="small" :disabled="device.status !== 'online'" :to="nativeDesktop ? undefined : { name: 'agent-remote', params: { tenantId: device.tenant_id, agentId: device.id } }" :href="nativeDesktop ? remoteUrl(device) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.mine.openDesktop') }}</v-btn> <v-btn size="small" variant="tonal" class="ml-1" :data-testid="'share-device-' + device.id" :to="{ path: '/device-shares', query: { ...(nativeDesktop ? { desktop: '1' } : {}), direction: 'sent', share_device: device.id } }">{{ $t('mh.mine.share') }}</v-btn></td>
-      </tr>
-      <tr v-if="owned && owned.items.length === 0"><td colspan="7">{{ owned.total === 0 ? $t('mh.mine.noneOwned') : $t('mh.mine.nonePage') }}</td></tr>
-    </tbody></v-table>
-    <v-pagination v-if="owned && owned.total > 25" v-model="page" :length="Math.ceil(owned.total / 25)" :disabled="loading" />
-    <p class="text-body-2 mt-2">{{ $t('mh.mine.footer') }}</p>
-    <device-shares-view class="mt-6" />
+                variant="tonal"
+                :color="deviceStatusColor(device.status)"
+                data-testid="owned-device-status"
+              >
+                {{ deviceStatusLabel(device.status) }}
+              </v-chip>
+            </td>
+            <td>
+              <div v-if="rowLocation(device).hasAny" class="device-loc-cell" data-testid="owned-device-location-cell">
+                <div class="device-loc-primary">
+                  <span v-if="rowLocation(device).countryCode" class="geo-code-pill">{{ rowLocation(device).countryCode }}</span>
+                  <span class="text-caption font-weight-medium">{{ rowLocation(device).locationText || '—' }}</span>
+                </div>
+                <div
+                  v-if="rowLocation(device).physicalIp"
+                  class="device-loc-ip text-caption text-medium-emphasis text-mono"
+                  data-testid="owned-device-physical-ip"
+                >
+                  <span class="mr-1">{{ $t('mh.dev.physicalEgress') }}:</span>
+                  <span>{{ rowLocation(device).physicalIp }}</span>
+                </div>
+                <div class="device-loc-ip text-caption text-medium-emphasis text-mono">
+                  <span v-if="rowLocation(device).physicalIp" class="mr-1">{{ $t('mh.dev.currentEgress') }}:</span>
+                  <span>{{ rowLocation(device).publicIp || '—' }}</span>
+                  <v-btn
+                    v-if="rowLocation(device).publicIp"
+                    :icon="copiedIp === rowLocation(device).publicIp ? 'mdi-check' : 'mdi-content-copy'"
+                    size="x-small"
+                    variant="text"
+                    density="compact"
+                    :color="copiedIp === rowLocation(device).publicIp ? 'success' : undefined"
+                    class="ml-1 device-loc-copy"
+                    :aria-label="$t('mh.dev.copyIpFor', { name: device.name })"
+                    :title="$t('mh.dev.copyIp')"
+                    @click="copyPublicIp(rowLocation(device).publicIp)"
+                  />
+                </div>
+              </div>
+              <span v-else class="text-caption text-medium-emphasis" data-testid="owned-device-location-empty">—</span>
+            </td>
+            <td><code>{{ device.tenant_id }}</code></td>
+            <td>
+              <v-btn
+                size="small"
+                :disabled="device.status !== 'online'"
+                :to="nativeDesktop ? undefined : { name: 'agent-remote', params: { tenantId: device.tenant_id, agentId: device.id } }"
+                :href="nativeDesktop ? remoteUrl(device) : undefined"
+                :target="nativeDesktop ? '_blank' : undefined"
+                :rel="nativeDesktop ? 'noopener noreferrer' : undefined"
+              >
+                {{ $t('mh.mine.openDesktop') }}
+              </v-btn>
+              <v-btn
+                size="small"
+                variant="tonal"
+                class="ml-1"
+                :data-testid="'share-device-' + device.id"
+                :to="{ path: '/device-shares', query: { ...(nativeDesktop ? { desktop: '1' } : {}), direction: 'sent', share_device: device.id } }"
+              >
+                {{ $t('mh.mine.share') }}
+              </v-btn>
+            </td>
+          </tr>
+          <tr v-if="owned && owned.items.length === 0">
+            <td colspan="7">{{ owned.total === 0 ? $t('mh.mine.noneOwned') : $t('mh.mine.nonePage') }}</td>
+          </tr>
+        </tbody>
+      </v-table>
+      <v-pagination v-if="owned && owned.total > 25" v-model="page" :length="Math.ceil(owned.total / 25)" :disabled="loading" />
+      <p class="text-body-2 mt-2">{{ $t('mh.mine.footer') }}</p>
+    </template>
+
+    <div v-else class="personal-shares-tab" data-testid="personal-shares-pane">
+      <device-shares-view embedded />
+    </div>
   </v-container>
 </template>
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
@@ -96,46 +180,185 @@ import {
   type GeoLocationFields,
 } from '@/utils/deviceLocation'
 import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
-interface OwnedDevice extends GeoLocationFields, DeviceZoneFields { id: string; name: string; machine_name: string; os: string; status: string; tenant_id: string }
-interface OwnedPage { items: OwnedDevice[]; page: number; total: number }
-interface ShareCounts { active_devices: number; active_grants: number; total_records: number; expired_records: number; revoked_records: number }
-interface Summary { own_devices: number; received: ShareCounts; sent: ShareCounts }
-const auth = useAuthStore(), route = useRoute(), { t } = useI18n()
-const page = ref(1), owned = ref<OwnedPage | null>(null), summary = ref<Summary | null>(null), loading = ref(false), error = ref(''), copiedIp = ref('')
+
+interface OwnedDevice extends GeoLocationFields, DeviceZoneFields {
+  id: string
+  name: string
+  machine_name: string
+  os: string
+  status: string
+  tenant_id: string
+}
+interface OwnedPage {
+  items: OwnedDevice[]
+  page: number
+  total: number
+}
+interface ShareCounts {
+  active_devices: number
+  active_grants: number
+  total_records: number
+  expired_records: number
+  revoked_records: number
+}
+interface Summary {
+  own_devices: number
+  received: ShareCounts
+  sent: ShareCounts
+}
+type PersonalTab = 'devices' | 'shares'
+
+const auth = useAuthStore()
+const route = useRoute()
+const router = useRouter()
+const { t } = useI18n()
+
+function resolveTab(): PersonalTab {
+  return route.name === 'device-shares' || route.query.tab === 'shares' ? 'shares' : 'devices'
+}
+
+const activeTab = ref<PersonalTab>(resolveTab())
+watch(
+  () => [route.name, route.query.tab] as const,
+  () => {
+    activeTab.value = resolveTab()
+  },
+)
+
+function selectTab(next: unknown) {
+  const tab: PersonalTab = next === 'shares' ? 'shares' : 'devices'
+  activeTab.value = tab
+  const targetRouteName = tab === 'shares' ? 'device-shares' : 'my-devices'
+  if (router.hasRoute(targetRouteName)) {
+    const query = nativeDesktop.value ? { desktop: '1' } : {}
+    void router.replace({ name: targetRouteName, query })
+  }
+}
+
+function deviceStatusLabel(status: string): string {
+  if (status === 'online') return t('mh.mesh.status.online')
+  if (status === 'stale') return t('mh.mesh.status.stale')
+  if (status === 'offline') return t('mh.mesh.status.offline')
+  return status
+}
+
+function deviceStatusColor(status: string): string {
+  if (status === 'online') return 'success'
+  if (status === 'stale') return 'warning'
+  return 'default'
+}
+
+const page = ref(1)
+const owned = ref<OwnedPage | null>(null)
+const summary = ref<Summary | null>(null)
+const loading = ref(false)
+const error = ref('')
+const copiedIp = ref('')
 const rowLocation = (d: OwnedDevice) => formatDeviceLocation(d)
 const rowZone = (d: OwnedDevice) => formatDeviceZone(d)
 async function copyPublicIp(ip: string) {
   if (!ip) return
-  try { await navigator.clipboard?.writeText(ip); copiedIp.value = ip; setTimeout(() => { if (copiedIp.value === ip) copiedIp.value = '' }, 1500) } catch { /* ignore */ }
+  try {
+    await navigator.clipboard?.writeText(ip)
+    copiedIp.value = ip
+    setTimeout(() => {
+      if (copiedIp.value === ip) copiedIp.value = ''
+    }, 1500)
+  } catch {
+    /* ignore */
+  }
 }
 const nativeDesktop = computed(() => route.query.desktop === '1')
-const buckets = [{ key: 'received', label: 'mh.shares.tabReceived' }, { key: 'sent', label: 'mh.shares.tabSent' }] as const
+const buckets = [
+  { key: 'received', label: 'mh.shares.tabReceived' },
+  { key: 'sent', label: 'mh.shares.tabSent' },
+] as const
 const base = appOrigin(window.location.origin).replace(/\/$/, '')
-function remoteUrl(device: OwnedDevice) { return `${base}/tenant/${encodeURIComponent(device.tenant_id)}/agent/${encodeURIComponent(device.id)}/remote` }
-let generation = 0, alive = true
+function remoteUrl(device: OwnedDevice) {
+  return `${base}/tenant/${encodeURIComponent(device.tenant_id)}/agent/${encodeURIComponent(device.id)}/remote`
+}
+let generation = 0
+let alive = true
 async function load() {
-  const user = auth.user?.id, attempt = ++generation, requestedPage = page.value
-  if (!user) { owned.value = null; summary.value = null; loading.value = false; error.value = ''; return }
-  loading.value = true; error.value = ''
+  const user = auth.user?.id
+  const attempt = ++generation
+  const requestedPage = page.value
+  if (!user) {
+    owned.value = null
+    summary.value = null
+    loading.value = false
+    error.value = ''
+    return
+  }
+  loading.value = true
+  error.value = ''
   try {
-    const [devices, counts] = await Promise.all([api.get<OwnedPage>(`/account/devices?page=${requestedPage}&per_page=25`), api.get<Summary>('/account/devices/summary')])
+    const [devices, counts] = await Promise.all([
+      api.get<OwnedPage>(`/account/devices?page=${requestedPage}&per_page=25`),
+      api.get<Summary>('/account/devices/summary'),
+    ])
     if (!alive || attempt !== generation || auth.user?.id !== user) return
     const count = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0
-    const bucket = (v: ShareCounts) => v && [v.active_devices, v.active_grants, v.total_records, v.expired_records, v.revoked_records].every(count) && v.active_devices <= v.active_grants && v.active_grants + v.expired_records + v.revoked_records === v.total_records
-    if (!count(devices.total) || devices.page !== requestedPage || !Array.isArray(devices.items) || devices.items.length > 25 || devices.items.length > devices.total || !count(counts.own_devices) || !bucket(counts.received) || !bucket(counts.sent)) throw new Error('Invalid personal directory response')
-    owned.value = devices; summary.value = counts
+    const bucket = (v: ShareCounts) =>
+      v &&
+      [v.active_devices, v.active_grants, v.total_records, v.expired_records, v.revoked_records].every(count) &&
+      v.active_devices <= v.active_grants &&
+      v.active_grants + v.expired_records + v.revoked_records === v.total_records
+    if (
+      !count(devices.total) ||
+      devices.page !== requestedPage ||
+      !Array.isArray(devices.items) ||
+      devices.items.length > 25 ||
+      devices.items.length > devices.total ||
+      !count(counts.own_devices) ||
+      !bucket(counts.received) ||
+      !bucket(counts.sent)
+    ) {
+      throw new Error('Invalid personal directory response')
+    }
+    owned.value = devices
+    summary.value = counts
   } catch {
     if (alive && attempt === generation && auth.user?.id === user) error.value = t('mh.mine.refreshFailed')
-  } finally { if (alive && attempt === generation && auth.user?.id === user) loading.value = false }
+  } finally {
+    if (alive && attempt === generation && auth.user?.id === user) loading.value = false
+  }
 }
-watch(() => auth.user?.id, () => { ++generation; owned.value = null; summary.value = null; error.value = ''; if (page.value !== 1) page.value = 1; else void load() }, { immediate: true })
-watch(page, () => { void load() })
-function visibleRefresh() { if (document.visibilityState === 'visible') void load() }
+watch(
+  () => auth.user?.id,
+  () => {
+    ++generation
+    owned.value = null
+    summary.value = null
+    error.value = ''
+    if (page.value !== 1) page.value = 1
+    else void load()
+  },
+  { immediate: true },
+)
+watch(page, () => {
+  void load()
+})
+function visibleRefresh() {
+  if (document.visibilityState === 'visible') void load()
+}
 const refresh = setInterval(visibleRefresh, 30_000)
 document.addEventListener('visibilitychange', visibleRefresh)
-onBeforeUnmount(() => { alive = false; ++generation; clearInterval(refresh); document.removeEventListener('visibilitychange', visibleRefresh) })
+onBeforeUnmount(() => {
+  alive = false
+  ++generation
+  clearInterval(refresh)
+  document.removeEventListener('visibilitychange', visibleRefresh)
+})
 </script>
 <style scoped>
+.personal-shares-tab :deep(.v-container) {
+  padding: 0;
+  max-width: none;
+}
+.personal-shares-tab :deep(h1) {
+  display: none;
+}
 .device-loc-cell { display: flex; flex-direction: column; gap: 2px; line-height: 1.25; }
 .device-loc-primary { display: inline-flex; align-items: center; gap: 6px; }
 .device-loc-ip { display: inline-flex; align-items: center; line-height: 1.2; }

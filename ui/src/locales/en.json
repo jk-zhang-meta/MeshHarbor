@@ -107,7 +107,9 @@
         "showKeyboard": "Show keyboard",
         "sendCad": "Send Ctrl+Alt+Del to remote",
         "relativeMouse": "Relative mouse for 3D apps and games",
-        "relativeMouseTitle": "Relative mouse: for 3D apps and games that capture the pointer. Esc releases the mouse."
+        "relativeMouseTitle": "Relative mouse: for 3D apps and games that capture the pointer. Esc releases the mouse.",
+        "viewOnly": "View-only",
+        "moreTools": "More tools"
       },
       "phase": {
         "idle": "idle",
@@ -163,7 +165,8 @@
         "smootherHint": "Fewer pixels for higher frame-rate + lower latency",
         "sharpenOn": "Always sharpen (AMD FSR), even at 1:1 — maximum text crispness",
         "sharpenOff": "Plain browser scaling",
-        "sharpenAuto": "Sharpen (AMD FSR) only when the stream is smaller than your window"
+        "sharpenAuto": "Sharpen (AMD FSR) only when the stream is smaller than your window",
+        "diagnostics": "Diagnostics"
       },
       "touch": {
         "ariaTrackpad": "Touch: trackpad (tap to use direct touch)",
@@ -209,8 +212,8 @@
         "sent": "Clipboard sent to remote",
         "readFailed": "Could not read your clipboard (permission denied?)",
         "copiedNative": "Copied remote clipboard (full fidelity — RTF with images)",
-        "copiedFormatted": "Copied remote clipboard (formatted, {n} chars)",
-        "copiedText": "Copied remote clipboard ({n} chars)",
+        "copiedFormatted": "Copied remote clipboard (formatted, {n} char) | Copied remote clipboard (formatted, {n} chars)",
+        "copiedText": "Copied remote clipboard ({n} char) | Copied remote clipboard ({n} chars)",
         "copiedImage": "Copied remote image ({w}×{h})",
         "empty": "Remote clipboard is empty",
         "writeFailed": "Could not write to your clipboard: {why}",
@@ -220,7 +223,9 @@
         "syncOn": "Clipboard auto-sync ON — text and images you copy on either side sync automatically while this tab is focused. Turn off to use the manual toolbar buttons only.",
         "syncOldAgent": "This agent is older — remote→local auto-sync needs an agent upgrade; local→remote still syncs.",
         "syncBlocked": "Clipboard auto-sync needs clipboard permission — click the clipboard icon in Chrome's address bar, or use the manual toolbar buttons.",
-        "pasteBlocked": "Remote clipboard: \"{text}\" — browser blocked auto-paste"
+        "pasteBlocked": "Remote clipboard: \"{text}\" — browser blocked auto-paste",
+        "menuTitle": "Clipboard",
+        "menuAria": "Clipboard actions"
       },
       "rec": {
         "reconnectingTitle": "The device goes on recording for up to a minute while this session reconnects.",
@@ -317,7 +322,8 @@
         "uploadingOne": "Uploading {name}…",
         "uploadingMany": "Uploading {n} files…",
         "dropToUpload": "Drop file to upload",
-        "dropHere": "Drop to upload here"
+        "dropHere": "Drop to upload here",
+        "zipArchive": "ZIP archive"
       },
       "privacy": {
         "uncover": "Uncover the device screen",
@@ -365,7 +371,9 @@
         "liveOn": "Host audio ON — disconnect to change (takes effect on next Connect)",
         "liveOff": "Host audio OFF — disconnect to change (takes effect on next Connect)",
         "idleOn": "Receive host audio ON — the host's system/desktop audio plays here. Takes effect on next Connect.",
-        "idleOff": "Receive host audio OFF — click to hear the host's system/desktop audio on next Connect."
+        "idleOff": "Receive host audio OFF — click to hear the host's system/desktop audio on next Connect.",
+        "mute": "Mute remote audio",
+        "muteAria": "Mute remote audio"
       },
       "fs": {
         "exit": "Exit fullscreen",
@@ -425,7 +433,12 @@
         "fit": "Fit to local viewport",
         "cappedNative": "(capped at native)",
         "customNow": "Custom: {w} × {h}",
-        "customEdit": "Custom…"
+        "customEdit": "Custom…",
+        "titleNativeHint": " — agent native {native}",
+        "titleOriginal": "Agent streams at native monitor resolution{hint}",
+        "titleFit": "Agent downscales to fit local viewport (currently {w} × {h}){hint}",
+        "titleExceedsNative": " — exceeds native {native}, will be capped at native (no upscale)",
+        "titleCustom": "Custom: {w} × {h}{detail}"
       },
       "metrics": {
         "title": "Quality metrics",
@@ -438,7 +451,8 @@
         "age": "Frame age (end to end)",
         "ageEg": "e.g. ~4 ms — needs agent 0.4.9+",
         "pipeline": "Pipeline diagnostics",
-        "pipelineHint": "paint / forward / decode milliseconds — for chasing an fps ceiling"
+        "pipelineHint": "paint / forward / decode milliseconds — for chasing an fps ceiling",
+        "codecEg": "e.g. AV1 4:2:0 HW (av1_qsv) · direct · dec HW · FSR"
       },
       "session": {
         "audio": "Receive host audio — {state}",
@@ -476,7 +490,8 @@
         "truncated": "Showing the last {n} lines — older entries omitted. Increase line count to see more.",
         "fetchFailed": "Failed to fetch agent log: {why}",
         "copied": "Agent log copied to clipboard",
-        "copyFailed": "Copy failed: {why}"
+        "copyFailed": "Copy failed: {why}",
+        "failedFallback": "Failed to fetch agent log"
       },
       "sas": {
         "base": "Send Ctrl+Alt+Del (Ctrl+Alt+End over the viewer does the same).",
@@ -538,7 +553,9 @@
         "relayVpn": "relay · VPN captures the host's LAN",
         "relay": "relay",
         "direct": "direct",
-        "shared": "shared ×{n}"
+        "shared": "shared ×{n}",
+        "decHw": "dec HW",
+        "decSw": "dec SW"
       },
       "degraded": {
         "noCapture": "connected · no screen capture",
@@ -560,7 +577,12 @@
         "left": "Left arrow",
         "up": "Up arrow",
         "down": "Down arrow",
-        "right": "Right arrow"
+        "right": "Right arrow",
+        "escape": "Escape",
+        "tab": "Tab",
+        "home": "Home",
+        "end": "End",
+        "delete": "Delete"
       },
       "rdp": {
         "switch": "Switch to RDP",
@@ -582,7 +604,8 @@
         "failedCode": "Remote control connection failed ({code})",
         "failed": "Remote control connection failed",
         "noTarget": "No target device given",
-        "noBridgeError": "No desktop app bridge here: open this in the desktop app, or use the mh rdp command"
+        "noBridgeError": "No desktop app bridge here: open this in the desktop app, or use the mh rdp command",
+        "devicePlaceholder": "<device>"
       },
       "tpe": {
         "refused": {
@@ -754,7 +777,10 @@
       },
       "capture": {
         "attended": "allowed at the screen",
-        "asksNobody": "asks nobody"
+        "asksNobody": "asks nobody",
+        "drm": "DRM scanout",
+        "mutter": "GNOME screencast",
+        "portal": "desktop portal"
       },
       "cap": {
         "rememberedSlow": "remembered as slow",
@@ -762,7 +788,13 @@
         "priority": "This session is capped at {box} by the Priority dial — Sharper lifts it.",
         "soft": "This session is capped at {box}: the host's encoder cannot keep up at native (encode-bound).",
         "refined": "This session is capped at {box} by the crisp-at-rest refinement bound.",
-        "other": "This session is capped at {box} by the agent ({reason})."
+        "other": "This session is capped at {box} by the agent ({reason}).",
+        "nativeDims": "native {w}×{h}",
+        "pillSlowLink": "slow link",
+        "pillPriority": "Priority cap",
+        "pillSoft": "encode-bound",
+        "pillRefined": "refined cap",
+        "pillRelayLimited": "relay-limited ({native})"
       },
       "dscale": {
         "later": "Display scale surfaces after the first decoded frame",
@@ -784,7 +816,7 @@
       },
       "ext": {
         "wrong_password": "That password did not work. Attempts are limited, so check it before trying again.",
-        "throttledFor": "Too many attempts on this device. Try again in {s} seconds.",
+        "throttledFor": "Too many attempts on this device. Try again in {s} second. | Too many attempts on this device. Try again in {s} seconds.",
         "throttled": "Too many attempts on this device. Try again later.",
         "rate_limited": "Too many attempts from your account. Wait a minute and try again.",
         "busy": "The device is busy. Try again in a moment.",
@@ -802,7 +834,7 @@
         "peerAuthBadSignature": "The device's answer carried a signature that does not verify for this session, so the session was not started. Nothing was shown or sent.",
         "zoneRequiresMesh": "This device is in a different network zone from you, so it can be reached only over the mesh: start remote control from a device signed in to MeshHarbor.",
         "zoneNeedsLocalAccess": "This device is in a different network zone from you, so the connection has to go over the mesh through this computer's MeshHarbor: allow this site to reach devices on your local network (at the left of the address bar), then connect again.",
-        "appsNoReason": "Remote apps are not available on this host. This agent did not say why (agents older than FR-56 AC10 carry no reason) — run `meshharbord apps-probe` on the host.",
+        "appsNoReason": "Remote apps are not available on this host. This agent did not report a reason (older agent versions omit it) — run `meshharbord apps-probe` on the host.",
         "timedOut": "connection timed out",
         "peerFailed": "peer connection failed",
         "raced": "session setup raced teardown",
@@ -811,7 +843,30 @@
         "stillReaching": "Still reaching your device through the cluster. Retrying automatically...",
         "appsFailed": "apps list failed",
         "deadAir": "No video from this device after {n} attempts — retrying every {s}s. Its network may be blocking the connection.",
-        "vp9Slow": "This device's processor cannot keep up with VP9 ({fps} fps measured) - switching to H.264..."
+        "vp9Slow": "This device's processor cannot keep up with VP9 ({fps} fps measured) - switching to H.264...",
+        "createOfferFailed": "createOffer failed",
+        "setRemoteDescFailed": "setRemoteDescription failed",
+        "controlDcNotOpen": "control DC not open — not connected to agent",
+        "logsTimedOut": "rc:logs-fetch timed out after 30 s — agent might be on rc.22 or older, or its log read is being held by the AV scanner",
+        "appsMalformed": "malformed apps request",
+        "appsTimedOut": "apps request timed out (10 s) — agent may predate rc:apps.*",
+        "filesChannelNotOpen": "files channel not open",
+        "filesClosedMidResume": "files channel closed mid-resume",
+        "agentDirError": "agent dir error",
+        "listDirTimedOut": "list_dir timed out (5 s) — host may not support remote browse",
+        "cancelledByOperator": "cancelled by operator",
+        "sessionChangedSaveDialog": "remote session changed or disconnected while save dialog was open",
+        "folderDownloadBrowser": "Folder downloads require Chrome / Edge (need streaming disk writes — Firefox / Safari fallback would OOM on large zips)",
+        "clipboardChannelNotOpen": "clipboard channel not open",
+        "agentClipboardError": "agent clipboard error",
+        "clipboardTimeout5s": "agent did not respond to clipboard:read within 5s",
+        "clipboardTimeout15s": "agent did not respond to clipboard:read within 15s",
+        "filesDisconnectedDownload": "files channel disconnected during windowed download",
+        "childUploadClosed": "child upload channel closed during send",
+        "childUploadAborted": "child upload aborted",
+        "childDownloadAborted": "child download aborted",
+        "fileSizeProbeTimedOut": "file size probe timed out",
+        "downloadShaMalformed": "download SHA-256 verification failed: malformed digest in files:eof"
       },
       "timing": {
         "wait": {
@@ -836,6 +891,24 @@
         "slow": "Connected in {s} - slower than usual.",
         "slowMost": "Connected in {s} - slower than usual. Most of the wait was {what} ({ws})."
       }
+    },
+    "shared": {
+      "backToShares": "Back to shares",
+      "defaultTitle": "Shared device",
+      "infoNotice": "This is one explicitly shared device, not organization or LAN membership. Device consent still applies. Share revocation ends this session through live server checks.",
+      "readOnlyUnsupported": "Read-only file transfer is unsupported by the current bidirectional file protocol and is not enabled.",
+      "filesHeading": "Files (read and write)",
+      "remoteDirectory": "Remote directory",
+      "browse": "Browse",
+      "uploadAria": "Upload file to shared device",
+      "colName": "Name",
+      "colSize": "Size",
+      "colAction": "Action",
+      "openDirectory": "Open directory",
+      "download": "Download",
+      "uploadNoResult": "Upload returned no result",
+      "uploadedBytes": "Uploaded {bytes} bytes to {path}",
+      "downloadedBytes": "Downloaded {bytes} bytes"
     }
   },
   "auth": {
@@ -877,7 +950,9 @@
       "failedTitle": "Could not open desktop web session",
       "invalidHandoff": "This desktop session link is incomplete or invalid. Open it again from the MeshHarbor app.",
       "failed": "This one-time desktop handoff expired or does not match the current browser session. Open the page again from the MeshHarbor app or sign in below."
-    }
+    },
+    "signOutUnconfirmedDetail": "Could not confirm server sign-out ({detail}). Other signed-in browser or desktop sessions may remain active until you sign out while connected.",
+    "signOutUnconfirmed": "Could not confirm server sign-out. Other signed-in browser or desktop sessions may remain active until you sign out while connected."
   },
   "nav": {
     "dashboard": "Dashboard",
@@ -921,7 +996,8 @@
     "refresh": "Refresh",
     "retry": "Retry",
     "yes": "Yes",
-    "no": "No"
+    "no": "No",
+    "edit": "Edit"
   },
   "grid": {
     "columns": "Columns",
@@ -1022,6 +1098,33 @@
       "wander": "Wander",
       "subtle": "Subtle",
       "shuffle": "Shuffle"
+    },
+    "phase": {
+      "off": "off",
+      "calibrating": "calibrating",
+      "running": "running",
+      "paused": "paused",
+      "locked": "locked",
+      "unavailable": "unavailable"
+    },
+    "reason": {
+      "user_active": "user active",
+      "cursor_contended": "cursor contended",
+      "button_held": "button held",
+      "locked": "locked",
+      "no_session": "no session",
+      "calibration_failed": "calibration failed",
+      "not_landing": "not landing",
+      "unsupported": "unsupported",
+      "portal": "portal",
+      "wayland": "wayland",
+      "no_idle_clock": "no idle clock",
+      "no_permission": "no permission",
+      "device_disabled": "device disabled",
+      "org_denied": "org denied",
+      "expired": "expired",
+      "stopped_by_controller": "stopped by controller",
+      "stopped_locally": "stopped locally"
     }
   },
   "mh": {
@@ -1031,7 +1134,13 @@
     "nav": {
       "myDevices": "My devices & sharing",
       "deviceShares": "Device shares",
-      "accountApprovals": "Account approvals"
+      "accountApprovals": "Account approvals",
+      "overview": "Overview",
+      "devices": "Devices",
+      "monitoring": "Monitoring",
+      "organization": "Organization",
+      "sectionOperations": "Operations",
+      "sectionAdmin": "Admin"
     },
     "monitoring": {
       "title": "Connection Monitoring & Audit",
@@ -1079,7 +1188,7 @@
         "external": "External",
         "key_list": "Local key-list"
       },
-      "activityCount": "{count} events",
+      "activityCount": "{count} event | {count} events",
       "disconnectAction": "Disconnect",
       "disconnectConfirmTitle": "Disconnect active session",
       "disconnectSuccess": "Disconnect request sent",
@@ -1121,7 +1230,7 @@
         "last14d": "Last 14d",
         "last30d": "Last 30d",
         "resetFilters": "Reset",
-        "sessionCount": "{count} sessions",
+        "sessionCount": "{count} session | {count} sessions",
         "totalDuration": "Total {dur}",
         "details": "Details / Timeline",
         "emptyTitle": "No matching monitoring history",
@@ -1133,7 +1242,9 @@
         "timelineAt": "Time",
         "timelineKind": "Kind",
         "timelineDetail": "Detail",
-        "timelineResult": "Result"
+        "timelineResult": "Result",
+        "resultOk": "Allowed",
+        "resultDeny": "Denied"
       },
       "watch": {
         "watchingBadge": "Silent watch (View-only)",
@@ -1168,7 +1279,55 @@
         "takeoverChannelNotReady": "Control channel is not ready yet",
         "takeoverFailed": "Failed to update takeover control",
         "takeoverEnabledToast": "Control taken over — original controller is now view-only",
-        "takeoverReleasedToast": "Control released — original controller can operate again"
+        "takeoverReleasedToast": "Control released — original controller can operate again",
+        "phaseReconnecting": "Reconnecting…",
+        "phaseIdle": "Idle"
+      },
+      "dur": {
+        "days": "{d}d {h}h {m}m",
+        "hours": "{h}h {m}m {s}s",
+        "minutes": "{m}m {s}s",
+        "seconds": "{s}s"
+      },
+      "carrier": {
+        "direct": "Direct (P2P)",
+        "relay": "Relay",
+        "turn": "TURN relay",
+        "turn_local": "Local TURN relay",
+        "overlay_direct": "Mesh direct",
+        "overlay_turn": "Mesh TURN relay",
+        "derp": "DERP relay",
+        "org_relay": "Org relay",
+        "ws": "WebSocket relay",
+        "tunnel": "Tunnel",
+        "quic": "QUIC relay",
+        "unknown": "Unknown"
+      },
+      "account": {
+        "system": "SYSTEM",
+        "worker": "Agent worker"
+      },
+      "reason": {
+        "controller_hangup": "Controller disconnected",
+        "agent_hangup": "Device ended session",
+        "agent_disconnect": "Device disconnected",
+        "host_disconnect": "Ended at device",
+        "user_denied": "Declined at device",
+        "consent_denied": "Consent declined",
+        "consent_timeout": "Consent timed out",
+        "no_prompt_surface": "No consent prompt available",
+        "admin_terminated": "Disconnected by admin",
+        "admin_disconnect": "Disconnected by admin",
+        "idle_timeout": "Idle timeout",
+        "max_duration": "Maximum duration reached",
+        "error": "Session error",
+        "no_common_codec": "No common video codec",
+        "two_factor_required": "Two-factor code required",
+        "two_factor_invalid": "Invalid two-factor code",
+        "two_factor_locked": "Two-factor locked",
+        "ticket_refused": "Agent session ticket refused",
+        "session_not_allowed": "Agent sessions not allowed",
+        "target_too_old": "Agent version too old"
       }
     },
     "approval": {
@@ -1183,7 +1342,7 @@
         "rejected": "Rejected",
         "suspended": "Suspended"
       },
-      "summary": "{total} accounts · {perPage} per page",
+      "summary": "{total} account · {perPage} per page | {total} accounts · {perPage} per page",
       "includesLegacy": " · Includes existing unreviewed accounts",
       "loading": "Loading accounts",
       "col": {
@@ -1208,7 +1367,14 @@
       "confirmTitle": "{action} account?",
       "revisionNote": "The server must accept revision {revision} before any status changes.",
       "revokeWarning": "This revokes account admission. Existing network and device sessions have their own revocation rules.",
-      "confirmAction": "Confirm {action}"
+      "confirmAction": "Confirm {action}",
+      "err": {
+        "verifyAccess": "Could not verify approval access.",
+        "loadAccounts": "Could not load accounts.",
+        "conflictReloaded": "This account changed. The list has been reloaded; review its current state before trying again.",
+        "conflictReloadFailed": "This account changed and the reload failed. Refresh successfully before reviewing it again.",
+        "reviewFailed": "The review was not applied."
+      }
     },
     "mine": {
       "title": "My devices & sharing",
@@ -1303,7 +1469,9 @@
         "hostKey": "Public host key (the native client verifies this identity):",
         "run": "Run the native CLI locally, replacing the server URL and account-email placeholders:",
         "warning": "The CLI still needs a local SSH client. With --login, enter your MeshHarbor account password at its hidden terminal prompt; the token remains in process memory. This page does not export your HttpOnly web session or launch a command. Never put a password or access token in a command, URL, or shared clipboard. MFA-required native access fails closed until a supported MFA handoff is available.",
-        "scope": "SSH grants shell/exec as the device’s configured OS account, not a sandbox. This share does not grant SFTP, SSH forwarding, LAN access, or organization membership. The CLI rechecks authorization when it connects; revocation or expiry refuses new access and terminates share-bound sessions."
+        "scope": "SSH grants shell/exec as the device’s configured OS account, not a sandbox. This share does not grant SFTP, SSH forwarding, LAN access, or organization membership. The CLI rechecks authorization when it connects; revocation or expiry refuses new access and terminates share-bound sessions.",
+        "identityChanged": "The shared device identity changed. Refresh the share list before trying again.",
+        "checkFailed": "Could not check shared SSH access."
       },
       "revokeTitle": "Revoke this device share?",
       "revokeBody": "New access will be refused. Share-bound remote sessions are terminated by live server checks.",
@@ -1327,7 +1495,13 @@
         "note": "A new account has no password: it is reached only through MeshHarbor. The device creates nothing unless its own SSH is enabled, and no administrator if it forbids root sessions."
       },
       "gpuBadge": "GPU Server",
-      "gpuFree": "GPU {free}/{total} free"
+      "gpuFree": "GPU {free}/{total} free",
+      "deviceStatus": {
+        "online": "online",
+        "offline": "offline",
+        "unenrolled": "unenrolled",
+        "quarantined": "quarantined"
+      }
     },
     "topo": {
       "title": "Server topology",
@@ -1564,7 +1738,8 @@
         "sourceSel": "Every non-catch-all source needs a selection.",
         "viaSel": "Every node target needs a selection.",
         "cidr": "Every destination needs a CIDR.",
-        "notCidr": "\"{cidr}\" is not a CIDR — a single address needs a prefix, e.g. 10.0.0.5/32."
+        "notCidr": "\"{cidr}\" is not a CIDR — a single address needs a prefix, e.g. 10.0.0.5/32.",
+        "invalidPortRange": "\"{cidr}\" has an invalid port range."
       }
     },
     "tp": {
@@ -2024,7 +2199,8 @@
       "removeMesh": "Remove from mesh",
       "aria": "Actions for {name}",
       "markGpuServer": "Mark as GPU server",
-      "unmarkGpuServer": "Unmark GPU server"
+      "unmarkGpuServer": "Unmark GPU server",
+      "settings": "Device settings"
     },
     "zoneAssign": {
       "title": "Zone Assignment — {name}",
@@ -2050,7 +2226,7 @@
       "presetNonCnName": "Non-CN Zone",
       "addZoneBtn": "Add zone",
       "emptyTitle": "No logical network zones configured",
-      "emptyHint": "All devices currently share one flat connectivity domain. Use “Preset CN & Non-CN Zones” to set up Mainland & overseas gateway routing in one click, or add custom zones (e.g. cn, hk, jp, siat).",
+      "emptyHint": "All devices currently share one flat connectivity domain. Use “Preset CN & Non-CN Zones” to set up Mainland & overseas gateway routing in one click, or add custom zones (e.g. cn, hk, jp, lab).",
       "untitled": "New zone",
       "centreBadge": "Centre zone",
       "centreToggle": "Centre zone",
@@ -2059,9 +2235,9 @@
       "defaultFallbackShort": "Unmatched regions",
       "deleteZoneAria": "Delete zone {name}",
       "fieldName": "Zone name",
-      "namePlaceholder": "e.g. CN Zone, SIAT Lab, Tokyo",
+      "namePlaceholder": "e.g. CN Zone, Research Lab, Tokyo",
       "fieldId": "Zone ID (slug)",
-      "idPlaceholder": "e.g. cn, non-cn, siat",
+      "idPlaceholder": "e.g. cn, non-cn, lab",
       "fieldCountries": "Auto-match countries / regions (ISO-3166-1 alpha-2)",
       "countriesPlaceholder": "CN, HK, JP…",
       "countriesHint": "Devices in Auto mode whose public IP matches these ISO codes automatically join this zone. Type any 2-letter code and press Enter.",
@@ -2081,7 +2257,7 @@
       "saved": "Logical network zones saved.",
       "saveFailed": "Could not save logical network zones.",
       "errEmptyName": "Every zone must have a display name.",
-      "errInvalidId": "Invalid zone ID “{id}” — use lowercase letters, digits, and hyphens (e.g. cn, non-cn, siat).",
+      "errInvalidId": "Invalid zone ID “{id}” — use lowercase letters, digits, and hyphens (e.g. cn, non-cn, lab).",
       "errDuplicateId": "Duplicate zone ID “{id}” — each zone must have a unique ID.",
       "errInvalidCountry": "“{code}” is not a valid 2-letter ISO country code (e.g. CN, HK, SG, US).",
       "errDuplicateCountry": "Country code {code} is assigned to both “{z1}” and “{z2}”.",
@@ -2104,7 +2280,12 @@
         "FR": "France",
         "NL": "Netherlands",
         "AU": "Australia"
-      }
+      },
+      "errLoadFailed": "Failed to load network zones",
+      "errAdminRequired": "Administrator permission is required to modify network zones.",
+      "errNotLoaded": "Network zones for this organization failed to load; retry loading before saving.",
+      "errStaleRevision": "A newer network zone revision exists on the server; reload network zones before editing.",
+      "errOrgChanged": "Organization changed while saving network zones."
     },
     "peerRelay": {
       "sectionTitle": "Relay Routers",
@@ -2148,7 +2329,7 @@
       "backboneInvalid": "Select a distinct target relay and enter a valid ip:port.",
       "linkBtn": "Link cross-zone routers",
       "linkDialogTitle": "Configure bidirectional cross-zone router link",
-      "linkDialogHint": "Routers in the same zone auto-connect directly. To bridge two different zones (e.g. CN router po0-gz ↔ Non-CN router po0-hk over private network), specify each router's reachable UDP ip:port.",
+      "linkDialogHint": "Routers in the same zone auto-connect directly. To bridge two different zones (e.g. CN router gw-cn ↔ Non-CN router gw-hk over private network), specify each router's reachable UDP ip:port.",
       "linkRouterA": "Router A",
       "linkEndpointA": "Router A endpoint dialed by B (B → A)",
       "linkRouterB": "Router B",
@@ -2159,7 +2340,10 @@
       "sameZoneAutoMesh": "Same-zone auto-mesh ({count})",
       "savedEnabled": "{name} designated as a Relay Node.",
       "savedDisabled": "Relay Node designation removed from {name}.",
-      "saveFailed": "Could not save relay node policy."
+      "saveFailed": "Could not save relay node policy.",
+      "errLoadFailed": "Failed to load relay settings",
+      "errAdminMode": "Administrator permission is required to modify relay settings.",
+      "errAdminPolicy": "Administrator permission is required to modify relay node policy."
     },
     "ext": {
       "title": "External access — {name}",
@@ -2217,7 +2401,7 @@
       "minLevel": "Min level",
       "filter": "Target / message contains",
       "throughput": "Tunnel throughput only",
-      "count": "{shown} / {total} lines",
+      "count": "{shown} / {total} line | {shown} / {total} lines",
       "none": "No logs uploaded yet.",
       "noneHint": "The agent uploads logs in batches; if it just started or has been idle, give it a minute and hit refresh.",
       "noMatch": "No lines match the current filter.",
@@ -2554,7 +2738,8 @@
         "allow": "Allow keep busy in this organization",
         "hint": "On by default. Turning it off stops keep busy on every device in the organization, immediately for devices that are online and at the next connect for the rest. A device's owner can also turn it off on that device ({setting}).",
         "notAllowed": "Not allowed",
-        "allowed": "Allowed"
+        "allowed": "Allowed",
+        "historyTitle": "Keep busy history"
       },
       "rc": {
         "title": "Remote session features",
@@ -2591,13 +2776,16 @@
         "idle": "End a session after no activity for",
         "idleHint": "No input from the person controlling it and no change on the screen for this long. They are warned shortly before the end. The device keeps this limit, so a device whose agent predates it does not. No limit by default.",
         "none": "No limit",
-        "minutes": "{n} minutes",
+        "minutes": "{n} minute | {n} minutes",
         "hour": "1 hour",
-        "hours": "{n} hours",
+        "hours": "{n} hour | {n} hours",
         "maxPart": "{d} max",
         "idlePart": "{d} idle",
         "noLimits": "No limits"
-      }
+      },
+      "advancedTitle": "Advanced policies",
+      "advancedHint": "Windows SYSTEM execution requirement, remote session feature controls, and Keep busy policy.",
+      "errNotLoaded": "The organization settings are not loaded yet"
     },
     "valid": {
       "required": "This field is required",
@@ -3045,7 +3233,7 @@
         "rtt": "Latency",
         "reports": "Reports",
         "oneSided": "One-sided (1/2)",
-        "reportsCount": "{n} ends reported",
+        "reportsCount": "{n} end reported | {n} ends reported",
         "deviceDetailsAria": "Details for {name}",
         "linkDetailsAria": "Link details between {a} and {b}"
       }
@@ -3059,7 +3247,7 @@
       "allZones": "All zones",
       "centreBadge": "Centre",
       "crossZone": "Cross-zone",
-      "deviceCountShort": "{n} devices",
+      "deviceCountShort": "{n} device | {n} devices",
       "summaryLine": "{zones} zones · {gateways} gateways · {links} active gateway links",
       "emptyZonesTitle": "No logical network zones configured yet",
       "emptyZonesHint": "Define your organization's zones (including a centre zone if needed) and assign approved relay gateways under Devices → Network zones.",
@@ -3082,7 +3270,7 @@
       "bidirectional": "Bidirectional",
       "unidirectional": "Unidirectional (1/2)",
       "zoneDevicesLabel": "Devices in zone",
-      "mgmtPathLabel": "Management path (FR-134)",
+      "mgmtPathLabel": "Management path",
       "mgmtPathCentre": "Control centre (reporting target)",
       "mgmtPathReadyPort": "Ready · Entry :{port} → Centre",
       "mgmtPathReady": "Ready · Management entry → Centre",
@@ -3383,7 +3571,18 @@
         "utilMax": "Max Util %",
         "vramAvg": "Avg VRAM",
         "vramMax": "Max VRAM",
-        "cards": "Cards & Processes"
+        "cards": "Cards & Processes",
+        "drv": "drv",
+        "load": "Load",
+        "ram": "RAM",
+        "swap": "Swap",
+        "disk": "Disk",
+        "net": "Net",
+        "pid": "pid",
+        "aicoreAvg": "AICore avg",
+        "aicoreMax": "AICore max",
+        "hbmAvg": "HBM avg",
+        "hbmMax": "HBM max"
       },
       "users": {
         "title": "GPU Usage by Linux User",
@@ -3405,7 +3604,8 @@
         "notEnough": "Requested {need} qualifying free GPU(s), currently found {found}.",
         "notEnoughSameHost": "No single host has {need} qualifying free GPU(s) ({total} available across multiple hosts).",
         "copy": "Copy",
-        "copied": "Copied"
+        "copied": "Copied",
+        "freeGb": "{gb} GiB free"
       },
       "alerts": {
         "rulesTitle": "My GPU Alert Rules",
@@ -3438,8 +3638,303 @@
           "url": "Webhook",
           "enabled": "Enabled",
           "actions": "Actions"
+        },
+        "provider": {
+          "feishu": "Feishu / Lark",
+          "dingtalk": "DingTalk",
+          "wecom": "WeCom",
+          "webhook": "Generic HTTPS Webhook"
         }
+      },
+      "unified": "Unified",
+      "uniShort": "uni",
+      "fan": "Fan",
+      "cardMem": "MEM",
+      "vendor": {
+        "ascend": "Ascend NPU"
+      },
+      "age": {
+        "s": "{n}s",
+        "m": "{n}m",
+        "h": "{n}h",
+        "d": "{n}d"
+      },
+      "hostMetric": {
+        "cpuTitle": "Host CPU",
+        "loadShort": "L",
+        "loadTitle": "1-minute load average",
+        "mem": "MEM",
+        "memTitle": "System memory",
+        "swp": "SWP",
+        "swpTitle": "Swap",
+        "dsk": "DSK",
+        "dskTitle": "Root disk"
+      },
+      "xid": {
+        "13": "Graphics engine exception",
+        "31": "GPU memory page fault",
+        "32": "Corrupted command stream",
+        "43": "GPU stopped processing",
+        "45": "Preemptive cleanup after prior fault",
+        "48": "Double-bit ECC error (DBE)",
+        "62": "Internal micro-controller halt",
+        "63": "ECC row remapping event",
+        "64": "ECC row remapper failure",
+        "74": "NVLink error",
+        "79": "GPU fell off the bus",
+        "92": "High single-bit ECC rate",
+        "94": "Contained ECC error",
+        "95": "Uncontained ECC error (reset required)",
+        "119": "GSP RPC timeout",
+        "120": "GSP error"
+      },
+      "fault": {
+        "lost": "Accelerator fell off the bus (lost)",
+        "xidWithDesc": "Xid {code} ({desc})",
+        "eccUncorrected": "Uncorrected ECC errors: {n}",
+        "remapFailure": "Memory row remapping failed (hardware RMA required)",
+        "remapPending": "Memory row remapping pending (GPU reset required)",
+        "remappedRows": "Remapped memory rows: {n}",
+        "vendorHealth": "Vendor health: {health}",
+        "thermalThrottleTemp": "Thermal throttling ({temp}°C)",
+        "thermalThrottle": "Thermal throttling",
+        "hwSlowdown": "Hardware slowdown throttling",
+        "powerBrake": "External power-brake throttling"
       }
+    },
+    "route": {
+      "landing": "Welcome",
+      "privacy": "Privacy Policy",
+      "terms": "Terms of Service",
+      "imprint": "Imprint",
+      "oauthCallback": "Signing in",
+      "nativeSession": "Desktop Sign-in",
+      "remoteControl": "Remote Control"
+    },
+    "devicesPage": {
+      "subtitle": "Manage enrolled machines, remote control sessions, and temporary device invitations.",
+      "tabs": {
+        "fleet": "Fleet",
+        "temporary": "Temporary Invites"
+      }
+    },
+    "network": {
+      "subtitle": "Configure logical zones, peer relays, subnet routes, MagicDNS, and access rules.",
+      "tabs": {
+        "topologyZones": "Topology & Zones",
+        "routingDns": "Routing & DNS",
+        "accessRules": "Access Rules",
+        "advanced": "Advanced"
+      },
+      "sub": {
+        "topology": "Topology",
+        "zones": "Zones",
+        "peerRelays": "Peer Relays",
+        "forwards": "Managed Forwards",
+        "inventory": "Network Inventory"
+      }
+    },
+    "org": {
+      "title": "Organization",
+      "subtitle": "Manage members, invitations, roles, and organization-wide security policies.",
+      "tabs": {
+        "membersInvites": "Members & Invites",
+        "roles": "Roles",
+        "policies": "Policies"
+      },
+      "sub": {
+        "members": "Members",
+        "invites": "Invites"
+      }
+    },
+    "deviceKind": {
+      "agent": "Agent",
+      "tunnelClient": "Tunnel client"
+    },
+    "devDrawer": {
+      "sec": {
+        "accessSecurity": "Access & security",
+        "networkMesh": "Network & mesh",
+        "systemOwnership": "System & ownership"
+      },
+      "twoFactorOff": "Off",
+      "manage": "Manage",
+      "configure": "Configure",
+      "change": "Change",
+      "open": "Open",
+      "rotate": "Rotate",
+      "evictAction": "Evict",
+      "removeAction": "Remove",
+      "networkZone": "Network zone",
+      "zoneUnassigned": "Auto (unassigned)",
+      "subnetRoutesExit": "Subnet routes & exit node",
+      "routesCount": "{n} route | {n} routes",
+      "noRoutes": "None configured",
+      "ownerLabel": "Owner",
+      "twoFactorDesc": "Require a 6-digit authenticator code on every connection.",
+      "sshPolicyDesc": "Control who can open SSH sessions to this device.",
+      "execPolicyDesc": "Control remote command execution on this device.",
+      "peerRelayDesc": "Relay forwarding and backbone routing policy.",
+      "overlayRoutesDesc": "Manage advertised subnets and exit node settings.",
+      "overlayAclDesc": "View and edit overlay access control rules.",
+      "rotateKeyDesc": "Generate a new WireGuard key pair on this device.",
+      "evictDesc": "Release this device's current overlay address.",
+      "remoteConfigDesc": "Push declarative agent settings to this device.",
+      "reassignDesc": "Transfer device ownership to another member.",
+      "openSettingsAria": "Open device settings for {name}"
+    },
+    "obs": {
+      "title": "Observability",
+      "subtitle": "Relay cluster and organizations — platform view",
+      "adminOnly": "This page is limited to platform operators.",
+      "loadError": "Some platform telemetry failed to load. Please refresh to try again.",
+      "relay": {
+        "title": "Relay fleet (coturn + DERP)",
+        "workers": "{n} workers",
+        "st": {
+          "notMonitored": "not monitored",
+          "down": "down",
+          "busy": "busy",
+          "ok": "ok"
+        },
+        "metricLine1": "load {load} · tx {tx} Mbps · rx {rx} Mbps",
+        "metricLine2": "mem free {mem} · allocs {allocs} · derp {derp}",
+        "pollRtt": "poll rtt {rtt} ms",
+        "fleetRtt": "fleet rtt {rtt} ms",
+        "noStatsEndpoint": "no /stats endpoint (central fleet) — TURN still served",
+        "noSamples": "no samples yet",
+        "availTitle": "{region} — availability & latency",
+        "loadTitle": "{region} — load & traffic",
+        "series": {
+          "healthyPct": "Healthy %",
+          "pollRtt": "Poll RTT ms",
+          "load1": "Load (1m)",
+          "txMbps": "TX Mbps",
+          "rxMbps": "RX Mbps",
+          "turnAllocs": "TURN allocs"
+        }
+      },
+      "usage": {
+        "title": "Relay usage",
+        "measuredOver": "measured over {range}",
+        "relayedConnections": "Relayed connections",
+        "noReporters": "no reporters",
+        "relayedHint": "Share of peer links currently on a relay carrier (connections, not bytes — direct traffic is deliberately never measured). Counts freshly-created pairs that start relayed while upgrading, so read the trend rather than the absolute.",
+        "meter": {
+          "derp_bytes": "DERP relayed",
+          "turn_bytes": "TURN relayed"
+        },
+        "volumeOverRange": "total relayed over {range}"
+      },
+      "orgs": {
+        "title": "Organizations",
+        "countOf": "{shown} of {total}",
+        "showInactive": "Show inactive ({n})",
+        "col": {
+          "org": "Org",
+          "members": "Members",
+          "machinesOnline": "Machines online",
+          "online": "Online"
+        },
+        "idle": "idle",
+        "inspect": "Inspect",
+        "emptyFiltered": "No active organizations — toggle \"Show inactive\" to see the rest",
+        "empty": "No organizations yet",
+        "machinesChartTitle": "{org} — machines online",
+        "seriesOnline": "Online"
+      },
+      "sessions": {
+        "title": "Users & sessions",
+        "connections": "Connections",
+        "seriesSessions": "Sessions",
+        "seriesUsers": "Distinct users",
+        "emptyRange": "No sessions recorded in this range",
+        "lengthTitle": "Session length",
+        "empty": "No sessions yet",
+        "dur": {
+          "lt1m": "< 1 min",
+          "1to5m": "1–5 min",
+          "5to15m": "5–15 min",
+          "15to60m": "15–60 min",
+          "1to4h": "1–4 h",
+          "4to24h": "4–24 h",
+          "gt24h": "> 24 h"
+        }
+      },
+      "people": {
+        "title": "Usage by person",
+        "subtitle": "Minutes and traffic per user across every org. Select someone to see when they viewed which machine, and where."
+      }
+    },
+    "stats": {
+      "fmt": {
+        "s": "{s}s",
+        "m": "{m}m",
+        "hm": "{h}h {m}m"
+      },
+      "chart": {
+        "noData": "No data yet"
+      },
+      "usage": {
+        "disabled": "Usage collection is disabled on this deployment.",
+        "watchersIncomplete": "Screen-watching history is kept for 90 days, so sessions older than that show only the person who drove them.",
+        "userFallback": "User",
+        "remoteDesktop": "Remote desktop",
+        "tunnel": "Tunnel",
+        "devicesViewed": "Devices viewed",
+        "screensViewed": "Screens viewed",
+        "screensViewedHint": "One lane per device — when this person was looking at it, and for how long.",
+        "tunnelSessions": "Tunnel sessions",
+        "col": {
+          "targetDevice": "Target device",
+          "org": "Org",
+          "from": "From",
+          "until": "Until",
+          "duration": "Duration",
+          "traffic": "Traffic"
+        },
+        "truncated": "Showing the most recent sessions only — this range holds more than the view can list.",
+        "emptyPlatform": "No recorded activity across any org in this range",
+        "emptyOrg": "No recorded activity in this range"
+      },
+      "table": {
+        "filterPlaceholder": "Filter by user",
+        "activeCountOne": "{n} user active in this range",
+        "activeCountMany": "{n} users active in this range",
+        "tapForBreakdown": " · tap one for the breakdown",
+        "unmeasuredFlows": "Flows that closed before traffic accounting shipped",
+        "col": {
+          "user": "User",
+          "total": "Total",
+          "orgs": "Orgs"
+        }
+      },
+      "timeline": {
+        "empty": "No screen-viewing sessions in this range",
+        "controlled": "Controlled",
+        "watched": "Watched",
+        "controlledTarget": "Controlled {device}",
+        "watchedTarget": "Watched {device}",
+        "watcherRetention": "watcher history only goes back 90 days",
+        "trafficNotMeasured": "traffic not measured",
+        "stillOpen": "still open"
+      }
+    },
+    "api": {
+      "httpError": "API error {status}",
+      "notAMember": "You are no longer a member of that organisation.",
+      "rateLimitedRetryAfter": "Too many requests. Try again in {sec}s.",
+      "rateLimited": "Too many requests. Please wait a moment and try again.",
+      "unreachable": "Could not reach the server. Please try again.",
+      "serverError": "Server error ({status})"
+    },
+    "legal": {
+      "backHome": "Back to home",
+      "privacyTitle": "Privacy Policy",
+      "termsTitle": "Terms of Service",
+      "imprintTitle": "Imprint",
+      "lastUpdatedNov2026": "Last updated: November 2026",
+      "lastUpdatedAug2026": "Last updated: August 2026"
     }
   },
   "tempDevices": {
@@ -3545,7 +4040,8 @@
     "denied": "Denied. The device was not added.",
     "notFound": "No pending request with that code. It may have expired (10 minutes) — run `mh login` again on the device.",
     "noPermission": "You do not have permission to add devices to that organization.",
-    "failed": "Something went wrong. Try again."
+    "failed": "Something went wrong. Try again.",
+    "deviceSectionAria": "Device details"
   },
   "deviceFeatures": {
     "title": "Device-selected features",

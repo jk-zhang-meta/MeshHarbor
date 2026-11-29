@@ -3,7 +3,7 @@
 /**
  * FR-88 (#1790) P3 — the videos the site and the app embed. ONE list for both, like
  * `landing.ts`: the docs generator (a `:::video <id>` container, the static homepage)
- * and the SPA (the tutorial). An id that is not here fails the docs build.
+ * and the SPA (`LandingView.vue`). An id that is not here fails the docs build.
  *
  * ⚠️ Only a PUBLIC video belongs here. The player of a private or scheduled one
  * shows "Video unavailable", on a page that is otherwise ours.
@@ -42,9 +42,8 @@ export const VIDEOS: readonly SiteVideo[] = [
   },
 ]
 
-/** The video the homepage and the tutorial's first chapter show. ⚠️ The SPA
- *  imports its poster by file name (`tutorialChapters.ts`, `LandingView.vue`),
- *  so a new featured video changes those imports too. */
+/** The video the homepage shows. ⚠️ The SPA imports its poster by file name
+ *  (`LandingView.vue`), so a new featured video changes that import too. */
 export const FEATURED_VIDEO_ID = 'C1YdfmhbAKM'
 
 export function videoById(id: string): SiteVideo | undefined {

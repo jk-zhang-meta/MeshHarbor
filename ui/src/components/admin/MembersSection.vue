@@ -172,7 +172,7 @@
               prepend-icon="mdi-shield-account"
               @click="openRolesDialog(item)"
             >
-              Roles
+              {{ t('mh.members.col.roles') }}
             </v-btn>
             <!-- The owner is unremovable (server 409s as the backstop);
                  removing YOURSELF is "leave". -->
@@ -323,7 +323,7 @@ import GridColumnPickerDialog from '@/components/common/GridColumnPickerDialog.v
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import { useI18n } from 'vue-i18n'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const props = defineProps<{ tenantId: string }>()
 
@@ -428,7 +428,7 @@ function chipStyle(role: Role) {
 
 function joinedLabel(iso: string): string {
   const d = new Date(iso)
-  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString()
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString(String(locale.value))
 }
 
 // ── add by email (FR-11) ───────────────────────────────────────────

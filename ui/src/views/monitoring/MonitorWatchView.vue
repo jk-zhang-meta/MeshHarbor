@@ -302,11 +302,12 @@ import { useAuthStore } from '@/stores/auth'
 import { useWsStore } from '@/stores/ws'
 import type { Agent } from '@/stores/agents'
 import { useRemoteControl, localPointerCursorCss } from '@/composables/useRemoteControl'
+import { rcSays } from '@/composables/rcSays'
 import { disconnectLiveSession, setMonitorTakeover } from '@/api/monitoring'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { asksForCode, asTwoFactorRefusal, codeForWire, twoFactorRefusalText } from '@/utils/twoFactor'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -445,12 +446,18 @@ const phaseLabel = computed(() => {
     case 'awaiting_consent':
     case 'negotiating':
       return t('mh.monitoring.watch.phaseConnecting')
+    case 'reconnecting':
+      return t('mh.monitoring.watch.phaseReconnecting')
+    case 'idle':
+      return t('mh.monitoring.watch.phaseIdle')
     case 'closed':
       return t('mh.monitoring.watch.phaseClosed')
     case 'error':
       return t('mh.monitoring.watch.phaseError')
-    default:
-      return rc.phase.value
+    default: {
+      const key = `remote.viewer.phase.${rc.phase.value}`
+      return te(key) ? t(key) : rc.phase.value
+    }
   }
 })
 
@@ -473,7 +480,7 @@ const overlayMessage = computed(() => {
   if (rc.errorCode.value === 'target_session_ended') {
     return t('mh.monitoring.watch.targetEndedDesc')
   }
-  if (rc.error.value) return rc.error.value
+  if (rc.error.value) return rcSays(rc.error.value, t)
   if (rc.phase.value === 'closed') return t('mh.monitoring.watch.closedDesc')
   return ''
 })

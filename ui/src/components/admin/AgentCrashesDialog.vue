@@ -130,7 +130,7 @@ const emit = defineEmits<{
   (e: 'update:modelValue', v: boolean): void
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const { fullscreen } = useResponsiveDialog()
 const open = computed({
   get: () => props.modelValue,
@@ -213,7 +213,7 @@ function reasonLabel(r: AgentCrash['reason']): string {
 function fmtAbsolute(unixSecs: number): string {
   if (!unixSecs) return '—'
   try {
-    return new Date(unixSecs * 1000).toLocaleString()
+    return new Date(unixSecs * 1000).toLocaleString(String(locale.value))
   } catch {
     return String(unixSecs)
   }

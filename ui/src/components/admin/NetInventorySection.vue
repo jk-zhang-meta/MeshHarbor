@@ -83,7 +83,7 @@ const agents = useAgentStore()
 const open = ref<string[]>([])
 const tab = reactive<Record<string, SectionName>>({})
 
-const { t, te } = useI18n()
+const { t, te, locale } = useI18n()
 const label = computed<Record<SectionName, string>>(() => ({
   interfaces: t('mh.inv.sec.interfaces'),
   routes: t('mh.inv.sec.routes'),
@@ -111,7 +111,7 @@ const stateText = (state: string) => (te(`mh.inv.state.${state}`) ? t(`mh.inv.st
 
 const dash = (v: unknown) => (v === undefined || v === null || v === '' ? '—' : String(v))
 const flag = (v?: boolean) => (v === undefined ? t('mh.inv.unknown') : v ? t('mh.topo.on') : t('mh.topo.off'))
-const when = (iso: string) => new Date(iso).toLocaleString()
+const when = (iso: string) => new Date(iso).toLocaleString(String(locale.value))
 const nameOf = (id: string) => {
   const a = agents.agents.find((x) => x.id === id)
   return a ? (a.display_name ?? a.name) : id

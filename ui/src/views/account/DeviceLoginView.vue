@@ -33,7 +33,7 @@
           {{ t('deviceLogin.lookup') }}
         </v-btn>
 
-        <section v-if="preview" aria-label="device" data-testid="device-login-preview">
+        <section v-if="preview" :aria-label="t('deviceLogin.deviceSectionAria')" data-testid="device-login-preview">
           <v-list density="compact" class="mb-3">
             <v-list-item :title="preview.device.name" :subtitle="t('deviceLogin.device')" prepend-icon="mdi-laptop" />
             <v-list-item :title="osLabel" :subtitle="t('deviceLogin.os')" prepend-icon="mdi-monitor" />

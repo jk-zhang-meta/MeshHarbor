@@ -115,7 +115,7 @@ import FactChip from '@/components/common/FactChip.vue'
 
 const props = defineProps<{ tenantId: string }>()
 
-const { t, te } = useI18n()
+const { t, te, locale } = useI18n()
 const agentStore = useAgentStore()
 
 /** One page. The server caps a request at 200. */
@@ -153,10 +153,15 @@ function kindLabel(kind: string): string {
   return te(key) ? t(key) : kind
 }
 
+function reasonLabel(reason: string): string {
+  const key = `keepBusy.reason.${reason}`
+  return te(key) ? t(key) : reason.replace(/_/g, ' ')
+}
+
 function whatLabel(e: KeepBusyHistoryEntry): string {
   const base = kindLabel(e.kind)
   if (e.kind === 'on' && e.pattern) return `${base} · ${patternLabel(e.pattern as KeepBusyPattern).toLowerCase()}`
-  if (e.kind === 'off' && e.reason) return `${base} · ${e.reason.replace(/_/g, ' ')}`
+  if (e.kind === 'off' && e.reason) return `${base} · ${reasonLabel(e.reason)}`
   if (e.kind === 'org_default_pattern') {
     return `${base} · ${e.pattern ? patternLabel(e.pattern as KeepBusyPattern).toLowerCase() : t('keepBusy.history.productDefault')}`
   }
@@ -175,7 +180,7 @@ function sourceHint(e: KeepBusyHistoryEntry): string {
 
 function fmtWhen(at: string): string {
   const d = new Date(at)
-  return Number.isNaN(d.getTime()) ? at : d.toLocaleString()
+  return Number.isNaN(d.getTime()) ? at : d.toLocaleString(String(locale.value))
 }
 
 async function fetchPage(before?: string): Promise<KeepBusyHistoryEntry[]> {

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 import { appPath } from '@/utils/deployment'
 import router from '@/plugins/router'
+import i18n from '@/plugins/i18n'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { clearSignedIn } from '@/api/session'
 
@@ -25,7 +26,10 @@ class ApiError extends Error {
     // universally render `(e as Error).message` straight into a form error —
     // so without this the user sees "API error 403" where the server took the
     // trouble to say WHICH permission it refused.
-    super((data as Record<string, string> | null)?.message || `API error ${status}`)
+    super(
+      (data as Record<string, string> | null)?.message ||
+        i18n.global.t('mh.api.httpError', { status }),
+    )
   }
 }
 
@@ -69,7 +73,7 @@ function leaveTenant(): void {
   // the old logout caused, one screen further in — and this is the one case
   // where the user genuinely needs to know something changed.
   const { showError } = useSnackbar()
-  showError('You are no longer a member of that organisation.')
+  showError(i18n.global.t('mh.api.notAMember'))
   router.push({ name: 'dashboard' })
 }
 
@@ -83,8 +87,8 @@ export function rateLimitMessage(resp: Response, data: unknown): string {
 
   const retryAfter = Number(resp.headers.get('retry-after'))
   return Number.isFinite(retryAfter) && retryAfter > 0
-    ? `Too many requests. Try again in ${retryAfter}s.`
-    : 'Too many requests. Please wait a moment and try again.'
+    ? i18n.global.t('mh.api.rateLimitedRetryAfter', { sec: retryAfter })
+    : i18n.global.t('mh.api.rateLimited')
 }
 
 /**
@@ -206,8 +210,8 @@ async function request<T>(
           const { showError } = useSnackbar()
           showError(
             outcome === 'throttled'
-              ? 'Too many requests. Please wait a moment and try again.'
-              : 'Could not reach the server. Please try again.',
+              ? i18n.global.t('mh.api.rateLimited')
+              : i18n.global.t('mh.api.unreachable'),
           )
         }
       }
@@ -248,7 +252,10 @@ async function request<T>(
     }
 
     if (resp.status >= 500) {
-      const msg = (data as Record<string, string>)?.error || (data as Record<string, string>)?.message || `Server error (${resp.status})`
+      const msg =
+        (data as Record<string, string>)?.error ||
+        (data as Record<string, string>)?.message ||
+        i18n.global.t('mh.api.serverError', { status: resp.status })
       const { showError } = useSnackbar()
       showError(msg)
     }

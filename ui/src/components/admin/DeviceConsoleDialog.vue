@@ -80,7 +80,7 @@
             prepend-icon="mdi-stop"
             @click="cancel"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </v-btn>
         </div>
 

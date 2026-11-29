@@ -3,6 +3,7 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api } from '@/api/client'
+import i18n from '@/plugins/i18n'
 import { useTenantStore } from '@/stores/tenant'
 import { canManageRelays } from '@/utils/permissions'
 import type { AgentStatusValue } from '@/stores/agents'
@@ -76,7 +77,7 @@ export const usePeerRelaysStore = defineStore('peerRelays', () => {
       relays.value = resp.relays ?? []
       return resp
     } catch (e) {
-      error.value = e instanceof Error ? e.message : 'Failed to load relay settings'
+      error.value = e instanceof Error ? e.message : i18n.global.t('mh.peerRelay.errLoadFailed')
       return null
     } finally {
       loading.value = false
@@ -85,7 +86,7 @@ export const usePeerRelaysStore = defineStore('peerRelays', () => {
 
   async function setMode(tenantId: string, nextMode: PeerRelayMode): Promise<PeerRelayMode> {
     if (!(await mayManage(tenantId))) {
-      throw new Error('Administrator permission is required to modify relay settings.')
+      throw new Error(i18n.global.t('mh.peerRelay.errAdminMode'))
     }
     const resp = await api.put<{ mode: PeerRelayMode }>(`/tenant/${tenantId}/peer-relay`, {
       mode: nextMode,
@@ -100,7 +101,7 @@ export const usePeerRelaysStore = defineStore('peerRelays', () => {
     policy: PeerRelayPolicy,
   ): Promise<PeerRelayPolicy> {
     if (!(await mayManage(tenantId))) {
-      throw new Error('Administrator permission is required to modify relay node policy.')
+      throw new Error(i18n.global.t('mh.peerRelay.errAdminPolicy'))
     }
     const payload: {
       serve: boolean

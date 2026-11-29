@@ -26,7 +26,6 @@ import { api } from '@/api/client'
 
 const vuetify = createVuetify({ components, directives })
 const mockApi = vi.mocked(api)
-type W = Window & { purestat?: unknown }
 
 async function mountAt(path: string) {
   const router = createRouter({
@@ -65,7 +64,6 @@ function registerBody(): Record<string, unknown> {
 
 let setItem: ReturnType<typeof vi.spyOn>
 let cookieSet: ReturnType<typeof vi.spyOn>
-const purestat = vi.fn()
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -78,14 +76,11 @@ beforeEach(() => {
   )
   mockApi.post.mockReset()
   mockApi.post.mockResolvedValue({ message: 'Registration successful. Please check your email to activate your account.' })
-  purestat.mockReset()
-  ;(window as W).purestat = purestat
   setItem = vi.spyOn(Storage.prototype, 'setItem')
   cookieSet = vi.spyOn(Document.prototype, 'cookie', 'set')
 })
 
 afterEach(() => {
-  delete (window as W).purestat
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
@@ -123,25 +118,7 @@ describe('RegisterView — registration controls', () => {
     expect(setItem).not.toHaveBeenCalled()
     expect(cookieSet).not.toHaveBeenCalled()
   })
-})
-
-describe('RegisterView — the signup goal (FR-88)', () => {
-  it('fires once, on the server’s yes', async () => {
-    const { w } = await mountAt('/register')
-    await fillAndSubmit(w)
-    expect(purestat).toHaveBeenCalledTimes(1)
-    expect(purestat).toHaveBeenCalledWith('signup')
-  })
-
-  it('does not fire when the server refuses', async () => {
-    mockApi.post.mockRejectedValueOnce(new Error('Email already registered'))
-    const { w } = await mountAt('/register')
-    await fillAndSubmit(w)
-    expect(purestat).not.toHaveBeenCalled()
-  })
-
-  it('is a no-op without purestat: the sign-up still completes and navigates', async () => {
-    delete (window as W).purestat
+  it('navigates to dashboard after registration succeeds', async () => {
     const { w, router } = await mountAt('/register')
     await fillAndSubmit(w)
     expect(mockApi.post).toHaveBeenCalledWith('/auth/register', expect.any(Object))

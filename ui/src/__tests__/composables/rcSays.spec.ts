@@ -9,7 +9,12 @@ import { resolve } from 'node:path'
 import i18n, { setLocale } from '@/plugins/i18n'
 import { RC_LITERALS, RC_PATTERNS, rcSays } from '@/composables/rcSays'
 import {
+  APPS_UNAVAILABLE_NO_REASON,
+  EXTERNAL_ANSWER_UNSEALED,
   EXTERNAL_LOGIN_GONE,
+  EXTERNAL_SESSION_ENDED,
+  PEER_AUTH_BAD_SIGNATURE,
+  ZONE_NEEDS_LOCAL_ACCESS,
   ZONE_REQUIRES_MESH_CONTROLLER,
   friendlyEndReason,
   friendlyRcError,
@@ -36,8 +41,17 @@ describe('rcSays — the composable’s sentences, translated', () => {
     expect(rcSays(EXTERNAL_LOGIN_GONE, t)).toBe(EXTERNAL_LOGIN_GONE)
     setLocale('zh-CN')
     expect(rcSays('connection timed out', t)).toBe('连接超时')
-    expect(rcSays(ZONE_REQUIRES_MESH_CONTROLLER, t)).toBe(ZONE_REQUIRES_MESH_CONTROLLER)
-    expect(rcSays(EXTERNAL_LOGIN_GONE, t)).toMatch(/[一-龥]/)
+    for (const constant of [
+      EXTERNAL_LOGIN_GONE,
+      EXTERNAL_ANSWER_UNSEALED,
+      EXTERNAL_SESSION_ENDED,
+      PEER_AUTH_BAD_SIGNATURE,
+      ZONE_REQUIRES_MESH_CONTROLLER,
+      ZONE_NEEDS_LOCAL_ACCESS,
+      APPS_UNAVAILABLE_NO_REASON,
+    ]) {
+      expect(rcSays(constant, t), constant).toMatch(/[一-龥]/)
+    }
   })
 
   it('fills a pattern’s numbers in', () => {
@@ -47,8 +61,14 @@ describe('rcSays — the composable’s sentences, translated', () => {
     expect(rcSays(notice, t)).toBe('试了 3 次都没收到这台设备的画面，每 8 秒重试一次。它所在的网络可能挡住了连接。')
   })
 
-  it('gives the zone advisory an English reading (the constant itself is Chinese)', () => {
+  it('gives the zone advisories both English and Chinese readings from neutral tokens', () => {
+    expect(ZONE_REQUIRES_MESH_CONTROLLER).not.toMatch(/[一-龥]/)
+    expect(ZONE_NEEDS_LOCAL_ACCESS).not.toMatch(/[一-龥]/)
     expect(rcSays(ZONE_REQUIRES_MESH_CONTROLLER, t)).toMatch(/^This device is in a different network zone/)
+    expect(rcSays(ZONE_NEEDS_LOCAL_ACCESS, t)).toMatch(/^This device is in a different network zone/)
+    setLocale('zh-CN')
+    expect(rcSays(ZONE_REQUIRES_MESH_CONTROLLER, t)).toMatch(/网络分区/)
+    expect(rcSays(ZONE_NEEDS_LOCAL_ACCESS, t)).toMatch(/本地网络/)
   })
 
   it('shows anything it does not know as it came: the server’s or the device’s own words', () => {
