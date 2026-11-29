@@ -2095,8 +2095,10 @@
     "devEdit": {
       "title": "Edit device",
       "name": "Device name",
-      "displayName": "Display name (optional)",
-      "displayNameHint": "Friendly label shown in lists — never propagates anywhere. Leave empty to show the device name.",
+      "displayName": "Display name",
+      "displayNameHint": "Defaults to the device name. Can be customized, and must be unique within this organization.",
+      "displayNameEmpty": "Display name must not be empty.",
+      "displayNameDuplicate": "Another device already uses the display name “{name}”. Please choose a different name.",
       "tags": "Tags",
       "tagsHint": "Free-form labels for filtering and search (max 16, 40 chars each). Press Enter to add.",
       "nameHintAgent": "Updates the server and network name. Supported devices save the name live and confirm below; offline devices catch up on connection. Existing sessions are not restarted.",

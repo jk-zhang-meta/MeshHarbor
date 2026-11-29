@@ -2095,8 +2095,10 @@
     "devEdit": {
       "title": "编辑设备",
       "name": "设备名称",
-      "displayName": "显示名称（可选）",
-      "displayNameHint": "仅在列表中显示的友好名称，不会同步到任何地方。留空则显示设备名称。",
+      "displayName": "显示名称",
+      "displayNameHint": "默认与设备名称一致，可自由修改，同组织内不可重复。",
+      "displayNameEmpty": "显示名称不能为空。",
+      "displayNameDuplicate": "已有其他设备使用显示名称“{name}”，请换一个不重复的名称。",
       "tags": "标签",
       "tagsHint": "用于筛选和搜索的自由标签（最多 16 个，每个 40 字符）。按回车添加。",
       "nameHintAgent": "更新网站和网络名称。支持实时同步的设备会保存并在下方确认；离线设备连接后自动补齐，不重启现有会话。",

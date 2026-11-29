@@ -1532,6 +1532,23 @@ pub async fn update_agent(
     // row as well, so a removal between this read and those writes cannot
     // land one on the tombstone either.
     state.agents.find_live_in_tenant(tid, aid).await?;
+    // Validate display_name up front before mutating any other field so a
+    // duplicate or invalid display_name never leaves a partial update.
+    let validated_display_name = if let Some(display_name) = body.display_name {
+        let valid = crate::name_sync::valid_name(&display_name)?;
+        if state
+            .agents
+            .has_duplicate_display_name(tid, &valid, aid)
+            .await?
+        {
+            return Err(ApiError::Conflict(format!(
+                "Another device already uses the display name '{valid}'. Please choose a different name."
+            )));
+        }
+        Some(valid)
+    } else {
+        None
+    };
     // FR-90 P2c-4 — placement reads a device's tags and its owner.
     let placement_inputs = body.owner_user_id.is_some() || body.tags.is_some();
 
@@ -1569,11 +1586,10 @@ pub async fn update_agent(
             meshharbor_core::RenamePropagation::NoLiveNode => {}
         }
     }
-    if let Some(display_name) = body.display_name {
-        let trimmed = display_name.trim();
+    if let Some(display_name) = validated_display_name {
         state
             .agents
-            .set_display_name(tid, aid, (!trimmed.is_empty()).then_some(trimmed))
+            .set_display_name(tid, aid, Some(&display_name))
             .await?;
     }
     if let Some(tags) = body.tags {

@@ -122,4 +122,23 @@ describe('rename dialog acknowledgement lifecycle', () => {
     expect(wrapper!.text()).toContain('Name synced')
     hidden.mockRestore()
   })
+  it('defaults display_name to device.name and warns when duplicating another device display_name', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const agents = useAgentStore()
+    agents.agents = [
+      { id: 'a', tenant_id: 't', name: 'host-a' } as Agent,
+      { id: 'b', tenant_id: 't', name: 'host-b', display_name: 'Office Mac' } as Agent,
+    ]
+    wrapper = mount(DeviceEditDialog, {
+      props: { modelValue: true, tenantId: 't', device: { kind: 'agent', id: 'a', name: 'host-a' } },
+      global: { plugins: [pinia, vuetify], stubs: { VDialog: { template: '<div><slot /></div>' } } },
+    })
+    const displayInput = wrapper.findAll('input')[1]!
+    expect((displayInput.element as HTMLInputElement).value).toBe('host-a')
+    await displayInput.setValue('office mac')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="duplicate-display-name-warning"]').exists()).toBe(true)
+    expect(wrapper.findAll('button').find(b => b.text() === 'Save')!.attributes('disabled')).toBeDefined()
+  })
 })

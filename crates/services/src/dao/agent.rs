@@ -128,8 +128,8 @@ impl AgentDao {
             owner_user_id,
             access_policy_rev: Some(1_i64.into()),
             enrolled_by: Some(owner_user_id),
-            name,
-            display_name: None,
+            name: name.clone(),
+            display_name: Some(name),
             tags: Vec::new(),
             name_admin_set: false,
             name_sync: None,
@@ -1600,6 +1600,41 @@ impl AgentDao {
         let mut filter = Self::live_row(tenant, agent);
         filter.insert("conn_id", conn);
         self.base.find_one(filter).await
+    }
+
+    /// Check whether another LIVE device in `tenant_id` already uses `candidate`
+    /// as its effective display name (`display_name` when non-empty, otherwise
+    /// `name`), compared case-insensitively.
+    pub async fn has_duplicate_display_name(
+        &self,
+        tenant_id: ObjectId,
+        candidate: &str,
+        exclude_agent_id: ObjectId,
+    ) -> DaoResult<bool> {
+        let needle = candidate.trim();
+        if needle.is_empty() {
+            return Ok(false);
+        }
+        let rows = self
+            .base
+            .find_many(
+                doc! {
+                    "tenant_id": tenant_id,
+                    "deleted_at": bson::Bson::Null,
+                    "_id": { "$ne": exclude_agent_id },
+                },
+                None,
+            )
+            .await?;
+        Ok(rows.into_iter().any(|a| {
+            let effective = a
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(a.name.trim());
+            effective.eq_ignore_ascii_case(needle)
+        }))
     }
 
     /// Set/clear the friendly display label. Display-only — never propagates

@@ -44,6 +44,16 @@
             {{ t('mh.nameSync.retry') }}
           </v-btn>
         </div>
+        <v-alert
+          v-if="duplicateDisplayName"
+          type="warning"
+          variant="tonal"
+          density="compact"
+          class="mt-3"
+          data-testid="duplicate-display-name-warning"
+        >
+          {{ t('mh.devEdit.displayNameDuplicate', { name: displayName.trim() }) }}
+        </v-alert>
         <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mt-3">
           {{ error }}
         </v-alert>
@@ -51,7 +61,7 @@
       <v-card-actions>
         <v-spacer />
         <v-btn variant="text" @click="emit('update:modelValue', false)">{{ $t('common.cancel') }}</v-btn>
-        <v-btn color="primary" variant="flat" :loading="saving" :disabled="!dirty" @click="save">
+        <v-btn color="primary" variant="flat" :loading="saving" :disabled="!dirty || duplicateDisplayName" @click="save">
           {{ $t('common.save') }}
         </v-btn>
       </v-card-actions>
@@ -163,7 +173,7 @@ watch(
     saving.value = false
     if (open && device) {
       name.value = device.name
-      displayName.value = device.display_name ?? ''
+      displayName.value = device.display_name?.trim() || device.name
       tags.value = [...(device.tags ?? [])]
       error.value = null
       dnsNote.value = null
@@ -182,12 +192,34 @@ const nameHint = computed(() =>
     : t('mh.devEdit.nameHintClient'),
 )
 
+const effectiveDisplayName = (d: { name: string; display_name?: string }) =>
+  d.display_name?.trim() || d.name
+
+const duplicateDisplayName = computed(() => {
+  const d = props.device
+  if (!d) return false
+  const candidate = displayName.value.trim().toLowerCase()
+  if (!candidate) return false
+  const fromDevices = deviceStore.items.some(
+    (row) =>
+      row.id !== d.id &&
+      (row.display_name?.trim() || row.name).toLowerCase() === candidate,
+  )
+  if (fromDevices) return true
+  return agentStore.agents.some(
+    (a) =>
+      a.id !== d.id &&
+      a.tenant_id === props.tenantId &&
+      (a.display_name?.trim() || a.name).toLowerCase() === candidate,
+  )
+})
+
 const dirty = computed(() => {
   const d = savedSnapshot.value ?? props.device
   if (!d) return false
   return (
     name.value.trim() !== d.name ||
-    displayName.value.trim() !== (d.display_name ?? '') ||
+    displayName.value.trim() !== effectiveDisplayName(d) ||
     JSON.stringify(tags.value) !== JSON.stringify(d.tags ?? [])
   )
 })
@@ -221,19 +253,26 @@ async function save() {
     error.value = t('mh.devEdit.nameEmpty')
     return
   }
+  const submittedDisplayName = displayName.value.trim()
+  if (!submittedDisplayName) {
+    error.value = t('mh.devEdit.displayNameEmpty')
+    return
+  }
+  if (duplicateDisplayName.value) {
+    error.value = t('mh.devEdit.displayNameDuplicate', { name: submittedDisplayName })
+    return
+  }
   saving.value = true
   error.value = null
   const generation = dialogGeneration
   const tenant = props.tenantId
-  const submittedDisplayName = displayName.value.trim()
   const submittedTags = [...tags.value]
   const nameSyncBefore = deviceStore.items.find(row => row.id === d.id && row.kind === d.kind)?.name_sync ?? d.name_sync
   try {
     const previous = savedSnapshot.value ?? d
     const fields: { name?: string; display_name?: string; tags?: string[] } = {}
     if (trimmed !== previous.name) fields.name = trimmed
-    // Empty string CLEARS the display name (the server's convention).
-    if (submittedDisplayName !== (previous.display_name ?? ''))
+    if (submittedDisplayName !== effectiveDisplayName(previous))
       fields.display_name = submittedDisplayName
     if (JSON.stringify(submittedTags) !== JSON.stringify(previous.tags ?? [])) fields.tags = submittedTags
     const result =
