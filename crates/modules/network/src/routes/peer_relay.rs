@@ -72,6 +72,59 @@ pub struct PeerRelayModeBody {
     pub mode: PeerRelayMode,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngressBucketQualityView {
+    pub bucket: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    pub ewma_loss_permille: u16,
+    pub confidence_permille: u16,
+    pub distinct_reporters: u32,
+    pub escape_count: u64,
+    pub penalty_ms: u32,
+    pub age_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayIngressQualityView {
+    pub max_penalty_ms: u32,
+    pub worst_loss_permille: u16,
+    pub total_escapes: u64,
+    pub penalized_buckets: usize,
+    pub buckets: Vec<IngressBucketQualityView>,
+}
+
+impl From<crate::org_relay::ingress_quality::IngressBucketQualitySnapshot>
+    for IngressBucketQualityView
+{
+    fn from(s: crate::org_relay::ingress_quality::IngressBucketQualitySnapshot) -> Self {
+        Self {
+            bucket: s.bucket,
+            country_code: s.country_code,
+            ewma_loss_permille: s.ewma_loss_permille,
+            confidence_permille: s.confidence_permille,
+            distinct_reporters: s.distinct_reporters,
+            escape_count: s.escape_count,
+            penalty_ms: s.penalty_ms,
+            age_secs: s.age_secs,
+        }
+    }
+}
+
+impl From<crate::org_relay::ingress_quality::RelayIngressQualitySnapshot>
+    for RelayIngressQualityView
+{
+    fn from(s: crate::org_relay::ingress_quality::RelayIngressQualitySnapshot) -> Self {
+        Self {
+            max_penalty_ms: s.max_penalty_ms,
+            worst_loss_permille: s.worst_loss_permille,
+            total_escapes: s.total_escapes,
+            penalized_buckets: s.penalized_buckets,
+            buckets: s.buckets.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 /// One approved relay device, as the settings view lists it.
 #[derive(Debug, Serialize)]
 pub struct RelayDeviceView {
@@ -96,6 +149,8 @@ pub struct RelayDeviceView {
     pub effective_zone_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone_source: Option<meshharbor_remote_control::models::ZoneSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_quality: Option<RelayIngressQualityView>,
 }
 
 impl RelayDeviceView {
@@ -112,6 +167,10 @@ impl RelayDeviceView {
             DeviceZoneResolution::Resolved(z) => (Some(z.id.clone()), Some(z.name.clone())),
             _ => (None, None),
         };
+        let ingress_quality = a
+            .id
+            .and_then(|aid| state.org_relay.ingress_quality_for_agent(aid))
+            .map(RelayIngressQualityView::from);
         Self {
             id: a.id.map(|i| i.to_hex()).unwrap_or_default(),
             name: a.name,
@@ -124,6 +183,7 @@ impl RelayDeviceView {
             effective_zone_id,
             effective_zone_name,
             zone_source,
+            ingress_quality,
         }
     }
 }
@@ -152,14 +212,23 @@ pub async fn get_settings(
     .await?;
     let net = state.overlay_networks.get_or_create(tid).await?;
     let mode = net.peer_relay_mode;
-    let relays = state
-        .fleet
-        .agents
-        .list_relay_approved(tid)
-        .await?
-        .into_iter()
-        .map(|a| RelayDeviceView::from_agent(&state, &net.zones, a))
-        .collect();
+    let approved = state.fleet.agents.list_relay_approved(tid).await?;
+    let has_quality = !state.org_relay.ingress_quality.is_empty();
+    let mut relays = Vec::with_capacity(approved.len());
+    for a in approved {
+        if has_quality
+            && let Some(aid) = a.id
+            && !state.org_relay.has_relay_agent_node(aid)
+            && let Ok(Some(node)) = state
+                .overlay_nodes
+                .find_live_by_tenant_and_machine(tid, &a.machine_id)
+                .await
+            && let Some(node_id) = node.id
+        {
+            state.org_relay.note_relay_agent_node(aid, node_id);
+        }
+        relays.push(RelayDeviceView::from_agent(&state, &net.zones, a));
+    }
     Ok(Json(PeerRelaySettings { mode, relays }))
 }
 
@@ -695,5 +764,56 @@ mod tests {
             "10.20.0.2:3478",
             "invalid"
         ));
+    }
+
+    #[test]
+    fn relay_ingress_quality_view_matches_frozen_json_contract() {
+        let view = RelayIngressQualityView {
+            max_penalty_ms: 240,
+            worst_loss_permille: 250,
+            total_escapes: 3,
+            penalized_buckets: 1,
+            buckets: vec![
+                IngressBucketQualityView {
+                    bucket: "XA:45.33.12.0/24".into(),
+                    country_code: Some("XA".into()),
+                    ewma_loss_permille: 250,
+                    confidence_permille: 750,
+                    distinct_reporters: 3,
+                    escape_count: 3,
+                    penalty_ms: 240,
+                    age_secs: 15,
+                },
+                IngressBucketQualityView {
+                    bucket: "93.184.216.0/24".into(),
+                    country_code: None,
+                    ewma_loss_permille: 0,
+                    confidence_permille: 350,
+                    distinct_reporters: 1,
+                    escape_count: 0,
+                    penalty_ms: 0,
+                    age_secs: 42,
+                },
+            ],
+        };
+        let encoded = serde_json::to_value(&view).expect("serialize");
+        assert_eq!(encoded["max_penalty_ms"], 240);
+        assert_eq!(encoded["worst_loss_permille"], 250);
+        assert_eq!(encoded["total_escapes"], 3);
+        assert_eq!(encoded["penalized_buckets"], 1);
+        assert_eq!(encoded["buckets"][0]["bucket"], "XA:45.33.12.0/24");
+        assert_eq!(encoded["buckets"][0]["country_code"], "XA");
+        assert_eq!(encoded["buckets"][0]["ewma_loss_permille"], 250);
+        assert_eq!(encoded["buckets"][0]["confidence_permille"], 750);
+        assert_eq!(encoded["buckets"][0]["distinct_reporters"], 3);
+        assert_eq!(encoded["buckets"][0]["escape_count"], 3);
+        assert_eq!(encoded["buckets"][0]["penalty_ms"], 240);
+        assert_eq!(encoded["buckets"][0]["age_secs"], 15);
+        assert!(encoded["buckets"][1].get("country_code").is_none());
+        let roundtrip: RelayIngressQualityView =
+            serde_json::from_value(encoded).expect("deserialize");
+        assert_eq!(roundtrip.buckets.len(), 2);
+        assert_eq!(roundtrip.buckets[0].penalty_ms, 240);
+        assert_eq!(roundtrip.buckets[1].country_code, None);
     }
 }

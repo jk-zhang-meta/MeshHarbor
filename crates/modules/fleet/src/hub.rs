@@ -43,7 +43,8 @@ use meshharbor_remote_control::signaling::{
     ServerMsg,
 };
 use meshharbor_remote_control::turn_creds::{
-    self, RelayLoadMap, TurnConfig, TurnMap, ice_servers_for_session, pick_region_with_load,
+    self, RelayLoadMap, TurnConfig, TurnMap, TurnQualityMap, ice_servers_for_session,
+    pick_region_with_quality,
 };
 
 const SERVER_TX_CAPACITY: usize = 64;
@@ -136,6 +137,9 @@ pub struct ConnectedAgent {
     /// load-aware fallback ladder when [`relay_home`](Self::relay_home) is
     /// busy. Empty until a probe report lands.
     pub region_prefs: Vec<String>,
+    /// Coarse network bucket derived from the agent's public IP (`/24` v4 or
+    /// `/48` v6) for per-network TURN quality scoring.
+    pub network_bucket: Option<String>,
     /// Fleet RPC — the agent advertises `AgentCaps.rpc` containing `exec`.
     /// Distilled to a bool at registration so the Hub stays caps-agnostic,
     /// like [`ConnectedAgent::input_arbiter`]. `false` ⇒ refuse the request
@@ -709,6 +713,10 @@ pub struct HubInner {
     /// off) = nothing is ever busy.
     relay_load: RelayLoadMap,
 
+    /// Per-`(network_bucket, region)` TURN quality penalties fed by controller
+    /// `rc:session.quality` feedback.
+    turn_quality: TurnQualityMap,
+
     /// Audit sink.
     audit: AuditSink,
 
@@ -992,6 +1000,7 @@ impl Hub {
                 controllers: DashMap::new(),
                 turn,
                 relay_load,
+                turn_quality: Default::default(),
                 audit,
                 consent_tx,
                 exec_waiters: DashMap::new(),
@@ -1169,9 +1178,16 @@ impl Hub {
                 self.inner
                     .agent_live_ips
                     .insert(agent_id, (conn_id.to_string(), clean));
+                let bucket = turn_creds::network_bucket_key(clean);
+                if let Some(mut a) = self.inner.agents.get_mut(&agent_id) {
+                    a.network_bucket = bucket;
+                }
             }
             None => {
                 self.inner.agent_live_ips.remove(&agent_id);
+                if let Some(mut a) = self.inner.agents.get_mut(&agent_id) {
+                    a.network_bucket = None;
+                }
             }
         }
     }
@@ -1856,6 +1872,9 @@ impl Hub {
             cancel: cancel.clone(),
             relay_home: None,
             region_prefs: Vec::new(),
+            network_bucket: self
+                .agent_live_public_ip(agent_id)
+                .and_then(turn_creds::network_bucket_key),
             supports_exec,
             // Set right after registration by `set_agent_ssh_support`, so this
             // signature — which already carries an
@@ -2327,6 +2346,74 @@ impl Hub {
             a.relay_home = home;
             a.region_prefs = prefs;
         }
+    }
+
+    /// Set the connected agent's coarse network bucket from its observed IP.
+    pub fn set_agent_network_bucket(&self, agent_id: ObjectId, ip: std::net::IpAddr) {
+        let bucket = turn_creds::network_bucket_key(ip);
+        if let Some(mut a) = self.inner.agents.get_mut(&agent_id) {
+            a.network_bucket = bucket;
+        }
+    }
+
+    /// Record controller-reported WebRTC quality telemetry against the live
+    /// session's frozen TURN region and the agent's network bucket.
+    ///
+    /// Ignores unknown/mismatched sessions, non-relay candidate types (`host`,
+    /// `srflx`, `prflx`), and sessions without a frozen TURN region.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_quality(
+        &self,
+        session_id: ObjectId,
+        user_id: ObjectId,
+        rx_loss_permille: u16,
+        tx_loss_permille: Option<u16>,
+        freeze_count: u32,
+        candidate_type: Option<&str>,
+        escaped: bool,
+    ) {
+        if !candidate_type.is_none_or(|c| c == "relay") {
+            return;
+        }
+        let Some(session_arc) = self
+            .inner
+            .sessions
+            .get(&session_id)
+            .map(|e| e.value().clone())
+        else {
+            return;
+        };
+        let (agent_id, relay_region) = {
+            let live = session_arc.lock();
+            if live.controller_user_id != user_id {
+                return;
+            }
+            let Some(region) = live.relay_region.clone() else {
+                return;
+            };
+            (live.agent_id, region)
+        };
+        let bucket = self
+            .inner
+            .agents
+            .get(&agent_id)
+            .and_then(|a| a.network_bucket.clone())
+            .or_else(|| {
+                self.agent_live_public_ip(agent_id)
+                    .and_then(turn_creds::network_bucket_key)
+            })
+            .unwrap_or_else(|| "global".to_string());
+        let loss = rx_loss_permille
+            .max(tx_loss_permille.unwrap_or(0))
+            .min(1000);
+        self.inner.turn_quality.record(
+            &bucket,
+            &relay_region,
+            &user_id.to_hex(),
+            loss,
+            freeze_count,
+            escaped,
+        );
     }
 
     /// The connected agent's relay home, if any. Pub for the WS layer's
@@ -3141,19 +3228,27 @@ impl Hub {
             agent_window.filter(|&w| w > 0 && !live_external)
         };
         live.resume_secs = resume_secs;
-        // Multi-region relay: freeze the session's region NOW — a load-aware
-        // pick over the agent's home + its RTT-ordered prefs — so Ready/
-        // Offer/Answer all issue from the same PoP regardless of mid-setup
-        // home or busy-flag churn.
+        // Multi-region relay: freeze the session's region NOW — a quality- and
+        // load-aware pick over the agent's network bucket, home + RTT-ordered
+        // prefs — so Ready/Offer/Answer all issue from the same PoP regardless
+        // of mid-setup home or busy-flag churn.
         live.relay_region = self
             .inner
             .agents
             .get(&agent_id)
-            .map(|a| (a.relay_home.clone(), a.region_prefs.clone()))
-            .and_then(|(home, prefs)| {
-                pick_region_with_load(
+            .map(|a| {
+                let bucket = a.network_bucket.clone().or_else(|| {
+                    self.agent_live_public_ip(agent_id)
+                        .and_then(turn_creds::network_bucket_key)
+                });
+                (bucket, a.relay_home.clone(), a.region_prefs.clone())
+            })
+            .and_then(|(bucket, home, prefs)| {
+                pick_region_with_quality(
                     &self.inner.turn,
                     &self.inner.relay_load,
+                    &self.inner.turn_quality,
+                    bucket.as_deref(),
                     home.as_deref(),
                     &prefs,
                 )
@@ -6196,6 +6291,7 @@ impl Hub {
                 | ClientMsg::AgentHeartbeat { .. }
                 | ClientMsg::RelayProbeReport { .. }
                 | ClientMsg::SessionStats { .. }
+                | ClientMsg::SessionQuality { .. }
                 | ClientMsg::DerpTicketRequest {},
             ) => {
                 // Hello is handled at registration time; heartbeat and
@@ -12058,5 +12154,134 @@ mod ice_zone_gate_tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn turn_quality_closed_loop_reroutes_degraded_bucket_only() {
+        let (audit, _ev) = AuditSink::channel_for_tests();
+        let region_cfg = |host: &str| TurnConfig {
+            urls: vec![format!("turn:{host}:3478")],
+            workers: vec![],
+            shared_secret: "secret".into(),
+            ttl_secs: 600,
+        };
+        let mut regions = std::collections::HashMap::new();
+        regions.insert("region-a".to_string(), region_cfg("relay-a.example"));
+        regions.insert("region-b".to_string(), region_cfg("relay-b.example"));
+        let turn = TurnMap {
+            default: Some(region_cfg("relay-default.example")),
+            regions,
+            specs: vec![],
+            enabled: true,
+        };
+        let hub = Hub::new_with_consent(audit, turn, None, Default::default());
+
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let agent_a = ObjectId::new();
+        let agent_b = ObjectId::new();
+        let (_tx_a, _cancel_a, _rx_a) =
+            hub.register_agent(agent_a, tenant, owner, OsKind::Linux, 4, false, false);
+        let (_tx_b, _cancel_b, _rx_b) =
+            hub.register_agent(agent_b, tenant, owner, OsKind::Linux, 4, false, false);
+        let prefs = vec!["region-a".to_string(), "region-b".to_string()];
+        hub.set_agent_relay_home(agent_a, Some("region-a".into()), prefs.clone());
+        hub.set_agent_relay_home(agent_b, Some("region-a".into()), prefs);
+        hub.set_agent_network_bucket(agent_a, "198.51.100.10".parse().unwrap());
+        hub.set_agent_network_bucket(agent_b, "203.0.113.20".parse().unwrap());
+
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(32);
+        let u1 = ObjectId::new();
+        let u2 = ObjectId::new();
+        let u3 = ObjectId::new();
+        let intruder = ObjectId::new();
+
+        let make_session = |agent: ObjectId, user: ObjectId| {
+            hub.create_session(
+                agent,
+                user,
+                "ctrl".into(),
+                ctrl_tx.clone(),
+                Permissions::VIEW,
+                vec![],
+                None,
+                None,
+                None,
+                false,
+                ConsentMode::Auto,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("session created")
+        };
+
+        let s1 = make_session(agent_a, u1);
+        assert_eq!(hub.session_relay_region(s1).as_deref(), Some("region-a"));
+
+        // Non-relay candidate types and mismatched controller user IDs must never blame TURN.
+        hub.record_session_quality(s1, u1, 900, None, 10, Some("host"), true);
+        hub.record_session_quality(s1, u1, 900, None, 10, Some("srflx"), true);
+        hub.record_session_quality(s1, intruder, 900, None, 10, Some("relay"), true);
+        assert!(!hub.inner.turn_quality.is_degraded("198.51.100.0/24", "region-a"));
+
+        // Three distinct controllers reporting relay degradation degrade bucket A's home region.
+        let s2 = make_session(agent_a, u2);
+        let s3 = make_session(agent_a, u3);
+        hub.record_session_quality(s1, u1, 450, None, 2, Some("relay"), true);
+        hub.record_session_quality(s2, u2, 450, None, 2, Some("relay"), true);
+        hub.record_session_quality(s3, u3, 450, None, 2, Some("relay"), true);
+        assert!(hub.inner.turn_quality.is_degraded("198.51.100.0/24", "region-a"));
+
+        // Next session on bucket A switches to region-b; bucket B stays on region-a.
+        let s_next_a = make_session(agent_a, ObjectId::new());
+        let s_next_b = make_session(agent_b, ObjectId::new());
+        assert_eq!(
+            hub.session_relay_region(s_next_a).as_deref(),
+            Some("region-b")
+        );
+        assert_eq!(
+            hub.session_relay_region(s_next_b).as_deref(),
+            Some("region-a")
+        );
+
+        // Hub::dispatch accepts SessionQuality cleanly for Role::Controller.
+        let ctx = DispatchCtx {
+            role: Role::Controller,
+            user_id: Some(u1),
+            agent_id: None,
+            controller_name: Some("ctrl".into()),
+            controller_tx: Some(ctrl_tx),
+            consent_mode: ConsentMode::Auto,
+            override_reason: None,
+            input_mode: None,
+            tenant_name: None,
+            may_record: false,
+            rc_overlay: false,
+            session_policy: OrgPolicy::Read(SessionPolicy::default()),
+            max_duration: None,
+            idle_secs: None,
+            lock_on_end: None,
+            org_session_cap: None,
+            slot: None,
+            share_files_account: None,
+            continues: None,
+            silent_monitor: false,
+        };
+        hub.dispatch(
+            &ctx,
+            ClientMsg::SessionQuality {
+                session_id: s1,
+                rx_loss_permille: 100,
+                tx_loss_permille: None,
+                rtt_ms: Some(42),
+                freeze_count: 0,
+                candidate_type: Some("relay".into()),
+                escaped: false,
+                escape_reason: None,
+            },
+        )
+        .expect("SessionQuality accepted cleanly");
     }
 }

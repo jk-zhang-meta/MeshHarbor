@@ -1260,6 +1260,89 @@ struct OrgBindDone {
 /// the SAME session (by VNI) drops a bind that a re-mint superseded mid-flight.
 type OrgBindQueue = EpochQueue<OrgBindDone>;
 
+/// Result of one endpoint's off-loop short-burst MTU UDP probe.
+struct EndpointBurstResult {
+    endpoint: SocketAddr,
+    base_rtt_ms: Option<u32>,
+    base_jitter_ms: Option<u32>,
+    base_loss_permille: Option<u16>,
+    verdict: super::orgrelay::prober::BurstProbeVerdict,
+}
+
+/// Finished off-loop short-burst UDP probe batch for one relay node.
+struct BurstReprobeDone {
+    relay_node_id: ObjectId,
+    /// `true` when triggered for an expired demotion (`due_for_reprobe`),
+    /// `false` when triggered by elevated probe loss or an active demotion.
+    was_due_reprobe: bool,
+    results: Vec<EndpointBurstResult>,
+}
+
+/// Compute the privacy-preserving local network fingerprint hash from the
+/// runtime's current local interface endpoints and srflx candidates.
+fn compute_runtime_network_key(
+    direct_ctx: Option<&DirectCtx>,
+    base_endpoints: &[String],
+    srflx_advertised: &[String],
+) -> String {
+    let mut local_addrs: Vec<SocketAddr> = base_endpoints
+        .iter()
+        .filter_map(|s| s.parse::<SocketAddr>().ok())
+        .collect();
+    if let Some(ctx) = direct_ctx {
+        local_addrs.extend(
+            ctx.endpoints
+                .iter()
+                .filter_map(|s| s.parse::<SocketAddr>().ok()),
+        );
+    }
+    let srflx_addrs: Vec<SocketAddr> = srflx_advertised
+        .iter()
+        .filter_map(|s| s.parse::<SocketAddr>().ok())
+        .collect();
+    super::orgrelay::demotion::compute_network_key_hash(&local_addrs, &srflx_addrs)
+}
+
+type BurstTargetSpec = (
+    SocketAddr,
+    Option<String>,
+    Option<u32>,
+    Option<u32>,
+    Option<u16>,
+);
+
+/// Spawn a non-blocking off-loop short-burst MTU UDP probe across `targets`.
+fn spawn_burst_reprobe(
+    tx: mpsc::Sender<BurstReprobeDone>,
+    relay_node_id: ObjectId,
+    was_due_reprobe: bool,
+    targets: Vec<BurstTargetSpec>,
+) {
+    tokio::spawn(async move {
+        let jobs = targets.into_iter().map(
+            |(endpoint, via, base_rtt_ms, base_jitter_ms, base_loss_permille)| async move {
+                let verdict =
+                    super::orgrelay::prober::probe_burst(endpoint, via.as_deref()).await;
+                EndpointBurstResult {
+                    endpoint,
+                    base_rtt_ms,
+                    base_jitter_ms,
+                    base_loss_permille,
+                    verdict,
+                }
+            },
+        );
+        let results = futures::future::join_all(jobs).await;
+        let _ = tx
+            .send(BurstReprobeDone {
+                relay_node_id,
+                was_due_reprobe,
+                results,
+            })
+            .await;
+    });
+}
+
 /// A queued relay request is not authority to demote a recovered direct path.
 /// There is no direct-vs-relay quality grant in this protocol slice.
 fn org_bind_needed(tracking: bool, installed: Option<&Installed>) -> bool {
@@ -2678,6 +2761,9 @@ pub struct OverlayRuntime {
     /// FR-140 — round-robin cursor across peers in `disco_round` so early peers
     /// cannot starve later peers under the 50/s global candidate-probe budget.
     disco_peer_cursor: std::sync::atomic::AtomicUsize,
+    /// Optional atomic on-disk persistence path for Layer 1 edge relay
+    /// demotions (`<config_dir>/overlay/relay-demote-<tenant_id>.json`).
+    relay_demotion_path: Option<std::path::PathBuf>,
 }
 
 /// FR-139 — state handed to the agent's local signed netmap-cache writer
@@ -2940,6 +3026,7 @@ impl OverlayRuntime {
             netmap_snapshot_sink: None,
             p2pctl_supported: false,
             disco_peer_cursor: std::sync::atomic::AtomicUsize::new(0),
+            relay_demotion_path: None,
         }
     }
 
@@ -2985,6 +3072,7 @@ impl OverlayRuntime {
             netmap_snapshot_sink: None,
             p2pctl_supported: false,
             disco_peer_cursor: std::sync::atomic::AtomicUsize::new(0),
+            relay_demotion_path: None,
         }
     }
 
@@ -3178,6 +3266,13 @@ impl OverlayRuntime {
         readiness: watch::Receiver<Option<u16>>,
     ) -> Self {
         self.relay_listener_readiness = Some(readiness);
+        self
+    }
+
+    /// Configure atomic on-disk persistence for local network-keyed edge relay
+    /// demotions.
+    pub fn with_relay_demotion_path(mut self, path: std::path::PathBuf) -> Self {
+        self.relay_demotion_path = Some(path);
         self
     }
 
@@ -4664,6 +4759,17 @@ impl OverlayRuntime {
         );
         let (_relay_prober, reactive_probes) =
             super::orgrelay::prober::spawn_reactive(probe_targets_rx, probe_res_tx);
+        let initial_net_key = if seeded_from_cache {
+            String::new()
+        } else {
+            compute_runtime_network_key(direct_ctx.as_ref(), &base_endpoints, &srflx_advertised)
+        };
+        let mut demotion_book = super::orgrelay::demotion::RelayDemotionBook::load_or_new(
+            self.relay_demotion_path.clone(),
+            initial_net_key,
+        );
+        let (burst_reprobe_tx, mut burst_reprobe_rx) = mpsc::channel::<BurstReprobeDone>(32);
+        let mut burst_in_flight: HashSet<ObjectId> = HashSet::new();
         // FR-125 P4 — backbone legs this daemon bridges that just failed.
         let mut link_failures = super::orgrelay::backbone::link_failures();
         let mut org_q = OrgBindQueue {
@@ -5228,7 +5334,26 @@ impl OverlayRuntime {
                         })
                         .collect();
                     info!(?rtts, "overlay relay: measured our RTT to the relays the netmap offers");
+                    let now_unix = super::orgrelay::demotion::now_unix_secs();
+                    let due_set: HashSet<ObjectId> = demotion_book
+                        .due_for_reprobe(now_unix)
+                        .into_iter()
+                        .collect();
+                    let net_key = (!demotion_book.network_key_hash().is_empty())
+                        .then(|| demotion_book.network_key_hash().to_string());
+                    let via_map: HashMap<(ObjectId, SocketAddr), Option<String>> = probe_targets_tx
+                        .borrow()
+                        .iter()
+                        .flat_map(|t| {
+                            t.endpoints
+                                .iter()
+                                .map(move |&ep| ((t.relay_node_id, ep), t.via.clone()))
+                        })
+                        .collect();
+                    let mut burst_batches: HashMap<ObjectId, (bool, Vec<BurstTargetSpec>)> =
+                        HashMap::new();
                     for o in &round {
+                        let remaining = demotion_book.remaining_secs(o.relay_node_id, now_unix);
                         let _ = self
                             .outbound
                             .send(ClientMsg::OverlayRelayProbe {
@@ -5238,8 +5363,48 @@ impl OverlayRuntime {
                                 rtt_ms: o.rtt_ms(),
                                 jitter_ms: o.rtt.map(|_| o.jitter_ms),
                                 loss_permille: Some(o.loss_permille),
+                                burst_loss_permille: o.burst_loss_permille,
+                                burst_samples: o.burst_samples,
+                                demoted_remaining_secs: remaining,
+                                network_key_hash: net_key.clone(),
                             })
                             .await;
+                        let is_due = due_set.contains(&o.relay_node_id);
+                        let needs_burst = o.rtt.is_some()
+                            && (is_due
+                                || remaining.is_some()
+                                || o.loss_permille
+                                    >= super::orgrelay::demotion::BURST_LOSS_FAIL_PERMILLE);
+                        if needs_burst {
+                            let via = via_map
+                                .get(&(o.relay_node_id, o.endpoint))
+                                .cloned()
+                                .flatten();
+                            let entry = burst_batches
+                                .entry(o.relay_node_id)
+                                .or_insert_with(|| (is_due, Vec::new()));
+                            entry.0 |= is_due;
+                            entry.1.push((
+                                o.endpoint,
+                                via,
+                                o.rtt_ms(),
+                                o.rtt.map(|_| o.jitter_ms),
+                                Some(o.loss_permille),
+                            ));
+                        }
+                    }
+                    for (relay_id, (was_due, targets)) in burst_batches {
+                        if burst_in_flight.len() < 16 && burst_in_flight.insert(relay_id) {
+                            if was_due {
+                                demotion_book.mark_reprobe_in_flight(relay_id);
+                            }
+                            spawn_burst_reprobe(
+                                burst_reprobe_tx.clone(),
+                                relay_id,
+                                was_due,
+                                targets,
+                            );
+                        }
                     }
                     // Reports enter the actual control stream first. This is
                     // evidence of our measured path, not a backend readiness
@@ -5252,6 +5417,106 @@ impl OverlayRuntime {
                         ).await;
                     }
                 },
+                Some(done) = burst_reprobe_rx.recv() => {
+                    burst_in_flight.remove(&done.relay_node_id);
+                    let now_unix = super::orgrelay::demotion::now_unix_secs();
+                    let best_supported = done
+                        .results
+                        .iter()
+                        .filter_map(|r| match r.verdict {
+                            super::orgrelay::prober::BurstProbeVerdict::Supported {
+                                loss_permille,
+                                ..
+                            } => Some(loss_permille),
+                            super::orgrelay::prober::BurstProbeVerdict::Unsupported => None,
+                        })
+                        .min();
+                    if done.was_due_reprobe {
+                        match best_supported {
+                            Some(loss_permille)
+                                if loss_permille
+                                    <= super::orgrelay::demotion::BURST_RECOVERY_MAX_LOSS_PERMILLE =>
+                            {
+                                demotion_book.record_reprobe_passed(done.relay_node_id);
+                                info!(
+                                    relay = %done.relay_node_id,
+                                    loss_permille,
+                                    "overlay relay: background burst re-probe passed — cleared local demotion"
+                                );
+                            }
+                            Some(loss_permille) => {
+                                let ttl = demotion_book.record_reprobe_failed(
+                                    done.relay_node_id,
+                                    loss_permille,
+                                    now_unix,
+                                );
+                                info!(
+                                    relay = %done.relay_node_id,
+                                    loss_permille,
+                                    demoted_secs = ttl.as_secs(),
+                                    "overlay relay: background burst re-probe failed — renewed local demotion backoff"
+                                );
+                            }
+                            None => {
+                                demotion_book.record_reprobe_unsupported(done.relay_node_id);
+                                debug!(
+                                    relay = %done.relay_node_id,
+                                    "overlay relay: burst probe unsupported (legacy relay) — cleared expired local demotion"
+                                );
+                            }
+                        }
+                    } else if let Some(loss_permille) = best_supported
+                        && loss_permille >= super::orgrelay::demotion::BURST_LOSS_FAIL_PERMILLE
+                        && demotion_book
+                            .remaining_secs(done.relay_node_id, now_unix)
+                            .is_none()
+                    {
+                        let ttl = demotion_book.record_loss(
+                            done.relay_node_id,
+                            loss_permille,
+                            "burst_probe_loss",
+                            now_unix,
+                        );
+                        info!(
+                            relay = %done.relay_node_id,
+                            loss_permille,
+                            demoted_secs = ttl.as_secs(),
+                            network_key = %demotion_book.network_key_hash(),
+                            "overlay relay: locally demoted relay after burst UDP probe loss"
+                        );
+                    }
+                    let remaining = demotion_book.remaining_secs(done.relay_node_id, now_unix);
+                    let net_key = (!demotion_book.network_key_hash().is_empty())
+                        .then(|| demotion_book.network_key_hash().to_string());
+                    for res in done.results {
+                        if let super::orgrelay::prober::BurstProbeVerdict::Supported {
+                            sent,
+                            received,
+                            loss_permille,
+                            min_rtt,
+                        } = res.verdict
+                        {
+                            let rtt_ms = res.base_rtt_ms.or_else(|| {
+                                min_rtt.map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX))
+                            });
+                            let _ = self
+                                .outbound
+                                .send(ClientMsg::OverlayRelayProbe {
+                                    relay_node_id: done.relay_node_id,
+                                    endpoint: res.endpoint.to_string(),
+                                    reachable: received > 0 || res.base_rtt_ms.is_some(),
+                                    rtt_ms,
+                                    jitter_ms: res.base_jitter_ms,
+                                    loss_permille: res.base_loss_permille,
+                                    burst_loss_permille: Some(loss_permille),
+                                    burst_samples: Some(sent),
+                                    demoted_remaining_secs: remaining,
+                                    network_key_hash: net_key.clone(),
+                                })
+                                .await;
+                        }
+                    }
+                },
                 // FR-19 P4b — an off-loop org-relay bind finished: report what
                 // was measured, then commit the carrier (µs) or drop the session.
                 done = org_rx.recv() => {
@@ -5260,6 +5525,10 @@ impl OverlayRuntime {
                         // Every endpoint tried is reported — the server ranks
                         // relays for the NEXT mint on these, and accepts them
                         // only about (relay, endpoint) pairs it minted for us.
+                        let now_unix = super::orgrelay::demotion::now_unix_secs();
+                        let remaining = demotion_book.remaining_secs(done.relay_node_id, now_unix);
+                        let net_key = (!demotion_book.network_key_hash().is_empty())
+                            .then(|| demotion_book.network_key_hash().to_string());
                         for o in &done.outcomes {
                             let _ = self
                                 .outbound
@@ -5270,6 +5539,10 @@ impl OverlayRuntime {
                                     rtt_ms: o.rtt.map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
                                     jitter_ms: None,
                                     loss_permille: None,
+                                    burst_loss_permille: None,
+                                    burst_samples: None,
+                                    demoted_remaining_secs: remaining,
+                                    network_key_hash: net_key.clone(),
                                 })
                                 .await;
                         }
@@ -5597,6 +5870,17 @@ impl OverlayRuntime {
                                 );
                                 r.set_udp_relay_ok(!srflx_advertised.is_empty());
                             }
+                            let next_net_key = compute_runtime_network_key(
+                                direct_ctx.as_ref(),
+                                &base_endpoints,
+                                &srflx_advertised,
+                            );
+                            if demotion_book.set_network_key(next_net_key) {
+                                info!(
+                                    network_key = %demotion_book.network_key_hash(),
+                                    "overlay relay: network key changed after direct rebuild — cleared local relay demotions"
+                                );
+                            }
                             srflx_keepalive = if let Some(plane) = &self.carrier_plane {
                                 if self.srflx_stun_urls(&network).is_empty() {
                                     None
@@ -5710,14 +5994,79 @@ impl OverlayRuntime {
                         &mut org_q, &mut alloc_q, &mut relay_bq, Instant::now(),
                     ).await;
                     // The sweep's closed ORG windows that lost enough to report;
-                    // the server judges them (`rx_loss`).
+                    // the server judges them (`rx_loss`) and Layer 1 immediately
+                    // demotes relays suffering >= 5% sustained UDP loss locally.
                     let org_losses = self.shadow(|s| s.rx_loss.take_reports()).unwrap_or_default();
                     if self.org_primary && super::direct::org_relay_enabled() && server_org_loss
                         && rx_loss::report_enabled()
                         && let Some(r) = relay.as_ref()
                     {
+                        let now_unix = super::orgrelay::demotion::now_unix_secs();
                         for (peer, packets, lost) in org_losses {
-                            r.report_org_loss(peer, packets, lost).await;
+                            if let Some(relay_node_id) =
+                                r.report_org_loss(peer, packets, lost).await
+                            {
+                                let loss_permille = if packets > 0 {
+                                    ((lost.saturating_mul(1000) + packets / 2) / packets)
+                                        .min(1000) as u16
+                                } else {
+                                    0
+                                };
+                                if loss_permille
+                                    >= super::orgrelay::demotion::BURST_LOSS_FAIL_PERMILLE
+                                    && demotion_book
+                                        .remaining_secs(relay_node_id, now_unix)
+                                        .is_none()
+                                {
+                                    let ttl = demotion_book.record_loss(
+                                        relay_node_id,
+                                        loss_permille,
+                                        "sustained_udp_loss",
+                                        now_unix,
+                                    );
+                                    info!(
+                                        %peer,
+                                        relay = %relay_node_id,
+                                        loss_permille,
+                                        demoted_secs = ttl.as_secs(),
+                                        network_key = %demotion_book.network_key_hash(),
+                                        "overlay relay: locally demoted relay after sustained ORG UDP loss"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Lightweight background burst re-probe sweep for any
+                    // locally demoted relays whose backoff TTL has expired.
+                    let reprobe_now_unix = super::orgrelay::demotion::now_unix_secs();
+                    let due_reprobes = demotion_book.due_for_reprobe(reprobe_now_unix);
+                    if !due_reprobes.is_empty() {
+                        let offered = probe_targets_tx.borrow().clone();
+                        for relay_id in due_reprobes {
+                            if burst_in_flight.len() >= 16 {
+                                break;
+                            }
+                            let targets: Vec<BurstTargetSpec> = offered
+                                .iter()
+                                .filter(|t| t.relay_node_id == relay_id)
+                                .flat_map(|t| {
+                                    t.endpoints
+                                        .iter()
+                                        .map(move |&ep| (ep, t.via.clone(), None, None, None))
+                                })
+                                .collect();
+                            if targets.is_empty() {
+                                continue;
+                            }
+                            if burst_in_flight.insert(relay_id) {
+                                demotion_book.mark_reprobe_in_flight(relay_id);
+                                spawn_burst_reprobe(
+                                    burst_reprobe_tx.clone(),
+                                    relay_id,
+                                    true,
+                                    targets,
+                                );
+                            }
                         }
                     }
                     // D8 — periodic direct re-upgrade (~every 6th tick ≈ 30 s).
@@ -6091,6 +6440,17 @@ impl OverlayRuntime {
                         // arm re-derives it from its own fresh gather.)
                         if let Some(r) = relay.as_mut() {
                             r.set_udp_relay_ok(!s.candidates.is_empty());
+                        }
+                        let next_net_key = compute_runtime_network_key(
+                            direct_ctx.as_ref(),
+                            &base_endpoints,
+                            &srflx_advertised,
+                        );
+                        if demotion_book.set_network_key(next_net_key) {
+                            info!(
+                                network_key = %demotion_book.network_key_hash(),
+                                "overlay relay: network key changed after srflx plane update — cleared local relay demotions"
+                            );
                         }
                         self.srflx_status = Some(crate::localapi::SrflxStatus {
                             candidates: s.candidates.clone(),
@@ -6614,6 +6974,17 @@ impl OverlayRuntime {
                                 srflx_my_nat = gathered.my_nat;
                                 if let Some(r) = relay.as_mut() {
                                     r.set_udp_relay_ok(!srflx_advertised.is_empty());
+                                }
+                                let next_net_key = compute_runtime_network_key(
+                                    direct_ctx.as_ref(),
+                                    &base_endpoints,
+                                    &srflx_advertised,
+                                );
+                                if demotion_book.set_network_key(next_net_key) {
+                                    info!(
+                                        network_key = %demotion_book.network_key_hash(),
+                                        "overlay relay: network key changed after srflx reconfigure — cleared local relay demotions"
+                                    );
                                 }
                                 srflx_keepalive = if next_srflx_stun.is_empty() {
                                     None
@@ -14684,6 +15055,8 @@ mod org_fallback_tests {
             rtt: Some(Duration::from_millis(1)),
             jitter_ms: 0,
             loss_permille: 0,
+            burst_loss_permille: None,
+            burst_samples: None,
         };
         assert!(!updates.reachable_results(&[outcome.clone()]));
         assert!(!updates.reachable_results(&[outcome.clone()]));
@@ -15067,6 +15440,113 @@ mod org_fallback_tests {
             reprobed.is_ok(),
             "an accepted relay-online delta must trigger a real probe before the 240-second periodic round"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runtime_background_burst_reprobe_recovers_expired_demotion_and_reports_burst_metrics() {
+        use crate::overlay::orgrelay::{
+            bind::CookieKey,
+            demotion::{RelayDemotionBook, now_unix_secs},
+            prober::BURST_SAMPLES,
+            server::{RelayServer, RelayStats},
+        };
+        use meshharbor_remote_control::signaling::RelayProbeTargetWire;
+
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let endpoint = socket.local_addr().unwrap().to_string();
+        let (server, _handle) = RelayServer::new(
+            CookieKey::from_bytes([5; 32]),
+            Arc::new(RelayStats::default()),
+        );
+        let server_task = tokio::spawn(server.serve(socket));
+
+        let relay_peer = super::tests::peer(&WgKeypair::generate(), "100.64.0.4");
+        let id = relay_peer.node_id;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mh-runtime-demote-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let demote_path = dir.join("relay-demote-test.json");
+        let past_unix = now_unix_secs().saturating_sub(1_200);
+        {
+            let mut book =
+                RelayDemotionBook::load_or_new_at(Some(demote_path.clone()), String::new(), past_unix);
+            book.record_loss(id, 150, "sustained_udp_loss", past_unix);
+            assert!(!book.due_for_reprobe(now_unix_secs()).is_empty());
+        }
+
+        let (tun, _inject, _delivered) = super::tests::MockTun::new();
+        let factory: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+        let (outbound, mut messages) = mpsc::channel(128);
+        let (events, event_rx) = mpsc::channel(32);
+        let runtime = OverlayRuntime::new_relay(WgKeypair::generate(), outbound, factory, 1280)
+            .with_org_primary(true)
+            .with_relay_demotion_path(demote_path.clone());
+        let task = tokio::spawn(runtime.run(event_rx, vec![]));
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await
+                .unwrap(),
+            Some(ClientMsg::OverlayJoin { .. })
+        ));
+
+        let mut network = super::tests::net();
+        network.auth_revision = 1;
+        network.relay_probe_targets = vec![RelayProbeTargetWire {
+            relay_node_id: id,
+            endpoints: vec![endpoint.clone()],
+        }];
+        events
+            .send(OverlayEvent::Netmap {
+                self_ip: "100.64.0.1".into(),
+                network,
+                peers: vec![relay_peer],
+                org_relay_discovery: true,
+                path_trial_v1: false,
+            })
+            .await
+            .unwrap();
+
+        let burst_seen = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let ClientMsg::OverlayRelayProbe {
+                    relay_node_id,
+                    endpoint: measured,
+                    reachable: true,
+                    burst_loss_permille: Some(burst_loss),
+                    burst_samples: Some(samples),
+                    demoted_remaining_secs,
+                    ..
+                } = messages.recv().await.unwrap()
+                    && relay_node_id == id
+                    && measured == endpoint
+                {
+                    return (burst_loss, samples, demoted_remaining_secs);
+                }
+            }
+        })
+        .await;
+
+        task.abort();
+        server_task.abort();
+        let _ = task.await;
+        let _ = server_task.await;
+
+        let (burst_loss, samples, demoted_remaining_secs) =
+            burst_seen.expect("expired demotion must trigger background burst re-probe");
+        assert_eq!(burst_loss, 0);
+        assert_eq!(samples, BURST_SAMPLES as u16);
+        assert_eq!(demoted_remaining_secs, None);
+
+        let reloaded = RelayDemotionBook::load_or_new(Some(demote_path), String::new());
+        assert!(
+            reloaded.is_empty(),
+            "passing background burst re-probe must clear persisted demotion on disk"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn fixture() -> (

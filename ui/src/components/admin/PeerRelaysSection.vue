@@ -62,6 +62,7 @@
             <th>{{ t('mh.peerRelay.colState') }}</th>
             <th>{{ t('mh.peerRelay.colEndpoints') }}</th>
             <th>{{ t('mh.peerRelay.colBackbone') }}</th>
+            <th>{{ t('mh.peerRelay.colIngressQuality') }}</th>
             <th class="text-right">{{ t('mh.peerRelay.colActions') }}</th>
           </tr>
         </thead>
@@ -124,6 +125,56 @@
                   class="text-caption text-medium-emphasis"
                 >
                   —
+                </span>
+              </div>
+            </td>
+            <td :data-label="t('mh.peerRelay.colIngressQuality')">
+              <span
+                v-if="!r.ingress_quality || r.ingress_quality.buckets.length === 0"
+                class="text-caption text-medium-emphasis"
+                :data-testid="`relay-ingress-quality-empty-${r.id}`"
+              >
+                —
+              </span>
+              <v-chip
+                v-else-if="r.ingress_quality.max_penalty_ms === 0 && r.ingress_quality.total_escapes === 0"
+                size="x-small"
+                color="success"
+                variant="tonal"
+                prepend-icon="mdi-check-circle-outline"
+                :data-testid="`relay-ingress-quality-badge-${r.id}`"
+                @click="openQualityDialog(r)"
+              >
+                {{ t('mh.peerRelay.qualityHealthy') }}
+              </v-chip>
+              <div v-else class="d-flex flex-wrap align-center ga-1">
+                <v-chip
+                  size="x-small"
+                  :color="qualityPenaltyColor(r.ingress_quality.max_penalty_ms, 'warning')"
+                  variant="tonal"
+                  prepend-icon="mdi-alert-circle-outline"
+                  :data-testid="`relay-ingress-quality-badge-${r.id}`"
+                  @click="openQualityDialog(r)"
+                >
+                  {{
+                    t('mh.peerRelay.qualityPenalizedSummary', {
+                      penaltyMs: r.ingress_quality.max_penalty_ms,
+                      lossPct: formatLossPct(r.ingress_quality.worst_loss_permille),
+                    })
+                  }}
+                </v-chip>
+                <span
+                  v-if="r.ingress_quality.total_escapes > 0"
+                  class="text-caption text-medium-emphasis"
+                  :data-testid="`relay-ingress-quality-escapes-${r.id}`"
+                >
+                  {{
+                    t(
+                      'mh.peerRelay.qualityEscapesCount',
+                      { count: r.ingress_quality.total_escapes },
+                      r.ingress_quality.total_escapes,
+                    )
+                  }}
                 </span>
               </div>
             </td>
@@ -256,6 +307,119 @@
       :tenant-id="tenantId"
       :agent="policyTarget"
     />
+
+    <v-dialog v-model="qualityDialogOpen" max-width="760" data-testid="relay-ingress-quality-dialog">
+      <v-card v-if="qualityTarget && qualityTarget.ingress_quality">
+        <v-card-title class="d-flex align-center flex-wrap ga-2">
+          <v-icon icon="mdi-chart-timeline-variant" color="primary" size="small" />
+          <span>
+            {{
+              t('mh.peerRelay.qualityDialogTitle', {
+                name: relayDisplayName(qualityTarget.id, qualityTarget.name),
+              })
+            }}
+          </span>
+          <v-spacer />
+          <v-btn
+            icon="mdi-close"
+            size="small"
+            variant="text"
+            :aria-label="t('common.close')"
+            @click="qualityDialogOpen = false"
+          />
+        </v-card-title>
+        <v-card-text>
+          <p class="text-body-2 text-medium-emphasis mb-3">
+            {{ t('mh.peerRelay.qualityDialogHint') }}
+          </p>
+
+          <div class="d-flex flex-wrap ga-2 mb-4" data-testid="relay-ingress-quality-summary">
+            <v-chip
+              size="small"
+              :color="qualityPenaltyColor(qualityTarget.ingress_quality.max_penalty_ms)"
+              variant="tonal"
+            >
+              {{
+                t('mh.peerRelay.qualitySummaryMaxPenalty', {
+                  penaltyMs: qualityTarget.ingress_quality.max_penalty_ms,
+                })
+              }}
+            </v-chip>
+            <v-chip size="small" variant="tonal">
+              {{
+                t('mh.peerRelay.qualitySummaryWorstLoss', {
+                  lossPct: formatLossPct(qualityTarget.ingress_quality.worst_loss_permille),
+                })
+              }}
+            </v-chip>
+            <v-chip size="small" variant="tonal">
+              {{
+                t('mh.peerRelay.qualitySummaryTotalEscapes', {
+                  count: qualityTarget.ingress_quality.total_escapes,
+                })
+              }}
+            </v-chip>
+            <v-chip size="small" variant="tonal">
+              {{
+                t('mh.peerRelay.qualitySummaryPenalizedBuckets', {
+                  count: qualityTarget.ingress_quality.penalized_buckets,
+                })
+              }}
+            </v-chip>
+          </div>
+
+          <v-table density="compact" class="table-stack-xs" data-testid="relay-ingress-quality-table">
+            <thead>
+              <tr>
+                <th>{{ t('mh.peerRelay.qualityColBucket') }}</th>
+                <th>{{ t('mh.peerRelay.qualityColLoss') }}</th>
+                <th>{{ t('mh.peerRelay.qualityColConfidence') }}</th>
+                <th>{{ t('mh.peerRelay.qualityColEscapes') }}</th>
+                <th>{{ t('mh.peerRelay.qualityColPenalty') }}</th>
+                <th class="text-right">{{ t('mh.peerRelay.qualityColLastSeen') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="b in qualityTarget.ingress_quality.buckets" :key="b.bucket">
+                <td :data-label="t('mh.peerRelay.qualityColBucket')" class="text-mono text-caption">
+                  {{ b.bucket }}
+                </td>
+                <td :data-label="t('mh.peerRelay.qualityColLoss')">
+                  {{ formatLossPct(b.ewma_loss_permille) }}%
+                </td>
+                <td :data-label="t('mh.peerRelay.qualityColConfidence')">
+                  {{
+                    t('mh.peerRelay.qualityConfidenceValue', {
+                      pct: Math.round(b.confidence_permille / 10),
+                      reporters: b.distinct_reporters,
+                    })
+                  }}
+                </td>
+                <td :data-label="t('mh.peerRelay.qualityColEscapes')">
+                  {{ b.escape_count }}
+                </td>
+                <td :data-label="t('mh.peerRelay.qualityColPenalty')">
+                  <v-chip
+                    size="x-small"
+                    :color="qualityPenaltyColor(b.penalty_ms)"
+                    variant="tonal"
+                  >
+                    {{ t('mh.peerRelay.qualityPenaltyValue', { penaltyMs: b.penalty_ms }) }}
+                  </v-chip>
+                </td>
+                <td :data-label="t('mh.peerRelay.qualityColLastSeen')" class="text-right text-caption text-medium-emphasis">
+                  {{ formatAgeSecs(b.age_secs) }}
+                </td>
+              </tr>
+            </tbody>
+          </v-table>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="qualityDialogOpen = false">{{ t('common.close') }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-card>
 </template>
 
@@ -268,7 +432,11 @@ import { useAgentStore, type Agent } from '@/stores/agents'
 import { useDeviceStore } from '@/stores/devices'
 import { useTenantStore } from '@/stores/tenant'
 import { useNetworkZonesStore } from '@/stores/networkZones'
-import { usePeerRelaysStore, type PeerRelayMode } from '@/stores/peerRelays'
+import {
+  usePeerRelaysStore,
+  type PeerRelayMode,
+  type RelayDeviceView,
+} from '@/stores/peerRelays'
 import { formatDeviceZone } from '@/utils/deviceLocation'
 import { canManageRelays } from '@/utils/permissions'
 import PeerRelayPolicyDialog from './PeerRelayPolicyDialog.vue'
@@ -295,6 +463,37 @@ const pickerOpen = ref(false)
 const pickedAgentId = ref('')
 const policyDialogOpen = ref(false)
 const policyTarget = ref<Agent | null>(null)
+
+const qualityDialogOpen = ref(false)
+const qualityTargetId = ref<string | null>(null)
+const qualityTarget = computed(
+  () => store.relays.find((r) => r.id === qualityTargetId.value) ?? null,
+)
+
+function openQualityDialog(relay: RelayDeviceView) {
+  qualityTargetId.value = relay.id
+  qualityDialogOpen.value = true
+}
+
+function qualityPenaltyColor(
+  penaltyMs: number,
+  zeroColor: 'success' | 'warning' = 'success',
+): 'success' | 'warning' | 'error' {
+  if (penaltyMs >= 400) return 'error'
+  if (penaltyMs > 0) return 'warning'
+  return zeroColor
+}
+
+function formatLossPct(permille: number): string {
+  return (Math.max(0, permille) / 10).toFixed(1)
+}
+
+function formatAgeSecs(ageSecs: number): string {
+  const secs = Math.max(0, Math.floor(ageSecs))
+  if (secs < 60) return t('mh.peerRelay.qualityAgeSeconds', { n: secs })
+  if (secs < 3600) return t('mh.peerRelay.qualityAgeMinutes', { n: Math.floor(secs / 60) })
+  return t('mh.peerRelay.qualityAgeHours', { n: Math.floor(secs / 3600) })
+}
 
 const modeItems = computed(() => [
   { title: t('mh.peerRelay.modeOff'), value: 'off' as PeerRelayMode },

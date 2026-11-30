@@ -68,6 +68,8 @@ use crate::overlay::{
 use meshharbor_core::business_authority::{AuthenticatedDevice, BusinessZone};
 use meshharbor_core::net::is_global_unicast;
 
+// Layer 2 control-plane per-(client-bucket, relay) quality & dynamic penalty book.
+pub(crate) mod ingress_quality;
 // Search over the currently authorized relay graph.
 #[allow(dead_code)]
 mod path_search;
@@ -1384,6 +1386,12 @@ pub struct OrgRelayState {
     /// the sessions they held at that moment ([`connection_lost`]).
     pending_leaves: DashMap<ObjectId, PendingLeave>,
     leave_seq: AtomicU64,
+    /// Layer 2 per-(client-network-bucket, relay) quality book.
+    pub(crate) ingress_quality: ingress_quality::IngressQualityBook,
+    /// Last resolved client network bucket per overlay `node_id`.
+    node_buckets: DashMap<ObjectId, ingress_quality::ClientNetworkBucket>,
+    /// Maps relay `agent_id` -> overlay `node_id` for O(1) quality lookups.
+    relay_agent_nodes: DashMap<ObjectId, ObjectId>,
 }
 
 /// A node whose control connection closed: what it held, and which process
@@ -1582,7 +1590,50 @@ impl OrgRelayState {
         self.join_extras.remove(&node_id);
         self.probe_join_at.remove(&node_id);
         self.probe_endpoint_at.remove(&node_id);
+        self.node_buckets.remove(&node_id);
         self.probes.retain(|(reporter, _), _| *reporter != node_id);
+    }
+
+    pub(crate) fn note_relay_agent_node(&self, agent_id: ObjectId, relay_node_id: ObjectId) {
+        self.relay_agent_nodes.insert(agent_id, relay_node_id);
+    }
+
+    pub(crate) fn has_relay_agent_node(&self, agent_id: ObjectId) -> bool {
+        self.relay_agent_nodes.contains_key(&agent_id)
+    }
+
+    pub(crate) fn set_node_bucket(
+        &self,
+        node_id: ObjectId,
+        bucket: ingress_quality::ClientNetworkBucket,
+    ) {
+        self.node_buckets.insert(node_id, bucket);
+    }
+
+    /// Dynamic routing penalty (ms) for `member_node_id`'s cached network
+    /// bucket toward `relay_node_id` at `now` (`0` if the bucket is unknown).
+    pub(crate) fn ingress_penalty_ms(
+        &self,
+        member_node_id: ObjectId,
+        relay_node_id: ObjectId,
+        now: Instant,
+    ) -> u32 {
+        let Some(bucket) = self.node_buckets.get(&member_node_id) else {
+            return 0;
+        };
+        self.ingress_quality
+            .penalty_ms(bucket.value(), relay_node_id, now)
+    }
+
+    /// Operator observability snapshot of Layer 2 ingress quality for a relay
+    /// device identified by its `agent_id`.
+    pub(crate) fn ingress_quality_for_agent(
+        &self,
+        agent_id: ObjectId,
+    ) -> Option<ingress_quality::RelayIngressQualitySnapshot> {
+        let relay_node_id = self.relay_agent_nodes.get(&agent_id).map(|e| *e)?;
+        self.ingress_quality
+            .snapshot_for_relay(relay_node_id, Instant::now())
     }
 
     pub fn join_extras(&self, node_id: ObjectId) -> JoinExtras {
@@ -2059,6 +2110,36 @@ impl OrgRelayState {
                 .max(t_policy),
         )
     }
+}
+
+/// Resolve a node's normalized client network bucket (`/24` IPv4 or `/48` IPv6
+/// plus optional ISO country code) from its advertised global unicast endpoints
+/// or live agent connection IP, caching it on [`OrgRelayState`].
+pub(crate) fn resolve_and_cache_node_bucket(
+    state: &NetworkState,
+    node: &OverlayNode,
+) -> Option<ingress_quality::ClientNetworkBucket> {
+    let ip = node
+        .srflx_endpoints
+        .iter()
+        .chain(node.lan_endpoints.iter())
+        .filter_map(|ep| ep.parse::<SocketAddr>().ok())
+        .map(|sa| sa.ip())
+        .find(is_global_unicast)
+        .or_else(|| match &node.node_ref {
+            NodeRef::Agent { agent_id } => state
+                .fleet
+                .rc_hub
+                .agent_live_public_ip(*agent_id)
+                .filter(is_global_unicast),
+            NodeRef::TunnelClient { .. } => None,
+        })?;
+    let country_code = state.core.geoip.security_lookup(ip).country_code;
+    let bucket = ingress_quality::bucket_from_ip(ip, country_code.as_deref())?;
+    if let Some(node_id) = node.id {
+        state.org_relay.set_node_bucket(node_id, bucket.clone());
+    }
+    Some(bucket)
 }
 
 /// FR-125 — relays link freely by measurement
@@ -2759,6 +2840,7 @@ async fn probe_targets_inner(
             continue;
         }
         let Some(relay_id) = node.id else { continue };
+        state.org_relay.note_relay_agent_node(agent_id, relay_id);
         if relay_id == member_id {
             continue;
         }
@@ -3088,6 +3170,55 @@ pub(crate) async fn next_relay(
         .id
 }
 
+/// Check whether an alternate authorized path exists for `(requester, peer)`
+/// whose requester-side gateway is NOT `avoided_relay`, using the existing
+/// authorized `path_candidate` + `path_select` pipeline without bypassing any
+/// zone or cross-border policy.
+pub(crate) async fn has_alternate_line_without_relay(
+    state: &NetworkState,
+    requester: &OverlayNode,
+    peer: &OverlayNode,
+    avoided_relay: ObjectId,
+) -> bool {
+    let Ok(prepared) = path_candidate::prepare(state, requester, peer, false).await else {
+        return false;
+    };
+    if prepared.warn_only {
+        return false;
+    }
+    let same_zone_only = if prepared.network_zones_active {
+        false
+    } else {
+        let (Some(za), Some(zb)) = (prepared.requester_zone, prepared.peer_zone) else {
+            return false;
+        };
+        za == zb
+    };
+    let Ok(Some(selected)) = path_select::select_for_mint_avoiding(
+        state,
+        prepared,
+        same_zone_only,
+        Some(avoided_relay),
+    ) else {
+        return false;
+    };
+    if selected.path.path.class >= 2 || selected.path.path.relays.is_empty() {
+        return false;
+    }
+    let relays = &selected.path.path.relays;
+    let req_gw_idx = if selected.path.flipped {
+        *relays.last().unwrap()
+    } else {
+        relays[0]
+    };
+    selected
+        .prepared
+        .graph
+        .relays
+        .get(req_gw_idx)
+        .is_some_and(|r| r.node_id != avoided_relay)
+}
+
 // A per-preparation cap, shared across Side scopes. This is not a
 // cross-request rate limiter and does not contain network addresses.
 #[derive(Default)]
@@ -3359,6 +3490,7 @@ async fn plan_mint_candidates_with_trial_diagnostics(
             continue;
         }
         let Some(relay_id) = node.id else { continue };
+        state.org_relay.note_relay_agent_node(agent_id, relay_id);
         if !allow_member_relays && (relay_id == req_id || relay_id == peer_id) {
             continue;
         }
@@ -3538,20 +3670,40 @@ fn sla_rank_key(
         jitter_ms: 0,
         loss_permille: 0,
     };
-    path_search::evaluate_sla_legs(
-        [
-            if a == relay_id {
-                self_zero
-            } else {
-                org_relay.sla_verdict(a, relay_id, now)
-            },
-            if b == relay_id {
-                self_zero
-            } else {
-                org_relay.sla_verdict(b, relay_id, now)
-            },
-        ],
-        [load],
+    let (class, eff_cost, rtt, jitter_ms, loss_permille, unknown_legs, unreachable_legs) =
+        path_search::evaluate_sla_legs(
+            [
+                if a == relay_id {
+                    self_zero
+                } else {
+                    org_relay.sla_verdict(a, relay_id, now)
+                },
+                if b == relay_id {
+                    self_zero
+                } else {
+                    org_relay.sla_verdict(b, relay_id, now)
+                },
+            ],
+            [load],
+        );
+    let ingress_pen = if a == relay_id {
+        0
+    } else {
+        u128::from(org_relay.ingress_penalty_ms(a, relay_id, now))
+    };
+    let exit_pen = if b == relay_id {
+        0
+    } else {
+        u128::from(org_relay.ingress_penalty_ms(b, relay_id, now))
+    };
+    (
+        class,
+        eff_cost.saturating_add(ingress_pen).saturating_add(exit_pen),
+        rtt,
+        jitter_ms,
+        loss_permille,
+        unknown_legs,
+        unreachable_legs,
     )
 }
 
@@ -4141,7 +4293,13 @@ fn line_rank_key(
     ];
     let (class, eff_cost, _, _, _, _, _) =
         path_search::evaluate_sla_legs(legs, [load_in, load_out]);
-    (class, eff_cost, load_in + load_out)
+    let ingress_pen = u128::from(o.ingress_penalty_ms(near, ingress, now));
+    let exit_pen = u128::from(o.ingress_penalty_ms(far, exit, now));
+    (
+        class,
+        eff_cost.saturating_add(ingress_pen).saturating_add(exit_pen),
+        load_in + load_out,
+    )
 }
 
 /// `relay_request` / fallback for a pair only a line may carry: re-push the
@@ -4251,6 +4409,12 @@ async fn mint_line(
     let (Some(ingress_id), Some(exit_id)) = (plan.ingress.relay.id, plan.exit.relay.id) else {
         return;
     };
+    state
+        .org_relay
+        .note_relay_agent_node(plan.ingress.relay_agent_id, ingress_id);
+    state
+        .org_relay
+        .note_relay_agent_node(plan.exit.relay_agent_id, exit_id);
     let refuse = |reason| {
         audit_mint(
             state,
@@ -5522,6 +5686,11 @@ async fn mint_plan(
     };
     let pk = pair_key(req_id, peer_id);
     let relay_id = plan.relay.id.unwrap_or_default();
+    if let Some(actual_relay_id) = plan.relay.id {
+        state
+            .org_relay
+            .note_relay_agent_node(plan.relay_agent_id, actual_relay_id);
+    }
     let vni = if warn_only {
         let Some(vni) = state.org_relay.alloc_vni(relay_id) else {
             audit_mint(
@@ -6705,6 +6874,10 @@ pub async fn handle_relay_probe(
     rtt_ms: Option<u32>,
     jitter_ms: Option<u32>,
     loss_permille: Option<u16>,
+    burst_loss_permille: Option<u16>,
+    burst_samples: Option<u16>,
+    demoted_remaining_secs: Option<u64>,
+    network_key_hash: Option<String>,
 ) {
     let Some(node) = current_node(state, ident).await else {
         return;
@@ -6713,6 +6886,10 @@ pub async fn handle_relay_probe(
     if node.node_ref != ident.node_ref() {
         return;
     }
+    if let NodeRef::Agent { agent_id } = &node.node_ref {
+        state.org_relay.note_relay_agent_node(*agent_id, node_id);
+    }
+    let bucket = resolve_and_cache_node_bucket(state, &node);
     let identity_id = ident.connection_key();
     #[cfg(feature = "path-planner-test-support")]
     let finished = candidate_test_support::pause_probe(identity_id).await;
@@ -6738,21 +6915,48 @@ pub async fn handle_relay_probe(
         ?rtt_ms,
         ?jitter_ms,
         ?loss_permille,
+        ?burst_loss_permille,
+        ?burst_samples,
+        ?demoted_remaining_secs,
+        ?network_key_hash,
         accepted,
         "org-relay: reachability report"
     );
     if accepted {
+        let is_backbone = state
+            .org_relay
+            .is_backbone_offer(node_id, relay_node_id, &endpoint);
+        if !is_backbone
+            && let Some(ref bucket) = bucket
+        {
+            let now = Instant::now();
+            if let Some(bl) = burst_loss_permille
+                && burst_samples.unwrap_or(0) >= 4
+            {
+                state.org_relay.ingress_quality.record_burst_probe(
+                    node_id,
+                    bucket,
+                    relay_node_id,
+                    bl,
+                    burst_samples.unwrap_or(0),
+                    now,
+                );
+            } else if let Some(lp) = loss_permille {
+                state.org_relay.ingress_quality.record_soft_probe(
+                    node_id,
+                    bucket,
+                    relay_node_id,
+                    lp,
+                    now,
+                );
+            }
+        }
         // FR-125 P4 — a relay just measured one of its backbone links down
         // (a probe round, or the re-measure after a bridge's remote leg
         // failed): the sessions riding that hop are revoked now, so their
         // members ask again and the next mint takes another link, instead of
         // the pair waiting on a black hole until its carrier gives up.
-        if !reachable
-            && relay_auto_links(state)
-            && state
-                .org_relay
-                .is_backbone_offer(node_id, relay_node_id, &endpoint)
-        {
+        if !reachable && relay_auto_links(state) && is_backbone {
             let tenant_id = node.tenant_id;
             let revoked = revoke_where(state, "backbone_link_down", |s| {
                 if s.tenant_id != tenant_id {

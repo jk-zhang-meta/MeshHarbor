@@ -5998,6 +5998,7 @@ export function useRemoteControl(
         requestKeyframe()
       } else if (action === 'reconnect') {
         console.warn('[rc] media stalled', stallTicks, 's, transport flat', deadTicks, 's, keyframe probe unanswered — re-creating session')
+        sendSessionQuality({ escaped: true, escapeReason: 'media_stall' })
         scheduleReconnect()
       }
     }, RC_WATCHDOG_TICK_MS)
@@ -7454,6 +7455,41 @@ export function useRemoteControl(
   let statsPrevTsMs = 0
   /** rcfix 2026-11-04 — selected-pair payload bytes (`transportBytesReceived`). */
   let statsTransportBytes = 0
+  let lastQualitySentAtMs = 0
+  let lastQualitySentPrev: SessionQualityPrev | null = null
+  let latestQualitySample: SessionQualitySample | null = null
+
+  function sendSessionQuality(opts: { escaped: boolean; escapeReason?: string }) {
+    try {
+      const sid = sessionId.value
+      if (!sid || ws.status !== 'connected') return
+      const sample = latestQualitySample
+      if (!opts.escaped) {
+        if (phase.value !== 'connected') return
+        if (!sample || sample.candidate_type !== 'relay') return
+        if (sample.delta_packets < RC_SESSION_QUALITY_MIN_PACKETS) return
+        const now = Date.now()
+        if (lastQualitySentAtMs > 0 && now - lastQualitySentAtMs < RC_SESSION_QUALITY_INTERVAL_MS) {
+          return
+        }
+        lastQualitySentAtMs = now
+        lastQualitySentPrev = sample.nextPrev
+      }
+      const payload: Record<string, unknown> = {
+        t: 'rc:session.quality',
+        session_id: sid,
+        rx_loss_permille: sample?.rx_loss_permille ?? 0,
+        freeze_count: sample?.freeze_count ?? 0,
+        escaped: opts.escaped,
+      }
+      if (sample?.rtt_ms !== undefined) payload.rtt_ms = sample.rtt_ms
+      if (sample?.candidate_type !== undefined) payload.candidate_type = sample.candidate_type
+      if (opts.escaped && opts.escapeReason) payload.escape_reason = opts.escapeReason
+      ws.sendRaw(payload)
+    } catch {
+      /* best-effort telemetry: never disturb an active session */
+    }
+  }
 
   // FR-1 P7 — agent clock sync for the HUD's end-to-end frame age. A probe
   // rides every stats tick (`rc:clock` on the control DC, ~60 B); the agent
@@ -9368,6 +9404,8 @@ export function useRemoteControl(
         statsPrevBytes = snap.bytes
         statsPrevTsMs = snap.tsMs
         statsTransportBytes = transportBytesReceived(report)
+        latestQualitySample = extractSessionQualitySample(report, lastQualitySentPrev)
+        sendSessionQuality({ escaped: false })
       } catch {
         /* getStats() can reject during teardown — just wait for next tick */
       }
@@ -10456,6 +10494,9 @@ export function useRemoteControl(
     connectGen += 1
     stopStatsPoll()
     stopMediaWatchdog()
+    lastQualitySentAtMs = 0
+    lastQualitySentPrev = null
+    latestQualitySample = null
     clearPcDisconnectedTimer()
     clearSignalingTimeout()
     stopJankDetector()
@@ -17821,6 +17862,149 @@ export function extractStatsSnapshot(
     next: { bitrate_bps, fps: Math.round(fps * 10) / 10, codec },
     bytes,
     tsMs,
+  }
+}
+
+export const RC_SESSION_QUALITY_INTERVAL_MS = 15_000
+export const RC_SESSION_QUALITY_MIN_PACKETS = 30
+
+export type SessionCandidateType = 'relay' | 'srflx' | 'host' | 'prflx'
+
+export interface SessionQualityPrev {
+  packetsReceived: number
+  packetsLost: number
+  freezeCount: number
+}
+
+export interface SessionQualitySample {
+  rx_loss_permille: number
+  rtt_ms?: number
+  freeze_count: number
+  candidate_type?: SessionCandidateType
+  delta_packets: number
+  nextPrev: SessionQualityPrev
+}
+
+function normalizeCandidateType(raw: unknown): SessionCandidateType | undefined {
+  if (raw === 'relay' || raw === 'srflx' || raw === 'host' || raw === 'prflx') {
+    return raw
+  }
+  return undefined
+}
+
+function nonNegFinite(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0
+}
+
+/**
+ * Pure extractor for `rc:session.quality` telemetry from `RTCStatsReport`.
+ * Computes delta inbound video packet loss (`0..=1000` permille) and freeze
+ * count relative to `prev`, plus the active candidate-pair RTT and ICE
+ * candidate type (`relay` whenever either local or remote candidate is relay).
+ */
+export function extractSessionQualitySample(
+  report: RTCStatsReport,
+  prev?: SessionQualityPrev | null,
+): SessionQualitySample {
+  let bestVideoScore = -1
+  let packetsReceived = 0
+  let packetsLost = 0
+  let freezeCount = 0
+
+  let selectedPairId = ''
+  const pairs = new Map<
+    string,
+    {
+      state?: string
+      nominated: boolean
+      rttSec?: number
+      localId?: string
+      remoteId?: string
+    }
+  >()
+  const candidateTypes = new Map<string, SessionCandidateType>()
+
+  report.forEach((raw) => {
+    const s = raw as { type?: string } & Record<string, unknown>
+    if (s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
+      const rx = nonNegFinite(s.packetsReceived)
+      const lost = nonNegFinite(s.packetsLost)
+      const freezes = nonNegFinite(s.freezeCount)
+      const score = rx + lost
+      if (score > bestVideoScore) {
+        bestVideoScore = score
+        packetsReceived = rx
+        packetsLost = lost
+        freezeCount = freezes
+      }
+    } else if (s.type === 'transport' && typeof s.selectedCandidatePairId === 'string') {
+      selectedPairId = s.selectedCandidatePairId
+    } else if (s.type === 'candidate-pair' && typeof s.id === 'string') {
+      pairs.set(s.id, {
+        state: typeof s.state === 'string' ? s.state : undefined,
+        nominated: s.nominated === true,
+        rttSec:
+          typeof s.currentRoundTripTime === 'number' && Number.isFinite(s.currentRoundTripTime)
+            ? s.currentRoundTripTime
+            : undefined,
+        localId: typeof s.localCandidateId === 'string' ? s.localCandidateId : undefined,
+        remoteId: typeof s.remoteCandidateId === 'string' ? s.remoteCandidateId : undefined,
+      })
+    } else if (
+      (s.type === 'local-candidate' || s.type === 'remote-candidate') &&
+      typeof s.id === 'string'
+    ) {
+      const ct = normalizeCandidateType(s.candidateType)
+      if (ct) candidateTypes.set(s.id, ct)
+    }
+  })
+
+  let activePair = selectedPairId ? pairs.get(selectedPairId) : undefined
+  if (!activePair) {
+    for (const pair of pairs.values()) {
+      if (pair.nominated && pair.state === 'succeeded') {
+        activePair = pair
+        break
+      }
+    }
+  }
+
+  let rtt_ms: number | undefined
+  let candidate_type: SessionCandidateType | undefined
+  if (activePair) {
+    if (activePair.rttSec !== undefined && activePair.rttSec >= 0) {
+      rtt_ms = Math.round(activePair.rttSec * 1000)
+    }
+    const localType = activePair.localId ? candidateTypes.get(activePair.localId) : undefined
+    const remoteType = activePair.remoteId ? candidateTypes.get(activePair.remoteId) : undefined
+    if (localType === 'relay' || remoteType === 'relay') {
+      candidate_type = 'relay'
+    } else {
+      candidate_type = localType ?? remoteType
+    }
+  }
+
+  const counterReset =
+    !prev ||
+    packetsReceived < prev.packetsReceived ||
+    packetsLost < prev.packetsLost ||
+    freezeCount < prev.freezeCount
+  const deltaRx = counterReset ? packetsReceived : packetsReceived - prev.packetsReceived
+  const deltaLost = counterReset ? packetsLost : packetsLost - prev.packetsLost
+  const deltaFreeze = counterReset ? freezeCount : freezeCount - prev.freezeCount
+  const delta_packets = deltaRx + deltaLost
+  const rx_loss_permille =
+    delta_packets > 0
+      ? Math.min(1000, Math.max(0, Math.round((deltaLost * 1000) / delta_packets)))
+      : 0
+
+  return {
+    rx_loss_permille,
+    rtt_ms,
+    freeze_count: deltaFreeze,
+    candidate_type,
+    delta_packets,
+    nextPrev: { packetsReceived, packetsLost, freezeCount },
   }
 }
 

@@ -189,6 +189,12 @@ pub(super) struct SearchRelayWithSla {
     pub ingress: Option<SlaVerdict>,
     pub exit: Option<SlaVerdict>,
     pub load: usize,
+    /// Layer 2 per-(client-bucket, relay) quality penalty (ms) applied once
+    /// when this relay is chosen as the path's ingress (`R_0`).
+    pub ingress_penalty_ms: u32,
+    /// Layer 2 per-(client-bucket, relay) quality penalty (ms) applied once
+    /// when this relay is chosen as the path's exit (`R_{N-1}`).
+    pub exit_penalty_ms: u32,
     /// True when this relay IS the orientation's starting member (`members[0]`):
     /// it may ONLY serve as the ingress relay `R_0` of a `>= 2`-relay path
     /// (never a 1-hop self-relay and never an interior or terminal relay).
@@ -206,6 +212,8 @@ impl From<SearchRelay> for SearchRelayWithSla {
             ingress: r.ingress.map(SlaVerdict::from),
             exit: r.exit.map(SlaVerdict::from),
             load: r.load,
+            ingress_penalty_ms: 0,
+            exit_penalty_ms: 0,
             is_start_member: false,
             is_end_member: false,
         }
@@ -472,12 +480,18 @@ pub(super) fn shortest_sla(
     relays: &[SearchRelayWithSla],
     edges: &[SearchEdgeWithSla],
 ) -> Result<Option<SlaSearchPath>, InvalidGraph> {
-    fn step(threshold: u8, verdict: SlaVerdict, relay_load: Option<usize>) -> Cost {
+    fn step(
+        threshold: u8,
+        verdict: SlaVerdict,
+        relay_load: Option<usize>,
+        extra_penalty_ms: u32,
+    ) -> Cost {
         let (class, rtt_ms, jitter_ms, loss_permille) = verdict.leg_metrics();
         let hops = u128::from(relay_load.is_some());
         let raw_load = relay_load.unwrap_or_default() as u128;
         let convex_load = relay_load.map_or(0, convex_load_units);
         let congestion_us = relay_load.map_or(0, load_congestion_penalty_ms) * 1_000;
+        let extra_us = u128::from(extra_penalty_ms) * 1_000;
         let leg_sla_us = if class == 0 {
             u128::from(rtt_ms) * 1_000
                 + JITTER_COST_WEIGHT * u128::from(jitter_ms) * 1_000
@@ -485,7 +499,7 @@ pub(super) fn shortest_sla(
         } else {
             0
         };
-        let eff_us = leg_sla_us + congestion_us;
+        let eff_us = leg_sla_us + congestion_us + extra_us;
         if threshold == 0 {
             (
                 eff_us,
@@ -539,7 +553,7 @@ pub(super) fn shortest_sla(
                 continue;
             };
             if verdict.leg_metrics().0 <= threshold {
-                let cost = step(threshold, verdict, Some(relay.load));
+                let cost = step(threshold, verdict, Some(relay.load), relay.ingress_penalty_ms);
                 costs[i] = Some(cost);
                 queue.push(Reverse((cost, i)));
             }
@@ -553,7 +567,13 @@ pub(super) fn shortest_sla(
                 && let Some(verdict) = relays[node].exit
                 && verdict.leg_metrics().0 <= threshold
             {
-                let candidate = (add(cost, step(threshold, verdict, None)), node);
+                let candidate = (
+                    add(
+                        cost,
+                        step(threshold, verdict, None, relays[node].exit_penalty_ms),
+                    ),
+                    node,
+                );
                 if best.is_none_or(|current| candidate < current) {
                     best = Some(candidate);
                 }
@@ -568,7 +588,7 @@ pub(super) fn shortest_sla(
                 }
                 let next = add(
                     cost,
-                    step(threshold, edge.verdict, Some(relays[edge.to].load)),
+                    step(threshold, edge.verdict, Some(relays[edge.to].load), 0),
                 );
                 if costs[edge.to].is_none_or(|old| next < old) {
                     costs[edge.to] = Some(next);
@@ -1120,6 +1140,8 @@ mod tests {
             ingress: ing,
             exit: ex,
             load,
+            ingress_penalty_ms: 0,
+            exit_penalty_ms: 0,
             is_start_member: false,
             is_end_member: false,
         };
@@ -1185,5 +1207,85 @@ mod tests {
             ),
             (2, 1, 1000)
         );
+    }
+
+    #[test]
+    fn ingress_and_exit_penalties_steer_single_and_multihop_without_mutating_raw_rtt() {
+        let reach = |rtt_ms| SlaVerdict::Reachable {
+            rtt_ms,
+            jitter_ms: 0,
+            loss_permille: 0,
+        };
+        let make = |ing, ex, in_pen, out_pen| SearchRelayWithSla {
+            node_id: ObjectId::new(),
+            ingress: ing,
+            exit: ex,
+            load: 0,
+            ingress_penalty_ms: in_pen,
+            exit_penalty_ms: out_pen,
+            is_start_member: false,
+            is_end_member: false,
+        };
+
+        // Single-hop: lower-RTT relay 0 (20 ms raw) with 200 ms ingress penalty loses
+        // to higher-RTT clean relay 1 (50 ms raw).
+        let single = [
+            make(Some(reach(10)), Some(reach(10)), 200, 0),
+            make(Some(reach(25)), Some(reach(25)), 0, 0),
+        ];
+        let best = shortest_sla(&single, &[]).unwrap().unwrap();
+        assert_eq!(best.relays, [1]);
+        assert_eq!((best.rtt, best.effective_cost_ms), (50, 50));
+
+        // Anti-lockout: sole reachable relay 0 is still chosen, preserving raw RTT while
+        // reflecting the dynamic penalty in effective_cost_ms.
+        let sole = shortest_sla(&single[..1], &[]).unwrap().unwrap();
+        assert_eq!(sole.relays, [0]);
+        assert_eq!((sole.rtt, sole.effective_cost_ms), (20, 220));
+
+        // Multi-hop: penalized ingress gateway 0 (10+10+10=30 ms raw, +250 ms ingress
+        // penalty) loses to clean gateway 1 (25+10+10=45 ms raw, +0 ms penalty).
+        let multihop = [
+            make(Some(reach(10)), None, 250, 0),
+            make(Some(reach(25)), None, 0, 0),
+            make(None, Some(reach(10)), 0, 0),
+        ];
+        let edges = [
+            SearchEdgeWithSla {
+                from: 0,
+                to: 2,
+                verdict: reach(10),
+            },
+            SearchEdgeWithSla {
+                from: 1,
+                to: 2,
+                verdict: reach(10),
+            },
+        ];
+        let best_mh = shortest_sla(&multihop, &edges).unwrap().unwrap();
+        assert_eq!(best_mh.relays, [1, 2]);
+        assert_eq!((best_mh.rtt, best_mh.effective_cost_ms), (45, 45));
+
+        // Intermediate relay penalties are NOT applied when transiting as a middle hop.
+        let three_hop = [
+            make(Some(reach(10)), None, 0, 0),
+            make(None, None, 500, 500),
+            make(None, Some(reach(10)), 0, 0),
+        ];
+        let chain = [
+            SearchEdgeWithSla {
+                from: 0,
+                to: 1,
+                verdict: reach(10),
+            },
+            SearchEdgeWithSla {
+                from: 1,
+                to: 2,
+                verdict: reach(10),
+            },
+        ];
+        let transit = shortest_sla(&three_hop, &chain).unwrap().unwrap();
+        assert_eq!(transit.relays, [0, 1, 2]);
+        assert_eq!((transit.rtt, transit.effective_cost_ms), (40, 40));
     }
 }

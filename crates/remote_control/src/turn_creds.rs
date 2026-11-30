@@ -310,6 +310,283 @@ pub fn pick_region_with_load(
         .or(Some(home.to_string()))
 }
 
+/// Maximum `(network_bucket, region)` entries tracked in [`TurnQualityMap`].
+pub const MAX_TURN_QUALITY_ENTRIES: usize = 2048;
+
+/// Exponential decay half-life (2 hours) for per-bucket TURN quality penalties.
+pub const HALF_LIFE_SECS: f64 = 7200.0;
+
+/// Penalty threshold (ms) at or above which a `(bucket, region)` is considered degraded.
+pub const TURN_QUALITY_DEGRADED_PENALTY_MS: u32 = 150;
+
+const MAX_REPORTERS_PER_ENTRY: usize = 32;
+const QUALITY_EWMA_ALPHA: f64 = 0.45;
+const LOSS_PENALTY_SCALE_MS: f64 = 550.0;
+const LOSS_PENALTY_MAX_MS: f64 = 1200.0;
+const EVENT_PENALTY_MAX_MS: f64 = 600.0;
+const TOTAL_PENALTY_MAX_MS: f64 = 1800.0;
+const FREEZE_EVENT_WEIGHT: f64 = 25.0;
+const ESCAPE_EVENT_WEIGHT: f64 = 100.0;
+
+/// Coarse network bucket key for a public IP address:
+/// - IPv4: `/24` prefix (`a.b.c.0/24`)
+/// - IPv6: `/48` prefix (`xxxx:xxxx:xxxx::/48`)
+///
+/// Returns `None` for loopback, private, link-local, multicast, broadcast,
+/// or unspecified addresses.
+pub fn network_bucket_key(ip: std::net::IpAddr) -> Option<String> {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+            {
+                return None;
+            }
+            let [a, b, c, _] = v4.octets();
+            Some(format!("{a}.{b}.{c}.0/24"))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return network_bucket_key(std::net::IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            let is_ula = (s[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+            {
+                return None;
+            }
+            Some(format!("{:04x}:{:04x}:{:04x}::/48", s[0], s[1], s[2]))
+        }
+    }
+}
+
+/// Per-`(network_bucket, region)` time-decayed WebRTC TURN quality state.
+#[derive(Debug, Clone)]
+pub struct TurnQualityEntry {
+    pub smoothed_loss: f64,
+    pub decayed_events: f64,
+    pub last_updated_unix: u64,
+    pub reporters: std::collections::VecDeque<String>,
+}
+
+/// Thread-safe, bounded per-`(network_bucket, region)` quality scorer fed by
+/// browser `rc:session.quality` telemetry.
+#[derive(Debug, Clone, Default)]
+pub struct TurnQualityMap {
+    entries: std::sync::Arc<dashmap::DashMap<(String, String), TurnQualityEntry>>,
+}
+
+impl TurnQualityMap {
+    /// Record a quality sample at the current wall-clock timestamp.
+    pub fn record(
+        &self,
+        bucket: &str,
+        region: &str,
+        reporter_key: &str,
+        loss_permille: u16,
+        freeze_count: u32,
+        escaped: bool,
+    ) {
+        self.record_at(
+            bucket,
+            region,
+            reporter_key,
+            loss_permille,
+            freeze_count,
+            escaped,
+            now_unix(),
+        );
+    }
+
+    /// Record a quality sample at an explicit Unix timestamp (deterministic for tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_at(
+        &self,
+        bucket: &str,
+        region: &str,
+        reporter_key: &str,
+        loss_permille: u16,
+        freeze_count: u32,
+        escaped: bool,
+        now_unix: u64,
+    ) {
+        if bucket.is_empty() || region.is_empty() {
+            return;
+        }
+        let sample_loss = f64::from(loss_permille.min(1000)) / 1000.0;
+        let event_delta = f64::from(freeze_count.min(20)) * FREEZE_EVENT_WEIGHT
+            + if escaped { ESCAPE_EVENT_WEIGHT } else { 0.0 };
+        let key = (bucket.to_string(), region.to_string());
+
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_TURN_QUALITY_ENTRIES {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|e| e.value().last_updated_unix)
+                .map(|e| e.key().clone());
+            if let Some(old_k) = oldest_key {
+                self.entries.remove(&old_k);
+            }
+        }
+
+        let mut entry = self.entries.entry(key).or_insert_with(|| TurnQualityEntry {
+            smoothed_loss: 0.0,
+            decayed_events: 0.0,
+            last_updated_unix: now_unix,
+            reporters: std::collections::VecDeque::new(),
+        });
+
+        let dt = now_unix.saturating_sub(entry.last_updated_unix) as f64;
+        let decay = if dt > 0.0 {
+            0.5_f64.powf(dt / HALF_LIFE_SECS)
+        } else {
+            1.0
+        };
+        if dt >= HALF_LIFE_SECS * 4.0 {
+            entry.reporters.clear();
+        }
+        let decayed_loss = entry.smoothed_loss * decay;
+        entry.smoothed_loss =
+            (decayed_loss * (1.0 - QUALITY_EWMA_ALPHA) + sample_loss * QUALITY_EWMA_ALPHA)
+                .clamp(0.0, 1.0);
+        entry.decayed_events = (entry.decayed_events * decay + event_delta).min(1500.0);
+        entry.last_updated_unix = entry.last_updated_unix.max(now_unix);
+
+        if !reporter_key.is_empty() && !entry.reporters.iter().any(|r| r == reporter_key) {
+            if entry.reporters.len() >= MAX_REPORTERS_PER_ENTRY {
+                entry.reporters.pop_front();
+            }
+            entry.reporters.push_back(reporter_key.to_string());
+        }
+    }
+
+    /// Current penalty in milliseconds at the current wall-clock timestamp.
+    pub fn penalty_ms(&self, bucket: &str, region: &str) -> u32 {
+        self.penalty_ms_at(bucket, region, now_unix())
+    }
+
+    /// Penalty in milliseconds evaluated at an explicit Unix timestamp.
+    pub fn penalty_ms_at(&self, bucket: &str, region: &str, now_unix: u64) -> u32 {
+        if bucket.is_empty() || region.is_empty() {
+            return 0;
+        }
+        let Some(entry) = self.entries.get(&(bucket.to_string(), region.to_string())) else {
+            return 0;
+        };
+        let dt = now_unix.saturating_sub(entry.last_updated_unix) as f64;
+        let decay = if dt > 0.0 {
+            0.5_f64.powf(dt / HALF_LIFE_SECS)
+        } else {
+            1.0
+        };
+        let effective_loss = (entry.smoothed_loss * decay).clamp(0.0, 1.0);
+        let effective_events = (entry.decayed_events * decay).max(0.0);
+        let confidence = match entry.reporters.len() {
+            0 => 0.0,
+            1 => 0.40,
+            2 => 0.75,
+            _ => 1.0,
+        };
+        let weighted_loss = effective_loss * confidence;
+        let loss_penalty = if weighted_loss >= 0.03 {
+            let survival = (1.0 - weighted_loss.min(0.999)).max(1e-6);
+            ((-survival.ln()) * LOSS_PENALTY_SCALE_MS).min(LOSS_PENALTY_MAX_MS)
+        } else {
+            0.0
+        };
+        let event_penalty = (effective_events * confidence).min(EVENT_PENALTY_MAX_MS);
+        (loss_penalty + event_penalty)
+            .round()
+            .min(TOTAL_PENALTY_MAX_MS) as u32
+    }
+
+    /// True when `(bucket, region)` currently meets or exceeds [`TURN_QUALITY_DEGRADED_PENALTY_MS`].
+    pub fn is_degraded(&self, bucket: &str, region: &str) -> bool {
+        self.penalty_ms(bucket, region) >= TURN_QUALITY_DEGRADED_PENALTY_MS
+    }
+
+    /// Deterministic timestamped variant of [`Self::is_degraded`].
+    pub fn is_degraded_at(&self, bucket: &str, region: &str, now_unix: u64) -> bool {
+        self.penalty_ms_at(bucket, region, now_unix) >= TURN_QUALITY_DEGRADED_PENALTY_MS
+    }
+}
+
+/// Quality- and load-aware single-node region pick for RC sessions.
+///
+/// Candidate list is `[home]` followed by `prefs` (deduplicated, filtered to
+/// configured regions). Prefers non-busy AND non-degraded (`penalty_ms < 150`)
+/// regions in `home -> prefs` order; if all non-busy regions are degraded,
+/// picks the non-busy region with the lowest `penalty_ms` (anti-lockout);
+/// if all regions are busy, picks the region with the lowest `penalty_ms`
+/// (falling back to `home` / earlier candidate on tie).
+pub fn pick_region_with_quality(
+    map: &TurnMap,
+    load: &RelayLoadMap,
+    quality: &TurnQualityMap,
+    bucket: Option<&str>,
+    home: Option<&str>,
+    prefs: &[String],
+) -> Option<String> {
+    if !map.enabled {
+        return None;
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(h) = home
+        && map.regions.contains_key(h)
+    {
+        candidates.push(h);
+    }
+    for p in prefs {
+        if map.regions.contains_key(p.as_str()) && !candidates.iter().any(|c| *c == p.as_str()) {
+            candidates.push(p.as_str());
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let bucket_key = bucket.unwrap_or("global");
+
+    if let Some(healthy) = candidates
+        .iter()
+        .copied()
+        .find(|r| !region_busy(load, r) && quality.penalty_ms(bucket_key, r) < TURN_QUALITY_DEGRADED_PENALTY_MS)
+    {
+        return Some(healthy.to_string());
+    }
+
+    let mut best_non_busy: Option<(&str, u32)> = None;
+    for &r in &candidates {
+        if region_busy(load, r) {
+            continue;
+        }
+        let p = quality.penalty_ms(bucket_key, r);
+        if best_non_busy.is_none_or(|(_, best_p)| p < best_p) {
+            best_non_busy = Some((r, p));
+        }
+    }
+    if let Some((best, _)) = best_non_busy {
+        return Some(best.to_string());
+    }
+
+    let mut best_any: Option<(&str, u32)> = None;
+    for &r in &candidates {
+        let p = quality.penalty_ms(bucket_key, r);
+        if best_any.is_none_or(|(_, best_p)| p < best_p) {
+            best_any = Some((r, p));
+        }
+    }
+    best_any.map(|(r, _)| r.to_string())
+}
+
 /// Pick the relay region for a PAIR from the two ends' `relay_home`s.
 /// Interim policy until RTT tables land: agreement wins; a single known home
 /// wins over none; two DIFFERENT homes fall to a deterministic FNV pick over
@@ -1019,5 +1296,230 @@ mod tests {
         assert!(spec.shared_secret.is_none());
         assert!(!spec.caps.tls_443_tcp);
         assert!(spec.caps.udp_443);
+    }
+
+    fn generic_three_region_map(enabled: bool) -> TurnMap {
+        let mut regions = std::collections::HashMap::new();
+        regions.insert("region-a".to_string(), region_cfg("relay-a.example"));
+        regions.insert("region-b".to_string(), region_cfg("relay-b.example"));
+        regions.insert("region-c".to_string(), region_cfg("relay-c.example"));
+        TurnMap {
+            default: Some(region_cfg("relay-default.example")),
+            regions,
+            specs: vec![],
+            enabled,
+        }
+    }
+
+    #[test]
+    fn network_bucket_key_classifies_v4_v6_and_skips_non_public() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        assert_eq!(
+            network_bucket_key(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))).as_deref(),
+            Some("198.51.100.0/24")
+        );
+        assert_eq!(
+            network_bucket_key(IpAddr::V6("2001:db8:abcd:1234::99".parse().unwrap())).as_deref(),
+            Some("2001:0db8:abcd::/48")
+        );
+        assert_eq!(
+            network_bucket_key(IpAddr::V6("::ffff:203.0.113.7".parse().unwrap())).as_deref(),
+            Some("203.0.113.0/24")
+        );
+        // Loopback, private, ULA, link-local, unspecified -> None.
+        assert_eq!(network_bucket_key(IpAddr::V4(Ipv4Addr::LOCALHOST)), None);
+        assert_eq!(network_bucket_key(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))), None);
+        assert_eq!(network_bucket_key(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))), None);
+        assert_eq!(network_bucket_key(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), None);
+        assert_eq!(network_bucket_key(IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
+        assert_eq!(network_bucket_key(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), None);
+        assert_eq!(
+            network_bucket_key(IpAddr::V6("fd12:3456:789a::1".parse().unwrap())),
+            None
+        );
+        assert_eq!(
+            network_bucket_key(IpAddr::V6("fe80::1".parse().unwrap())),
+            None
+        );
+    }
+
+    #[test]
+    fn quality_pick_healthy_home_wins_and_degraded_bucket_is_isolated() {
+        let map = generic_three_region_map(true);
+        let load = no_load();
+        let quality = TurnQualityMap::default();
+        let prefs = vec![
+            "region-a".to_string(),
+            "region-b".to_string(),
+            "region-c".to_string(),
+        ];
+        let bucket_a = network_bucket_key("198.51.100.10".parse().unwrap()).unwrap();
+        let bucket_b = network_bucket_key("203.0.113.20".parse().unwrap()).unwrap();
+
+        // Healthy home region wins for both buckets.
+        assert_eq!(
+            pick_region_with_quality(&map, &load, &quality, Some(&bucket_a), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-a")
+        );
+        assert_eq!(
+            pick_region_with_quality(&map, &load, &quality, Some(&bucket_b), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-a")
+        );
+
+        // Degrade region-a ONLY for bucket_a across 3 distinct reporters.
+        for r in ["reporter-1", "reporter-2", "reporter-3"] {
+            quality.record(&bucket_a, "region-a", r, 450, 2, true);
+        }
+        assert!(quality.is_degraded(&bucket_a, "region-a"));
+        assert!(!quality.is_degraded(&bucket_b, "region-a"));
+
+        // Bucket A switches to next healthy pref; Bucket B stays on home region.
+        assert_eq!(
+            pick_region_with_quality(&map, &load, &quality, Some(&bucket_a), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-b")
+        );
+        assert_eq!(
+            pick_region_with_quality(&map, &load, &quality, Some(&bucket_b), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-a")
+        );
+    }
+
+    #[test]
+    fn quality_single_reporter_anti_poisoning_vs_multi_reporter_convergence() {
+        let map = generic_three_region_map(true);
+        let load = no_load();
+        let quality = TurnQualityMap::default();
+        let prefs = vec!["region-a".to_string(), "region-b".to_string()];
+        let bucket = "198.51.100.0/24";
+        let now = now_unix();
+
+        // One noisy reporter cannot degrade a region on its own.
+        for _ in 0..5 {
+            quality.record_at(bucket, "region-a", "solo-reporter", 350, 0, false, now);
+        }
+        assert!(!quality.is_degraded_at(bucket, "region-a", now));
+        assert!(quality.penalty_ms_at(bucket, "region-a", now) < TURN_QUALITY_DEGRADED_PENALTY_MS);
+        assert_eq!(
+            pick_region_with_quality(&map, &load, &quality, Some(bucket), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-a")
+        );
+
+        // Two additional distinct reporters confirm the same loss -> degraded & reroutes.
+        quality.record_at(bucket, "region-a", "reporter-2", 350, 0, false, now);
+        quality.record_at(bucket, "region-a", "reporter-3", 350, 0, false, now);
+        assert!(quality.is_degraded_at(bucket, "region-a", now));
+        assert_eq!(
+            pick_region_with_quality(&map, &load, &quality, Some(bucket), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-b")
+        );
+    }
+
+    #[test]
+    fn quality_half_life_decay_restores_home_region() {
+        let map = generic_three_region_map(true);
+        let load = no_load();
+        let quality = TurnQualityMap::default();
+        let prefs = vec!["region-a".to_string(), "region-b".to_string()];
+        let bucket = "198.51.100.0/24";
+
+        // Test deterministic exponential decay at t0, +1 half-life, +4 half-lives.
+        let t0 = 1_700_000_000;
+        for r in ["r1", "r2", "r3"] {
+            quality.record_at(bucket, "region-a", r, 400, 2, true, t0);
+        }
+        let p0 = quality.penalty_ms_at(bucket, "region-a", t0);
+        let p1 = quality.penalty_ms_at(bucket, "region-a", t0 + HALF_LIFE_SECS as u64);
+        let p4 = quality.penalty_ms_at(bucket, "region-a", t0 + (HALF_LIFE_SECS as u64) * 4);
+        assert!(p0 >= TURN_QUALITY_DEGRADED_PENALTY_MS);
+        assert!(p1 < p0, "penalty must decay after one half-life ({p1} < {p0})");
+        assert!(p4 < TURN_QUALITY_DEGRADED_PENALTY_MS, "penalty must fall below threshold ({p4})");
+
+        // Record an old incident 5 half-lives ago so live wall-clock pick restores region-a.
+        let stale_ts = now_unix().saturating_sub((HALF_LIFE_SECS as u64) * 5);
+        let bucket_old = "203.0.113.0/24";
+        for r in ["r1", "r2", "r3"] {
+            quality.record_at(bucket_old, "region-a", r, 500, 2, true, stale_ts);
+        }
+        assert!(!quality.is_degraded(bucket_old, "region-a"));
+        assert_eq!(
+            pick_region_with_quality(&map, &load, &quality, Some(bucket_old), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-a")
+        );
+    }
+
+    #[test]
+    fn quality_anti_lockout_returns_least_degraded_when_all_degraded() {
+        let map = generic_three_region_map(true);
+        let load = no_load();
+        let quality = TurnQualityMap::default();
+        let prefs = vec![
+            "region-a".to_string(),
+            "region-b".to_string(),
+            "region-c".to_string(),
+        ];
+        let bucket = "198.51.100.0/24";
+
+        for r in ["r1", "r2", "r3"] {
+            quality.record(bucket, "region-a", r, 800, 4, true);
+            quality.record(bucket, "region-b", r, 350, 0, false);
+            quality.record(bucket, "region-c", r, 600, 2, true);
+        }
+        assert!(quality.is_degraded(bucket, "region-a"));
+        assert!(quality.is_degraded(bucket, "region-b"));
+        assert!(quality.is_degraded(bucket, "region-c"));
+
+        // All non-busy regions are degraded -> must pick the least-degraded one (region-b).
+        assert_eq!(
+            pick_region_with_quality(&map, &load, &quality, Some(bucket), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-b")
+        );
+
+        // Even if every region is ALSO busy, anti-lockout still picks least-degraded (region-b).
+        let busy_all = load_with("region-a", true, 0);
+        for reg in ["region-b", "region-c"] {
+            busy_all.insert(
+                reg.into(),
+                RegionLoad {
+                    busy: true,
+                    load1: 5.0,
+                    tx_mbps: 100.0,
+                    coturn_allocations: 20.0,
+                    updated_unix: now_unix(),
+                },
+            );
+        }
+        assert_eq!(
+            pick_region_with_quality(&map, &busy_all, &quality, Some(bucket), Some("region-a"), &prefs)
+                .as_deref(),
+            Some("region-b")
+        );
+    }
+
+    #[test]
+    fn quality_map_bounds_entries_and_reporters() {
+        let quality = TurnQualityMap::default();
+        let base_ts = 1_700_000_000;
+        for i in 0..(MAX_TURN_QUALITY_ENTRIES + 50) {
+            quality.record_at(&format!("b-{i}"), "region-a", "r1", 200, 0, false, base_ts + i as u64);
+        }
+        assert_eq!(quality.entries.len(), MAX_TURN_QUALITY_ENTRIES);
+
+        for j in 0..48 {
+            quality.record_at("b-cap", "region-a", &format!("rep-{j}"), 1000, 5, true, base_ts);
+        }
+        let entry = quality
+            .entries
+            .get(&("b-cap".to_string(), "region-a".to_string()))
+            .unwrap();
+        assert_eq!(entry.reporters.len(), MAX_REPORTERS_PER_ENTRY);
+        assert!(quality.penalty_ms_at("b-cap", "region-a", base_ts) <= 1800);
     }
 }

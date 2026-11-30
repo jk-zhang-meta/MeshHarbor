@@ -1606,12 +1606,19 @@ impl RelayCoordinator {
     }
 
     /// Report one closed window of the stream `peer` sends us over its ORG
-    /// session (`rx_loss`) for the server to judge. `false` when no session
-    /// is held for the peer, or the control channel did not take it.
-    pub(crate) async fn report_org_loss(&self, peer: ObjectId, packets: u64, lost: u64) -> bool {
-        let Some(vni) = self.org_sessions.get(&peer).map(|s| s.vni) else {
-            return false;
-        };
+    /// session (`rx_loss`) for the server to judge, returning the session's
+    /// `relay_node_id` so the runtime can record local edge demotion. `None`
+    /// when no session is held for the peer.
+    pub(crate) async fn report_org_loss(
+        &self,
+        peer: ObjectId,
+        packets: u64,
+        lost: u64,
+    ) -> Option<ObjectId> {
+        let (vni, relay_node_id) = self
+            .org_sessions
+            .get(&peer)
+            .map(|s| (s.vni, s.relay_node_id))?;
         let sent = matches!(
             tokio::time::timeout(
                 Duration::from_millis(10),
@@ -1619,16 +1626,27 @@ impl RelayCoordinator {
                     peer_node_id: peer,
                     vni,
                     packets,
-                    lost
+                    lost,
+                    relay_node_id: Some(relay_node_id),
+                    escape_reason: Some("sustained_udp_loss".to_string()),
+                    uplink_loss_permille: None,
+                    ecn_ce_permille: None,
                 })
             )
             .await,
             Ok(Ok(()))
         );
         if sent {
-            info!(%peer, vni, packets, lost, "overlay relay: ORG loss window reported to the server");
+            info!(
+                %peer,
+                %relay_node_id,
+                vni,
+                packets,
+                lost,
+                "overlay relay: ORG loss window reported to the server"
+            );
         }
-        sent
+        Some(relay_node_id)
     }
 
     /// Kick off a relay link. The strategy decides the mechanics:
@@ -2309,6 +2327,10 @@ impl RelayCoordinator {
                     rtt_ms: None,
                     jitter_ms: None,
                     loss_permille: None,
+                    burst_loss_permille: None,
+                    burst_samples: None,
+                    demoted_remaining_secs: None,
+                    network_key_hash: None,
                 })
             )
             .await,
@@ -5822,14 +5844,30 @@ mod tests {
         c.set_org_relay(true);
         let node = ObjectId::new();
         assert!(
-            !c.report_org_loss(node, 3000, 240).await,
+            c.report_org_loss(node, 3000, 240).await.is_none(),
             "no session, no report"
         );
         assert!(rx.try_recv().is_err());
-        c.org_session_accept(node, org_session(9, 60));
-        assert!(c.report_org_loss(node, 3000, 240).await);
-        assert!(matches!(rx.try_recv(), Ok(ClientMsg::OverlayOrgRelayLoss {
-            peer_node_id, vni: 9, packets: 3000, lost: 240 }) if peer_node_id == node));
+        let sess = org_session(9, 60);
+        let expected_relay = sess.relay_node_id;
+        c.org_session_accept(node, sess);
+        assert_eq!(
+            c.report_org_loss(node, 3000, 240).await,
+            Some(expected_relay)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::OverlayOrgRelayLoss {
+                peer_node_id,
+                vni: 9,
+                packets: 3000,
+                lost: 240,
+                relay_node_id: Some(rid),
+                escape_reason: Some(reason),
+                uplink_loss_permille: None,
+                ecn_ce_permille: None,
+            }) if peer_node_id == node && rid == expected_relay && reason == "sustained_udp_loss"
+        ));
         assert!(
             c.org_sessions.contains_key(&node),
             "a report never drops the session"

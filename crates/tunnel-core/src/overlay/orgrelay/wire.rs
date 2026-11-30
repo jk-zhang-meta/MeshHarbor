@@ -148,6 +148,21 @@ pub const KIND_PROBE: u8 = 1;
 pub const KIND_BIND: u8 = 2;
 pub const KIND_CHALLENGE: u8 = 3;
 pub const KIND_ANSWER: u8 = 4;
+/// Short-burst MTU-sized UDP probe (64-byte capability ping and 1200-byte MTU
+/// burst datagram). Decoded separately from [`ControlFrame`] so fixed-64-byte
+/// handshake frames keep their single-size invariant while burst probes keep
+/// strict 1:1 verbatim echo (<=1.0x anti-amplification).
+pub const KIND_BURST_PROBE: u8 = 5;
+
+/// Fixed size of an MTU-sized short-burst UDP probe datagram.
+///
+/// Exercises realistic payload/media packet sizes that network QoS policies
+/// may throttle differently from tiny echo pings, while fitting safely under
+/// 1280+ MTU without IP fragmentation.
+pub const BURST_PROBE_LEN: usize = 1200;
+
+const OFF_BURST_SEQ: usize = OFF_BODY + PROBE_TOKEN_LEN;
+const OFF_BURST_TOTAL: usize = OFF_BURST_SEQ + 2;
 
 /// A decoded control frame. The variants are the whole handshake vocabulary;
 /// a kind byte outside this set is refused, never guessed at.
@@ -257,6 +272,67 @@ pub fn parse_probe(pkt: &[u8]) -> Option<(u32, [u8; PROBE_TOKEN_LEN])> {
         (vni, ControlFrame::Probe { token }) => Some((vni, token)),
         _ => None,
     }
+}
+
+/// Build a 64-byte capability ping for [`KIND_BURST_PROBE`].
+///
+/// Sent before an MTU burst so legacy relays that do not implement burst
+/// probing simply stay silent and are never penalized.
+pub fn build_burst_cap_probe(vni: u32, token: &[u8; PROBE_TOKEN_LEN]) -> [u8; CONTROL_FRAME_LEN] {
+    let mut f = [0u8; CONTROL_FRAME_LEN];
+    f[..HEADER_LEN].copy_from_slice(&OrgRelayHeader { control: true, vni }.encode());
+    f[OFF_KIND] = KIND_BURST_PROBE;
+    f[OFF_BODY..OFF_BODY + PROBE_TOKEN_LEN].copy_from_slice(token);
+    f
+}
+
+/// Parse a 64-byte [`KIND_BURST_PROBE`] capability ping, returning `(vni, token)`.
+/// Exact length check preserves strict 1:1 echo without amplification.
+pub fn parse_burst_cap_probe(pkt: &[u8]) -> Option<(u32, [u8; PROBE_TOKEN_LEN])> {
+    if pkt.len() != CONTROL_FRAME_LEN {
+        return None;
+    }
+    let h = OrgRelayHeader::decode(pkt)?;
+    if !h.control || pkt[OFF_KIND] != KIND_BURST_PROBE {
+        return None;
+    }
+    let mut token = [0u8; PROBE_TOKEN_LEN];
+    token.copy_from_slice(&pkt[OFF_BODY..OFF_BODY + PROBE_TOKEN_LEN]);
+    Some((h.vni, token))
+}
+
+/// Build a 1200-byte MTU-sized [`KIND_BURST_PROBE`] datagram carrying
+/// `(vni, token, seq, total)` with trailing zero padding.
+pub fn build_burst_probe(
+    vni: u32,
+    token: &[u8; PROBE_TOKEN_LEN],
+    seq: u16,
+    total: u16,
+) -> [u8; BURST_PROBE_LEN] {
+    let mut f = [0u8; BURST_PROBE_LEN];
+    f[..HEADER_LEN].copy_from_slice(&OrgRelayHeader { control: true, vni }.encode());
+    f[OFF_KIND] = KIND_BURST_PROBE;
+    f[OFF_BODY..OFF_BODY + PROBE_TOKEN_LEN].copy_from_slice(token);
+    f[OFF_BURST_SEQ..OFF_BURST_TOTAL].copy_from_slice(&seq.to_be_bytes());
+    f[OFF_BURST_TOTAL..OFF_BURST_TOTAL + 2].copy_from_slice(&total.to_be_bytes());
+    f
+}
+
+/// Parse a 1200-byte MTU-sized [`KIND_BURST_PROBE`] datagram into
+/// `(vni, token, seq, total)`. Exact length check preserves strict 1:1 echo.
+pub fn parse_burst_probe(pkt: &[u8]) -> Option<(u32, [u8; PROBE_TOKEN_LEN], u16, u16)> {
+    if pkt.len() != BURST_PROBE_LEN {
+        return None;
+    }
+    let h = OrgRelayHeader::decode(pkt)?;
+    if !h.control || pkt[OFF_KIND] != KIND_BURST_PROBE {
+        return None;
+    }
+    let mut token = [0u8; PROBE_TOKEN_LEN];
+    token.copy_from_slice(&pkt[OFF_BODY..OFF_BODY + PROBE_TOKEN_LEN]);
+    let seq = u16::from_be_bytes([pkt[OFF_BURST_SEQ], pkt[OFF_BURST_SEQ + 1]]);
+    let total = u16::from_be_bytes([pkt[OFF_BURST_TOTAL], pkt[OFF_BURST_TOTAL + 1]]);
+    Some((h.vni, token, seq, total))
 }
 
 // ── Data frames ─────────────────────────────────────────────────────────────
@@ -590,7 +666,90 @@ mod tests {
                 }
                 let _ = ControlFrame::decode(&buf);
                 let _ = parse_data(&buf);
+                let _ = parse_burst_cap_probe(&buf);
+                let _ = parse_burst_probe(&buf);
             }
+        }
+    }
+
+    #[test]
+    fn burst_cap_and_mtu_probes_roundtrip_and_enforce_exact_lengths() {
+        let token = [0x5A; PROBE_TOKEN_LEN];
+        let cap = build_burst_cap_probe(0x0012_3456, &token);
+        assert_eq!(cap.len(), CONTROL_FRAME_LEN);
+        assert_eq!(cap[0], 0x00);
+        assert_eq!(cap[1], 0x80);
+        assert_eq!(&cap[2..4], &PROTO_ORG_RELAY.to_be_bytes());
+        assert_eq!(cap[7], 0x00);
+        assert_eq!(cap[8], KIND_BURST_PROBE);
+        assert_eq!(&cap[9..25], &token);
+        assert!(cap[25..].iter().all(|&b| b == 0));
+
+        assert_eq!(parse_burst_cap_probe(&cap), Some((0x0012_3456, token)));
+        assert!(parse_burst_probe(&cap).is_none());
+        assert!(parse_probe(&cap).is_none());
+        assert!(ControlFrame::decode(&cap).is_none());
+        assert!(parse_data(&cap).is_none());
+        assert!(parse_burst_cap_probe(&cap[..CONTROL_FRAME_LEN - 1]).is_none());
+        let mut cap_long = cap.to_vec();
+        cap_long.push(0);
+        assert!(parse_burst_cap_probe(&cap_long).is_none());
+
+        let burst = build_burst_probe(0x0065_4321, &token, 7, 10);
+        assert_eq!(burst.len(), BURST_PROBE_LEN);
+        assert_eq!(burst[0], 0x00);
+        assert_eq!(burst[1], 0x80);
+        assert_eq!(&burst[2..4], &PROTO_ORG_RELAY.to_be_bytes());
+        assert_eq!(burst[7], 0x00);
+        assert_eq!(burst[8], KIND_BURST_PROBE);
+        assert_eq!(&burst[9..25], &token);
+        assert_eq!(&burst[25..27], &7u16.to_be_bytes());
+        assert_eq!(&burst[27..29], &10u16.to_be_bytes());
+        assert!(burst[29..].iter().all(|&b| b == 0));
+
+        assert_eq!(
+            parse_burst_probe(&burst),
+            Some((0x0065_4321, token, 7, 10))
+        );
+        assert!(parse_burst_cap_probe(&burst).is_none());
+        assert!(parse_probe(&burst).is_none());
+        assert!(ControlFrame::decode(&burst).is_none());
+        assert!(parse_data(&burst).is_none());
+        assert!(parse_burst_probe(&burst[..BURST_PROBE_LEN - 1]).is_none());
+        let mut burst_long = burst.to_vec();
+        burst_long.push(0);
+        assert!(parse_burst_probe(&burst_long).is_none());
+
+        // Clearing the control bit rejects both burst parsers.
+        let mut data_like = burst;
+        data_like[1] = 0x00;
+        assert!(parse_burst_probe(&data_like).is_none());
+        let mut cap_data_like = cap;
+        cap_data_like[1] = 0x00;
+        assert!(parse_burst_cap_probe(&cap_data_like).is_none());
+    }
+
+    #[test]
+    fn burst_probes_are_strictly_disjoint_from_wg_stun_and_disco() {
+        let token = [0xA5; PROBE_TOKEN_LEN];
+        for vni in [1u32, 0x0012_3456, STUN_COOKIE_VNI] {
+            let cap = build_burst_cap_probe(vni, &token);
+            assert!(is_org_relay_shaped(&cap));
+            assert!(!is_wg_shaped(&cap), "cap probe collided with WireGuard");
+            assert!(!has_stun_cookie(&cap), "cap probe collided with STUN");
+            assert!(
+                !disco::is_disco_shaped(&cap),
+                "cap probe collided with disco"
+            );
+
+            let burst = build_burst_probe(vni, &token, 3, 10);
+            assert!(is_org_relay_shaped(&burst));
+            assert!(!is_wg_shaped(&burst), "burst probe collided with WireGuard");
+            assert!(!has_stun_cookie(&burst), "burst probe collided with STUN");
+            assert!(
+                !disco::is_disco_shaped(&burst),
+                "burst probe collided with disco"
+            );
         }
     }
 }

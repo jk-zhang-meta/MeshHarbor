@@ -40,6 +40,29 @@ use tunnel_core::overlay::tun::TunIo;
 
 use crate::config::AgentConfig;
 
+/// Canonical Layer 1 local relay-demotion persistence path:
+/// `<config_dir>/overlay/relay-demote-<tenant_id>.json`.
+fn relay_demotion_path(
+    config_path: &std::path::Path,
+    tenant_id: &str,
+) -> Option<std::path::PathBuf> {
+    let clean: String = tenant_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let clean = if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    };
+    Some(
+        config_path
+            .parent()?
+            .join("overlay")
+            .join(format!("relay-demote-{clean}.json")),
+    )
+}
+
 /// Overlay MTU. 1280 (the IPv6 minimum) is safe under WireGuard + coturn
 /// overhead on any path.
 const OVERLAY_MTU: u16 = 1280;
@@ -1271,7 +1294,7 @@ pub async fn maybe_start(
                 sink(snap);
             }
         }));
-    let rt = OverlayRuntime::new_relay(keypair, outbound, tun_factory, OVERLAY_MTU)
+    let mut rt = OverlayRuntime::new_relay(keypair, outbound, tun_factory, OVERLAY_MTU)
         .with_netmap_snapshot_sink(snapshot_sink)
         .with_p2pctl_supported(p2pctl_supported)
         .with_control_ws_attached(control_ws_attached)
@@ -1304,6 +1327,9 @@ pub async fn maybe_start(
         .with_peer_view(peer_view)
         .with_org_primary(!cfg.derived_org)
         .with_relay_listener_readiness(crate::relay_server::readiness());
+    if let Some(demote_path) = relay_demotion_path(config_path, &cfg.tenant_id) {
+        rt = rt.with_relay_demotion_path(demote_path);
+    }
     // FIELD: endpoints are advertised lazily — the relay coordinator
     // trickles each relayed address post-allocation — so join carries none.
     tokio::spawn(rt.run(evt_rx, Vec::new()));
@@ -4323,5 +4349,28 @@ mod org_relay_discovery_dispatch_tests {
                 assert_eq!(act_peers, ref_peers, "case {case_idx} mode {mode:?} peers");
             }
         }
+    }
+
+    #[test]
+    fn relay_demotion_path_uses_config_dir_overlay_and_sanitizes_tenant() {
+        let cfg = std::path::Path::new("/var/lib/meshharbor/agent.json");
+        assert_eq!(
+            relay_demotion_path(cfg, "tenant_01-a"),
+            Some(std::path::PathBuf::from(
+                "/var/lib/meshharbor/overlay/relay-demote-tenant_01-a.json"
+            ))
+        );
+        assert_eq!(
+            relay_demotion_path(cfg, "../bad/tenant"),
+            Some(std::path::PathBuf::from(
+                "/var/lib/meshharbor/overlay/relay-demote-badtenant.json"
+            ))
+        );
+        assert_eq!(
+            relay_demotion_path(cfg, "///"),
+            Some(std::path::PathBuf::from(
+                "/var/lib/meshharbor/overlay/relay-demote-default.json"
+            ))
+        );
     }
 }

@@ -32,7 +32,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout};
 
-use super::wire::{PROBE_TOKEN_LEN, build_probe, parse_probe};
+use super::wire::{
+    PROBE_TOKEN_LEN, build_burst_cap_probe, build_burst_probe, build_probe, parse_burst_cap_probe,
+    parse_burst_probe, parse_probe,
+};
 
 /// How often every target is measured again: well inside the center's
 /// 600-s `PROBE_TTL_SECS`, so a fresh RTT is always on file.
@@ -43,6 +46,13 @@ pub const SAMPLES: usize = 3;
 pub const SLA_WINDOW_CAP: usize = SAMPLES * 4;
 /// How long one echo is waited for.
 pub const SAMPLE_WAIT: Duration = Duration::from_millis(1500);
+/// MTU-sized UDP packets sent in one short-burst probe.
+pub const BURST_SAMPLES: usize = 10;
+/// Inter-packet pacing for short-burst MTU UDP probing.
+pub const BURST_PACE: Duration = Duration::from_millis(8);
+const BURST_CAP_ATTEMPTS: usize = 2;
+const BURST_CAP_WAIT: Duration = Duration::from_millis(600);
+const BURST_TAIL_WAIT: Duration = Duration::from_millis(600);
 /// The VNI the probe frames carry. Any value answers; a probe is not a session.
 const PROBE_VNI: u32 = 1;
 
@@ -63,6 +73,23 @@ pub struct Outcome {
     pub rtt: Option<Duration>,
     pub jitter_ms: u32,
     pub loss_permille: u16,
+    pub burst_loss_permille: Option<u16>,
+    pub burst_samples: Option<u16>,
+}
+
+/// Outcome of a short-burst MTU-sized UDP probe against one relay endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BurstProbeVerdict {
+    /// The endpoint confirmed burst-probe capability and answered the burst.
+    Supported {
+        sent: u16,
+        received: u16,
+        loss_permille: u16,
+        min_rtt: Option<Duration>,
+    },
+    /// The endpoint did not answer the 64-byte burst capability ping (e.g., a
+    /// legacy relay responder). Never penalizes legacy relays.
+    Unsupported,
 }
 
 impl Outcome {
@@ -123,6 +150,8 @@ impl SlaOutcome {
             rtt: self.rtt,
             jitter_ms: self.jitter_ms.unwrap_or(0),
             loss_permille: self.loss_permille,
+            burst_loss_permille: None,
+            burst_samples: None,
         }
     }
 }
@@ -240,36 +269,28 @@ pub fn targets_from_wire(
         .collect()
 }
 
+async fn bind_probe_socket(endpoint: SocketAddr, via: Option<&str>) -> Option<UdpSocket> {
+    let bind: SocketAddr = if endpoint.is_ipv4() {
+        "0.0.0.0:0".parse().ok()?
+    } else {
+        "[::]:0".parse().ok()?
+    };
+    match via {
+        None => UdpSocket::bind(bind).await.ok(),
+        Some(interface) => {
+            let std = std::net::UdpSocket::bind(bind).ok()?;
+            super::backbone::pin_interface(&socket2::SockRef::from(&std), interface).ok()?;
+            std.set_nonblocking(true).ok()?;
+            UdpSocket::from_std(std).ok()
+        }
+    }
+}
+
 /// Send [`SAMPLES`] echo probes to `endpoint` on a dedicated socket (pinned to
 /// `via` when given) and return each individual attempt's RTT (`None` = lost).
 pub async fn probe_samples(endpoint: SocketAddr, via: Option<&str>) -> Vec<Option<Duration>> {
-    let bind: SocketAddr = match if endpoint.is_ipv4() {
-        "0.0.0.0:0".parse()
-    } else {
-        "[::]:0".parse()
-    } {
-        Ok(addr) => addr,
-        Err(_) => return vec![None; SAMPLES],
-    };
-    let sock = match via {
-        None => match UdpSocket::bind(bind).await {
-            Ok(s) => s,
-            Err(_) => return vec![None; SAMPLES],
-        },
-        Some(interface) => {
-            let Ok(std) = std::net::UdpSocket::bind(bind) else {
-                return vec![None; SAMPLES];
-            };
-            if super::backbone::pin_interface(&socket2::SockRef::from(&std), interface).is_err()
-                || std.set_nonblocking(true).is_err()
-            {
-                return vec![None; SAMPLES];
-            }
-            let Ok(s) = UdpSocket::from_std(std) else {
-                return vec![None; SAMPLES];
-            };
-            s
-        }
+    let Some(sock) = bind_probe_socket(endpoint, via).await else {
+        return vec![None; SAMPLES];
     };
     let mut samples = Vec::with_capacity(SAMPLES);
     let mut buf = [0u8; 256];
@@ -303,6 +324,130 @@ pub async fn probe_samples(endpoint: SocketAddr, via: Option<&str>) -> Vec<Optio
         samples.push(matched);
     }
     samples
+}
+
+/// Probe `endpoint` with a 64-byte burst-capability handshake followed by
+/// [`BURST_SAMPLES`] 1200-byte MTU-sized UDP packets paced by [`BURST_PACE`].
+///
+/// Returns [`BurstProbeVerdict::Unsupported`] when the capability ping is not
+/// echoed (legacy relay), ensuring legacy relays are never penalized.
+pub async fn probe_burst(endpoint: SocketAddr, via: Option<&str>) -> BurstProbeVerdict {
+    let Some(sock) = bind_probe_socket(endpoint, via).await else {
+        return BurstProbeVerdict::Unsupported;
+    };
+    let cap_wait = SAMPLE_WAIT.min(BURST_CAP_WAIT);
+    let mut buf = [0u8; 2048];
+    let mut cap_supported = false;
+    for _ in 0..BURST_CAP_ATTEMPTS {
+        let cap_token: [u8; PROBE_TOKEN_LEN] = rand::random();
+        let frame = build_burst_cap_probe(PROBE_VNI, &cap_token);
+        if sock.send_to(&frame, endpoint).await.is_err() {
+            return BurstProbeVerdict::Unsupported;
+        }
+        let deadline = Instant::now() + cap_wait;
+        while let Ok(Ok((n, from))) = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            sock.recv_from(&mut buf),
+        )
+        .await
+        {
+            if from == endpoint
+                && parse_burst_cap_probe(&buf[..n]).is_some_and(|(_, t)| t == cap_token)
+            {
+                cap_supported = true;
+                break;
+            }
+        }
+        if cap_supported {
+            break;
+        }
+    }
+    if !cap_supported {
+        return BurstProbeVerdict::Unsupported;
+    }
+
+    let burst_token: [u8; PROBE_TOKEN_LEN] = rand::random();
+    let total = BURST_SAMPLES as u16;
+    let mut sent_at: [Option<Instant>; BURST_SAMPLES] = [None; BURST_SAMPLES];
+    let mut received_mask = [false; BURST_SAMPLES];
+    let mut sent_count: u16 = 0;
+    let mut received_count: u16 = 0;
+    let mut min_rtt: Option<Duration> = None;
+
+    let mut next_seq: usize = 0;
+    let mut next_send_at = Instant::now();
+    let mut tail_deadline: Option<Instant> = None;
+
+    loop {
+        if usize::from(received_count) >= BURST_SAMPLES {
+            break;
+        }
+        let now = Instant::now();
+        if next_seq < BURST_SAMPLES && now >= next_send_at {
+            let frame = build_burst_probe(PROBE_VNI, &burst_token, next_seq as u16, total);
+            let send_ts = Instant::now();
+            if sock.send_to(&frame, endpoint).await.is_ok() {
+                sent_at[next_seq] = Some(send_ts);
+                sent_count += 1;
+            }
+            next_seq += 1;
+            if next_seq < BURST_SAMPLES {
+                next_send_at = send_ts + BURST_PACE;
+            } else {
+                tail_deadline = Some(Instant::now() + BURST_TAIL_WAIT);
+            }
+            continue;
+        }
+
+        let sleep_until = if next_seq < BURST_SAMPLES {
+            next_send_at
+        } else {
+            match tail_deadline {
+                Some(dl) if now < dl => dl,
+                _ => break,
+            }
+        };
+
+        tokio::select! {
+            res = sock.recv_from(&mut buf) => {
+                if let Ok((n, from)) = res
+                    && from == endpoint
+                    && let Some((_, tok, seq, tot)) = parse_burst_probe(&buf[..n])
+                    && tok == burst_token
+                    && tot == total
+                {
+                    let idx = usize::from(seq);
+                    if idx < BURST_SAMPLES && !received_mask[idx] {
+                        received_mask[idx] = true;
+                        received_count += 1;
+                        if let Some(t0) = sent_at[idx] {
+                            let rtt = t0.elapsed();
+                            min_rtt = Some(min_rtt.map_or(rtt, |b| b.min(rtt)));
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(sleep_until) => {
+                if next_seq >= BURST_SAMPLES {
+                    break;
+                }
+            }
+        }
+    }
+
+    if sent_count == 0 {
+        return BurstProbeVerdict::Unsupported;
+    }
+    let lost = sent_count.saturating_sub(received_count);
+    let loss_permille = ((u32::from(lost) * 1000 + u32::from(sent_count) / 2)
+        / u32::from(sent_count))
+    .min(1000) as u16;
+    BurstProbeVerdict::Supported {
+        sent: sent_count,
+        received: received_count,
+        loss_permille,
+        min_rtt,
+    }
 }
 
 /// The minimum echo RTT to `endpoint` over [`SAMPLES`] probes, on a socket of
@@ -595,6 +740,8 @@ pub fn spawn_reactive(
                         jitter_ms: sla.and_then(|s| s.jitter_ms).unwrap_or(0),
                         loss_permille: sla
                             .map_or(if rtt.is_some() { 0 } else { 1000 }, |s| s.loss_permille),
+                        burst_loss_permille: None,
+                        burst_samples: None,
                     }
                 })
                 .collect()
@@ -1207,5 +1354,110 @@ mod tests {
             .unwrap()
             .unwrap();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_burst_succeeds_against_new_responder_and_returns_unsupported_for_legacy() {
+        use crate::overlay::orgrelay::responder::{ProbeResponder, ResponderStats};
+
+        // 1. Modern ProbeResponder supports burst probes with 0% loss.
+        let resp_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let resp_addr = resp_sock.local_addr().unwrap();
+        let resp_task = tokio::spawn(
+            ProbeResponder::new(Arc::new(ResponderStats::default())).serve(resp_sock),
+        );
+        match probe_burst(resp_addr, None).await {
+            BurstProbeVerdict::Supported {
+                sent,
+                received,
+                loss_permille,
+                min_rtt,
+            } => {
+                assert_eq!(sent, BURST_SAMPLES as u16);
+                assert_eq!(received, BURST_SAMPLES as u16);
+                assert_eq!(loss_permille, 0);
+                assert!(min_rtt.is_some());
+            }
+            other => panic!("expected Supported from ProbeResponder, got {other:?}"),
+        }
+        resp_task.abort();
+
+        // 2. Modern RelayServer also supports burst probes with 0% loss.
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let (server, _handle) = RelayServer::new(
+            CookieKey::from_bytes([4; 32]),
+            Arc::new(RelayStats::default()),
+        );
+        let srv_task = tokio::spawn(server.serve(srv_sock));
+        match probe_burst(srv_addr, None).await {
+            BurstProbeVerdict::Supported {
+                sent,
+                received,
+                loss_permille,
+                min_rtt,
+            } => {
+                assert_eq!(sent, BURST_SAMPLES as u16);
+                assert_eq!(received, BURST_SAMPLES as u16);
+                assert_eq!(loss_permille, 0);
+                assert!(min_rtt.is_some());
+            }
+            other => panic!("expected Supported from RelayServer, got {other:?}"),
+        }
+        srv_task.abort();
+
+        // 3. Simulated legacy responder answers KIND_PROBE but drops KIND_BURST_PROBE.
+        let legacy_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let legacy_addr = legacy_sock.local_addr().unwrap();
+        let legacy_loop = legacy_sock.clone();
+        let legacy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = legacy_loop.recv_from(&mut buf).await {
+                if parse_probe(&buf[..n]).is_some() {
+                    let _ = legacy_loop.send_to(&buf[..n], src).await;
+                }
+            }
+        });
+        assert!(probe_rtt(legacy_addr, None).await.is_some());
+        assert_eq!(
+            probe_burst(legacy_addr, None).await,
+            BurstProbeVerdict::Unsupported
+        );
+        legacy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_burst_measures_partial_burst_loss_accurately() {
+        let lossy_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let lossy_addr = lossy_sock.local_addr().unwrap();
+        let lossy_loop = lossy_sock.clone();
+        let lossy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = lossy_loop.recv_from(&mut buf).await {
+                if parse_burst_cap_probe(&buf[..n]).is_some() {
+                    let _ = lossy_loop.send_to(&buf[..n], src).await;
+                } else if let Some((_, _, seq, _)) = parse_burst_probe(&buf[..n])
+                    && seq.is_multiple_of(2)
+                {
+                    let _ = lossy_loop.send_to(&buf[..n], src).await;
+                }
+            }
+        });
+
+        match probe_burst(lossy_addr, None).await {
+            BurstProbeVerdict::Supported {
+                sent,
+                received,
+                loss_permille,
+                min_rtt,
+            } => {
+                assert_eq!(sent, BURST_SAMPLES as u16);
+                assert_eq!(received, (BURST_SAMPLES / 2) as u16);
+                assert_eq!(loss_permille, 500);
+                assert!(min_rtt.is_some());
+            }
+            other => panic!("expected Supported with 50% loss, got {other:?}"),
+        }
+        lossy_task.abort();
     }
 }

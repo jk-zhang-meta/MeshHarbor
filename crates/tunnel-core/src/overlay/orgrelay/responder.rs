@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::wire::{is_org_relay_shaped, parse_probe};
+use super::wire::{is_org_relay_shaped, parse_burst_cap_probe, parse_burst_probe, parse_probe};
 
 /// Probes admitted per source per window. Low on purpose: a reachability probe
 /// is a once-per-measurement question, not a stream.
@@ -50,6 +50,14 @@ pub const PER_SOURCE_PER_WINDOW: u32 = 4;
 
 /// The rate-limit window, mirroring `UNKNOWN_INIT_MIN_INTERVAL`.
 pub const WINDOW: Duration = Duration::from_secs(2);
+
+/// Burst probes (capability ping + MTU burst samples) admitted per source per
+/// [`BURST_WINDOW`]. Covers one capability check plus one 10-packet burst with
+/// small retry headroom while keeping reflection strictly bounded.
+pub const BURST_PER_SOURCE_PER_WINDOW: u32 = 16;
+
+/// Rate-limit window for [`super::wire::KIND_BURST_PROBE`] datagrams.
+pub const BURST_WINDOW: Duration = Duration::from_secs(10);
 
 /// Hard ceiling on tracked sources, mirroring `UNKNOWN_INIT_MAX_SOURCES`. Once
 /// reached, unknown sources are refused rather than admitted — the table is a
@@ -122,6 +130,7 @@ impl ResponderStats {
 #[derive(Debug, Default)]
 pub struct ProbeGate {
     recent: HashMap<SocketAddr, (Instant, u32)>,
+    burst_recent: HashMap<SocketAddr, (Instant, u32)>,
 }
 
 impl ProbeGate {
@@ -129,10 +138,15 @@ impl ProbeGate {
         Self::default()
     }
 
-    /// Number of sources currently tracked. Exposed so the bound is assertable
-    /// rather than merely intended.
+    /// Number of sources currently tracked in the standard probe/bind table.
+    /// Exposed so the bound is assertable rather than merely intended.
     pub fn tracked_sources(&self) -> usize {
         self.recent.len()
+    }
+
+    /// Number of sources currently tracked in the burst-probe table.
+    pub fn tracked_burst_sources(&self) -> usize {
+        self.burst_recent.len()
     }
 
     /// Classify one datagram.
@@ -144,19 +158,58 @@ impl ProbeGate {
         if !is_org_relay_shaped(pkt) {
             return ProbeVerdict::RefusedNotShaped;
         }
-        if parse_probe(pkt).is_none() {
-            return ProbeVerdict::RefusedNotProbe;
-        }
         // Rate limit LAST, and mutation-verified: moving it ahead of the shape
         // check makes a malformed flood consume table entries and evict
         // legitimate peers, which `non_org_relay_shapes_are_refused_without_
         // touching_the_table` fails on.
-        if !self.admit(src, now) {
-            return ProbeVerdict::RefusedRateLimited;
+        if parse_probe(pkt).is_some() {
+            if !self.admit(src, now) {
+                return ProbeVerdict::RefusedRateLimited;
+            }
+            // The echo IS the request. Constructing a fresh frame here would be the
+            // bug: any divergence in length becomes an amplification factor.
+            return ProbeVerdict::Answer(pkt.to_vec());
         }
-        // The echo IS the request. Constructing a fresh frame here would be the
-        // bug: any divergence in length becomes an amplification factor.
-        ProbeVerdict::Answer(pkt.to_vec())
+        if parse_burst_cap_probe(pkt).is_some() || parse_burst_probe(pkt).is_some() {
+            if !self.admit_burst(src, now) {
+                return ProbeVerdict::RefusedRateLimited;
+            }
+            return ProbeVerdict::Answer(pkt.to_vec());
+        }
+        ProbeVerdict::RefusedNotProbe
+    }
+
+    /// Dedicated per-source rate limit for [`super::wire::KIND_BURST_PROBE`]
+    /// capability pings and MTU burst probes (`16` per `10s`, capped at
+    /// [`MAX_SOURCES`]), isolated from the standard probe/bind table so burst
+    /// probes never starve session binds.
+    pub fn admit_burst(&mut self, src: SocketAddr, now: Instant) -> bool {
+        if self.burst_recent.len() >= MAX_SOURCES {
+            self.burst_recent
+                .retain(|_, (t, _)| now.duration_since(*t) < BURST_WINDOW);
+        }
+        match self.burst_recent.get_mut(&src) {
+            Some((t, count)) if now.duration_since(*t) < BURST_WINDOW => {
+                if *count < BURST_PER_SOURCE_PER_WINDOW {
+                    *count += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(entry) => {
+                *entry = (now, 1);
+                true
+            }
+            None => {
+                if self.burst_recent.len() < MAX_SOURCES {
+                    self.burst_recent.insert(src, (now, 1));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     /// The per-source budget, shared by EVERY unauthenticated control frame —
@@ -601,5 +654,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn burst_probes_echo_verbatim_with_zero_amplification() {
+        use crate::overlay::orgrelay::{
+            BURST_PROBE_LEN, CONTROL_FRAME_LEN, build_burst_cap_probe, build_burst_probe,
+        };
+        let mut g = ProbeGate::new();
+        let now = Instant::now();
+        let s = src(20);
+
+        let cap = build_burst_cap_probe(1, &[0x22; PROBE_TOKEN_LEN]);
+        match g.classify(s, &cap, now) {
+            ProbeVerdict::Answer(bytes) => {
+                assert_eq!(bytes.len(), CONTROL_FRAME_LEN);
+                assert_eq!(bytes, cap.to_vec());
+            }
+            other => panic!("expected cap Answer, got {other:?}"),
+        }
+
+        let mtu = build_burst_probe(1, &[0x33; PROBE_TOKEN_LEN], 4, 10);
+        match g.classify(s, &mtu, now) {
+            ProbeVerdict::Answer(bytes) => {
+                assert_eq!(bytes.len(), BURST_PROBE_LEN);
+                assert_eq!(bytes, mtu.to_vec());
+            }
+            other => panic!("expected mtu Answer, got {other:?}"),
+        }
+
+        // Wrong-length burst probe is refused without consuming a new table entry.
+        let s_bad = src(21);
+        assert_eq!(
+            g.classify(s_bad, &mtu[..512], now),
+            ProbeVerdict::RefusedNotProbe
+        );
+        assert_eq!(g.tracked_burst_sources(), 1);
+        assert_eq!(g.tracked_sources(), 0);
+    }
+
+    #[test]
+    fn burst_probe_rate_limit_is_16_per_10s_and_isolated_from_echo_budget() {
+        use crate::overlay::orgrelay::{build_burst_cap_probe, build_burst_probe};
+        let mut g = ProbeGate::new();
+        let t0 = Instant::now();
+        let s = src(30);
+        let cap = build_burst_cap_probe(1, &[0x44; PROBE_TOKEN_LEN]);
+        let mtu = build_burst_probe(1, &[0x44; PROBE_TOKEN_LEN], 0, 10);
+
+        // 1 cap + 15 mtu = 16 burst packets admitted in one 10s window.
+        assert!(matches!(g.classify(s, &cap, t0), ProbeVerdict::Answer(_)));
+        for _ in 1..BURST_PER_SOURCE_PER_WINDOW {
+            assert!(matches!(g.classify(s, &mtu, t0), ProbeVerdict::Answer(_)));
+        }
+        assert_eq!(g.classify(s, &mtu, t0), ProbeVerdict::RefusedRateLimited);
+        assert_eq!(g.classify(s, &cap, t0), ProbeVerdict::RefusedRateLimited);
+
+        // Standard KIND_PROBE budget is unaffected by exhausting the burst budget.
+        let p = probe();
+        for _ in 0..PER_SOURCE_PER_WINDOW {
+            assert!(matches!(g.classify(s, &p, t0), ProbeVerdict::Answer(_)));
+        }
+        assert_eq!(g.classify(s, &p, t0), ProbeVerdict::RefusedRateLimited);
+
+        // Burst budget recovers after BURST_WINDOW.
+        let t1 = t0 + BURST_WINDOW + Duration::from_millis(1);
+        assert!(matches!(g.classify(s, &mtu, t1), ProbeVerdict::Answer(_)));
+    }
+
+    #[test]
+    fn burst_probe_table_is_capped_at_max_sources_and_non_shaped_flood_touches_no_table() {
+        use crate::overlay::orgrelay::build_burst_probe;
+        let mut g = ProbeGate::new();
+        let t0 = Instant::now();
+
+        // Non-shaped flood touches neither table.
+        for n in 0..100u16 {
+            assert_eq!(
+                g.classify(src(n), &[0xFF; 1200], t0),
+                ProbeVerdict::RefusedNotShaped
+            );
+        }
+        assert_eq!(g.tracked_sources(), 0);
+        assert_eq!(g.tracked_burst_sources(), 0);
+
+        // Distinct valid burst sources cap strictly at MAX_SOURCES.
+        let mtu = build_burst_probe(1, &[0x55; PROBE_TOKEN_LEN], 0, 10);
+        for n in 0..(MAX_SOURCES as u16 + 200) {
+            let addr: SocketAddr = format!("203.0.113.{}:{}", n % 250 + 1, 20000 + n)
+                .parse()
+                .unwrap();
+            let _ = g.classify(addr, &mtu, t0);
+            assert!(g.tracked_burst_sources() <= MAX_SOURCES);
+        }
+        assert_eq!(g.tracked_burst_sources(), MAX_SOURCES);
+        assert_eq!(
+            g.classify(src(9999), &mtu, t0),
+            ProbeVerdict::RefusedRateLimited
+        );
+
+        // Reclaimed once BURST_WINDOW elapses.
+        let t1 = t0 + BURST_WINDOW + Duration::from_millis(1);
+        assert!(matches!(
+            g.classify(src(9999), &mtu, t1),
+            ProbeVerdict::Answer(_)
+        ));
     }
 }

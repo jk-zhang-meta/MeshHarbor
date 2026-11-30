@@ -11492,7 +11492,8 @@ async fn legacy_three_relay_runtime_recovers_automatically_after_middle_restart(
                             "endpoint":outcome.endpoint.to_string(),"reachable":outcome.rtt.is_some(),"rtt_ms":rtt_ms}));
                         let report=ClientMsg::OverlayRelayProbe{relay_node_id:outcome.relay_node_id,
                             endpoint:outcome.endpoint.to_string(),reachable:outcome.rtt.is_some(),rtt_ms,
-                            jitter_ms:outcome.rtt.map(|_|outcome.jitter_ms),loss_permille:Some(outcome.loss_permille)};
+                            jitter_ms:outcome.rtt.map(|_|outcome.jitter_ms),loss_permille:Some(outcome.loss_permille),
+                            burst_loss_permille:None,burst_samples:None,demoted_remaining_secs:None,network_key_hash:None};
                         ws.send(Message::Text(serde_json::to_string(&report).unwrap().into())).await.unwrap();
                     }
                     continue;

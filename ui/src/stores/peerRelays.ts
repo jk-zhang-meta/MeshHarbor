@@ -22,6 +22,38 @@ export interface PeerRelayPolicy {
   approved_backbone_edges: PeerRelayBackboneEdge[]
 }
 
+export interface IngressBucketQualityView {
+  /** Anonymized client network bucket key, e.g. "198.51.100.0/24" or "2001:db8:1::/48". */
+  bucket: string
+  /** Optional ISO country code when GeoIP resolved one. */
+  country_code?: string | null
+  /** Time-decayed EWMA observed loss rate in permille (0..=1000). */
+  ewma_loss_permille: number
+  /** Confidence score in permille (0..=1000, i.e. 0%..100%). */
+  confidence_permille: number
+  /** Count of distinct authenticated reporters contributing to this bucket. */
+  distinct_reporters: number
+  /** Total escape / loss-demotion events recorded for this bucket. */
+  escape_count: number
+  /** Active dynamic routing penalty added to effective_cost_ms for this bucket (ms). */
+  penalty_ms: number
+  /** Seconds since the last observation in this bucket. */
+  age_secs: number
+}
+
+export interface RelayIngressQualityView {
+  /** Worst active dynamic routing penalty across observed client network buckets (ms). */
+  max_penalty_ms: number
+  /** Worst confidence-weighted EWMA loss across observed buckets (permille, 0..=1000). */
+  worst_loss_permille: number
+  /** Total escape / demotion events across observed buckets. */
+  total_escapes: number
+  /** Number of client network buckets currently carrying a non-zero dynamic penalty. */
+  penalized_buckets: number
+  /** Top observed client network buckets for this relay (sorted by penalty_ms desc). */
+  buckets: IngressBucketQualityView[]
+}
+
 export interface RelayDeviceView {
   id: string
   name: string
@@ -34,6 +66,7 @@ export interface RelayDeviceView {
   effective_zone_id?: string | null
   effective_zone_name?: string | null
   auto_zone_hint?: { zone_id: string | null; default_zone_id: string | null }
+  ingress_quality?: RelayIngressQualityView | null
 }
 
 export interface PeerRelaySettings {

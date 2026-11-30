@@ -206,8 +206,24 @@ pub async fn relay_overlay_msg_from_node(
             vni,
             packets,
             lost,
+            relay_node_id,
+            escape_reason,
+            uplink_loss_permille,
+            ecn_ce_permille,
         } => {
-            handle_org_relay_loss(state, ident, peer_node_id, vni, packets, lost).await;
+            handle_org_relay_loss(
+                state,
+                ident,
+                peer_node_id,
+                vni,
+                packets,
+                lost,
+                relay_node_id,
+                escape_reason,
+                uplink_loss_permille,
+                ecn_ce_permille,
+            )
+            .await;
             None
         }
         ClientMsg::OverlayPathQuality {
@@ -366,6 +382,10 @@ pub async fn relay_overlay_msg_from_node(
             rtt_ms,
             jitter_ms,
             loss_permille,
+            burst_loss_permille,
+            burst_samples,
+            demoted_remaining_secs,
+            network_key_hash,
         } => {
             crate::org_relay::handle_relay_probe(
                 state,
@@ -377,6 +397,10 @@ pub async fn relay_overlay_msg_from_node(
                 rtt_ms,
                 jitter_ms,
                 loss_permille,
+                burst_loss_permille,
+                burst_samples,
+                demoted_remaining_secs,
+                network_key_hash,
             )
             .await;
             None
@@ -978,6 +1002,10 @@ async fn handle_overlay_join(
             debug!(?ident, "overlay: stale connection's join discarded");
             return;
         };
+        crate::org_relay::resolve_and_cache_node_bucket(state, &self_node);
+        if let NodeRef::Agent { agent_id } = &self_node.node_ref {
+            state.org_relay.note_relay_agent_node(*agent_id, id);
+        }
         let mut withdrawn = crate::org_relay::revoke_backbone_node_sync(
             state,
             tenant_id,
@@ -1885,6 +1913,7 @@ async fn handle_overlay_srflx(
     updated.srflx_endpoints = candidates;
     updated.srflx_nat = nat;
     updated.udp_dialer_ok = udp_dialer_ok;
+    crate::org_relay::resolve_and_cache_node_bucket(state, &updated);
     let epoch = next_epoch();
     fan_upsert_shaped(state, &updated, epoch, true).await;
     // GEO-04 — a trickled address can contradict the zone the node's
@@ -2837,6 +2866,7 @@ fn org_loss_pin_enabled() -> bool {
 /// crippled direction cripples the pair's TCP both ways, through its ACKs.
 /// A member can fail only its own pair's ORG tier, which it could already
 /// do by dropping packets.
+#[allow(clippy::too_many_arguments)]
 async fn handle_org_relay_loss(
     state: &NetworkState,
     ident: NodeIdentity,
@@ -2844,6 +2874,10 @@ async fn handle_org_relay_loss(
     vni: u32,
     packets: u64,
     lost: u64,
+    relay_node_id: Option<ObjectId>,
+    escape_reason: Option<String>,
+    uplink_loss_permille: Option<u16>,
+    ecn_ce_permille: Option<u16>,
 ) {
     let Some(reporter) = current_node(state, ident).await else {
         return;
@@ -2861,16 +2895,66 @@ async fn handle_org_relay_loss(
             "org-relay: loss report names no live session of the reporter; dropped");
         return;
     };
-    if !org_loss_fails(packets, lost) {
-        debug!(reporter = %reporter_id, peer = %peer_node_id, vni, packets, %loss_pct,
-            "org-relay: loss report under the threshold; the carrier stays");
+    let member_relay = if session.hops.is_empty() {
+        session.relay.node_id
+    } else if session.members[0].party.node_id == reporter_id {
+        session.relay.node_id
+    } else if session.members[1].party.node_id == reporter_id {
+        session
+            .hops
+            .last()
+            .map(|h| h.relay.node_id)
+            .unwrap_or(session.relay.node_id)
+    } else {
+        return;
+    };
+    if let Some(claimed) = relay_node_id
+        && claimed != member_relay
+    {
+        debug!(
+            reporter = %reporter_id,
+            peer = %peer_node_id,
+            vni,
+            claimed_relay = %claimed,
+            actual_relay = %member_relay,
+            "org-relay: loss report relay_node_id disagrees with live session leg; dropped"
+        );
         return;
     }
-    // #21 — a cross-border pair has no other carrier to move to: DERP, TURN
-    // and a one-hop relay are refused across the line by rule.
-    if !session.hops.is_empty() {
-        tracing::info!(reporter = %reporter_id, peer = %peer_node_id, vni, packets, %loss_pct,
-            "overlay relay: cross-border line lossy, kept: nothing else may carry the pair");
+    let failed = org_loss_fails(packets, lost);
+    let rx_loss_permille = if packets == 0 {
+        0u16
+    } else {
+        ((lost.min(packets) as f64 / packets as f64) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as u16
+    };
+    let observed_loss_permille = rx_loss_permille.max(uplink_loss_permille.unwrap_or(0).min(1000));
+    if (packets > 0 || uplink_loss_permille.is_some())
+        && let Some(bucket) = crate::org_relay::resolve_and_cache_node_bucket(state, &reporter)
+    {
+        state.org_relay.ingress_quality.record_data_loss(
+            reporter_id,
+            &bucket,
+            member_relay,
+            observed_loss_permille,
+            failed,
+            Instant::now(),
+        );
+    }
+    if !failed {
+        debug!(
+            reporter = %reporter_id,
+            peer = %peer_node_id,
+            relay = %member_relay,
+            vni,
+            packets,
+            %loss_pct,
+            ?escape_reason,
+            ?uplink_loss_permille,
+            ?ecn_ce_permille,
+            "org-relay: loss report under the threshold; the carrier stays"
+        );
         return;
     }
     if !matches!(
@@ -2891,15 +2975,77 @@ async fn handle_org_relay_loss(
     };
     let pk = session.pair_key.clone();
     if !org_loss_pin_enabled() {
-        tracing::info!(%pk, reporter = %reporter_id, peer = %peer_node_id, vni, packets, %loss_pct,
-            "overlay relay: ORG carrier lossy, kept: the loss pin is switched off");
+        tracing::info!(
+            %pk,
+            reporter = %reporter_id,
+            peer = %peer_node_id,
+            relay = %member_relay,
+            vni,
+            packets,
+            %loss_pct,
+            ?escape_reason,
+            ?uplink_loss_permille,
+            ?ecn_ce_permille,
+            "overlay relay: ORG carrier lossy, kept: the loss pin is switched off"
+        );
+        return;
+    }
+    // Cross-zone / multi-hop session escape: never fall back to DERP/TURN
+    // across a restricted border, but escape to an alternate authorized
+    // multi-hop path whose member-side gateway is healthy if one exists.
+    if !session.hops.is_empty() {
+        state
+            .org_relay
+            .mark_lossy(&pk, member_relay, Instant::now() + ORG_LOSS_PIN_TTL);
+        if crate::org_relay::has_alternate_line_without_relay(
+            state,
+            &reporter,
+            &peer,
+            member_relay,
+        )
+        .await
+        {
+            tracing::info!(
+                %pk,
+                reporter = %reporter_id,
+                peer = %peer_node_id,
+                vni,
+                packets,
+                %loss_pct,
+                lossy_relay = %member_relay,
+                ?escape_reason,
+                ?uplink_loss_permille,
+                ?ecn_ce_permille,
+                "overlay relay: multi-hop line ingress lossy, moving to alternate authorized path for {}s",
+                ORG_LOSS_PIN_TTL.as_secs()
+            );
+            crate::org_relay::revoke_where(state, "org_relay_lossy", |s| {
+                s.pair_key == pk && s.vni == session.vni && s.generation == session.generation
+            })
+            .await;
+            crate::org_relay::maybe_mint(state, &reporter, &peer).await;
+            return;
+        }
+        tracing::info!(
+            %pk,
+            reporter = %reporter_id,
+            peer = %peer_node_id,
+            vni,
+            packets,
+            %loss_pct,
+            lossy_relay = %member_relay,
+            ?escape_reason,
+            ?uplink_loss_permille,
+            ?ecn_ce_permille,
+            "overlay relay: multi-hop line lossy, kept: no alternate authorized path without lossy gateway"
+        );
         return;
     }
     // Another relay in the zone first. This one sits out the pin for the
     // pair; if the planner still finds a relay, the pair moves there rather
     // than to DERP. The revoke frees the lossy relay's session first, so the
     // mint is the pair's only live one.
-    let lossy_relay = session.relay.node_id;
+    let lossy_relay = member_relay;
     state
         .org_relay
         .mark_lossy(&pk, lossy_relay, Instant::now() + ORG_LOSS_PIN_TTL);

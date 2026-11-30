@@ -241,6 +241,27 @@ async fn dispatch_controller_rc(
             Err(_) => return false,
         },
     };
+    if let ClientMsg::SessionQuality {
+        session_id,
+        rx_loss_permille,
+        tx_loss_permille,
+        freeze_count,
+        candidate_type,
+        escaped,
+        ..
+    } = &parsed
+    {
+        hub.record_session_quality(
+            *session_id,
+            user_id,
+            *rx_loss_permille,
+            *tx_loss_permille,
+            *freeze_count,
+            candidate_type.as_deref(),
+            *escaped,
+        );
+        return true;
+    }
     let file_child_session_id = match &parsed {
         ClientMsg::FileChildReserve { session_id, .. }
         | ClientMsg::FileSdpOffer { session_id, .. }

@@ -947,6 +947,37 @@ pub enum ClientMsg {
         carrier: Option<String>,
     },
 
+    /// Controller-reported WebRTC transport/media quality sample for a live
+    /// remote-control session. Used by the control plane's general per-network-
+    /// bucket quality scorer to dynamically penalize TURN regions experiencing
+    /// sustained UDP QoS / loss from a client network bucket without affecting
+    /// healthy networks or hardcoding any region.
+    #[serde(rename = "rc:session.quality")]
+    SessionQuality {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+        /// Observed inbound packet loss in permille (`0..=1000`).
+        rx_loss_permille: u16,
+        /// Observed outbound packet loss in permille (`0..=1000`), when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tx_loss_permille: Option<u16>,
+        /// Active ICE candidate-pair RTT in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u32>,
+        /// Video freezes or stalls observed since the prior sample.
+        #[serde(default)]
+        freeze_count: u32,
+        /// Active ICE candidate type reported by WebRTC (`"relay"`, `"srflx"`, `"host"`, `"prflx"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate_type: Option<String>,
+        /// True when this report accompanies a reconnect / escape triggered by sustained degradation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        escaped: bool,
+        /// Short machine-readable escape reason (e.g. `"media_stall"`, `"high_loss"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        escape_reason: Option<String>,
+    },
+
     /// Multi-region DERP: request an EdDSA admission ticket for the regional
     /// relays (`derp_url`s in [`ServerMsg::RelayRegions`]). The server answers
     /// with [`ServerMsg::DerpTicket`]. Sent only by agents that saw a region
@@ -2059,6 +2090,21 @@ pub enum ClientMsg {
         jitter_ms: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         loss_permille: Option<u16>,
+        /// Short-burst MTU-sized UDP probe loss rate in permille (`0..=1000`),
+        /// measuring real bursty UDP QoS rather than tiny low-rate echo pings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        burst_loss_permille: Option<u16>,
+        /// Number of packets sent in the short-burst UDP probe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        burst_samples: Option<u16>,
+        /// Remaining local edge-demotion TTL (seconds) under the client's
+        /// current network key, if this relay is locally demoted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        demoted_remaining_secs: Option<u64>,
+        /// Privacy-preserving short local network fingerprint hash (never raw
+        /// SSID, BSSID, MAC, or private IP).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_key_hash: Option<String>,
     },
 
     /// Negotiate a separate, reversible candidate; never an active session replacement.
@@ -2184,6 +2230,24 @@ pub enum ClientMsg {
         vni: u32,
         packets: u64,
         lost: u64,
+        /// Optional relay node id observed by the client for this session
+        /// (validated server-side against the live session; never trusted blindly).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_oid_hex"
+        )]
+        relay_node_id: Option<ObjectId>,
+        /// Short machine-readable escape/degradation reason (e.g.
+        /// `"sustained_udp_loss"`, `"burst_probe_loss"`, `"carrier_stall"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        escape_reason: Option<String>,
+        /// Optional observed uplink loss rate in permille (`0..=1000`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uplink_loss_permille: Option<u16>,
+        /// Optional observed ECN-CE marking rate in permille (`0..=1000`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ecn_ce_permille: Option<u16>,
     },
 
     /// Path quality report: one closed window of this member's own echo
@@ -2430,6 +2494,7 @@ impl ClientMsg {
             ClientMsg::NetInventory { .. } => "rc:agent.net_inventory",
             ClientMsg::ManagedForwardStatus { .. } => "rc:forward.status",
             ClientMsg::SessionStats { .. } => "rc:session.stats",
+            ClientMsg::SessionQuality { .. } => "rc:session.quality",
             ClientMsg::SharedSshConnect { .. } => "rc:share.ssh.connect",
             ClientMsg::SharedSshPrepared { .. } => "rc:share.ssh.prepared",
             ClientMsg::LocalAccountsResult { .. } => "rc:accounts.result",
@@ -2551,6 +2616,7 @@ impl ClientMsg {
             | ClientMsg::Ice { .. }
             | ClientMsg::Terminate { .. }
             | ClientMsg::SessionStats { .. }
+            | ClientMsg::SessionQuality { .. }
             | ClientMsg::RecordingActivity { .. }
             | ClientMsg::PrivacyActivity { .. }
             // FR-52 — what a controller reaches (§2d of the spec), including
@@ -2797,6 +2863,20 @@ mod namespace_tests {
                 vni: 7,
                 packets: 3000,
                 lost: 240,
+                relay_node_id: None,
+                escape_reason: None,
+                uplink_loss_permille: None,
+                ecn_ce_permille: None,
+            },
+            ClientMsg::SessionQuality {
+                session_id: ObjectId::new(),
+                rx_loss_permille: 45,
+                tx_loss_permille: None,
+                rtt_ms: Some(38),
+                freeze_count: 1,
+                candidate_type: Some("relay".into()),
+                escaped: false,
+                escape_reason: None,
             },
             ClientMsg::TunnelTerminate {
                 session_id: ObjectId::new(),
@@ -9697,13 +9777,22 @@ mod tests {
             rtt_ms: None,
             jitter_ms: None,
             loss_permille: None,
+            burst_loss_permille: None,
+            burst_samples: None,
+            demoted_remaining_secs: None,
+            network_key_hash: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:overlay.relay_probe""#), "{s}");
         assert!(!s.contains("rtt_ms"), "an absent rtt must be skipped: {s}");
         assert!(
-            !s.contains("jitter_ms") && !s.contains("loss_permille"),
-            "absent SLA fields must be skipped: {s}"
+            !s.contains("jitter_ms")
+                && !s.contains("loss_permille")
+                && !s.contains("burst_loss_permille")
+                && !s.contains("burst_samples")
+                && !s.contains("demoted_remaining_secs")
+                && !s.contains("network_key_hash"),
+            "absent SLA and burst fields must be skipped: {s}"
         );
         let with_sla = ClientMsg::OverlayRelayProbe {
             relay_node_id: oid,
@@ -9712,6 +9801,10 @@ mod tests {
             rtt_ms: Some(20),
             jitter_ms: Some(5),
             loss_permille: Some(333),
+            burst_loss_permille: Some(125),
+            burst_samples: Some(16),
+            demoted_remaining_secs: Some(600),
+            network_key_hash: Some("a1b2c3d4".into()),
         };
         assert!(matches!(
             serde_json::from_str::<ClientMsg>(&serde_json::to_string(&with_sla).unwrap()).unwrap(),
@@ -9719,8 +9812,12 @@ mod tests {
                 rtt_ms: Some(20),
                 jitter_ms: Some(5),
                 loss_permille: Some(333),
+                burst_loss_permille: Some(125),
+                burst_samples: Some(16),
+                demoted_remaining_secs: Some(600),
+                network_key_hash: Some(ref hash),
                 ..
-            }
+            } if hash == "a1b2c3d4"
         ));
 
         assert_eq!(
@@ -10592,6 +10689,10 @@ mod org_fallback_wire_tests {
             vni: 42,
             packets: 31_000,
             lost: 2_294,
+            relay_node_id: None,
+            escape_reason: None,
+            uplink_loss_permille: None,
+            ecn_ce_permille: None,
         })
         .unwrap();
         assert_eq!(
@@ -10601,8 +10702,62 @@ mod org_fallback_wire_tests {
         );
         let parsed: ClientMsg = serde_json::from_value(value).unwrap();
         assert!(matches!(parsed, ClientMsg::OverlayOrgRelayLoss {
-            peer_node_id, vni: 42, packets: 31_000, lost: 2_294 } if peer_node_id == id));
+            peer_node_id,
+            vni: 42,
+            packets: 31_000,
+            lost: 2_294,
+            relay_node_id: None,
+            escape_reason: None,
+            uplink_loss_permille: None,
+            ecn_ce_permille: None,
+        } if peer_node_id == id));
         assert!(matches!(parsed.namespace(), Owner::Network));
+
+        let relay_id = ObjectId::new();
+        let enriched = serde_json::to_value(ClientMsg::OverlayOrgRelayLoss {
+            peer_node_id: id,
+            vni: 42,
+            packets: 31_000,
+            lost: 2_294,
+            relay_node_id: Some(relay_id),
+            escape_reason: Some("sustained_udp_loss".into()),
+            uplink_loss_permille: Some(85),
+            ecn_ce_permille: Some(12),
+        })
+        .unwrap();
+        let parsed_enriched: ClientMsg = serde_json::from_value(enriched).unwrap();
+        assert!(matches!(parsed_enriched, ClientMsg::OverlayOrgRelayLoss {
+            relay_node_id: Some(r),
+            escape_reason: Some(ref reason),
+            uplink_loss_permille: Some(85),
+            ecn_ce_permille: Some(12),
+            ..
+        } if r == relay_id && reason == "sustained_udp_loss"));
+
+        let session_id = ObjectId::new();
+        let sq = ClientMsg::SessionQuality {
+            session_id,
+            rx_loss_permille: 120,
+            tx_loss_permille: Some(40),
+            rtt_ms: Some(64),
+            freeze_count: 3,
+            candidate_type: Some("relay".into()),
+            escaped: true,
+            escape_reason: Some("media_stall".into()),
+        };
+        let sq_json = serde_json::to_string(&sq).unwrap();
+        assert!(sq_json.contains(r#""t":"rc:session.quality""#), "{sq_json}");
+        let sq_back: ClientMsg = serde_json::from_str(&sq_json).unwrap();
+        assert!(matches!(sq_back.namespace(), Owner::Remote));
+        assert!(matches!(sq_back, ClientMsg::SessionQuality {
+            session_id: sid,
+            rx_loss_permille: 120,
+            tx_loss_permille: Some(40),
+            rtt_ms: Some(64),
+            freeze_count: 3,
+            escaped: true,
+            ..
+        } if sid == session_id));
     }
 
     /// The path quality report and both netmap fields are additive in both

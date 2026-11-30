@@ -35,7 +35,10 @@ use tokio::sync::mpsc;
 use super::bind::{BindRefusal, BindVerifier, CookieKey};
 use super::responder::{ProbeGate, ProbeVerdict, ResponderCounts, ResponderStats};
 use super::session::{DropReason, Inbound, RelayAction, Session, SessionTable};
-use super::wire::{ControlFrame, OrgRelayHeader, is_org_relay_shaped, parse_data};
+use super::wire::{
+    ControlFrame, OrgRelayHeader, is_org_relay_shaped, parse_burst_cap_probe, parse_burst_probe,
+    parse_data,
+};
 
 /// How often expired sessions are swept. Expiry is also checked on every
 /// datagram, so this only bounds how long a *silent* dead session lingers.
@@ -315,6 +318,17 @@ impl RelayServer {
         }
 
         if hdr.control {
+            if parse_burst_cap_probe(pkt).is_some() || parse_burst_probe(pkt).is_some() {
+                // Burst capability pings (64B) and MTU burst probes (1200B)
+                // use the gate's dedicated bounded burst budget and echo
+                // verbatim (strict <=1.0x anti-amplification).
+                let v = self.gate.classify(src, pkt, now);
+                self.stats.probe.record(&v);
+                return match v {
+                    ProbeVerdict::Answer(bytes) => Some(Outbound { to: src, bytes }),
+                    _ => None,
+                };
+            }
             let Some((vni, frame)) = ControlFrame::decode(pkt) else {
                 self.stats
                     .refused_unknown_control
@@ -968,5 +982,94 @@ mod tests {
             server.sessions_active(),
             crate::overlay::orgrelay::session::MAX_SESSIONS
         );
+    }
+
+    #[tokio::test]
+    async fn server_echoes_burst_probes_verbatim_with_rate_limit_and_table_cap() {
+        use crate::overlay::orgrelay::responder::{
+            BURST_PER_SOURCE_PER_WINDOW, BURST_WINDOW, MAX_SOURCES,
+        };
+        use crate::overlay::orgrelay::wire::{
+            BURST_PROBE_LEN, CONTROL_FRAME_LEN, build_burst_cap_probe, build_burst_probe,
+        };
+
+        let stats = Arc::new(RelayStats::default());
+        let (mut server, _h) = RelayServer::new(CookieKey::from_bytes([7; 32]), stats.clone());
+        let t0 = Instant::now();
+        let src: SocketAddr = "198.51.100.42:5500".parse().unwrap();
+
+        // Non-shaped flood must never touch either gate table.
+        for _ in 0..32 {
+            assert!(server.handle(src, &[0xAB; 1200], t0).is_none());
+        }
+        assert_eq!(server.gate.tracked_sources(), 0);
+        assert_eq!(server.gate.tracked_burst_sources(), 0);
+        assert_eq!(stats.snapshot().refused_not_shaped, 32);
+
+        // Valid 64B cap probe and 1200B MTU probe echo verbatim (zero amplification).
+        let cap = build_burst_cap_probe(1, &[0x11; 16]);
+        let out_cap = server.handle(src, &cap, t0).expect("cap probe answered");
+        assert_eq!(out_cap.to, src);
+        assert_eq!(out_cap.bytes, cap.to_vec());
+        assert_eq!(out_cap.bytes.len(), CONTROL_FRAME_LEN);
+
+        let mtu = build_burst_probe(1, &[0x22; 16], 3, 10);
+        let out_mtu = server.handle(src, &mtu, t0).expect("mtu probe answered");
+        assert_eq!(out_mtu.to, src);
+        assert_eq!(out_mtu.bytes, mtu.to_vec());
+        assert_eq!(out_mtu.bytes.len(), BURST_PROBE_LEN);
+
+        // Wrong-length burst packet is refused as unknown control, never amplified.
+        assert!(server.handle(src, &mtu[..700], t0).is_none());
+        assert_eq!(stats.snapshot().refused_unknown_control, 1);
+
+        // Remaining burst budget for `src` is BURST_PER_SOURCE_PER_WINDOW - 2.
+        for _ in 2..BURST_PER_SOURCE_PER_WINDOW {
+            assert!(server.handle(src, &mtu, t0).is_some());
+        }
+        assert!(
+            server.handle(src, &mtu, t0).is_none(),
+            "17th burst packet within 10s must be rate-limited"
+        );
+        assert_eq!(stats.snapshot().probe.refused_rate_limited, 1);
+
+        // Distinct sources cap burst table strictly at MAX_SOURCES.
+        for n in 0..(MAX_SOURCES as u16 + 50) {
+            let s: SocketAddr = format!("203.0.113.{}:{}", n % 250 + 1, 30000 + n)
+                .parse()
+                .unwrap();
+            let _ = server.handle(s, &mtu, t0);
+            assert!(server.gate.tracked_burst_sources() <= MAX_SOURCES);
+        }
+        assert_eq!(server.gate.tracked_burst_sources(), MAX_SOURCES);
+
+        // Reclaimed after BURST_WINDOW.
+        let t1 = t0 + BURST_WINDOW + Duration::from_millis(1);
+        assert!(server.handle(src, &mtu, t1).is_some());
+
+        // Real UDP socket round-trip via RelayServer::serve handles 1200B frames cleanly.
+        let relay_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let serve_stats = Arc::new(RelayStats::default());
+        let (srv, _handle) =
+            RelayServer::new(CookieKey::from_bytes([8; 32]), serve_stats.clone());
+        let srv_task = tokio::spawn(srv.serve(relay_sock));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(&cap, relay_addr).await.unwrap();
+        let mut rbuf = [0u8; 2048];
+        let n = timeout(TDuration::from_secs(5), client.recv(&mut rbuf))
+            .await
+            .expect("cap echo timeout")
+            .unwrap();
+        assert_eq!(&rbuf[..n], &cap[..]);
+
+        client.send_to(&mtu, relay_addr).await.unwrap();
+        let n2 = timeout(TDuration::from_secs(5), client.recv(&mut rbuf))
+            .await
+            .expect("mtu echo timeout")
+            .unwrap();
+        assert_eq!(&rbuf[..n2], &mtu[..]);
+        srv_task.abort();
     }
 }
