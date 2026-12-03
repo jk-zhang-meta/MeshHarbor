@@ -17672,9 +17672,11 @@ mod org_upgrade_tests {
 
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if view_rx.borrow().self_ip.as_deref() == Some("100.64.0.1")
-                    && view_rx.borrow().peers.len() == 2
-                {
+                let ready = {
+                    let v = view_rx.borrow();
+                    v.self_ip.as_deref() == Some("100.64.0.1") && v.peers.len() == 2
+                };
+                if ready {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

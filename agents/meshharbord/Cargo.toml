@@ -524,7 +524,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Media",                       # timeBeginPeriod/timeEndPeriod/timeGetDevCaps (rc.92 — 1ms timer res so the FFmpeg DC pump isn't quantized to the 15.6ms default)
     "Win32_System_Environment",          # CreateEnvironmentBlock
     "Win32_System_StationsAndDesktops",  # winsta0\default desktop attach
-    "Win32_System_Diagnostics_ToolHelp", # CreateToolhelp32Snapshot (find winlogon.exe pid for M3 A1)
+    "Win32_System_Diagnostics_ToolHelp", # CreateToolhelp32Snapshot (find winlogon.exe pid for M3 A1 + thread_dump stall capture)
+    "Win32_System_Diagnostics_Debug",    # GetThreadContext + RtlLookupFunctionEntry + RtlVirtualUnwind + ReadProcessMemory (thread_dump stall capture; kernel32.dll only)
+    "Win32_System_Kernel",               # CONTEXT struct definition gated on this feature in windows-sys
     "Wdk_System_Threading", # NtQueryInformationProcess(ProcessCommandLineInformation) — #2465: is a meshharbord an earlier host's SCM worker?
     "Win32_System_ProcessStatus",        # K32GetModuleFileNameExW (kernel32) — a running companion's STARTED-from path, which survives a rename/POSIX delete of its file (#1686)
     "Win32_UI_HiDpi",                    # SetProcessDpiAwarenessContext (mouse offset fix)

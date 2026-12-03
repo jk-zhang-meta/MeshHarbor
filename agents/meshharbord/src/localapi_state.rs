@@ -898,15 +898,21 @@ impl LocalApiState for DaemonState {
                     matches!(r.supervision(), crate::supervision::Supervision::WindowsScm)
                 }) && crate::exec_service::advertised_for(&self.node_id)),
         );
+        // Snapshot the overlay view ONCE before building `NodeStatus`.
+        // Calling `self.overlay.borrow()` repeatedly inside a struct literal
+        // keeps every temporary `watch::Ref` alive until the entire literal
+        // completes; because `tokio::sync::watch` uses a writer-preferring,
+        // non-reentrant `parking_lot::RwLock`, a concurrent `send_modify` /
+        // `send_replace` from `OverlayRuntime` between two field borrows
+        // self-deadlocks this thread (and starves the Tokio runtime driver).
+        let overlay = self.overlay.borrow().clone();
         NodeStatus {
             name_sync: self
                 .remote_config
                 .as_ref()
                 .and_then(|r| r.names.snapshot())
                 .map(|s| s.1),
-            path_trials: connected
-                .then(|| self.overlay.borrow().path_trials.clone())
-                .flatten(),
+            path_trials: connected.then_some(overlay.path_trials).flatten(),
             node_id: self.node_id.clone(),
             name: self
                 .remote_config
@@ -922,9 +928,9 @@ impl LocalApiState for DaemonState {
             tenant_id: self.tenant_id.clone(),
             // The overlay IP the runtime last assigned us — a stable identity,
             // so it's kept even across a brief disconnect.
-            overlay_ip: self.overlay.borrow().self_ip.clone(),
-            overlay_ip6: self.overlay.borrow().self_ip6.clone(),
-            overlay_socks5_port: self.overlay.borrow().overlay_socks5_port.or_else(|| {
+            overlay_ip: overlay.self_ip,
+            overlay_ip6: overlay.self_ip6,
+            overlay_socks5_port: overlay.overlay_socks5_port.or_else(|| {
                 self.tenant_id
                     .as_deref()
                     .and_then(crate::overlay_supervision::effective_socks5_port)
@@ -935,10 +941,10 @@ impl LocalApiState for DaemonState {
             // FR-129 / FR-133 — whether two-factor is switched on locally.
             two_factor: Some(meshharbor_node_core::two_factor::active()),
             // P5/S4 — exit-node routing status the overlay runtime published.
-            exit_node: self.overlay.borrow().exit_node.clone(),
+            exit_node: overlay.exit_node,
             // FR-97 P0b — why this node offers no routes it was configured to.
-            route_offer_withheld: self.overlay.borrow().route_offer_withheld.clone(),
-            host_firewall: self.overlay.borrow().host_firewall.clone(),
+            route_offer_withheld: overlay.route_offer_withheld,
+            host_firewall: overlay.host_firewall,
             // S1b — the config file this daemon actually loaded, so the
             // desktop stops guessing which copy is live.
             config_path: self
@@ -946,10 +952,10 @@ impl LocalApiState for DaemonState {
                 .as_ref()
                 .map(|(p, _)| p.display().to_string()),
             // S2 — MagicDNS status the overlay runtime published.
-            dns: self.overlay.borrow().dns.clone(),
+            dns: overlay.dns,
             // NAT-traversal — the srflx gather outcome. Empty candidates means
             // this node can't hole-punch and reads as UDP-blocked to every peer.
-            srflx: self.overlay.borrow().srflx.clone(),
+            srflx: overlay.srflx,
             // FR-33 — captured LAN prefixes, from the process-wide netstate
             // snapshot (a HOST property, like netcheck). `None` when the
             // monitor is not running — and, since 2026-09-06, also when the
@@ -994,7 +1000,7 @@ impl LocalApiState for DaemonState {
             #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
             join_refusal: None,
             // C4 stage 1 — the warm TURN/UDP allocation's state.
-            warm_relay: self.overlay.borrow().warm_relay.clone(),
+            warm_relay: overlay.warm_relay,
             // B4 — the measured capability vector, read straight from the
             // process-wide netcheck slot (a HOST property; no runtime
             // threading needed). The slot lives behind tunnel-core's
@@ -1052,10 +1058,10 @@ impl LocalApiState for DaemonState {
                 })
                 .unwrap_or_default(),
             // PR-B1 — per-socket receive liveness + band-walk tripwire.
-            direct_socks: self.overlay.borrow().direct_socks.clone(),
+            direct_socks: overlay.direct_socks,
             // #32 — the `/derp` inbound-drop counters, verbatim from the
             // overlay view. `None` when the overlay is not running.
-            derp_inbound_drops: self.overlay.borrow().derp_inbound_drops,
+            derp_inbound_drops: overlay.derp_inbound_drops,
             direct_bind_walks: Some(
                 tunnel_core::evidence::DIRECT_BIND_WALKS.load(Ordering::Relaxed),
             ),
@@ -1200,10 +1206,15 @@ impl LocalApiState for DaemonState {
         // host can appear once per shared org under different overlay IPs).
         // Only stamp when there IS more than one org, so a single-org daemon's
         // output stays byte-identical.
-        if let Some(views) = &self.org_views
-            && let Ok(views) = views.lock()
-            && !views.is_empty()
-        {
+        // Snapshot secondary receivers before acquiring `self.orgs` so
+        // `org_views` and `orgs` are never held at the same time (avoids AB-BA
+        // lock inversion with `access_ready()`).
+        let secondary_views = self
+            .org_views
+            .as_ref()
+            .and_then(|views| views.lock().ok().map(|g| g.clone()))
+            .unwrap_or_default();
+        if !secondary_views.is_empty() {
             let (primary_label, sec_conn_map): (String, HashMap<String, bool>) = self
                 .orgs
                 .as_ref()
@@ -1224,7 +1235,7 @@ impl LocalApiState for DaemonState {
             for p in &mut peers {
                 p.org = primary_label.clone();
             }
-            for (label, rx) in views.iter() {
+            for (label, rx) in &secondary_views {
                 let sec_connected = sec_conn_map
                     .get(label)
                     .copied()
@@ -1915,44 +1926,57 @@ impl LocalApiState for DaemonState {
                 message: "organization runtime state unavailable".into(),
             };
         };
-        let Ok(orgs) = orgs.lock() else {
-            return Response::Error {
-                message: "organization runtime state unavailable".into(),
+        // Snapshot org metadata and drop `orgs` before touching `org_views` or
+        // `overlay` so `orgs` and `org_views` are never nested.
+        let (enabled, primary, label, connected, terminal, overlay_mode) = {
+            let Ok(orgs) = orgs.lock() else {
+                return Response::Error {
+                    message: "organization runtime state unavailable".into(),
+                };
             };
-        };
-        let Some(org) = orgs.iter().find(|org| org.agent_id == agent_id) else {
-            return Response::Error {
-                message: "target organization is not in this daemon".into(),
+            let Some(org) = orgs.iter().find(|org| org.agent_id == agent_id) else {
+                return Response::Error {
+                    message: "target organization is not in this daemon".into(),
+                };
             };
+            let terminal = org
+                .terminal_error
+                .lock()
+                .map(|error| error.is_some())
+                .unwrap_or(true);
+            (
+                org.enabled,
+                org.primary,
+                org.label.clone(),
+                org.connected.load(Ordering::SeqCst),
+                terminal,
+                org.overlay_mode,
+            )
         };
-        if !org.enabled {
+        if !enabled {
             return Response::AccessReady {
                 agent_id: agent_id.into(),
                 ready: true,
                 overlay_required: false,
             };
         }
-        let view = if org.primary {
+        let view = if primary {
             Some(self.overlay.borrow().clone())
         } else {
-            self.org_views.as_ref().and_then(|views| {
+            let rx = self.org_views.as_ref().and_then(|views| {
                 views.lock().ok().and_then(|views| {
                     views
                         .iter()
-                        .find(|(label, _)| label == &org.label)
-                        .map(|(_, rx)| rx.borrow().clone())
+                        .find(|(l, _)| l == &label)
+                        .map(|(_, rx)| rx.clone())
                 })
-            })
+            });
+            rx.map(|rx| rx.borrow().clone())
         };
-        let terminal = org
-            .terminal_error
-            .lock()
-            .map(|error| error.is_some())
-            .unwrap_or(true);
         let (ready, overlay_required) = access_runtime_ready(
-            org.connected.load(Ordering::SeqCst),
+            connected,
             terminal,
-            org.overlay_mode,
+            overlay_mode,
             view.as_ref(),
             cfg!(any(feature = "overlay-l3", feature = "overlay-netstack")),
         );
@@ -4292,5 +4316,171 @@ mod tests {
         // Matching PID bye clears live companion back to None.
         assert!(st.companion_bye(Some(4242)));
         assert_eq!(st.status().companion_version, None);
+    }
+
+    /// Regression test for the Windows watchdog-of-watchdog (`code=2`) stall:
+    /// `DaemonState::status()` previously evaluated `self.overlay.borrow()`
+    /// eleven times directly inside a single `NodeStatus { ... }` struct
+    /// literal. Because Rust keeps field-expression temporaries alive until the
+    /// whole struct literal finishes, `tokio::sync::watch` (backed by
+    /// writer-preferring non-reentrant `parking_lot::RwLock`) self-deadlocked
+    /// as soon as `OverlayRuntime` called `send_modify`/`send_replace` between
+    /// two `.borrow()` fields.
+    #[test]
+    fn status_does_not_deadlock_under_concurrent_overlay_updates() {
+        let mut initial = view();
+        initial.self_ip = Some("100.64.0.1".into());
+        initial.derp_inbound_drops = Some((0, 0));
+        let (tx, rx) = watch::channel(initial);
+        let state = Arc::new(DaemonState::new(
+            "aid".into(),
+            "host".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("status-borrow-deadlock"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        ));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let inconsistent = Arc::new(AtomicBool::new(false));
+
+        let writer_stop = stop.clone();
+        let writer = std::thread::spawn(move || {
+            let mut gen_id: u64 = 0;
+            while !writer_stop.load(Ordering::Relaxed) {
+                gen_id = gen_id.wrapping_add(1);
+                tx.send_modify(|v| {
+                    v.self_ip = Some(format!("100.64.0.{}", gen_id % 200));
+                    v.derp_inbound_drops = Some((gen_id % 200, gen_id % 200));
+                });
+                std::hint::spin_loop();
+            }
+        });
+
+        let reader_state = state.clone();
+        let reader_done_flag = reader_done.clone();
+        let reader_inconsistent = inconsistent.clone();
+        let _reader = std::thread::spawn(move || {
+            for _ in 0..2_000 {
+                let st = reader_state.status();
+                if let (Some(ip), Some((drops, _))) =
+                    (st.overlay_ip.as_deref(), st.derp_inbound_drops)
+                    && ip != format!("100.64.0.{drops}")
+                {
+                    reader_inconsistent.store(true, Ordering::Relaxed);
+                }
+            }
+            reader_done_flag.store(true, Ordering::Release);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !reader_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let finished = reader_done.load(Ordering::Acquire);
+        assert!(
+            finished,
+            "DaemonState::status() deadlocked against concurrent watch::Sender::send_modify"
+        );
+        let _ = writer.join();
+        assert!(
+            !inconsistent.load(Ordering::Relaxed),
+            "DaemonState::status() observed a torn OverlayView across fields"
+        );
+    }
+
+    /// Regression test for the multi-org AB-BA mutex lock inversion:
+    /// `DaemonState::peers()` locked `org_views` then `orgs`, while
+    /// `DaemonState::access_ready()` locked `orgs` then `org_views`.
+    #[test]
+    fn peers_and_access_ready_do_not_deadlock_across_orgs() {
+        let (_primary_tx, primary_rx) = watch::channel(view());
+        let (_sec_tx, sec_rx) = watch::channel(view());
+        let reg: OrgStatusRegistry = Arc::new(Mutex::new(vec![
+            OrgRuntime {
+                label: "primary".into(),
+                server_url: "https://primary.invalid".into(),
+                tenant_id: "t1".into(),
+                agent_id: "a1".into(),
+                primary: true,
+                enabled: true,
+                connected: Arc::new(AtomicBool::new(true)),
+                terminal_error: Arc::new(Mutex::new(None)),
+                updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                overlay_mode: "netstack",
+                token: crate::token_slot::TokenSlot::new("tok1"),
+            },
+            OrgRuntime {
+                label: "org-b".into(),
+                server_url: "https://org-b.invalid".into(),
+                tenant_id: "t2".into(),
+                agent_id: "a2".into(),
+                primary: false,
+                enabled: true,
+                connected: Arc::new(AtomicBool::new(true)),
+                terminal_error: Arc::new(Mutex::new(None)),
+                updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                overlay_mode: "netstack",
+                token: crate::token_slot::TokenSlot::new("tok2"),
+            },
+        ]));
+        let org_views: OrgViewRegistry = Arc::new(Mutex::new(vec![("org-b".into(), sec_rx)]));
+        let state = Arc::new(
+            DaemonState::new(
+                "a1".into(),
+                "host".into(),
+                DaemonMode::Service,
+                Some("t1".into()),
+                Arc::new(AtomicBool::new(true)),
+                primary_rx,
+                consent_broker("multi-org-abba"),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                empty_rtt_cache(),
+            )
+            .with_orgs(reg)
+            .with_org_views(org_views),
+        );
+
+        let done_a = Arc::new(AtomicBool::new(false));
+        let done_b = Arc::new(AtomicBool::new(false));
+
+        let st_a = state.clone();
+        let flag_a = done_a.clone();
+        let _ta = std::thread::spawn(move || {
+            for _ in 0..1_000 {
+                let _ = st_a.peers();
+            }
+            flag_a.store(true, Ordering::Release);
+        });
+
+        let st_b = state.clone();
+        let flag_b = done_b.clone();
+        let _tb = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            for _ in 0..1_000 {
+                let _ = rt.block_on(st_b.access_ready("a2"));
+            }
+            flag_b.store(true, Ordering::Release);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !(done_a.load(Ordering::Acquire) && done_b.load(Ordering::Acquire))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            done_a.load(Ordering::Acquire) && done_b.load(Ordering::Acquire),
+            "concurrent peers() and access_ready() deadlocked on org_views/orgs lock order"
+        );
     }
 }

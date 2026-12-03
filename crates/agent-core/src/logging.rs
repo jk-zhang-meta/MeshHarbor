@@ -227,8 +227,6 @@ pub fn init() {
                 .expect("static EnvFilter directive is valid"),
         );
 
-    let stdout = fmt::layer().with_target(false).compact();
-
     // rc.58 — log-upload layer. Captures every tracing event into an
     // mpsc channel; `main.rs` claims the receiver via
     // [`take_log_upload_receiver`] and spawns the uploader task once
@@ -255,18 +253,23 @@ pub fn init() {
             .with_writer(nb)
             .with_target(false)
             .with_ansi(false);
+        let stdout = fmt::layer().with_target(false).compact();
+        // Register `file` (non-blocking) and `upload_layer` BEFORE synchronous
+        // `stdout` so a stalled/unconsumed stdout pipe can never silence the
+        // rolling disk log or log uploader.
         let _ = tracing_subscriber::registry()
             .with(env_filter)
-            .with(stdout)
             .with(file)
             .with(upload_layer)
+            .with(stdout)
             .try_init();
         install_panic_hook(d.to_path_buf());
     } else {
+        let stdout = fmt::layer().with_target(false).compact();
         let _ = tracing_subscriber::registry()
             .with(env_filter)
-            .with(stdout)
             .with(upload_layer)
+            .with(stdout)
             .try_init();
         // No log dir → no panic hook. Stdout-only is the right
         // fallback for cargo-test and ad-hoc `cargo run` from a
@@ -530,10 +533,13 @@ fn prune_old_logs_at(dir: &Path, cutoff: SystemTime) {
         let lossy = name.to_string_lossy();
         let is_ours = lossy.starts_with("meshharbord.log")
             || lossy.starts_with("meshharbord-service.log")
+            || lossy.starts_with("meshharbord-netd.log")
             // RETIRED-NAME-ANCHOR: legacy rolled logs must still AGE OUT; dropping this
             // leaks them forever on an upgraded host. See docs/fr/FR-21.
             || lossy.starts_with("meshharbor-agent.log")
-            || lossy.starts_with("panic-");
+            || lossy.starts_with("panic-")
+            || lossy.starts_with("stall-threads-")
+            || lossy.starts_with("stall-dump-");
         if is_ours && mtime < cutoff {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -811,8 +817,12 @@ mod tests {
         let log = tmp.path().join("meshharbor-agent.log.2026-04-29");
         let log_root = tmp.path().join("meshharbor-agent.log");
         let panic = tmp.path().join("panic-1234-100.log");
+        let stall_txt = tmp.path().join("stall-threads-100.txt");
+        let stall_dmp = tmp.path().join("stall-dump-1234-100.dmp");
         let unrelated = tmp.path().join("readme.txt");
-        for p in [&logd, &logd_root, &log, &log_root, &panic, &unrelated] {
+        for p in [
+            &logd, &logd_root, &log, &log_root, &panic, &stall_txt, &stall_dmp, &unrelated,
+        ] {
             std::fs::write(p, b"x").unwrap();
         }
         // Cutoff 1 day in the future — every file's mtime is older.
@@ -829,6 +839,8 @@ mod tests {
             "legacy current rolling log should be pruned"
         );
         assert!(!panic.exists(), "panic dump should be pruned");
+        assert!(!stall_txt.exists(), "stall thread dump should be pruned");
+        assert!(!stall_dmp.exists(), "stall minidump should be pruned");
         assert!(unrelated.exists(), "unrelated files must be left alone");
     }
 
