@@ -277,7 +277,7 @@ pub async fn enroll_agent(
     // and re-issue a token against the same _id. The unique index on
     // (tenant_id, machine_id) covers soft-deleted rows too, so we must look
     // them up *including* tombstones and revive in place rather than create.
-    let existing = state
+    let mut existing = state
         .agents
         .find_by_tenant_and_machine(tid, &body.machine_id)
         .await?;
@@ -287,6 +287,25 @@ pub async fn enroll_agent(
     // purpose: a token burnt by a rejection the operator can only fix
     // elsewhere (upgrade the plan, remove a device) would fail their retry a
     // second time, for a new and confusing reason.
+    //
+    // A pre-upgrade soft-deleted pure former-temporary row (no live/pending
+    // invites, never converted/promoted, not a personal device) is purged right
+    // before insert regardless of enrollment mode (invite, personal login, or
+    // permanent org enrollment): otherwise a personal login by another user
+    // would 403 on the stale tombstone, and a permanent org enrollment would
+    // rehydrate a former-temporary `agent_id` that later gets hard-deleted by
+    // `is_pure_invite_temporary_agent`.
+    let mut purge_stale_temp_tombstone: Option<ObjectId> = None;
+    if let Some(a) = &existing
+        && a.deleted_at.is_some()
+    {
+        let aid =
+            a.id.ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
+        if crate::device_invite::is_stale_former_temporary_tombstone(&state, aid).await? {
+            purge_stale_temp_tombstone = Some(aid);
+            existing = None;
+        }
+    }
     if invite.is_some() && existing.is_some() {
         return Err(ApiError::Forbidden(
             "This machine is already a device of this organization; an invite code \
@@ -414,6 +433,24 @@ pub async fn enroll_agent(
                 .await?
         }
         None => {
+            if let Some(stale_id) = purge_stale_temp_tombstone {
+                if !state
+                    .agents
+                    .hard_delete_tombstone_by_id(tid, stale_id)
+                    .await?
+                {
+                    return Err(ApiError::Conflict(
+                        "This machine's previous enrollment changed concurrently; please retry"
+                            .to_string(),
+                    ));
+                }
+                tracing::info!(
+                    tenant = %tid,
+                    agent = %stale_id,
+                    machine_id = %body.machine_id,
+                    "device-invite: purged stale former-temporary tombstone before re-enrollment"
+                );
+            }
             state
                 .agents
                 .create(

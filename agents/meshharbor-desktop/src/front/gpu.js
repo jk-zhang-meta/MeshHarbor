@@ -352,7 +352,7 @@
   if (typeof document === 'undefined' || !root || !root.MeshHarbor) return;
 
   const R = root.MeshHarbor;
-  const { $, invoke, show, hide, currentView } = R;
+  const { $, invoke, show, hide, on, get, navigate, currentView } = R;
   const t = (key, params, fallback) => {
     if (!root.MeshHarborI18n) return fallback || key;
     const val = root.MeshHarborI18n.t(key, params);
@@ -1291,9 +1291,72 @@
     }
   }
 
+  function isPersonalReady() {
+    const s = get ? get('status') : null;
+    if (!s) return false;
+    if (typeof s.personal_enrolled === 'boolean') return s.personal_enrolled;
+    return Boolean(s.enrolled);
+  }
+
+  function isAccessBlocked() {
+    const s = get ? get('status') : null;
+    if (s) {
+      if (typeof s.personal_enrolled === 'boolean') return !s.personal_enrolled;
+      return !s.enrolled;
+    }
+    return Boolean(R.isInvitedOnly && R.isInvitedOnly());
+  }
+
+  function stopPollingAndClear() {
+    st.fleetSeq += 1;
+    st.usersSeq += 1;
+    clearTimer();
+    stopTickTimer();
+    st.lastFleet = null;
+    st.lastUsers = null;
+    st.fleetError = null;
+    st.usersError = null;
+  }
+
+  let lastAccessReady = false;
+
+  function syncAccessGate(kick) {
+    const blocked = isAccessBlocked();
+    const ready = isPersonalReady();
+    const gate = $('gpu-invited-gate');
+    const content = $('gpu-content');
+    const headActions = $('gpu-head-actions');
+    if (blocked) {
+      lastAccessReady = false;
+      stopPollingAndClear();
+      show(gate);
+      hide(content);
+      hide(headActions);
+      return false;
+    }
+    hide(gate);
+    if (!ready) {
+      lastAccessReady = false;
+      stopPollingAndClear();
+      hide(content);
+      hide(headActions);
+      return false;
+    }
+    show(content);
+    show(headActions);
+    const becameReady = !lastAccessReady;
+    lastAccessReady = true;
+    if (kick && becameReady && currentView() === 'gpu' && !document.hidden) {
+      ensureTickTimer();
+      if (st.tab === 'users') void fetchUsers();
+      else void fetchFleet(true);
+    }
+    return true;
+  }
+
   function scheduleNext() {
     clearTimer();
-    if (currentView() !== 'gpu' || document.hidden) return;
+    if (currentView() !== 'gpu' || document.hidden || !isPersonalReady()) return;
     const failures = st.tab === 'users' ? st.usersFailures : st.fleetFailures;
     let delay;
     if (failures > 0) {
@@ -1310,12 +1373,14 @@
     else st.fleetNextRetryAt = failures > 0 ? Date.now() + delay : 0;
     updateTimestamp();
     st.timer = setTimeout(() => {
+      if (!isPersonalReady()) return;
       if (st.tab === 'users') void fetchUsers();
       else void fetchFleet(false);
     }, delay);
   }
 
   async function fetchFleet(forceWait) {
+    if (!isPersonalReady()) return;
     const seq = ++st.fleetSeq;
     try {
       const page = await invoke('cmd_gpu_fleet', {
@@ -1325,7 +1390,7 @@
         hosts: [],
         intervalMs: st.live ? st.cadenceMs : null,
       });
-      if (seq !== st.fleetSeq) return;
+      if (seq !== st.fleetSeq || !isPersonalReady()) return;
       trackFleetChanges(page);
       st.lastFleet = page;
       st.lastFleetOkAt = Date.now();
@@ -1337,7 +1402,7 @@
       renderFleet();
       updateTimestamp();
     } catch (err) {
-      if (seq !== st.fleetSeq) return;
+      if (seq !== st.fleetSeq || !isPersonalReady()) return;
       st.fleetFailures += 1;
       st.fleetError = t('gpu.loadError', { err: parseErr(err) }, 'GPU telemetry unavailable: ' + parseErr(err));
       renderErrorBanner();
@@ -1347,13 +1412,14 @@
   }
 
   async function fetchUsers() {
+    if (!isPersonalReady()) return;
     const seq = ++st.usersSeq;
     try {
       const page = await invoke('cmd_gpu_users', {
         org: '',
         range: st.userRange,
       });
-      if (seq !== st.usersSeq) return;
+      if (seq !== st.usersSeq || !isPersonalReady()) return;
       st.lastUsers = page;
       st.lastUsersOkAt = Date.now();
       st.usersFailures = 0;
@@ -1363,7 +1429,7 @@
       renderUsers();
       updateTimestamp();
     } catch (err) {
-      if (seq !== st.usersSeq) return;
+      if (seq !== st.usersSeq || !isPersonalReady()) return;
       st.usersFailures += 1;
       st.usersError = t('gpu.loadError', { err: parseErr(err) }, 'GPU usage unavailable: ' + parseErr(err));
       renderErrorBanner();
@@ -1389,11 +1455,11 @@
     if (st.tab === 'users') {
       hide($('gpu-panel-fleet'));
       show($('gpu-panel-users'));
-      void fetchUsers();
+      if (isPersonalReady()) void fetchUsers();
     } else {
       hide($('gpu-panel-users'));
       show($('gpu-panel-fleet'));
-      void fetchFleet(true);
+      if (isPersonalReady()) void fetchFleet(true);
     }
   }
 
@@ -1513,8 +1579,18 @@
       });
     });
 
+    const signInOwnBtn = $('gpu-btn-signin-own');
+    if (signInOwnBtn) signInOwnBtn.addEventListener('click', () => navigate('onboarding'));
+
+    if (on) {
+      on('status', () => syncAccessGate(true));
+      on('deviceView', () => syncAccessGate(true));
+    }
+    syncAccessGate(false);
+
     document.addEventListener('meshharbor:view', (ev) => {
       if (ev.detail === 'gpu') {
+        if (!syncAccessGate(false)) return;
         ensureTickTimer();
         if (st.tab === 'users') void fetchUsers();
         else void fetchFleet(true);
@@ -1529,7 +1605,7 @@
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         clearTimer();
-      } else if (currentView() === 'gpu') {
+      } else if (currentView() === 'gpu' && syncAccessGate(false)) {
         ensureTickTimer();
         if (st.tab === 'users') void fetchUsers();
         else void fetchFleet(false);

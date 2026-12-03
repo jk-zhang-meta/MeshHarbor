@@ -981,7 +981,7 @@ pub(crate) mod sshd {
                 exec_streaming: cfg.ssh_exec_streaming,
                 service_ceiling: None,
                 forward_refusal: None,
-                org_id: cfg.tenant_id.clone(),
+                org_id: cfg.org_runtime_key(),
                 agent_id: cfg.agent_id.clone(),
                 host_fingerprint,
                 via_service: false,
@@ -3764,7 +3764,9 @@ static REVOKED_SSH_ORGS: std::sync::LazyLock<
 
 #[cfg(feature = "ssh-server")]
 fn revoked_tombstone_ttl() -> std::time::Duration {
-    std::time::Duration::from_secs(meshharbor_remote_control::models::ssh_limits::GRANT_TTL_SECS + 60)
+    std::time::Duration::from_secs(
+        meshharbor_remote_control::models::ssh_limits::GRANT_TTL_SECS + 60,
+    )
 }
 
 #[cfg(feature = "ssh-server")]
@@ -3834,9 +3836,7 @@ pub(crate) fn register_live_classic_session(
     cancel: tokio_util::sync::CancellationToken,
     handle: std::sync::Arc<std::sync::Mutex<Option<russh::server::Handle>>>,
 ) -> u64 {
-    let mut map = LIVE_CLASSIC_SSH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = LIVE_CLASSIC_SSH.lock().unwrap_or_else(|e| e.into_inner());
     // Atomic check under `LIVE_CLASSIC_SSH` lock: if a revoke raced between
     // `take_grant_for` and here, cancel the connection immediately!
     if is_grant_or_principal_revoked(&org_id, grant_id.as_deref(), &principal, &caller) {
@@ -6794,7 +6794,13 @@ mod tests {
 
         // Session-scoped revoke in org-a kills only grant-1 in org-a, not org-b or grant-2.
         assert_eq!(
-            super::revoke_classic_sessions("org-a", "session", None, Some("grant-1"), Some("admin")),
+            super::revoke_classic_sessions(
+                "org-a",
+                "session",
+                None,
+                Some("grant-1"),
+                Some("admin")
+            ),
             1
         );
         assert!(c1.is_cancelled());
@@ -6865,7 +6871,13 @@ mod tests {
         // Revoking `pending-g1` in org-a atomically cancels org-a's unredeemed grant
         // while leaving org-b's pending grant untouched.
         assert_eq!(
-            super::revoke_classic_sessions("org-a", "session", None, Some("pending-g1"), Some("admin")),
+            super::revoke_classic_sessions(
+                "org-a",
+                "session",
+                None,
+                Some("pending-g1"),
+                Some("admin")
+            ),
             1
         );
         let parsed1 = russh::keys::ssh_key::PublicKey::from_openssh(&line1).unwrap();

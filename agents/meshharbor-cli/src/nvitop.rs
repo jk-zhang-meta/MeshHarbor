@@ -411,9 +411,12 @@ async fn run_oneshot(
     let mut client = localapi::connect().await.map_err(|e| {
         anyhow!("cannot reach local meshharbord ({e}). Is the daemon running? Try `mh status`.")
     })?;
+    let org =
+        crate::localclient::resolve_default_org(&mut client, (!org.is_empty()).then_some(org))
+            .await;
     let wait_ms = if live { 2000 } else { 0 };
     let page = client
-        .gpu_fleet_with_interval(org, live, wait_ms, hosts, live.then_some(1000))
+        .gpu_fleet_with_interval(&org, live, wait_ms, hosts, live.then_some(1000))
         .await
         .map_err(map_directory_err)?;
 
@@ -440,8 +443,11 @@ async fn run_users(org: &str, range: &str, json: bool, lang: Lang) -> Result<()>
     let mut client = localapi::connect().await.map_err(|e| {
         anyhow!("cannot reach local meshharbord ({e}). Is the daemon running? Try `mh status`.")
     })?;
+    let org =
+        crate::localclient::resolve_default_org(&mut client, (!org.is_empty()).then_some(org))
+            .await;
     let page = client
-        .gpu_users(org, range)
+        .gpu_users(&org, range)
         .await
         .map_err(map_directory_err)?;
     if json {
@@ -472,8 +478,11 @@ async fn run_free(
     let mut client = localapi::connect().await.map_err(|e| {
         anyhow!("cannot reach local meshharbord ({e}). Is the daemon running? Try `mh status`.")
     })?;
+    let org =
+        crate::localclient::resolve_default_org(&mut client, (!org.is_empty()).then_some(org))
+            .await;
     let page = client
-        .gpu_fleet(org, true, 2000, hosts)
+        .gpu_fleet(&org, true, 2000, hosts)
         .await
         .map_err(map_directory_err)?;
     let selection = select_free_gpus(&page, count, min_free_mb, same_host, lang)?;
@@ -525,6 +534,9 @@ async fn run_watch(
     let mut client = localapi::connect().await.map_err(|e| {
         anyhow!("cannot reach local meshharbord ({e}). Is the daemon running? Try `mh status`.")
     })?;
+    let org =
+        crate::localclient::resolve_default_org(&mut client, (!org.is_empty()).then_some(org))
+            .await;
 
     let _guard = TerminalGuard::enter()?;
     let color = color_enabled();
@@ -554,7 +566,7 @@ async fn run_watch(
             let wait_ms = if first_fetch && live { 1500 } else { 0 };
             first_fetch = false;
             match client
-                .gpu_fleet_with_interval(org, live, wait_ms, hosts, lease_interval_ms)
+                .gpu_fleet_with_interval(&org, live, wait_ms, hosts, lease_interval_ms)
                 .await
             {
                 Ok(p) => {

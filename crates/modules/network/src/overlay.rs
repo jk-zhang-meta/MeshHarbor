@@ -1173,14 +1173,20 @@ async fn handle_overlay_join(
 
     // Phase 2 MagicDNS — carry the tenant's DNS suffix + upstreams so the node
     // brings up its split-DNS resolver. Absent tenant settings → MagicDNS off.
-    let (magic_domain, nameservers) = match state.tenants.base.find_by_id(tenant_id).await {
-        Ok(t) => (
-            t.settings.magic_dns_domain.clone(),
-            t.settings.magic_dns_nameservers.clone(),
-        ),
-        Err(e) => {
-            debug!(%tenant_id, %e, "overlay.join: tenant fetch for MagicDNS failed; DNS off");
-            (None, Vec::new())
+    // Temporary invited nodes never receive the inviter org's MagicDNS zone.
+    let (magic_domain, nameservers) = if self_node.temporary.is_some() {
+        magic_dns_for_node(&self_node, None, Vec::new())
+    } else {
+        match state.tenants.base.find_by_id(tenant_id).await {
+            Ok(t) => magic_dns_for_node(
+                &self_node,
+                t.settings.magic_dns_domain.clone(),
+                t.settings.magic_dns_nameservers.clone(),
+            ),
+            Err(e) => {
+                debug!(%tenant_id, %e, "overlay.join: tenant fetch for MagicDNS failed; DNS off");
+                (None, Vec::new())
+            }
         }
     };
 
@@ -1563,12 +1569,17 @@ async fn try_complete_join_netmap(
     {
         return false;
     }
-    let (magic_domain, nameservers) = match state.tenants.base.find_by_id(tenant_id).await {
-        Ok(t) => (
-            t.settings.magic_dns_domain.clone(),
-            t.settings.magic_dns_nameservers.clone(),
-        ),
-        Err(_) => (None, Vec::new()),
+    let (magic_domain, nameservers) = if self_node.temporary.is_some() {
+        magic_dns_for_node(&self_node, None, Vec::new())
+    } else {
+        match state.tenants.base.find_by_id(tenant_id).await {
+            Ok(t) => magic_dns_for_node(
+                &self_node,
+                t.settings.magic_dns_domain.clone(),
+                t.settings.magic_dns_nameservers.clone(),
+            ),
+            Err(_) => (None, Vec::new()),
+        }
     };
     let join_blocks = state.overlay_networks.block_list(&network).await;
     let self_name_projection = state
@@ -6095,15 +6106,30 @@ fn shape_peer_zoned(
     Some(shaped)
 }
 
+/// Temporary invited nodes never receive the inviter organization's MagicDNS
+/// domain or upstream nameservers.
+fn magic_dns_for_node(
+    node: &OverlayNode,
+    magic_domain: Option<String>,
+    nameservers: Vec<String>,
+) -> (Option<String>, Vec<String>) {
+    if node.temporary.is_some() {
+        (None, Vec::new())
+    } else {
+        (magic_domain, nameservers)
+    }
+}
+
 /// One row of a pair that involves a temporary device.
 ///
 /// - Two temporary devices never see each other.
 /// - An allowed member's device sees the temporary device with an EMPTY
 ///   ingress grant: it admits none of the device's new flows, while replies
 ///   to the flows it opened itself still pass (the node's reply tracking).
-/// - The temporary device sees an allowed member's device, its own address
-///   only — never its subnet or exit routes. A peer whose owner is unknown is
-///   withheld.
+/// - The temporary device sees an allowed member's device as an anonymous
+///   transport peer (no peer `name`, `agent_id`, `supports_p2pctl`, or routes)
+///   so inbound connections from the inviter continue working without exposing
+///   the inviter's device inventory. A peer whose owner is unknown is withheld.
 fn shape_temporary_pair(
     recipient: &OverlayNode,
     src: &OverlaySource,
@@ -6133,6 +6159,9 @@ fn shape_temporary_pair(
                 return None;
             }
             let mut p = to_netmap_peer(peer, reachable);
+            p.name = String::new();
+            p.agent_id = None;
+            p.supports_p2pctl = false;
             p.routes = Vec::new();
             use meshharbor_remote_control::models::{OverlayRule, PortRange, ProtocolKind};
             let mut rules = Vec::new();
@@ -6682,6 +6711,7 @@ async fn repush_node_full_netmap(
 ) {
     let ShapedNetmap { peers, .. } =
         shape_full_netmap_with_lines(state, self_node, all, reach, Some(lines)).await;
+    let (magic_domain, nameservers) = magic_dns_for_node(self_node, magic_domain, nameservers);
     let join_blocks = state.overlay_networks.block_list(network).await;
     let self_name_projection = state
         .overlay_nodes
@@ -6779,12 +6809,17 @@ pub async fn repush_full_netmap_for_agent(
         return;
     }
     let reach = reachability(state, &all).await;
-    let (magic_domain, nameservers) = match state.tenants.base.find_by_id(tenant_id).await {
-        Ok(t) => (
-            t.settings.magic_dns_domain.clone(),
-            t.settings.magic_dns_nameservers.clone(),
-        ),
-        Err(_) => (None, Vec::new()),
+    let (magic_domain, nameservers) = if self_node.temporary.is_some() {
+        magic_dns_for_node(&self_node, None, Vec::new())
+    } else {
+        match state.tenants.base.find_by_id(tenant_id).await {
+            Ok(t) => magic_dns_for_node(
+                &self_node,
+                t.settings.magic_dns_domain.clone(),
+                t.settings.magic_dns_nameservers.clone(),
+            ),
+            Err(_) => (None, Vec::new()),
+        }
     };
     repush_node_full_netmap(
         state,
@@ -8813,5 +8848,132 @@ mod tests {
             &temp,
             &t_src
         ));
+    }
+
+    #[test]
+    fn shape_temporary_pair_strips_peer_identity_for_temporary_viewer_while_preserving_transport() {
+        use meshharbor_remote_control::models::{DeviceAccessFeatures as F, DeviceFeatureGrant};
+
+        let inviter = ObjectId::new();
+        let inviter_agent = ObjectId::new();
+        let temp_agent = ObjectId::new();
+        let mut temp = temporary_node(inviter, vec![]);
+        temp.node_ref = NodeRef::Agent {
+            agent_id: temp_agent,
+        };
+        temp.supports_p2pctl = true;
+        temp.temporary.as_mut().unwrap().ssh_port = Some(2222);
+        temp.temporary.as_mut().unwrap().feature_grants = vec![DeviceFeatureGrant {
+            access_until_ms: Some(u64::MAX),
+            inviter_user_id: inviter,
+            allow_role_ids: vec![],
+            features: Some(F {
+                ssh: true,
+                ..F::none()
+            }),
+        }];
+
+        let mut inviter_peer = node("inviter-gpu-server", "100.64.0.5");
+        inviter_peer.node_ref = NodeRef::Agent {
+            agent_id: inviter_agent,
+        };
+        inviter_peer.wg_public_key = "wg-inviter-pubkey".into();
+        inviter_peer.lan_endpoints = vec!["192.168.1.5:41641".into()];
+        inviter_peer.endpoints = vec!["203.0.113.5:41641".into()];
+        inviter_peer.srflx_endpoints = vec!["198.51.100.5:41641".into()];
+        inviter_peer.supports_derp = true;
+        inviter_peer.supports_relay_single = true;
+        inviter_peer.supports_org_relay = true;
+        inviter_peer.supports_p2pctl = true;
+        inviter_peer.relay_home = Some("derp-iad".into());
+        inviter_peer.approved_routes = vec!["10.42.0.0/16".into()];
+        inviter_peer.advertised_routes = vec!["10.42.0.0/16".into()];
+
+        let inviter_src = temp_src(Some(inviter), vec![]);
+        let temp_self = temp_src(Some(inviter), vec![]);
+
+        for acl in acl_modes() {
+            // Temporary viewer receives anonymous transport peer with rules intact.
+            let seen_by_temp = shape_peer(
+                &acl,
+                &temp,
+                &temp_self,
+                &inviter_peer,
+                Some(&inviter_src),
+                true,
+                Zones::OFF,
+            )
+            .expect("inviter peer stays present for inbound WG");
+            assert!(
+                seen_by_temp.name.is_empty(),
+                "peer name must be stripped for temporary viewer ({:?})",
+                acl.mode
+            );
+            assert!(
+                seen_by_temp.agent_id.is_none(),
+                "peer agent_id must be stripped for temporary viewer ({:?})",
+                acl.mode
+            );
+            assert!(
+                !seen_by_temp.supports_p2pctl,
+                "supports_p2pctl must be false for temporary viewer ({:?})",
+                acl.mode
+            );
+            assert!(seen_by_temp.routes.is_empty());
+            assert_eq!(seen_by_temp.node_id, inviter_peer.id.unwrap());
+            assert_eq!(seen_by_temp.overlay_ip, "100.64.0.5");
+            assert_eq!(seen_by_temp.wg_public_key, "wg-inviter-pubkey");
+            assert_eq!(seen_by_temp.lan_endpoints, vec!["192.168.1.5:41641"]);
+            assert_eq!(
+                seen_by_temp.endpoints,
+                vec!["192.168.1.5:41641", "203.0.113.5:41641"]
+            );
+            assert_eq!(seen_by_temp.srflx_endpoints, vec!["198.51.100.5:41641"]);
+            assert!(seen_by_temp.supports_derp);
+            assert!(seen_by_temp.supports_relay_single);
+            assert!(seen_by_temp.supports_org_relay);
+            assert_eq!(seen_by_temp.relay_home.as_deref(), Some("derp-iad"));
+            let rules = seen_by_temp
+                .ingress_rules
+                .expect("temporary viewer keeps inviter ingress rules");
+            assert_eq!(rules.len(), 2);
+            assert_eq!(rules[0].port_range.low, 2222);
+
+            // Inviter still sees the invited device's identity intact.
+            let seen_by_inviter = shape_peer(
+                &acl,
+                &inviter_peer,
+                &inviter_src,
+                &temp,
+                None,
+                true,
+                Zones::OFF,
+            )
+            .expect("inviter sees temporary device");
+            assert_eq!(seen_by_inviter.name, "helper-pc");
+            assert_eq!(seen_by_inviter.agent_id, Some(temp_agent));
+            assert!(seen_by_inviter.supports_p2pctl);
+            assert_eq!(seen_by_inviter.ingress_rules, Some(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn magic_dns_for_node_withholds_org_dns_from_temporary_nodes() {
+        let inviter = ObjectId::new();
+        let temp = temporary_node(inviter, vec![]);
+        let perm = node("my-laptop", "100.64.0.5");
+        let domain = Some("corp.meshharbor.internal".to_string());
+        let ns = vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()];
+
+        assert_eq!(
+            magic_dns_for_node(&temp, domain.clone(), ns.clone()),
+            (None, Vec::new()),
+            "temporary invited node must never receive inviter MagicDNS"
+        );
+        assert_eq!(
+            magic_dns_for_node(&perm, domain.clone(), ns.clone()),
+            (domain, ns),
+            "permanent node keeps tenant MagicDNS"
+        );
     }
 }

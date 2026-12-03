@@ -38,7 +38,7 @@
 (function () {
   'use strict';
   const R = window.MeshHarbor;
-  const { $, invoke, show, hide, fmtRelative, on, get, currentView } = R;
+  const { $, invoke, show, hide, fmtRelative, on, get, isInvitedOnly, navigate, currentView } = R;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
 
@@ -292,9 +292,23 @@
     return t('time.hourAgo', { n: h }, h + ' h ago');
   }
 
-  /** On screen: the Devices view is current and the window is visible. */
+  function invitedOnly() {
+    if (isInvitedOnly) return Boolean(isInvitedOnly());
+    const s = get('status');
+    return Boolean(s && s.enrolled && s.personal_enrolled === false);
+  }
+
+  /** Fail closed until `status` resolves and confirms personal enrollment. */
+  function isPersonalReady() {
+    const s = get ? get('status') : null;
+    if (!s || invitedOnly()) return false;
+    if (typeof s.personal_enrolled === 'boolean') return s.personal_enrolled;
+    return Boolean(s.enrolled);
+  }
+
+  /** On screen: the Devices view is current, visible, and confirmed personal. */
   function active() {
-    return currentView() === 'devices' && document.visibilityState === 'visible';
+    return currentView() === 'devices' && document.visibilityState === 'visible' && isPersonalReady();
   }
 
   /** A rejected cmd_devices / cmd_mesh carries `{code, message, status?}`. */
@@ -313,9 +327,10 @@
 
   /* ── orgs ───────────────────────────────────────────────────────── */
 
-  function orgRows() {
-    const dv = get('deviceView');
-    return (dv && dv.status && dv.status.orgs) || [];
+  function orgRows(dv) {
+    const view = dv !== undefined ? dv : get('deviceView');
+    const all = (view && view.status && view.status.orgs) || [];
+    return all.filter((o) => !o.temporary);
   }
   function primaryLabel() {
     const p = orgRows().find((o) => o.primary);
@@ -333,11 +348,20 @@
   }
 
   /** This device's live peers for the org on screen. A single-org daemon
-   *  stamps no org on its peers — those are the primary's. */
+   *  stamps no org on its peers — those are the primary's. Peers belonging to
+   *  temporary invitation orgs are always excluded. */
   function orgPeers(dv) {
     const peers = (dv && dv.peers) || [];
+    const tempOrgs = new Set(
+      ((dv && dv.status && dv.status.orgs) || [])
+        .filter((o) => o.temporary)
+        .map((o) => o.label),
+    );
     const primary = isPrimary(st.org);
-    return peers.filter((p) => (p.org ? p.org === st.org : primary));
+    return peers.filter((p) => {
+      if (p.org && tempOrgs.has(p.org)) return false;
+      return p.org ? p.org === st.org : primary;
+    });
   }
 
   /* ── the live merge ─────────────────────────────────────────────── */
@@ -1036,8 +1060,8 @@
       st.inFlight -= 1;
       if (st.inFlight === 0) $('dv-grid').classList.remove('is-loading');
     }
-    // Another org, or a newer ask already answered: this one is history.
-    if (org !== st.org || mine < st.applied) return;
+    // Fail closed if we left personal mode, switched org, or a newer ask already answered.
+    if (!isPersonalReady() || org !== st.org || mine < st.applied) return;
     st.applied = mine;
     st.lastAskAt = Date.now();
     if (page) {
@@ -1335,7 +1359,7 @@
   }
 
   function paintOrgs(dv) {
-    const rows = (dv && dv.status && dv.status.orgs) || [];
+    const rows = orgRows(dv);
     const labels = rows.map((o) => o.label);
     // The first time, and when the org on screen went away: the primary.
     if (!st.org || (labels.length && !labels.includes(st.org))) {
@@ -1389,7 +1413,7 @@
     } finally {
       mapFeed.inFlight -= 1;
     }
-    if (org !== st.org || mine < mapFeed.applied) return;
+    if (!isPersonalReady() || org !== st.org || mine < mapFeed.applied) return;
     mapFeed.applied = mine;
     if (page && Array.isArray(page.items)) {
       mapFeed.rows = page.items;
@@ -1420,7 +1444,37 @@
     }
   }
 
+  function clearFetchesAndCaches() {
+    clearTimeout(st.timer);
+    clearTimeout(mesh.timer);
+    st.applied = ++st.seq;
+    mesh.applied = ++mesh.seq;
+    mapFeed.applied = ++mapFeed.seq;
+    st.lastPage = null;
+    mesh.view = null;
+    mapFeed.rows = null;
+    hide($('dv-mesh-body'));
+    if (networkMap) networkMap.setActive(false);
+  }
+
   function paint() {
+    if (invitedOnly()) {
+      clearFetchesAndCaches();
+      show($('devices-invited-gate'));
+      hide($('devices-unavailable'));
+      hide($('devices-content'));
+      return;
+    }
+    hide($('devices-invited-gate'));
+    if (!isPersonalReady()) {
+      clearFetchesAndCaches();
+      const s = get ? get('status') : null;
+      const dv = get ? get('deviceView') : null;
+      if (s && dv && !dv.available) show($('devices-unavailable'));
+      else hide($('devices-unavailable'));
+      hide($('devices-content'));
+      return;
+    }
     const dv = get('deviceView');
     if (!dv) return;
     if (!dv.available) {
@@ -1472,6 +1526,7 @@
       btnMesh.setAttribute('aria-pressed', !isGlobe ? 'true' : 'false');
     }
     if (opts && opts.domOnly) return;
+    if (!isPersonalReady()) return;
     const dv = get('deviceView');
     if (isGlobe) {
       if (networkMap) {
@@ -1518,7 +1573,7 @@
     } finally {
       mesh.inFlight -= 1;
     }
-    if (org !== st.org || mine < mesh.applied) return;
+    if (!isPersonalReady() || org !== st.org || mine < mesh.applied) return;
     mesh.applied = mine;
     mesh.lastAskAt = Date.now();
     if (view) {
@@ -1544,6 +1599,10 @@
   function paintMesh() {
     const note = $('dv-mesh-note');
     const body = $('dv-mesh-body');
+    if (!isPersonalReady()) {
+      hide(body);
+      return;
+    }
     const v = mesh.view;
     const e = mesh.error;
     let text = null;
@@ -1733,10 +1792,34 @@
     applyVizMode({ domOnly: true });
     paintColsButton();
 
+    const signInOwnBtn = $('dv-btn-signin-own');
+    if (signInOwnBtn) signInOwnBtn.addEventListener('click', () => navigate('onboarding'));
+
+    let wasPersonalReady = isPersonalReady();
+    on('status', () => {
+      const nowReady = isPersonalReady();
+      if (!nowReady) {
+        paint();
+      } else if (!wasPersonalReady) {
+        const prevSeq = st.seq;
+        const prevMeshSeq = mesh.seq;
+        paint();
+        if (active()) {
+          if (st.seq === prevSeq) void refresh({ force: true });
+          if (mesh.seq === prevMeshSeq) void refreshMesh({ force: true });
+        }
+      }
+      wasPersonalReady = nowReady;
+    });
+
     // The 2 s peer poll: patch the live cells in place; the fallback rows ARE
     // the peers, so those re-derive.
     on('deviceView', (dv) => {
       if (!dv) return;
+      if (!isPersonalReady()) {
+        paint();
+        return;
+      }
       if (!dv.available || st.mode === 'legacy' || !st.lastPage) {
         paint();
         return;

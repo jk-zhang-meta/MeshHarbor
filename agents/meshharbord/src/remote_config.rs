@@ -443,25 +443,44 @@ impl RemoteConfigServices {
         &self,
         is_primary: bool,
         tenant_id: &str,
+        agent_id: &str,
         new_secret: String,
     ) -> Result<u32, String> {
         let _guard = self.lock.lock().await;
         let path = self.path.clone();
         let tenant_id = tenant_id.to_string();
+        let agent_id = agent_id.to_string();
 
         tokio::task::spawn_blocking(move || {
             let mut cfg =
                 crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-            let epoch = if is_primary {
+            let epoch = if (!agent_id.is_empty() && cfg.agent_id == agent_id)
+                || (agent_id.is_empty() && is_primary)
+            {
                 cfg.overlay_wg_secret_key = Some(new_secret);
                 cfg.overlay_wg_key_epoch = cfg.overlay_wg_key_epoch.wrapping_add(1);
                 cfg.overlay_wg_key_epoch
             } else {
-                let org = cfg
-                    .orgs
-                    .iter_mut()
-                    .find(|o| o.tenant_id == tenant_id)
-                    .ok_or_else(|| format!("no [[orgs]] entry for tenant {tenant_id}"))?;
+                let idx = if !agent_id.is_empty() {
+                    cfg.orgs
+                        .iter()
+                        .position(|o| o.agent_id == agent_id)
+                        .or_else(|| {
+                            cfg.orgs
+                                .iter()
+                                .position(|o| o.tenant_id == tenant_id && o.agent_id.is_empty())
+                        })
+                } else {
+                    cfg.orgs.iter().position(|o| o.tenant_id == tenant_id)
+                }
+                .ok_or_else(|| {
+                    if agent_id.is_empty() {
+                        format!("no [[orgs]] entry for tenant {tenant_id}")
+                    } else {
+                        format!("no [[orgs]] entry for agent {agent_id} (tenant {tenant_id})")
+                    }
+                })?;
+                let org = &mut cfg.orgs[idx];
                 org.overlay_wg_secret_key = Some(new_secret);
                 org.overlay_wg_key_epoch = org.overlay_wg_key_epoch.wrapping_add(1);
                 org.overlay_wg_key_epoch
@@ -504,7 +523,14 @@ impl RemoteConfigServices {
         tokio::task::spawn_blocking(move || {
             let mut cfg =
                 crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-            let (token, stored_id) = if cfg.is_primary_identity(&server_url, &tenant_id) {
+            let (token, stored_id) = if !agent_id.is_empty() && cfg.agent_id == agent_id {
+                (&mut cfg.agent_token, &cfg.agent_id)
+            } else if !agent_id.is_empty()
+                && let Some(pos) = cfg.orgs.iter().position(|o| o.agent_id == agent_id)
+            {
+                let org = &mut cfg.orgs[pos];
+                (&mut org.agent_token, &org.agent_id)
+            } else if cfg.is_primary_identity(&server_url, &tenant_id) {
                 (&mut cfg.agent_token, &cfg.agent_id)
             } else {
                 let org = cfg
@@ -553,7 +579,13 @@ impl RemoteConfigServices {
                     return None;
                 }
             };
-            let (token, stored_id) = if cfg.is_primary_identity(&server_url, &tenant_id) {
+            let (token, stored_id) = if !agent_id.is_empty() && cfg.agent_id == agent_id {
+                (cfg.agent_token, cfg.agent_id)
+            } else if !agent_id.is_empty()
+                && let Some(org) = cfg.orgs.iter_mut().find(|o| o.agent_id == agent_id)
+            {
+                (std::mem::take(&mut org.agent_token), org.agent_id.clone())
+            } else if cfg.is_primary_identity(&server_url, &tenant_id) {
                 (cfg.agent_token, cfg.agent_id)
             } else {
                 let org = cfg.find_org_by_identity_mut(&server_url, &tenant_id)?;
@@ -696,6 +728,7 @@ mod tests {
             overlay_exit_node_enabled: false,
             advertise_routes: Vec::new(),
             netstack_socks_port: None,
+            machine_id: None,
         });
         crate::config::save(&path, &cfg).unwrap();
         let svc = RemoteConfigServices::new(
@@ -707,7 +740,7 @@ mod tests {
 
         // A secondary org: only its entry moves.
         let epoch = svc
-            .rotate_overlay_key(false, "tid-beta", "BETA-NEW".into())
+            .rotate_overlay_key(false, "tid-beta", "aid-beta", "BETA-NEW".into())
             .await
             .unwrap();
         assert_eq!(epoch, 1);
@@ -722,7 +755,7 @@ mod tests {
 
         // The primary: the scalar moves, the org stays.
         let epoch = svc
-            .rotate_overlay_key(true, "tid-primary", "PRIMARY-NEW".into())
+            .rotate_overlay_key(true, "tid-primary", "", "PRIMARY-NEW".into())
             .await
             .unwrap();
         assert_eq!(epoch, 5);
@@ -736,7 +769,7 @@ mod tests {
 
         // An org this device is not enrolled in: refused, nothing written.
         assert!(
-            svc.rotate_overlay_key(false, "tid-nope", "X".into())
+            svc.rotate_overlay_key(false, "tid-nope", "aid-nope", "X".into())
                 .await
                 .is_err()
         );
@@ -744,6 +777,90 @@ mod tests {
         assert_eq!(back.overlay_wg_key_epoch, 5);
         assert_eq!(back.orgs[0].overlay_wg_key_epoch, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale/removed secondary enrollment's `rotate_overlay_key` must NEVER
+    /// fall back to a sibling same-tenant enrollment that has a different
+    /// non-empty `agent_id`. Legacy entries without `agent_id` still match.
+    #[tokio::test]
+    async fn rotate_overlay_key_never_overwrites_sibling_same_tenant_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = "tid-shared".into();
+        cfg.agent_id = "aid-primary".into();
+        cfg.overlay_wg_secret_key = Some("PRIMARY-KEY".into());
+        cfg.overlay_wg_key_epoch = 2;
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "sibling".into(),
+            server_url: cfg.server_url.clone(),
+            ws_url: None,
+            agent_token: "tok-sibling".into(),
+            agent_id: "aid-sibling".into(),
+            tenant_id: "tid-shared".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: Some("SIBLING-KEY".into()),
+            overlay_wg_key_epoch: 7,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(1081),
+            machine_id: Some("mid-sibling".into()),
+        });
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "legacy".into(),
+            server_url: cfg.server_url.clone(),
+            ws_url: None,
+            agent_token: "tok-legacy".into(),
+            agent_id: String::new(),
+            tenant_id: "tid-legacy".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: Some("LEGACY-OLD".into()),
+            overlay_wg_key_epoch: 3,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+            machine_id: None,
+        });
+        crate::config::save(&path, &cfg).unwrap();
+        let svc = RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        );
+
+        // Stale/removed secondary in `tid-shared` MUST error and leave both
+        // primary and sibling completely untouched.
+        assert!(
+            svc.rotate_overlay_key(false, "tid-shared", "aid-stale-removed", "EVIL-KEY".into())
+                .await
+                .is_err()
+        );
+        let back = crate::config::load(&path).unwrap();
+        assert_eq!(back.overlay_wg_secret_key.as_deref(), Some("PRIMARY-KEY"));
+        assert_eq!(back.overlay_wg_key_epoch, 2);
+        assert_eq!(
+            back.orgs[0].overlay_wg_secret_key.as_deref(),
+            Some("SIBLING-KEY")
+        );
+        assert_eq!(back.orgs[0].overlay_wg_key_epoch, 7);
+
+        // Legacy secondary with empty `agent_id` still matches by `tenant_id`.
+        let epoch = svc
+            .rotate_overlay_key(false, "tid-legacy", "aid-legacy-now", "LEGACY-NEW".into())
+            .await
+            .unwrap();
+        assert_eq!(epoch, 4);
+        let back = crate::config::load(&path).unwrap();
+        assert_eq!(
+            back.orgs[1].overlay_wg_secret_key.as_deref(),
+            Some("LEGACY-NEW")
+        );
+        assert_eq!(back.orgs[1].overlay_wg_key_epoch, 4);
     }
 
     #[test]

@@ -83,6 +83,10 @@
       'ov.notEnrolled.body':
         "This device isn't part of a MeshHarbor network yet. Enroll it with a token from a tenant admin.",
       'ov.notEnrolled.btn': 'Set up this device',
+      'ov.invitedOnly.title': 'Invited-only mode',
+      'ov.invitedOnly.body':
+        'This device currently holds temporary invitation access only. Sign in with your own MeshHarbor account to see your devices and GPU servers — your existing invitations will be kept.',
+      'ov.invitedOnly.btn': 'Sign in with your account',
       'ov.grantSystem.title': "This device runs with your user's rights only",
       'ov.grantSystem.body':
         'Your account on this computer is an administrator, so MeshHarbor can run as a system service (Administrator / root, the default for a new sign-in): commands and SSH get full rights, and the device stays reachable when nobody is signed in. Your operating system asks for approval once.',
@@ -106,6 +110,7 @@
       'ov.attention.reenroll': 'Re-enroll this device…',
       'ov.device.title': 'This device',
       'ov.device.enrolled': 'Enrolled',
+      'ov.device.invitedOnly': 'Invited-only',
       'ov.device.notEnrolled': 'Not enrolled',
       'ov.device.name': 'Device name',
       'ov.device.overlayIp': 'Overlay IP',
@@ -252,6 +257,10 @@
       'dv.unavailable.title': 'Device service not running',
       'dv.unavailable.body':
         "The MeshHarbor service isn't running on this machine, so live device state is unavailable.",
+      'dv.invitedGate.title': 'Sign in to view your devices',
+      'dv.invitedGate.body':
+        'This device is currently connected through temporary invitation access only. Sign in with your own MeshHarbor account to browse and reach your devices — your existing invitations stay active.',
+      'dv.invitedGate.btn': 'Sign in with your account',
       'dv.searchPlaceholder': 'Search name, tag, IP, MagicDNS…',
       'dv.searchAria': 'Search devices',
       'dv.orgAria': 'Organization',
@@ -749,6 +758,9 @@
       'ob.held.saving':
         'Saving and interrupting managed connections / foreground commands across ALL organizations on this device. Other authorization settings stay unchanged; completed command effects and deliberately detached tasks are not undone. Waiting for confirmed cleanup.',
       'ob.held.notCompleted': 'Not fully completed: {err}',
+      'ob.held.leave': 'Leave invitation',
+      'ob.held.leaving': 'Leaving invitation…',
+      'ob.held.leaveFailed': 'Could not leave invitation: {err}',
       'ob.held.readFailed': 'Could not read invitations: {err}',
       'ob.feat.legend': 'Features this invitation may use',
       'ob.feat.desktop_view': 'View screen',
@@ -933,6 +945,10 @@
       // GPU Servers (FR-139)
       'gpu.title': 'GPU Servers',
       'gpu.sub': 'Live utilization, VRAM, processes, and per-user GPU-hours across marked GPU servers.',
+      'gpu.invitedGate.title': 'Sign in to view GPU servers',
+      'gpu.invitedGate.body':
+        'Sign in with your own MeshHarbor account to view GPU servers and usage. If this device holds temporary invitations, they will stay active.',
+      'gpu.invitedGate.btn': 'Sign in with your account',
       'gpu.liveToggle': 'Live',
       'gpu.openWeb': 'History & alerts…',
       'gpu.kpi.hosts': 'Online hosts',
@@ -1083,6 +1099,10 @@
       'ov.notEnrolled.title': '尚未接入',
       'ov.notEnrolled.body': '此设备尚未加入 MeshHarbor 网络。请向组织管理员获取注册令牌完成接入。',
       'ov.notEnrolled.btn': '配置此设备',
+      'ov.invitedOnly.title': '仅受邀访问模式',
+      'ov.invitedOnly.body':
+        '此设备当前仅持有临时邀请访问权限。使用你自己的 MeshHarbor 账号登录后即可查看你的设备和 GPU 服务器，现有邀请将继续保留。',
+      'ov.invitedOnly.btn': '使用账号登录',
       'ov.grantSystem.title': '此设备目前仅以当前用户权限运行',
       'ov.grantSystem.body':
         '你在这台电脑上的账号是管理员，因此 MeshHarbor 可以作为系统服务运行（Administrator / root，新登录时的默认方式）：命令执行和 SSH 将拥有完整权限，无人登录时设备也保持可达。操作系统仅需询问批准一次。',
@@ -1104,6 +1124,7 @@
       'ov.attention.reenroll': '重新接入此设备…',
       'ov.device.title': '此设备',
       'ov.device.enrolled': '已接入',
+      'ov.device.invitedOnly': '仅受邀访问',
       'ov.device.notEnrolled': '未接入',
       'ov.device.name': '设备名称',
       'ov.device.overlayIp': '组网 IP',
@@ -1244,6 +1265,10 @@
       'dv.sub': '你的私有网络允许本设备看到的全部设备（包括本机），以及当前与每台设备的连接方式。',
       'dv.unavailable.title': '设备服务未运行',
       'dv.unavailable.body': '本机上的 MeshHarbor 服务未运行，暂时无法获取实时设备状态。',
+      'dv.invitedGate.title': '登录账号以查看你的设备',
+      'dv.invitedGate.body':
+        '此设备当前仅通过临时邀请接入。使用你自己的 MeshHarbor 账号登录后即可浏览和访问你的设备，现有邀请将继续保持有效。',
+      'dv.invitedGate.btn': '使用账号登录',
       'dv.searchPlaceholder': '搜索名称、标签、IP、MagicDNS…',
       'dv.searchAria': '搜索设备',
       'dv.orgAria': '组织',
@@ -1725,6 +1750,9 @@
       'ob.held.saving':
         '正在保存并中断本设备上所有组织的受管连接与前台命令。其他授权设置不变，已完成命令效果及后台分离任务不会被撤销。正在等待清理确认…',
       'ob.held.notCompleted': '未完全完成：{err}',
+      'ob.held.leave': '退出邀请',
+      'ob.held.leaving': '正在退出邀请…',
+      'ob.held.leaveFailed': '无法退出邀请：{err}',
       'ob.held.readFailed': '无法读取邀请：{err}',
       'ob.feat.legend': '此邀请可使用的功能',
       'ob.feat.desktop_view': '查看屏幕',
@@ -1903,6 +1931,10 @@
       // GPU 服务器 (FR-139)
       'gpu.title': 'GPU 服务器',
       'gpu.sub': '实时查看已标记 GPU 服务器的显卡利用率、显存、进程归属与按用户 GPU·时用量。',
+      'gpu.invitedGate.title': '登录账号以查看 GPU 服务器',
+      'gpu.invitedGate.body':
+        '请使用你自己的 MeshHarbor 账号登录以查看 GPU 服务器和用量。如果此设备持有临时邀请，原有邀请将继续保持有效。',
+      'gpu.invitedGate.btn': '使用账号登录',
       'gpu.liveToggle': '实时',
       'gpu.openWeb': '历史与告警设置…',
       'gpu.kpi.hosts': '在线主机',

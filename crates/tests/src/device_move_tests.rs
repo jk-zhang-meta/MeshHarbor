@@ -600,6 +600,7 @@ async fn cross_org_replace_preserves_secondary_orgs_and_handles_older_server_fal
         overlay_exit_node_enabled: false,
         advertise_routes: Vec::new(),
         netstack_socks_port: None,
+        machine_id: None,
     });
     let fresh = make_cfg(&app_on.base_url, &b.tenant_id, &b_id, &b_token);
 

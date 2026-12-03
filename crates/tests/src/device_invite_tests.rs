@@ -1395,15 +1395,11 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
     assert_eq!(completed["revocation_pending"], false);
     assert_eq!(completed["enrollment_removed"], true);
     assert!(
-        app.state
-            .fleet()
-            .agents
-            .base
-            .find_by_id(aid)
-            .await
-            .unwrap()
-            .deleted_at
-            .is_some()
+        matches!(
+            app.state.fleet().agents.base.find_by_id(aid).await,
+            Err(meshharbor_services::dao::base::DaoError::NotFound)
+        ),
+        "pure invite-created temporary agent is hard-deleted on removal"
     );
     assert!(
         !meshharbor_mod_fleet::device_invite::host_revocation_pending(app.state.fleet(), other_aid)
@@ -2332,4 +2328,662 @@ async fn live_websocket_presence_token_uses_the_exact_overlay_connection_identit
         app.state.pod.origin()
     );
     ws.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn reinvite_after_leave_revoke_and_expiry_with_same_machine_id_succeeds() {
+    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_services::dao::base::DaoError;
+
+    let app = enabled_app().await;
+    let s = app.seed_tenant("tinv-reinvite").await;
+    let machine = "reinvite-same-machine";
+
+    // 1. Invite → enroll → self leave → hard-deleted → re-invite with same machine_id succeeds.
+    let (st, inv1) = create(&app, &s, &s.admin.access_token, 3600).await;
+    assert_eq!(st, 201, "{inv1}");
+    let id1 = inv1["id"].as_str().unwrap().to_string();
+    let (_, r1) = redeem(&app, inv1["code"].as_str().unwrap(), "guest-1").await;
+    let (st, e1) = enroll(&app, r1["enrollment_token"].as_str().unwrap(), machine).await;
+    assert_eq!(st, 200, "{e1}");
+    assert_eq!(e1["ephemeral"], false, "temporary invite is not ephemeral");
+    let aid1 = ObjectId::parse_str(e1["agent_id"].as_str().unwrap()).unwrap();
+    let tok1 = e1["agent_token"].as_str().unwrap().to_string();
+
+    let (st, left) = post_json(
+        &app,
+        &format!("/api/agent/self/temporary/{id1}/leave"),
+        Some(&tok1),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "{left}");
+    assert_eq!(left["device_removed"], true);
+    assert!(
+        matches!(
+            app.state.fleet().agents.base.find_by_id(aid1).await,
+            Err(DaoError::NotFound)
+        ),
+        "pure invite temporary agent must be hard-deleted on leave"
+    );
+
+    // 2. Re-invite with SAME machine_id → enroll → admin revoke → hard-deleted.
+    let (st, inv2) = create(&app, &s, &s.admin.access_token, 3600).await;
+    assert_eq!(st, 201, "{inv2}");
+    let id2 = inv2["id"].as_str().unwrap().to_string();
+    let (_, r2) = redeem(&app, inv2["code"].as_str().unwrap(), "guest-2").await;
+    let (st, e2) = enroll(&app, r2["enrollment_token"].as_str().unwrap(), machine).await;
+    assert_eq!(st, 200, "re-invite after leave must succeed: {e2}");
+    assert_eq!(e2["ephemeral"], false);
+    let aid2 = ObjectId::parse_str(e2["agent_id"].as_str().unwrap()).unwrap();
+    assert_ne!(aid2, aid1, "re-invite creates a fresh agent_id");
+
+    let rev_st = app
+        .auth_delete(
+            &format!("/api/tenant/{}/device-invite/{id2}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(rev_st, 200);
+    assert!(
+        matches!(
+            app.state.fleet().agents.base.find_by_id(aid2).await,
+            Err(DaoError::NotFound)
+        ),
+        "pure invite temporary agent must be hard-deleted on revoke"
+    );
+
+    // 3. Re-invite with SAME machine_id → enroll → expire via reaper → hard-deleted → re-invite again!
+    let (st, inv3) = create(&app, &s, &s.admin.access_token, 600).await;
+    assert_eq!(st, 201, "{inv3}");
+    let id3 = ObjectId::parse_str(inv3["id"].as_str().unwrap()).unwrap();
+    let (_, r3) = redeem(&app, inv3["code"].as_str().unwrap(), "guest-3").await;
+    let (st, e3) = enroll(&app, r3["enrollment_token"].as_str().unwrap(), machine).await;
+    assert_eq!(st, 200, "re-invite after revoke must succeed: {e3}");
+    let aid3 = ObjectId::parse_str(e3["agent_id"].as_str().unwrap()).unwrap();
+    assert_ne!(aid3, aid2);
+
+    app.db
+        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
+        .update_one(
+            doc! { "_id": id3 },
+            doc! { "$set": { "access_until": DateTime::from_millis(1) } },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        meshharbor_mod_fleet::device_invite::reap_once(app.state.fleet())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        matches!(
+            app.state.fleet().agents.base.find_by_id(aid3).await,
+            Err(DaoError::NotFound)
+        ),
+        "pure invite temporary agent must be hard-deleted on expiry"
+    );
+
+    let (st, inv4) = create(&app, &s, &s.admin.access_token, 3600).await;
+    assert_eq!(st, 201, "{inv4}");
+    let (_, r4) = redeem(&app, inv4["code"].as_str().unwrap(), "guest-4").await;
+    let (st, e4) = enroll(&app, r4["enrollment_token"].as_str().unwrap(), machine).await;
+    assert_eq!(st, 200, "re-invite after expiry must succeed: {e4}");
+    let aid4 = ObjectId::parse_str(e4["agent_id"].as_str().unwrap()).unwrap();
+    assert_ne!(aid4, aid3);
+}
+
+#[tokio::test]
+async fn stale_soft_deleted_temporary_tombstone_self_heals_while_converted_and_permanent_stay_soft_deleted()
+ {
+    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_services::dao::base::DaoError;
+
+    let app = enabled_app().await;
+    let s = app.seed_tenant("tinv-tombstone").await;
+    let tid = ObjectId::parse_str(&s.tenant_id).unwrap();
+
+    // 1. Pre-upgrade soft-deleted pure former-temporary tombstone self-heals on re-invite.
+    let (_, inv1) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let inv1_oid = ObjectId::parse_str(inv1["id"].as_str().unwrap()).unwrap();
+    let (_, r1) = redeem(&app, inv1["code"].as_str().unwrap(), "legacy-guest").await;
+    let (st, e1) = enroll(
+        &app,
+        r1["enrollment_token"].as_str().unwrap(),
+        "stale-temp-machine",
+    )
+    .await;
+    assert_eq!(st, 200, "{e1}");
+    let stale_aid = ObjectId::parse_str(e1["agent_id"].as_str().unwrap()).unwrap();
+
+    // Simulate pre-upgrade soft-delete + ended invite (no live/pending invites).
+    app.state
+        .fleet()
+        .agents
+        .soft_delete(tid, stale_aid)
+        .await
+        .unwrap();
+    app.db
+        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
+        .update_one(
+            doc! { "_id": inv1_oid },
+            doc! { "$set": {
+                "state": meshharbor_mod_fleet::device_invite::STATE_ENDED,
+                "ended_at": DateTime::now(),
+                "end_reason": meshharbor_mod_fleet::device_invite::REASON_REVOKED,
+                "removal_pending": false,
+            } },
+        )
+        .await
+        .unwrap();
+
+    let (_, inv2) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let (_, r2) = redeem(&app, inv2["code"].as_str().unwrap(), "fresh-guest").await;
+    let (st, e2) = enroll(
+        &app,
+        r2["enrollment_token"].as_str().unwrap(),
+        "stale-temp-machine",
+    )
+    .await;
+    assert_eq!(st, 200, "stale temp tombstone must self-heal: {e2}");
+    let fresh_aid = ObjectId::parse_str(e2["agent_id"].as_str().unwrap()).unwrap();
+    assert_ne!(fresh_aid, stale_aid);
+    assert!(matches!(
+        app.state.fleet().agents.base.find_by_id(stale_aid).await,
+        Err(DaoError::NotFound)
+    ));
+
+    // 2. Converted permanent device (`converted: true`) STILL soft-deletes on revoke and
+    //    blocks a subsequent invite for the same machine_id with 403.
+    let perm = ordinary_device(&app, &s, "converted-machine").await;
+    let conv_aid = ObjectId::parse_str(perm["agent_id"].as_str().unwrap()).unwrap();
+    let conv_resp = app
+        .auth_post(
+            &format!("/api/tenant/{}/agent/{conv_aid}/temporary", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .json(&json!({ "duration_secs": 3600 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conv_resp.status().as_u16(), 200);
+    let conv_inv_id = list(&app, &s)
+        .await
+        .into_iter()
+        .find(|row| row["agent_id"] == json!(conv_aid.to_hex()))
+        .expect("converted invite row")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rev_st = app
+        .auth_delete(
+            &format!("/api/tenant/{}/device-invite/{conv_inv_id}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(rev_st, 200);
+    let conv_row = app
+        .state
+        .fleet()
+        .agents
+        .base
+        .find_by_id(conv_aid)
+        .await
+        .expect("converted device must be soft-deleted, not hard-deleted");
+    assert!(conv_row.deleted_at.is_some());
+
+    let (_, inv3) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let (_, r3) = redeem(&app, inv3["code"].as_str().unwrap(), "blocked").await;
+    let (st, body) = enroll(
+        &app,
+        r3["enrollment_token"].as_str().unwrap(),
+        "converted-machine",
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "converted device tombstone must stay blocked from invite takeover: {body}"
+    );
+
+    // 3. Soft-deleted ordinary permanent device (no invite rows) stays blocked with 403.
+    let perm2 = ordinary_device(&app, &s, "ordinary-deleted-machine").await;
+    let perm2_aid = ObjectId::parse_str(perm2["agent_id"].as_str().unwrap()).unwrap();
+    let del_st = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{perm2_aid}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(del_st, 200);
+    assert!(
+        app.state
+            .fleet()
+            .agents
+            .base
+            .find_by_id(perm2_aid)
+            .await
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+    let (_, inv4) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let (_, r4) = redeem(&app, inv4["code"].as_str().unwrap(), "blocked-perm").await;
+    let (st, body) = enroll(
+        &app,
+        r4["enrollment_token"].as_str().unwrap(),
+        "ordinary-deleted-machine",
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "ordinary permanent tombstone must stay blocked: {body}"
+    );
+}
+
+#[tokio::test]
+async fn two_different_inviters_in_same_org_attach_cleanly() {
+    use bson::{doc, oid::ObjectId};
+    use meshharbor_services::dao::base::DaoError;
+
+    let app = enabled_app().await;
+    let s = app.seed_tenant("tinv-two-inviters").await;
+    let tid = ObjectId::parse_str(&s.tenant_id).unwrap();
+    let admin_oid = ObjectId::parse_str(&s.admin.id).unwrap();
+    let member_oid = ObjectId::parse_str(&s.member.id).unwrap();
+
+    // Grant `s.member` the same admin role as `s.admin` so two distinct inviters exist in the org.
+    let admin_membership = app
+        .db
+        .collection::<bson::Document>("tenant_members")
+        .find_one(doc! { "tenant_id": tid, "user_id": admin_oid })
+        .await
+        .unwrap()
+        .expect("admin membership");
+    let admin_roles = admin_membership.get_array("role_ids").unwrap().clone();
+    app.db
+        .collection::<bson::Document>("tenant_members")
+        .update_one(
+            doc! { "tenant_id": tid, "user_id": member_oid },
+            doc! { "$set": { "role_ids": admin_roles } },
+        )
+        .await
+        .unwrap();
+
+    let (st, inv1) = create(&app, &s, &s.admin.access_token, 3600).await;
+    assert_eq!(st, 201, "{inv1}");
+    let (st, inv2) = create(&app, &s, &s.member.access_token, 7200).await;
+    assert_eq!(st, 201, "{inv2}");
+    let id1 = inv1["id"].as_str().unwrap().to_string();
+    let id2 = inv2["id"].as_str().unwrap().to_string();
+
+    // Redeem inviter 1's code and enroll.
+    let (_, r1) = redeem(&app, inv1["code"].as_str().unwrap(), "shared-guest").await;
+    let (st, e1) = enroll(
+        &app,
+        r1["enrollment_token"].as_str().unwrap(),
+        "two-inviters-machine",
+    )
+    .await;
+    assert_eq!(st, 200, "{e1}");
+    let aid1 = ObjectId::parse_str(e1["agent_id"].as_str().unwrap()).unwrap();
+    let tok1 = e1["agent_token"].as_str().unwrap().to_string();
+
+    // Redeem inviter 2's code with `attach_token`: attaches cleanly to the same enrollment.
+    let (st, attached) = post_json(
+        &app,
+        "/api/native/device-invite/redeem",
+        None,
+        json!({
+            "code": inv2["code"].as_str().unwrap(),
+            "device_name": "shared-guest",
+            "device_os": "windows",
+            "attach_token": tok1,
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{attached}");
+    assert_eq!(attached["attached"], true);
+    assert_eq!(attached["agent_id"], e1["agent_id"]);
+
+    let view = self_view(&app, &tok1).await;
+    assert_eq!(view["grants"].as_array().unwrap().len(), 2, "{view}");
+
+    // Revoking inviter 1 keeps the device alive for inviter 2.
+    let st = app
+        .auth_delete(
+            &format!("/api/tenant/{}/device-invite/{id1}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(st, 200);
+    assert_eq!(
+        self_view(&app, &tok1).await["grants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Revoking inviter 2 removes and hard-deletes the device, freeing machine_id for re-invite.
+    let st = app
+        .auth_delete(
+            &format!("/api/tenant/{}/device-invite/{id2}", s.tenant_id),
+            &s.member.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(st, 200);
+    assert!(matches!(
+        app.state.fleet().agents.base.find_by_id(aid1).await,
+        Err(DaoError::NotFound)
+    ));
+
+    let (_, inv3) = create(&app, &s, &s.member.access_token, 3600).await;
+    let (_, r3) = redeem(&app, inv3["code"].as_str().unwrap(), "shared-guest-2").await;
+    let (st, e3) = enroll(
+        &app,
+        r3["enrollment_token"].as_str().unwrap(),
+        "two-inviters-machine",
+    )
+    .await;
+    assert_eq!(
+        st, 200,
+        "re-invite after both grants ended must succeed: {e3}"
+    );
+    assert_ne!(e3["agent_id"], e1["agent_id"]);
+}
+
+#[tokio::test]
+async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanent_enrollment() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use bson::{DateTime, doc, oid::ObjectId};
+    use meshharbor_services::dao::base::DaoError;
+    use sha2::{Digest, Sha256};
+
+    let app = TestApp::spawn_with_settings(|s| {
+        s.auth.native_device_invite_enabled = true;
+        s.auth.native_device_login_enabled = true;
+        if let Ok(url) = std::env::var("MESHHARBOR__REDIS__URL") {
+            s.redis.url = url;
+        }
+    })
+    .await;
+    let s = app.seed_tenant("tinv-stale-all-modes").await;
+    let tid = ObjectId::parse_str(&s.tenant_id).unwrap();
+    let admin_oid = ObjectId::parse_str(&s.admin.id).unwrap();
+    let member_oid = ObjectId::parse_str(&s.member.id).unwrap();
+
+    // Grant `s.member` admin roles so a DIFFERENT user can approve a personal
+    // device login into the same tenant.
+    let admin_membership = app
+        .db
+        .collection::<bson::Document>("tenant_members")
+        .find_one(doc! { "tenant_id": tid, "user_id": admin_oid })
+        .await
+        .unwrap()
+        .expect("admin membership");
+    let admin_roles = admin_membership.get_array("role_ids").unwrap().clone();
+    app.db
+        .collection::<bson::Document>("tenant_members")
+        .update_one(
+            doc! { "tenant_id": tid, "user_id": member_oid },
+            doc! { "$set": { "role_ids": admin_roles } },
+        )
+        .await
+        .unwrap();
+
+    // Helper: create a pre-upgrade soft-deleted pure former-temporary tombstone
+    // originally invited by `s.admin`.
+    async fn seed_stale_temp_tombstone(
+        app: &TestApp,
+        s: &SeededTenant,
+        tid: ObjectId,
+        machine: &str,
+    ) -> ObjectId {
+        let (_, inv) = create(app, s, &s.admin.access_token, 3600).await;
+        let inv_oid = ObjectId::parse_str(inv["id"].as_str().unwrap()).unwrap();
+        let (_, r) = redeem(app, inv["code"].as_str().unwrap(), "legacy-guest").await;
+        let (st, e) = enroll(app, r["enrollment_token"].as_str().unwrap(), machine).await;
+        assert_eq!(st, 200, "{e}");
+        let stale_aid = ObjectId::parse_str(e["agent_id"].as_str().unwrap()).unwrap();
+        app.state
+            .fleet()
+            .agents
+            .soft_delete(tid, stale_aid)
+            .await
+            .unwrap();
+        app.db
+            .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
+            .update_one(
+                doc! { "_id": inv_oid },
+                doc! { "$set": {
+                    "state": meshharbor_mod_fleet::device_invite::STATE_ENDED,
+                    "ended_at": DateTime::now(),
+                    "end_reason": meshharbor_mod_fleet::device_invite::REASON_REVOKED,
+                    "removal_pending": false,
+                } },
+            )
+            .await
+            .unwrap();
+        stale_aid
+    }
+
+    // 1. Personal login by a DIFFERENT user (`s.member`) must NOT 403 on a
+    //    stale former-temporary tombstone owned by `s.admin`; it purges the
+    //    tombstone, mints a fresh personal device, and soft-deletes on removal.
+    let stale_personal_aid =
+        seed_stale_temp_tombstone(&app, &s, tid, "stale-temp-personal-machine").await;
+
+    let verifier = "stale-tombstone-personal-verifier-0123456789abcdef";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let started: Value = app
+        .client
+        .post(app.url("/api/native/device-login"))
+        .json(&json!({
+            "device_name": "member-laptop",
+            "device_os": "linux",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let origin = app.settings.app.frontend_url.clone();
+    let dec = app
+        .auth_post("/api/native/device-login/decision", &s.member.access_token)
+        .header("Origin", &origin)
+        .json(&json!({
+            "user_code": started["user_code"].as_str().unwrap(),
+            "approve": true,
+            "tenant_id": s.tenant_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dec.status().as_u16(), 200);
+    let exchanged: Value = app
+        .client
+        .post(app.url("/api/native/device-login/exchange"))
+        .json(&json!({
+            "device_code": started["device_code"].as_str().unwrap(),
+            "code_verifier": verifier,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let personal_token = exchanged["enrollment_token"].as_str().unwrap();
+
+    let (st, enrolled_personal) = enroll(&app, personal_token, "stale-temp-personal-machine").await;
+    assert_eq!(
+        st, 200,
+        "personal login by another user must not be blocked by stale temp tombstone: {enrolled_personal}"
+    );
+    assert_eq!(enrolled_personal["personal_device"], true);
+    let personal_aid =
+        ObjectId::parse_str(enrolled_personal["agent_id"].as_str().unwrap()).unwrap();
+    assert_ne!(
+        personal_aid, stale_personal_aid,
+        "personal login must get a fresh agent_id rather than rehydrating stale temp row"
+    );
+    assert!(matches!(
+        app.state
+            .fleet()
+            .agents
+            .base
+            .find_by_id(stale_personal_aid)
+            .await,
+        Err(DaoError::NotFound)
+    ));
+    let raw_personal = app
+        .db
+        .collection::<bson::Document>("agents")
+        .find_one(doc! { "_id": personal_aid })
+        .await
+        .unwrap()
+        .expect("fresh personal device row");
+    assert_eq!(
+        raw_personal.get_object_id("personal_access_owner_id").ok(),
+        Some(member_oid)
+    );
+    let del_st = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{personal_aid}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(del_st, 200);
+    let personal_after_del = app
+        .state
+        .fleet()
+        .agents
+        .base
+        .find_by_id(personal_aid)
+        .await
+        .expect("personal device must soft-delete, not hard-delete");
+    assert!(personal_after_del.deleted_at.is_some());
+
+    // 2. Permanent org enrollment must NOT rehydrate a stale former-temporary
+    //    tombstone (which would later get hard-deleted by
+    //    `is_pure_invite_temporary_agent`); it purges the tombstone, creates a
+    //    fresh `agent_id`, and soft-deletes cleanly on removal.
+    let stale_perm_aid =
+        seed_stale_temp_tombstone(&app, &s, tid, "stale-temp-permanent-machine").await;
+    let perm = ordinary_device(&app, &s, "stale-temp-permanent-machine").await;
+    let perm_aid = ObjectId::parse_str(perm["agent_id"].as_str().unwrap()).unwrap();
+    assert_ne!(
+        perm_aid, stale_perm_aid,
+        "permanent org enrollment must not rehydrate a former-temporary agent_id"
+    );
+    assert!(matches!(
+        app.state
+            .fleet()
+            .agents
+            .base
+            .find_by_id(stale_perm_aid)
+            .await,
+        Err(DaoError::NotFound)
+    ));
+    assert!(
+        !meshharbor_mod_fleet::device_invite::is_pure_invite_temporary_agent(
+            app.state.fleet(),
+            perm_aid,
+        )
+        .await
+        .unwrap()
+    );
+    let del_perm_st = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{perm_aid}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(del_perm_st, 200);
+    let perm_after_del = app
+        .state
+        .fleet()
+        .agents
+        .base
+        .find_by_id(perm_aid)
+        .await
+        .expect("fresh permanent device must soft-delete cleanly, not hard-delete");
+    assert!(perm_after_del.deleted_at.is_some());
+
+    // 3. `hard_delete_tombstone_by_id` never deletes a live row (prevents TOCTOU
+    //    deletion of a concurrently revived row), and deletes once tombstoned.
+    let live = ordinary_device(&app, &s, "tombstone-guard-live-machine").await;
+    let live_aid = ObjectId::parse_str(live["agent_id"].as_str().unwrap()).unwrap();
+    assert!(
+        !app.state
+            .fleet()
+            .agents
+            .hard_delete_tombstone_by_id(tid, live_aid)
+            .await
+            .unwrap(),
+        "hard_delete_tombstone_by_id must refuse to delete a live row"
+    );
+    assert!(
+        app.state
+            .fleet()
+            .agents
+            .base
+            .find_by_id(live_aid)
+            .await
+            .unwrap()
+            .deleted_at
+            .is_none()
+    );
+    app.state
+        .fleet()
+        .agents
+        .soft_delete(tid, live_aid)
+        .await
+        .unwrap();
+    assert!(
+        app.state
+            .fleet()
+            .agents
+            .hard_delete_tombstone_by_id(tid, live_aid)
+            .await
+            .unwrap(),
+        "hard_delete_tombstone_by_id must delete a soft-deleted tombstone"
+    );
+    assert!(matches!(
+        app.state.fleet().agents.base.find_by_id(live_aid).await,
+        Err(DaoError::NotFound)
+    ));
 }

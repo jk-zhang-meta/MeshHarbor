@@ -288,6 +288,12 @@ impl RestartHandle {
         self.inner.accepted.get().copied()
     }
 
+    /// Arm a clean exit (code 0, no supervisor relaunch) — used when leaving
+    /// the last temporary invitation signs the machine out.
+    pub fn arm_clean_shutdown(&self) -> Result<(), i32> {
+        self.inner.accepted.set(0)
+    }
+
     /// Start the graceful shutdown of an ACCEPTED restart. Idempotent, and a
     /// no-op when nothing was accepted.
     pub fn commit(&self) {
@@ -620,24 +626,189 @@ impl DaemonState {
         self
     }
 
-    /// FR-139 — resolve `(connected, tenant_id)` for a requested org label
-    /// (`""` / `"primary"` → primary enrollment; otherwise an enabled secondary
-    /// enrollment in `self.orgs`). Returns `None` for unknown or disabled orgs
-    /// so `SelfView` reports `unknown_org` / `org_disabled` unchanged.
-    fn org_connection_and_tenant(&self, org: &str) -> Option<(bool, String)> {
+    fn temporary_markers(
+        &self,
+    ) -> std::collections::BTreeMap<String, meshharbor_node_core::device_invite::TemporaryInfo>
+    {
+        self.config_persist
+            .as_ref()
+            .map(|(path, _)| meshharbor_node_core::device_invite::read_markers(path))
+            .unwrap_or_default()
+    }
+
+    fn is_enrollment_temporary(
+        markers: &std::collections::BTreeMap<
+            String,
+            meshharbor_node_core::device_invite::TemporaryInfo,
+        >,
+        agent_id: &str,
+        is_primary: bool,
+    ) -> bool {
+        (!agent_id.is_empty() && markers.contains_key(agent_id))
+            || (is_primary
+                && markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY))
+    }
+
+    fn resolved_org_label(org: &str) -> String {
+        let label = org.trim();
+        if label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL) {
+            crate::config::PRIMARY_ORG_LABEL.to_string()
+        } else {
+            label.to_string()
+        }
+    }
+
+    fn is_org_label_temporary(&self, org: &str) -> bool {
+        let markers = self.temporary_markers();
+        if markers.is_empty() {
+            return false;
+        }
+        let label = org.trim();
+        let is_primary =
+            label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL);
+        if is_primary {
+            return Self::is_enrollment_temporary(&markers, &self.node_id, true);
+        }
+        let Some(rows) = self.orgs.as_ref().and_then(|o| o.lock().ok()) else {
+            return false;
+        };
+        rows.iter()
+            .find(|r| r.label == label)
+            .is_some_and(|r| Self::is_enrollment_temporary(&markers, &r.agent_id, r.primary))
+    }
+
+    /// Defense-in-depth self-only DevicesPage for temporary invitations: never
+    /// exposes any inviter device, overlay IP, or org name.
+    fn temporary_devices_page(
+        &self,
+        org: &str,
+        query: &tunnel_core::localapi::DevicesQuery,
+    ) -> tunnel_core::localapi::DevicesPage {
+        use tunnel_core::localapi::{DeviceRowLite, DevicesPage};
+
+        let label = org.trim();
+        let is_primary =
+            label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL);
+        let view = if is_primary {
+            self.overlay.borrow().clone()
+        } else {
+            self.org_views
+                .as_ref()
+                .and_then(|v| v.lock().ok())
+                .and_then(|v| {
+                    v.iter()
+                        .find(|(l, _)| l == label)
+                        .map(|(_, rx)| rx.borrow().clone())
+                })
+                .unwrap_or_default()
+        };
+        let self_name = self.name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let self_id = if is_primary {
+            self.node_id.clone()
+        } else {
+            self.orgs
+                .as_ref()
+                .and_then(|o| o.lock().ok())
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r.label == label)
+                        .map(|r| r.agent_id.clone())
+                })
+                .unwrap_or_default()
+        };
+        let needle = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let matches = needle.as_deref().is_none_or(|n| {
+            self_name.to_ascii_lowercase().contains(n)
+                || self_id.to_ascii_lowercase().contains(n)
+                || view
+                    .self_ip
+                    .as_deref()
+                    .is_some_and(|ip| ip.to_ascii_lowercase().contains(n))
+        });
+        let items = if matches && !self_id.is_empty() {
+            let rdp = crate::rdp_caps::current();
+            vec![DeviceRowLite {
+                kind: "agent".into(),
+                id: self_id,
+                name: self_name,
+                display_name: None,
+                os: std::env::consts::OS.to_string(),
+                version: self.version.clone(),
+                presence: if self.connected.load(Ordering::Relaxed) {
+                    "online".into()
+                } else {
+                    "offline".into()
+                },
+                is_online: self.connected.load(Ordering::Relaxed),
+                last_seen_at: String::new(),
+                overlay_ip: view.self_ip,
+                overlay_node_id: None,
+                magic_dns_name: None,
+                magic_dns_fqdn: None,
+                tags: Vec::new(),
+                reachable: true,
+                ephemeral: self.ephemeral,
+                is_self: true,
+                rdp_available: Some(rdp.available),
+                rdp_port: rdp.port,
+                rdp_cert_sha256: rdp.cert_sha256,
+                rdp_mesh_reachable: Some(rdp.available),
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        };
+        let total = items.len() as u64;
+        let per_page = if query.per_page == 0 {
+            50
+        } else {
+            query.per_page.clamp(1, 100)
+        };
+        DevicesPage {
+            org: Self::resolved_org_label(org),
+            items,
+            total,
+            page: query.page.max(1),
+            per_page,
+            total_pages: 1,
+            overlay: "ok".into(),
+            acl_mode: "unknown".into(),
+            self_node_id: None,
+            org_name: None,
+        }
+    }
+
+    /// FR-139 — resolve `(connected, tenant_id, agent_id)` for a requested org
+    /// label (`""` / `"primary"` → primary enrollment; otherwise an enabled
+    /// secondary enrollment in `self.orgs`). Returns `None` for unknown or
+    /// disabled orgs so `SelfView` reports `unknown_org` / `org_disabled` unchanged.
+    fn org_connection_and_identity(&self, org: &str) -> Option<(bool, String, String)> {
         let label = org.trim();
         let is_primary =
             label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL);
         if is_primary {
             let tid = self.tenant_id.clone()?;
-            return Some((self.connected.load(Ordering::Relaxed), tid));
+            return Some((
+                self.connected.load(Ordering::Relaxed),
+                tid,
+                self.node_id.clone(),
+            ));
         }
         let rows = self.orgs.as_ref()?.lock().ok()?;
         let row = rows.iter().find(|r| r.label == label && r.enabled)?;
         if row.tenant_id.is_empty() {
             return None;
         }
-        Some((row.connected.load(Ordering::Relaxed), row.tenant_id.clone()))
+        Some((
+            row.connected.load(Ordering::Relaxed),
+            row.tenant_id.clone(),
+            row.agent_id.clone(),
+        ))
     }
 
     /// FR-139 — synthesize a [`tunnel_core::localapi::DevicesPage`] while the
@@ -652,10 +823,12 @@ impl DaemonState {
         use std::net::Ipv4Addr;
         use tunnel_core::localapi::{DeviceRowLite, DevicesPage};
 
-        let (_connected, tenant_id) = self.org_connection_and_tenant(org)?;
+        let (_connected, tenant_id, agent_id) = self.org_connection_and_identity(org)?;
+        let org_key = crate::config::AgentConfig::runtime_org_key(&tenant_id, &agent_id);
         let label = org.trim();
         let is_primary =
             label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL);
+        let is_temporary = self.is_org_label_temporary(org);
         let view = if is_primary {
             self.overlay.borrow().clone()
         } else {
@@ -663,11 +836,14 @@ impl DaemonState {
             views.iter().find(|(l, _)| l == label)?.1.borrow().clone()
         };
 
-        let direct_peers: Vec<PeerInfo> = view
-            .peers
-            .into_iter()
-            .filter(|p| p.connection == ConnectionType::Direct)
-            .collect();
+        let direct_peers: Vec<PeerInfo> = if is_temporary {
+            Vec::new()
+        } else {
+            view.peers
+                .into_iter()
+                .filter(|p| p.connection == ConnectionType::Direct)
+                .collect()
+        };
         if direct_peers.is_empty() && view.self_ip.is_none() {
             return None;
         }
@@ -692,18 +868,12 @@ impl DaemonState {
         let (self_id, self_name) = if is_primary {
             (self.node_id.clone(), primary_name)
         } else {
-            let sec_id = self
-                .orgs
-                .as_ref()
-                .and_then(|o| o.lock().ok())
-                .and_then(|rows| {
-                    rows.iter()
-                        .find(|r| r.label == label && r.enabled)
-                        .map(|r| r.agent_id.clone())
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| tenant_id.clone());
-            let sec_name = crate::p2pctl::tenant_self_name(&tenant_id).unwrap_or(primary_name);
+            let sec_id = if !agent_id.is_empty() {
+                agent_id.clone()
+            } else {
+                tenant_id.clone()
+            };
+            let sec_name = crate::p2pctl::tenant_self_name(&org_key).unwrap_or(primary_name);
             (sec_id, sec_name)
         };
         if matches_query(&self_name, &self_id, view.self_ip.as_deref()) {
@@ -755,11 +925,11 @@ impl DaemonState {
             HashMap::new();
         if !probe_targets.is_empty() {
             let futs = probe_targets.into_iter().map(|ip| {
-                let tid = tenant_id.clone();
+                let key = org_key.clone();
                 async move {
                     let info = tokio::time::timeout(
                         Duration::from_millis(800),
-                        crate::p2pctl::query_device_info(&tid, ip, Duration::from_millis(750)),
+                        crate::p2pctl::query_device_info(&key, ip, Duration::from_millis(750)),
                     )
                     .await
                     .ok()
@@ -838,8 +1008,7 @@ impl DaemonState {
             per_page,
             total_pages,
             overlay: "ok".into(),
-            acl_mode: crate::p2pctl::tenant_acl_mode(&tenant_id)
-                .unwrap_or_else(|| "unknown".into()),
+            acl_mode: crate::p2pctl::tenant_acl_mode(&org_key).unwrap_or_else(|| "unknown".into()),
             self_node_id: None,
             org_name: None,
         })
@@ -880,15 +1049,18 @@ impl DaemonState {
 impl LocalApiState for DaemonState {
     fn status(&self) -> NodeStatus {
         let connected = self.connected.load(Ordering::Relaxed);
-        let personal_enrolled = self.config_persist.as_ref().map(|(path, _)| {
+        let markers = self.temporary_markers();
+        let personal_enrolled = self.config_persist.as_ref().map(|_| {
             if self.node_id.is_empty() {
                 false
             } else {
-                let markers = meshharbor_node_core::device_invite::read_markers(path);
-                !(markers.contains_key(&self.node_id)
-                    || markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY))
+                !Self::is_enrollment_temporary(&markers, &self.node_id, true)
             }
         });
+        let primary_org_key = crate::config::AgentConfig::runtime_org_key(
+            self.tenant_id.as_deref().unwrap_or(""),
+            &self.node_id,
+        );
         #[cfg(unix)]
         let system_privileged = Some(self.privileged);
         #[cfg(windows)]
@@ -931,9 +1103,9 @@ impl LocalApiState for DaemonState {
             overlay_ip: overlay.self_ip,
             overlay_ip6: overlay.self_ip6,
             overlay_socks5_port: overlay.overlay_socks5_port.or_else(|| {
-                self.tenant_id
-                    .as_deref()
-                    .and_then(crate::overlay_supervision::effective_socks5_port)
+                (!primary_org_key.is_empty())
+                    .then(|| crate::overlay_supervision::effective_socks5_port(&primary_org_key))
+                    .flatten()
             }),
             connected,
             // FR-51 P4 — the primary enrollment's nature, stamped at startup.
@@ -1028,29 +1200,41 @@ impl LocalApiState for DaemonState {
                     reg.lock()
                         .map(|rows| {
                             rows.iter()
-                                .map(|o| tunnel_core::localapi::OrgStatus {
-                                    label: o.label.clone(),
-                                    server_url: o.server_url.clone(),
-                                    tenant_id: (!o.tenant_id.is_empty())
-                                        .then(|| o.tenant_id.clone()),
-                                    agent_id: (!o.agent_id.is_empty()).then(|| o.agent_id.clone()),
-                                    primary: o.primary,
-                                    enabled: o.enabled,
-                                    connected: o.connected.load(Ordering::Relaxed),
-                                    terminal_error: o
-                                        .terminal_error
-                                        .lock()
-                                        .ok()
-                                        .and_then(|t| t.clone()),
-                                    updates_ignored: o.updates_ignored.load(Ordering::Relaxed),
-                                    overlay_mode:
-                                        crate::overlay_supervision::effective_overlay_mode(
-                                            &o.tenant_id,
-                                            o.overlay_mode,
+                                .map(|o| {
+                                    let org_key = crate::config::AgentConfig::runtime_org_key(
+                                        &o.tenant_id,
+                                        &o.agent_id,
+                                    );
+                                    tunnel_core::localapi::OrgStatus {
+                                        label: o.label.clone(),
+                                        server_url: o.server_url.clone(),
+                                        tenant_id: (!o.tenant_id.is_empty())
+                                            .then(|| o.tenant_id.clone()),
+                                        agent_id: (!o.agent_id.is_empty())
+                                            .then(|| o.agent_id.clone()),
+                                        primary: o.primary,
+                                        enabled: o.enabled,
+                                        connected: o.connected.load(Ordering::Relaxed),
+                                        terminal_error: o
+                                            .terminal_error
+                                            .lock()
+                                            .ok()
+                                            .and_then(|t| t.clone()),
+                                        updates_ignored: o.updates_ignored.load(Ordering::Relaxed),
+                                        overlay_mode:
+                                            crate::overlay_supervision::effective_overlay_mode(
+                                                &org_key,
+                                                o.overlay_mode,
+                                            ),
+                                        token_expires_at: crate::token_renewal::expires_at(
+                                            &o.token.get(),
                                         ),
-                                    token_expires_at: crate::token_renewal::expires_at(
-                                        &o.token.get(),
-                                    ),
+                                        temporary: Self::is_enrollment_temporary(
+                                            &markers,
+                                            &o.agent_id,
+                                            o.primary,
+                                        ),
+                                    }
                                 })
                                 .collect()
                         })
@@ -1195,11 +1379,18 @@ impl LocalApiState for DaemonState {
         // persistent overlay runtime. Retain only live `Direct` peers while
         // disconnected so `mh peers`, `mh rdp`, and Companion see reachable
         // local peers without reporting dead relay peers.
+        let markers = self.temporary_markers();
+        let primary_temporary = Self::is_enrollment_temporary(&markers, &self.node_id, true);
         let primary_connected = self.connected.load(Ordering::Relaxed);
-        let mut peers = self.overlay.borrow().peers.clone();
-        if !primary_connected {
-            peers.retain(|p| p.connection == ConnectionType::Direct);
-        }
+        let mut peers = if primary_temporary {
+            Vec::new()
+        } else {
+            let mut p = self.overlay.borrow().peers.clone();
+            if !primary_connected {
+                p.retain(|peer| peer.connection == ConnectionType::Direct);
+            }
+            p
+        };
         // Multi-org — append every SECONDARY org's mesh, labelled. Each org
         // runs its own overlay engine with a DISJOINT peer set and address
         // space, so without the label a merged list is ambiguous (the same
@@ -1215,7 +1406,7 @@ impl LocalApiState for DaemonState {
             .and_then(|views| views.lock().ok().map(|g| g.clone()))
             .unwrap_or_default();
         if !secondary_views.is_empty() {
-            let (primary_label, sec_conn_map): (String, HashMap<String, bool>) = self
+            let (primary_label, sec_meta_map): (String, HashMap<String, (bool, String)>) = self
                 .orgs
                 .as_ref()
                 .and_then(|o| o.lock().ok())
@@ -1227,19 +1418,36 @@ impl LocalApiState for DaemonState {
                         .unwrap_or_else(|| "primary".to_string());
                     let map = rows
                         .iter()
-                        .map(|r| (r.label.clone(), r.connected.load(Ordering::Relaxed)))
+                        .map(|r| {
+                            (
+                                r.label.clone(),
+                                (r.connected.load(Ordering::Relaxed), r.agent_id.clone()),
+                            )
+                        })
                         .collect();
                     (pl, map)
                 })
                 .unwrap_or_else(|| ("primary".to_string(), HashMap::new()));
-            for p in &mut peers {
-                p.org = primary_label.clone();
+            let has_non_temp_secondary = secondary_views.iter().any(|(label, _)| {
+                let sec_aid = sec_meta_map
+                    .get(label)
+                    .map(|(_, a)| a.as_str())
+                    .unwrap_or("");
+                !Self::is_enrollment_temporary(&markers, sec_aid, false)
+            });
+            if has_non_temp_secondary {
+                for p in &mut peers {
+                    p.org = primary_label.clone();
+                }
             }
             for (label, rx) in &secondary_views {
-                let sec_connected = sec_conn_map
+                let (sec_connected, sec_aid) = sec_meta_map
                     .get(label)
-                    .copied()
-                    .unwrap_or(primary_connected);
+                    .map(|(c, a)| (*c, a.as_str()))
+                    .unwrap_or((primary_connected, ""));
+                if Self::is_enrollment_temporary(&markers, sec_aid, false) {
+                    continue;
+                }
                 let mut org_peers = rx.borrow().peers.clone();
                 if !sec_connected {
                     org_peers.retain(|p| p.connection == ConnectionType::Direct);
@@ -2200,8 +2408,9 @@ impl LocalApiState for DaemonState {
     ) -> Response {
         let Some(sink) = self.tunnel_hub.sink_now() else {
             if let Some(tid) = self.tenant_id.as_deref() {
+                let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
                 return crate::p2pctl::exec_offline(
-                    tid,
+                    &org_key,
                     node,
                     shell,
                     command,
@@ -2287,8 +2496,9 @@ impl LocalApiState for DaemonState {
     ) -> Response {
         let Some(sink) = self.tunnel_hub.sink_now() else {
             if let Some(tid) = self.tenant_id.as_deref() {
+                let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
                 return crate::p2pctl::ssh_session_offline(
-                    tid,
+                    &org_key,
                     node,
                     public_key,
                     session_secs,
@@ -2368,6 +2578,9 @@ impl LocalApiState for DaemonState {
     /// the root half's, asked over its person socket
     /// ([`crate::person_socket::or_machine_view`]).
     async fn devices(&self, org: &str, query: &tunnel_core::localapi::DevicesQuery) -> Response {
+        if self.is_org_label_temporary(org) {
+            return Response::Devices(Box::new(self.temporary_devices_page(org, query)));
+        }
         let own = match &self.self_view {
             Some(view) => {
                 // FR-139 — when this org's control WS is known offline, skip
@@ -2375,7 +2588,7 @@ impl LocalApiState for DaemonState {
                 // directly from live direct overlay peers + authenticated
                 // `p2pctl::query_device_info` so `mh rdp` (1.5 s budget) and
                 // Companion stay fast without WAN.
-                if let Some((connected, _tenant)) = self.org_connection_and_tenant(org)
+                if let Some((connected, _tenant, _aid)) = self.org_connection_and_identity(org)
                     && !connected
                     && let Some(page) = self.synthesize_offline_devices_page(org, query).await
                 {
@@ -2411,6 +2624,13 @@ impl LocalApiState for DaemonState {
     /// FR-84 D5b — the mesh graph for the same set (and, FR-97 P2g, the
     /// machine's on a Mac's per-user half, as [`Self::devices`]).
     async fn mesh(&self, org: &str) -> Response {
+        if self.is_org_label_temporary(org) {
+            return Response::Mesh(Box::new(tunnel_core::localapi::MeshView {
+                org: Self::resolved_org_label(org),
+                enabled: false,
+                ..Default::default()
+            }));
+        }
         let own = match &self.self_view {
             Some(view) => view.mesh(org).await,
             None => Response::Upstream {
@@ -2435,6 +2655,12 @@ impl LocalApiState for DaemonState {
         hosts: &[String],
         interval_ms: Option<u32>,
     ) -> Response {
+        if self.is_org_label_temporary(org) {
+            return Response::GpuFleet(Box::new(tunnel_core::localapi::GpuFleetPage {
+                org: Self::resolved_org_label(org),
+                ..Default::default()
+            }));
+        }
         let own = match &self.self_view {
             Some(view) => view.gpu_fleet(org, live, wait_ms, hosts, interval_ms).await,
             None => Response::Upstream {
@@ -2455,6 +2681,13 @@ impl LocalApiState for DaemonState {
 
     /// FR-139 — per-Linux-user GPU·h usage table from `/api/agent/self/gpu/users`.
     async fn gpu_users(&self, org: &str, range: &str) -> Response {
+        if self.is_org_label_temporary(org) {
+            return Response::GpuUsers(tunnel_core::localapi::GpuUsersPage {
+                org: Self::resolved_org_label(org),
+                range: range.to_string(),
+                ..Default::default()
+            });
+        }
         let own = match &self.self_view {
             Some(view) => view.gpu_users(org, range).await,
             None => Response::Upstream {
@@ -2468,6 +2701,116 @@ impl LocalApiState for DaemonState {
             range: range.to_string(),
         };
         crate::person_socket::or_machine_view(own, req).await
+    }
+
+    async fn invitations_list(&self) -> Response {
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "this daemon has no authoritative config".into(),
+            };
+        };
+        let _guard = lock.lock().await;
+        match list_invitations_at_config(path) {
+            Ok(info) => Response::Invitations(info),
+            Err(e) => Response::Error {
+                message: format!("{e:#}"),
+            },
+        }
+    }
+
+    async fn join_invite(
+        &self,
+        code: &str,
+        device_name: Option<&str>,
+        features: Option<&serde_json::Value>,
+        server: Option<&str>,
+    ) -> Response {
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "this daemon has no authoritative config".into(),
+            };
+        };
+        let selected = match parse_invite_features_value(features) {
+            Ok(f) => f,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
+            }
+        };
+        match join_invite_at_config(path, Some(lock), code, device_name, selected, server, true)
+            .await
+        {
+            Ok(outcome) => {
+                let mut restart_triggered = false;
+                if outcome.needs_restart
+                    && let Some(restart) = self.restart.as_ref()
+                {
+                    match restart
+                        .arm_from_within("invitation changed this machine's enrollments")
+                        .await
+                    {
+                        Ok(_) => restart_triggered = true,
+                        Err(reason) => {
+                            tracing::warn!(
+                                %reason,
+                                "join_invite: restart after enrollment change was refused"
+                            );
+                        }
+                    }
+                }
+                Response::JoinInviteResult(tunnel_core::localapi::JoinInviteResult {
+                    agent_id: outcome.agent_id,
+                    invite_id: outcome.invite_id,
+                    inviter: outcome.inviter,
+                    org: outcome.org,
+                    access_until_ms: outcome.access_until_ms,
+                    attached: outcome.attached,
+                    restart_triggered,
+                })
+            }
+            Err(e) => Response::Error {
+                message: format!("{e:#}"),
+            },
+        }
+    }
+
+    async fn leave_invite(&self, invite_id: Option<&str>, all: bool) -> Response {
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "this daemon has no authoritative config".into(),
+            };
+        };
+        match leave_invite_at_config(path, Some(lock), invite_id, all).await {
+            Ok(outcome) => {
+                if let Some(restart) = self.restart.as_ref() {
+                    if outcome.signed_out {
+                        if let Err(existing_code) = restart.arm_clean_shutdown() {
+                            tracing::warn!(
+                                existing_code,
+                                "leave_invite: clean shutdown not armed because an exit code was already set"
+                            );
+                        }
+                    } else if outcome.ended_any_enrollment
+                        && let Err(reason) = restart
+                            .arm_from_within("left an invitation; reloading enrollments")
+                            .await
+                    {
+                        tracing::warn!(
+                            %reason,
+                            "leave_invite: restart after ending enrollment was refused"
+                        );
+                    }
+                }
+                Response::LeaveInviteResult {
+                    left: outcome.left,
+                    signed_out: outcome.signed_out,
+                }
+            }
+            Err(e) => Response::Error {
+                message: format!("{e:#}"),
+            },
+        }
     }
 
     /// FR-139 — recent GPU alerts received on `rc:gpu.alert` strictly newer
@@ -2778,6 +3121,578 @@ fn access_runtime_ready(
         connected && !terminal && (!required || view.is_some_and(|v| v.self_ip.is_some())),
         required,
     )
+}
+
+/// Outcome of [`join_invite_at_config`], shared by LocalAPI `JoinInvite` and
+/// offline `meshharbord join` fallback.
+#[derive(Debug, Clone)]
+pub struct JoinInviteOutcome {
+    pub agent_id: String,
+    pub invite_id: String,
+    pub inviter: String,
+    pub org: String,
+    pub access_until_ms: i64,
+    pub attached: bool,
+    pub fresh_primary: bool,
+    pub needs_restart: bool,
+}
+
+/// Outcome of [`leave_invite_at_config`], shared by LocalAPI `LeaveInvite` and
+/// offline `meshharbord leave` fallback.
+#[derive(Debug, Clone)]
+pub struct LeaveInviteOutcome {
+    pub left: usize,
+    pub left_inviters: Vec<String>,
+    pub ended_any_enrollment: bool,
+    pub signed_out: bool,
+    pub aside: Option<std::path::PathBuf>,
+}
+
+/// Parse `Request::JoinInvite.features`: `None` ⇒ all features; JSON string ⇒
+/// `device_invite::parse_features`; JSON object ⇒ `DeviceAccessFeatures`
+/// (validated via `.valid()`).
+pub fn parse_invite_features_value(
+    raw: Option<&serde_json::Value>,
+) -> anyhow::Result<meshharbor_remote_control::models::DeviceAccessFeatures> {
+    use meshharbor_node_core::device_invite;
+    use meshharbor_remote_control::models::DeviceAccessFeatures;
+
+    match raw {
+        None => Ok(DeviceAccessFeatures::all()),
+        Some(serde_json::Value::String(s)) => device_invite::parse_features(s),
+        Some(other) => {
+            let f: DeviceAccessFeatures = serde_json::from_value(other.clone())
+                .map_err(|e| anyhow::anyhow!("invalid invitation features: {e}"))?;
+            if !f.valid() {
+                anyhow::bail!("desktop control and clipboard require desktop view");
+            }
+            Ok(f)
+        }
+    }
+}
+
+/// Read active temporary invitations from `config_path` + sibling `temporary.json`.
+pub fn list_invitations_at_config(
+    config_path: &std::path::Path,
+) -> anyhow::Result<tunnel_core::localapi::InvitationsInfo> {
+    use meshharbor_node_core::device_invite;
+    use tunnel_core::localapi::{InvitationGrantSummary, InvitationsInfo};
+
+    if !config_path.exists() {
+        return Ok(InvitationsInfo::default());
+    }
+    let cfg = crate::config::load(&config_path.to_path_buf())?;
+    let markers = device_invite::read_markers(config_path);
+    let own_account = !cfg.agent_id.is_empty()
+        && !(markers.contains_key(&cfg.agent_id)
+            || markers.contains_key(device_invite::PRIMARY_KEY));
+    let mut grants = Vec::new();
+    for (aid, info) in &markers {
+        let resolved_aid = if aid == device_invite::PRIMARY_KEY {
+            cfg.agent_id.clone()
+        } else {
+            aid.clone()
+        };
+        for g in info.each() {
+            grants.push(InvitationGrantSummary {
+                agent_id: resolved_aid.clone(),
+                invite_id: g.invite_id,
+                inviter: g.inviter,
+                org: g.org,
+                access_until_ms: g.access_until_ms,
+                features: g.features.and_then(|f| serde_json::to_value(f).ok()),
+                features_revision: g.features_revision,
+                revocation_pending: g.revocation_pending,
+            });
+        }
+    }
+    grants.sort_by_key(|g| g.access_until_ms);
+    Ok(InvitationsInfo {
+        own_account,
+        grants,
+    })
+}
+
+fn config_enrollments(
+    cfg: &crate::config::AgentConfig,
+) -> Vec<(String, String, String, String, String, bool)> {
+    let mut v = vec![(
+        crate::config::PRIMARY_ORG_LABEL.to_string(),
+        cfg.server_url.clone(),
+        cfg.tenant_id.clone(),
+        cfg.agent_id.clone(),
+        cfg.agent_token.clone(),
+        true,
+    )];
+    for o in &cfg.orgs {
+        v.push((
+            o.label.clone(),
+            o.server_url.clone(),
+            o.tenant_id.clone(),
+            o.agent_id.clone(),
+            o.agent_token.clone(),
+            false,
+        ));
+    }
+    v
+}
+
+async fn link_history_for_config(config_path: &std::path::Path) {
+    use meshharbor_node_core::device_invite;
+    let history = device_invite::read_history(config_path);
+    if history.is_empty() {
+        return;
+    }
+    let Ok(cfg) = crate::config::load(&config_path.to_path_buf()) else {
+        return;
+    };
+    let markers = device_invite::read_markers(config_path);
+    for (label, server, _, agent_id, token, primary) in config_enrollments(&cfg) {
+        let temporary = markers.contains_key(&agent_id)
+            || (primary && markers.contains_key(device_invite::PRIMARY_KEY));
+        if temporary {
+            continue;
+        }
+        match device_invite::link(&server, &token, &history).await {
+            Ok(n) if n > 0 => {
+                tracing::info!(
+                    org = %label,
+                    linked = n,
+                    "invitations linked to this machine's own organization"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(org = %label, error = %e, "link: no answer"),
+        }
+    }
+}
+
+/// Redeem and apply a temporary invitation against `config_path` (used by both
+/// LocalAPI `Request::JoinInvite` and the offline `meshharbord join` fallback).
+///
+/// - Only attaches to an existing enrollment in `(server, tenant_id)` that is
+///   marked temporary in `temporary.json` (never attaches onto a personal org).
+/// - On HTTP `401` from a stale/expired/revoked offline temporary enrollment,
+///   clears the stale local entry/marker and retries fresh redemption + enroll.
+/// - Every fresh non-attached invite mints a fresh random `machine_id` so it
+///   never collides with a personal `(tenant_id, machine_id)` row.
+#[allow(clippy::too_many_arguments)]
+pub async fn join_invite_at_config(
+    config_path: &std::path::Path,
+    write_lock: Option<&crate::config::WriteLock>,
+    code: &str,
+    device_name: Option<&str>,
+    selected: meshharbor_remote_control::models::DeviceAccessFeatures,
+    server_override: Option<&str>,
+    allow_live_spawn: bool,
+) -> anyhow::Result<JoinInviteOutcome> {
+    use anyhow::Context as _;
+    use meshharbor_node_core::device_invite;
+
+    if let Some(raw_server) = server_override
+        && raw_server.chars().any(char::is_control)
+    {
+        anyhow::bail!("invalid server URL: control characters are not allowed");
+    }
+    let explicit_name = match device_name {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                anyhow::bail!("device name must not contain control characters");
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(device_invite::validate_device_name(trimmed)?)
+            }
+        }
+        None => None,
+    };
+
+    let existing = {
+        let _guard = match write_lock {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
+        crate::config::read_if_present(&config_path.to_path_buf())
+    };
+    let allow_plaintext = existing.as_ref().is_some_and(|c| c.allow_plaintext_server);
+    let raw_server = match (
+        server_override.map(str::trim).filter(|s| !s.is_empty()),
+        &existing,
+    ) {
+        (Some(s), Some(cfg))
+            if s == meshharbor_node_core::device_login::DEFAULT_SERVER
+                && !cfg.server_url.is_empty() =>
+        {
+            cfg.server_url.clone()
+        }
+        (Some(s), _) => s.to_string(),
+        (None, Some(cfg)) if !cfg.server_url.is_empty() => cfg.server_url.clone(),
+        (None, _) => meshharbor_node_core::device_login::DEFAULT_SERVER.to_string(),
+    };
+    let server = device_invite::validate_server_url(&raw_server, allow_plaintext)?;
+    let name = match explicit_name {
+        Some(n) => n,
+        None => {
+            let fallback = existing
+                .as_ref()
+                .map(|c| c.machine_name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    crate::machine::hostname().unwrap_or_else(|_| "my-device".to_string())
+                });
+            device_invite::validate_device_name(&fallback)?
+        }
+    };
+    let pv = device_invite::preview_with_plaintext(&server, code, allow_plaintext).await?;
+    if !pv.features_supported {
+        anyhow::bail!(
+            "this server cannot enforce selected invitation capabilities; update it before accepting"
+        );
+    }
+
+    // Only attach to an existing TEMPORARY enrollment in this org (never a personal enrollment).
+    let markers = device_invite::read_markers(config_path);
+    let mut here = existing.as_ref().and_then(|cfg| {
+        config_enrollments(cfg)
+            .into_iter()
+            .find(|(_, s, t, aid, _, primary)| {
+                device_invite::base(s) == device_invite::base(&server)
+                    && *t == pv.tenant_id
+                    && (markers.contains_key(aid)
+                        || (*primary && markers.contains_key(device_invite::PRIMARY_KEY)))
+            })
+    });
+
+    let mut cleared_stale_local = false;
+    let redeemed = if let Some((_, _, _, ref here_aid, ref here_tok, here_primary)) = here {
+        match device_invite::redeem_checked_with_plaintext(
+            &server,
+            code,
+            &name,
+            Some(here_tok),
+            selected,
+            allow_plaintext,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err((Some(401), _)) => {
+                tracing::warn!(
+                    agent_id = %here_aid,
+                    tenant_id = %pv.tenant_id,
+                    "join: stale/expired temporary enrollment rejected attach_token (401); clearing and enrolling fresh"
+                );
+                {
+                    let _guard = match write_lock {
+                        Some(l) => Some(l.lock().await),
+                        None => None,
+                    };
+                    let _ = device_invite::end_enrollment_locally(config_path, here_aid);
+                    let _ =
+                        device_invite::write_marker_for(config_path, here_aid, here_primary, None);
+                }
+                cleared_stale_local = true;
+                here = None;
+                device_invite::redeem_with_plaintext(
+                    &server,
+                    code,
+                    &name,
+                    None,
+                    selected,
+                    allow_plaintext,
+                )
+                .await?
+            }
+            Err((_, e)) => return Err(e),
+        }
+    } else {
+        device_invite::redeem_with_plaintext(&server, code, &name, None, selected, allow_plaintext)
+            .await?
+    };
+
+    let fresh_enrollment = if redeemed.attached {
+        None
+    } else {
+        let token = redeemed
+            .enrollment_token
+            .clone()
+            .context("the server sent no enrollment token")?;
+        // Fresh random machine_id so this invitation never collides with a
+        // personal enrollment's `(tenant_id, machine_id)` on the server.
+        let random_mid = hex::encode(rand::random::<[u8; 32]>());
+        let install = crate::enrollment::resolve_install(None, None)?;
+        let fresh = crate::enrollment::enroll_with_existing_identity(
+            crate::enrollment::EnrollInputs {
+                server_url: &server,
+                enrollment_token: &token,
+                machine_id: &random_mid,
+                machine_name: &name,
+                install: Some(install),
+            },
+            None,
+        )
+        .await
+        .context("enrolling temporary invitation")?;
+        Some(fresh)
+    };
+
+    let mut fresh_primary = false;
+    let mut needs_restart = false;
+    let (agent_id, spawned_secondary) = {
+        // Hold `write_lock` across config save, temporary marker update, and
+        // history append; drop it before the network call `link_history_for_config`.
+        let _guard = match write_lock {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
+        let (agent_id, primary, spawned_secondary) = if let Some(fresh) = fresh_enrollment {
+            let enrolled_aid = fresh.agent_id.clone();
+            let current = crate::config::read_if_present(&config_path.to_path_buf());
+            let had_existing = current.is_some();
+            let (mut cfg, _outcome) =
+                crate::enrollment::apply_enrollment(current, fresh, None, false)?;
+            if !had_existing {
+                device_invite::apply_fresh_features(&mut cfg, &selected);
+                cfg.overlay_enabled = true;
+                crate::config::save(&config_path.to_path_buf(), &cfg)
+                    .context("saving fresh invitation enrollment")?;
+                fresh_primary = true;
+                needs_restart = true;
+                (cfg.agent_id.clone(), true, None)
+            } else {
+                let Some(pos) = cfg.orgs.iter().position(|o| o.agent_id == enrolled_aid) else {
+                    anyhow::bail!("the new invitation enrollment is not in the config");
+                };
+                cfg.orgs[pos].overlay_mode = crate::config::OrgOverlayMode::Netstack;
+                let _ = crate::org_join::heal_netstack_ports(&mut cfg);
+                let entry = cfg.orgs[pos].clone();
+                crate::config::save(&config_path.to_path_buf(), &cfg)
+                    .context("saving updated multi-org invitation config")?;
+                (enrolled_aid, false, Some(entry))
+            }
+        } else {
+            let (_, _, _, aid, _, primary) =
+                here.clone().expect("attached to an enrollment we sent");
+            (aid, primary, None)
+        };
+
+        let now_ms = unix_now_ms() as i64;
+        let mut info = device_invite::marker_for(config_path, &agent_id, primary).unwrap_or(
+            device_invite::TemporaryInfo {
+                access_until_ms: 0,
+                inviter: redeemed.inviter.clone(),
+                org: redeemed.org.clone(),
+                grants: Vec::new(),
+            },
+        );
+        info.grants
+            .retain(|g| g.invite_id != redeemed.invite_id && !g.invite_id.is_empty());
+        info.grants.push(device_invite::GrantInfo {
+            invite_id: redeemed.invite_id.clone(),
+            inviter: redeemed.inviter.clone(),
+            org: redeemed.org.clone(),
+            access_until_ms: redeemed.access_until_ms,
+            features: redeemed.features,
+            features_revision: redeemed.features_revision,
+            revocation_pending: false,
+        });
+        info.access_until_ms = info.access_until_ms.max(redeemed.access_until_ms);
+        if let Err(e) =
+            device_invite::write_marker_for(config_path, &agent_id, primary, Some(&info))
+        {
+            tracing::warn!(error = %e, "join: could not record the temporary marker");
+        }
+        if !redeemed.invite_id.is_empty()
+            && let Err(e) = device_invite::append_history(
+                config_path,
+                device_invite::HistoryEntry {
+                    invite_id: redeemed.invite_id.clone(),
+                    proof: redeemed.device_proof.clone(),
+                    server_url: server.clone(),
+                    tenant_id: redeemed.tenant_id.clone(),
+                    org: redeemed.org.clone(),
+                    inviter: redeemed.inviter.clone(),
+                    access_until_ms: redeemed.access_until_ms,
+                    accepted_at_ms: now_ms,
+                },
+            )
+        {
+            tracing::warn!(error = %e, "join: could not record the invitation in the history");
+        }
+        (agent_id, spawned_secondary)
+    };
+
+    if !fresh_primary {
+        link_history_for_config(config_path).await;
+    }
+
+    if cleared_stale_local {
+        // The stale local enrollment was cleared from config.toml while its
+        // supervisor loop may still be running in-process; force a clean
+        // restart onto the reconciled config instead of live-spawning.
+        needs_restart = true;
+    } else if let Some(entry) = spawned_secondary {
+        if allow_live_spawn {
+            if !crate::org_join::spawn_org_live(entry) {
+                needs_restart = true;
+            }
+        } else {
+            needs_restart = true;
+        }
+    }
+
+    Ok(JoinInviteOutcome {
+        agent_id,
+        invite_id: redeemed.invite_id,
+        inviter: redeemed.inviter,
+        org: redeemed.org,
+        access_until_ms: redeemed.access_until_ms,
+        attached: redeemed.attached,
+        fresh_primary,
+        needs_restart,
+    })
+}
+
+/// Leave one (`invite_id`) or all (`all = true`) temporary invitations on
+/// `config_path` (shared by LocalAPI `Request::LeaveInvite` and offline
+/// `meshharbord leave` fallback).
+pub async fn leave_invite_at_config(
+    config_path: &std::path::Path,
+    write_lock: Option<&crate::config::WriteLock>,
+    invite: Option<&str>,
+    all: bool,
+) -> anyhow::Result<LeaveInviteOutcome> {
+    use anyhow::Context as _;
+    use meshharbor_node_core::device_invite;
+
+    let cfg = {
+        let _guard = match write_lock {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
+        crate::config::load(&config_path.to_path_buf()).context("this machine is not signed in")?
+    };
+
+    let mut held = Vec::new();
+    for (label, server, _, agent_id, token, primary) in config_enrollments(&cfg) {
+        let info = match device_invite::self_status(&server, &token).await {
+            Ok(i) => i,
+            Err(_) => device_invite::marker_for(config_path, &agent_id, primary),
+        };
+        if let Some(info) = info {
+            for g in info.each() {
+                held.push((
+                    label.clone(),
+                    server.clone(),
+                    agent_id.clone(),
+                    token.clone(),
+                    primary,
+                    g,
+                ));
+            }
+        }
+    }
+    if held.is_empty() {
+        anyhow::bail!(
+            "this machine holds no invitation; removing its own enrollment is the \
+             organization's call (an administrator removes it from the Devices page)"
+        );
+    }
+    let chosen: Vec<_> = match (invite, all) {
+        (Some(id), _) => held.iter().filter(|h| h.5.invite_id == id).collect(),
+        (None, true) => held.iter().collect(),
+        (None, false) if held.len() == 1 => held.iter().collect(),
+        (None, false) => {
+            anyhow::bail!(
+                "this machine holds {} invitations; specify invite_id or set all=true",
+                held.len()
+            );
+        }
+    };
+    if chosen.is_empty() {
+        anyhow::bail!(
+            "this machine holds no invitation {:?}",
+            invite.unwrap_or("")
+        );
+    }
+
+    let mut ended_enrollments: Vec<(String, bool)> = Vec::new();
+    let mut left_inviters = Vec::with_capacity(chosen.len());
+    for h in &chosen {
+        let gone = if h.5.invite_id.is_empty() {
+            crate::enrollment::self_unenroll(&h.1, &h.3)
+                .await
+                .context("the server did not accept the leave")?;
+            true
+        } else {
+            device_invite::leave_one(&h.1, &h.3, &h.5.invite_id).await?
+        };
+        left_inviters.push(if h.5.inviter.is_empty() {
+            "the organization".to_string()
+        } else {
+            h.5.inviter.clone()
+        });
+        if gone && !ended_enrollments.iter().any(|(a, _)| a == &h.2) {
+            ended_enrollments.push((h.2.clone(), h.4));
+        }
+    }
+    for h in &chosen {
+        if ended_enrollments.iter().any(|(a, _)| a == &h.2) {
+            continue;
+        }
+        if let Ok(info) = device_invite::self_status(&h.1, &h.3).await {
+            let _ = device_invite::write_marker_for(config_path, &h.2, h.4, info.as_ref());
+        }
+    }
+    let left = chosen.len();
+    if ended_enrollments.is_empty() {
+        return Ok(LeaveInviteOutcome {
+            left,
+            left_inviters,
+            ended_any_enrollment: false,
+            signed_out: false,
+            aside: None,
+        });
+    }
+
+    let _guard = match write_lock {
+        Some(l) => Some(l.lock().await),
+        None => None,
+    };
+    let latest_cfg = crate::config::load(&config_path.to_path_buf()).unwrap_or(cfg);
+    let remaining = config_enrollments(&latest_cfg);
+    let only = !remaining.is_empty()
+        && remaining
+            .iter()
+            .all(|(_, _, _, aid, _, _)| ended_enrollments.iter().any(|(e, _)| e == aid));
+    if only {
+        let aside = device_invite::end_locally(config_path)?;
+        return Ok(LeaveInviteOutcome {
+            left,
+            left_inviters,
+            ended_any_enrollment: true,
+            signed_out: true,
+            aside,
+        });
+    }
+    for (aid, _) in &ended_enrollments {
+        let done = device_invite::end_enrollment_locally(config_path, aid)?;
+        tracing::info!(?done, "leave: enrollment ended locally");
+    }
+    if let Ok(mut post_cfg) = crate::config::load(&config_path.to_path_buf())
+        && crate::org_join::heal_netstack_ports(&mut post_cfg)
+    {
+        let _ = crate::config::save(&config_path.to_path_buf(), &post_cfg);
+    }
+    Ok(LeaveInviteOutcome {
+        left,
+        left_inviters,
+        ended_any_enrollment: true,
+        signed_out: false,
+        aside: None,
+    })
 }
 
 #[cfg(test)]
@@ -4232,13 +5147,15 @@ mod tests {
     #[tokio::test]
     async fn overlay_fallback_status_surfaces_effective_mode_and_socks5_port() {
         let tenant = "tenant-f1-status";
+        let agent = "agent-f1-status";
+        let org_key = crate::config::AgentConfig::runtime_org_key(tenant, agent);
         let connected = Arc::new(AtomicBool::new(true));
         let (_tx, rx) = watch::channel(OverlayView::default());
         let reg: OrgStatusRegistry = Arc::new(Mutex::new(vec![OrgRuntime {
             label: "primary".into(),
             server_url: "https://example.invalid".into(),
             tenant_id: tenant.into(),
-            agent_id: "a1".into(),
+            agent_id: agent.into(),
             primary: true,
             enabled: true,
             connected: connected.clone(),
@@ -4248,7 +5165,7 @@ mod tests {
             token: crate::token_slot::TokenSlot::new("tok"),
         }]));
         let state = DaemonState::new(
-            "n1".into(),
+            agent.into(),
             "surface".into(),
             DaemonMode::Service,
             Some(tenant.into()),
@@ -4262,7 +5179,7 @@ mod tests {
         .with_orgs(reg);
 
         crate::overlay_supervision::record_overlay_running(
-            tenant,
+            &org_key,
             "shape-1",
             "netstack",
             Some(51080),
@@ -4273,7 +5190,7 @@ mod tests {
         assert_eq!(st.orgs[0].overlay_mode, "netstack");
 
         crate::overlay_supervision::record_overlay_failure(
-            tenant,
+            &org_key,
             "shape-1",
             "Wintun driver missing".into(),
             Instant::now(),
@@ -4284,7 +5201,7 @@ mod tests {
             "error (attempt 1, backoff 30s: Wintun driver missing)"
         );
 
-        crate::overlay_supervision::clear_org_state(tenant);
+        crate::overlay_supervision::clear_org_state(&org_key);
     }
 
     #[tokio::test]
@@ -4482,5 +5399,361 @@ mod tests {
             done_a.load(Ordering::Acquire) && done_b.load(Ordering::Acquire),
             "concurrent peers() and access_ready() deadlocked on org_views/orgs lock order"
         );
+    }
+
+    #[tokio::test]
+    async fn temporary_enrollments_hide_inviter_peers_devices_mesh_and_gpus() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.agent_id = "aid-personal".into();
+        cfg.tenant_id = "tid-same".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        // Mark secondary enrollment "aid-invite" as temporary in temporary.json.
+        device_invite::write_marker_for(
+            &cfg_path,
+            "aid-invite",
+            false,
+            Some(&TemporaryInfo {
+                access_until_ms: 1_900_000_000_000,
+                inviter: "Prof".into(),
+                org: "Lab".into(),
+                grants: vec![GrantInfo {
+                    invite_id: "0123456789abcdef01234567".into(),
+                    inviter: "Prof".into(),
+                    org: "Lab".into(),
+                    access_until_ms: 1_900_000_000_000,
+                    features: None,
+                    features_revision: 1,
+                    revocation_pending: false,
+                }],
+            }),
+        )
+        .unwrap();
+
+        let mk_peer = |node_id: &str, name: &str, ip: &str| PeerInfo {
+            node_id: node_id.into(),
+            name: name.into(),
+            org: String::new(),
+            overlay_ip: Some(ip.into()),
+            overlay_ip6: None,
+            online: true,
+            connection: ConnectionType::Direct,
+            upgrading: false,
+            stalled: false,
+            rtt_ms: None,
+            last_seen_ms: None,
+            agent_id: None,
+            relay_local: None,
+            relay_dst: None,
+            relay_kind: None,
+            relay_transport: None,
+            relay_server: None,
+            why: None,
+            probes: Vec::new(),
+            debug: None,
+        };
+        let primary_view = OverlayView {
+            self_ip: Some("100.64.0.10".into()),
+            peers: vec![mk_peer("n-own", "own-box", "100.64.0.11")],
+            ..Default::default()
+        };
+        let invite_view = OverlayView {
+            self_ip: Some("100.64.9.10".into()),
+            peers: vec![mk_peer("n-inviter", "inviter-secret-gpu", "100.64.9.99")],
+            ..Default::default()
+        };
+        let (_ptx, prx) = watch::channel(primary_view);
+        let (_itx, irx) = watch::channel(invite_view);
+        let orgs: OrgStatusRegistry = Arc::new(Mutex::new(vec![
+            OrgRuntime {
+                label: "primary".into(),
+                server_url: "https://example.invalid".into(),
+                tenant_id: "tid-same".into(),
+                agent_id: "aid-personal".into(),
+                primary: true,
+                enabled: true,
+                connected: Arc::new(AtomicBool::new(true)),
+                terminal_error: Arc::new(Mutex::new(None)),
+                updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                overlay_mode: "tun",
+                token: crate::token_slot::TokenSlot::new("tok-p"),
+            },
+            OrgRuntime {
+                label: "invite-lab".into(),
+                server_url: "https://example.invalid".into(),
+                tenant_id: "tid-same".into(),
+                agent_id: "aid-invite".into(),
+                primary: false,
+                enabled: true,
+                connected: Arc::new(AtomicBool::new(true)),
+                terminal_error: Arc::new(Mutex::new(None)),
+                updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                overlay_mode: "netstack",
+                token: crate::token_slot::TokenSlot::new("tok-i"),
+            },
+        ]));
+        let org_views: OrgViewRegistry = Arc::new(Mutex::new(vec![("invite-lab".into(), irx)]));
+        let state = DaemonState::new(
+            "aid-personal".into(),
+            "my-laptop".into(),
+            DaemonMode::Service,
+            Some("tid-same".into()),
+            Arc::new(AtomicBool::new(true)),
+            prx,
+            consent_broker("temp-hide"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("0.1.0".into()),
+            empty_rtt_cache(),
+        )
+        .with_orgs(orgs)
+        .with_org_views(org_views)
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        // 1. status() stamps `temporary` accurately.
+        let st = state.status();
+        assert_eq!(st.personal_enrolled, Some(true));
+        assert!(!st.orgs[0].temporary);
+        assert!(st.orgs[1].temporary);
+
+        // 2. peers() keeps personal primary peers and omits temporary secondary peers.
+        let peers = state.peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "own-box");
+
+        // 3. Temporary org devices/mesh/gpu_fleet/gpu_users/offline fallback never expose inviter nodes.
+        let dev_resp = state
+            .devices(
+                "invite-lab",
+                &tunnel_core::localapi::DevicesQuery::default(),
+            )
+            .await;
+        match dev_resp {
+            Response::Devices(page) => {
+                assert!(page.items.iter().all(|r| r.is_self));
+                assert!(!page.items.iter().any(|r| r.name == "inviter-secret-gpu"));
+            }
+            other => panic!("expected Devices, got {other:?}"),
+        }
+        let offline = state
+            .synthesize_offline_devices_page(
+                "invite-lab",
+                &tunnel_core::localapi::DevicesQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert!(offline.items.iter().all(|r| r.is_self));
+        assert!(matches!(
+            state.mesh("invite-lab").await,
+            Response::Mesh(m) if !m.enabled && m.nodes.is_empty()
+        ));
+        assert!(matches!(
+            state.gpu_fleet("invite-lab", false, 0, &[], None).await,
+            Response::GpuFleet(p) if p.hosts.is_empty()
+        ));
+        assert!(matches!(
+            state.gpu_users("invite-lab", "24h").await,
+            Response::GpuUsers(p) if p.users.is_empty()
+        ));
+
+        // 4. InvitationsList returns own_account=true and the active grant.
+        match state.invitations_list().await {
+            Response::Invitations(info) => {
+                assert!(info.own_account);
+                assert_eq!(info.grants.len(), 1);
+                assert_eq!(info.grants[0].agent_id, "aid-invite");
+                assert_eq!(info.grants[0].invite_id, "0123456789abcdef01234567");
+            }
+            other => panic!("expected Invitations, got {other:?}"),
+        }
+
+        // 5. When primary ITSELF is temporary, peers() returns empty.
+        device_invite::write_marker_for(
+            &cfg_path,
+            "aid-personal",
+            true,
+            Some(&TemporaryInfo {
+                access_until_ms: 1_900_000_000_000,
+                inviter: "Boss".into(),
+                org: "Org".into(),
+                grants: vec![],
+            }),
+        )
+        .unwrap();
+        assert!(state.peers().is_empty());
+        assert!(state.status().orgs[0].temporary);
+    }
+
+    #[tokio::test]
+    async fn join_invite_rejects_invalid_server_urls_and_device_names_before_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let features = meshharbor_remote_control::models::DeviceAccessFeatures::all();
+
+        for bad_server in [
+            "http://evil.example",
+            "https://user:pass@host",
+            "https://host/path?x=1",
+            "https://host#frag",
+            "ftp://host",
+            "https://host\n",
+        ] {
+            let err = join_invite_at_config(
+                &cfg_path,
+                None,
+                "1234-5678",
+                Some("valid-box"),
+                features,
+                Some(bad_server),
+                false,
+            )
+            .await
+            .expect_err("invalid server URL must be rejected");
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains("could not reach"),
+                "server {bad_server:?} attempted a network call: {msg}"
+            );
+        }
+
+        let overlong = "a".repeat(129);
+        for bad_name in ["bad\0name", "bad\nname", overlong.as_str()] {
+            let err = join_invite_at_config(
+                &cfg_path,
+                None,
+                "1234-5678",
+                Some(bad_name),
+                features,
+                Some("https://meshharbor.example"),
+                false,
+            )
+            .await
+            .expect_err("invalid device_name must be rejected");
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains("could not reach"),
+                "device_name {bad_name:?} attempted a network call: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn leave_invite_concurrent_fatal_goodbye_does_not_sign_out_personal_enrollment() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let invite_id = "0123456789abcdef01234567";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = server_url.clone();
+        cfg.tenant_id = "tid-personal".into();
+        cfg.agent_id = "aid-personal".into();
+        cfg.agent_token = "tok-personal".into();
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "invite-lab".into(),
+            server_url: server_url.clone(),
+            ws_url: None,
+            agent_token: "tok-invite".into(),
+            agent_id: "aid-invite".into(),
+            tenant_id: "tid-invite".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(1085),
+            machine_id: Some("mid-invite".into()),
+        });
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let temp_info = TemporaryInfo {
+            access_until_ms: 1_900_000_000_000,
+            inviter: "Prof".into(),
+            org: "Lab".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Prof".into(),
+                org: "Lab".into(),
+                access_until_ms: 1_900_000_000_000,
+                features: None,
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-invite", false, Some(&temp_info)).unwrap();
+
+        let cfg_path_for_srv = cfg_path.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let is_invite_tok = req.contains("Bearer tok-invite");
+                let (status, body) = if first_line.starts_with("GET /api/agent/self/temporary") {
+                    if is_invite_tok {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"temporary":true,"access_until_ms":1900000000000,"inviter":"Prof","org":"Lab","grants":[{{"invite_id":"{invite_id}","inviter":"Prof","org":"Lab","access_until_ms":1900000000000}}]}}"#
+                            ),
+                        )
+                    } else {
+                        ("200 OK", r#"{"temporary":false}"#.to_string())
+                    }
+                } else if first_line
+                    .starts_with(&format!("POST /api/agent/self/temporary/{invite_id}/leave"))
+                {
+                    // Simulate a concurrent FatalGoodbye removing `aid-invite`
+                    // from config.toml while the leave HTTP call is in flight!
+                    let _ = device_invite::end_enrollment_locally(&cfg_path_for_srv, "aid-invite");
+                    ("200 OK", r#"{"device_removed":true}"#.to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let outcome = leave_invite_at_config(&cfg_path, Some(&lock), Some(invite_id), false)
+            .await
+            .unwrap();
+        server_task.abort();
+
+        assert_eq!(outcome.left, 1);
+        assert!(outcome.ended_any_enrollment);
+        assert!(
+            !outcome.signed_out,
+            "concurrent FatalGoodbye removal of an invite must NOT sign out coexisting personal enrollment"
+        );
+        assert!(
+            cfg_path.exists(),
+            "personal enrollment config.toml must still exist"
+        );
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert_eq!(after.agent_id, "aid-personal");
+        assert!(after.orgs.is_empty());
     }
 }

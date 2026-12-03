@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Serialize)]
 pub struct StatusReport {
     pub enrolled: bool,
+    pub personal_enrolled: bool,
+    pub has_invitations: bool,
     pub agent_id: Option<String>,
     pub tenant_id: Option<String>,
     pub server_url: Option<String>,
@@ -64,7 +66,10 @@ pub async fn cmd_status() -> StatusReport {
         .await
         .unwrap_or_else(|_| status_report());
     // #1701 — the file said "not enrolled"; ask the daemon before believing it.
-    if let Some(status) = daemon_node_status().await {
+    if let Ok(mut client) = localapi::connect().await
+        && let Ok(status) = client.status().await
+    {
+        let file_was_enrolled = report.enrolled;
         report.service_running = true;
         if report.service_kind == "none"
             && status.system_privileged.or(status.privileged) == Some(true)
@@ -74,9 +79,83 @@ pub async fn cmd_status() -> StatusReport {
         if let Some(id) = daemon_identity(&status) {
             apply_daemon_identity(&mut report, id);
         }
+        let invites_info = client.invitations_list().await.ok();
+        apply_daemon_invite_status(
+            &mut report,
+            file_was_enrolled,
+            &status,
+            invites_info.as_ref(),
+        );
         report.name_sync = status.name_sync;
     }
     report
+}
+
+/// Whether a live daemon reports invited-only access (no personal enrollment,
+/// or its primary org is marked temporary).
+pub(crate) fn is_node_invited_only(node: &NodeStatus) -> bool {
+    node.personal_enrolled == Some(false)
+        || node
+            .orgs
+            .iter()
+            .find(|o| o.primary)
+            .is_some_and(|o| o.temporary)
+}
+
+/// Drop all peers when the device is invited-only, and otherwise drop any peer
+/// belonging to a temporary invitation org (`o.temporary == true`).
+fn filter_personal_peers(status: &NodeStatus, peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
+    if is_node_invited_only(status) {
+        return Vec::new();
+    }
+    let temp_orgs: std::collections::HashSet<&str> = status
+        .orgs
+        .iter()
+        .filter(|o| o.temporary)
+        .map(|o| o.label.as_str())
+        .collect();
+    if temp_orgs.is_empty() {
+        return peers;
+    }
+    peers
+        .into_iter()
+        .filter(|p| p.org.is_empty() || !temp_orgs.contains(p.org.as_str()))
+        .collect()
+}
+
+/// Reconcile `personal_enrolled` and `has_invitations` on [`StatusReport`] from
+/// the running daemon's [`NodeStatus`] and optional [`localapi::InvitationsInfo`].
+fn apply_daemon_invite_status(
+    report: &mut StatusReport,
+    file_was_enrolled: bool,
+    status: &NodeStatus,
+    invites_info: Option<&localapi::InvitationsInfo>,
+) {
+    let primary_org_temporary = status
+        .orgs
+        .iter()
+        .find(|o| o.primary)
+        .is_some_and(|o| o.temporary);
+    if let Some(pe) = status.personal_enrolled {
+        report.personal_enrolled = pe;
+    } else if let Some(info) = invites_info {
+        report.personal_enrolled = info.own_account;
+    } else if primary_org_temporary {
+        report.personal_enrolled = false;
+    } else if !file_was_enrolled && report.enrolled {
+        // Older daemon predating `personal_enrolled` and `invitations_list` with
+        // an unreadable system config: preserve pre-existing personal behavior
+        // only when the primary org is not marked temporary.
+        report.personal_enrolled = true;
+    }
+
+    if let Some(info) = invites_info {
+        report.has_invitations = !info.grants.is_empty();
+    } else if status.orgs.iter().any(|o| o.temporary)
+        || (status.personal_enrolled == Some(false) && report.enrolled)
+    {
+        report.has_invitations = true;
+    }
 }
 
 /// The blocking status-probe body — run on the blocking pool by [`cmd_status`],
@@ -84,7 +163,19 @@ pub async fn cmd_status() -> StatusReport {
 fn status_report() -> StatusReport {
     let (service_kind, service_running) = probe_service_state();
     let is_scm = service_kind == "scmService";
-    let cfg = load_optional_config(is_scm);
+    let (cfg_path, cfg) = load_optional_config(is_scm);
+    let (personal_enrolled, has_invitations) = match (&cfg_path, &cfg) {
+        (Some(path), Some(c)) => {
+            let markers = meshharbor_node_core::device_invite::read_markers(path);
+            let primary_temp = is_marked_temporary(&markers, &c.agent_id, true);
+            let has_creds = !c.server_url.trim().is_empty()
+                && !c.tenant_id.trim().is_empty()
+                && !c.agent_token.trim().is_empty();
+            let has_inv = markers.values().any(|info| !info.each().is_empty());
+            (has_creds && !primary_temp, has_inv)
+        }
+        _ => (false, false),
+    };
     // S1b — read BOTH sentinel locations (per-user + machine-global) and
     // parse message/reason; the old path-only read missed a SystemContext
     // host's machine-global sentinel entirely.
@@ -94,6 +185,8 @@ fn status_report() -> StatusReport {
         .map(|i| i.path.to_string_lossy().into_owned());
     StatusReport {
         enrolled: cfg.is_some(),
+        personal_enrolled,
+        has_invitations,
         agent_id: cfg.as_ref().map(|c| c.agent_id.clone()),
         tenant_id: cfg.as_ref().map(|c| c.tenant_id.clone()),
         server_url: cfg.as_ref().map(|c| c.server_url.clone()),
@@ -360,11 +453,16 @@ pub async fn cmd_device_view() -> DeviceView {
         }
     };
     // Peers are best-effort: a status-ok / peers-fail shouldn't blank the view.
-    let peers = match client.peers().await {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(error = %describe_io("peers", &e), "device view: peers unavailable");
-            Vec::new()
+    // Centrally drop peers when invited-only or belonging to any temporary org.
+    let peers = if is_node_invited_only(&status) {
+        Vec::new()
+    } else {
+        match client.peers().await {
+            Ok(p) => filter_personal_peers(&status, p),
+            Err(e) => {
+                tracing::warn!(error = %describe_io("peers", &e), "device view: peers unavailable");
+                Vec::new()
+            }
         }
     };
     refresh_ok(SURFACE);
@@ -415,15 +513,20 @@ pub async fn cmd_ping(
 }
 
 /// First-time enrollment flow. Args mirror the CLI's `meshharbord
-/// enroll --server --token --name`. On success writes config.toml +
-/// returns a redacted `StatusReport` (no agent_token).
+/// enroll --server --token --name`. On success writes config.toml, reloads any
+/// running daemon so live status immediately reflects `personal_enrolled: true`,
+/// and returns a redacted `StatusReport` (no agent_token).
 #[tauri::command]
 pub async fn cmd_enroll(
     server: String,
     token: String,
     device_name: String,
 ) -> Result<StatusReport, String> {
-    enroll_with_token(server, token, device_name, false).await
+    let _ = enroll_with_token(server, token, device_name, false).await?;
+    if localapi::connect().await.is_ok() {
+        reload_running_daemon("enrollment changed").await?;
+    }
+    Ok(cmd_status().await)
 }
 
 /// The device login in progress, between `cmd_login_start` and
@@ -498,8 +601,58 @@ pub(crate) fn invitations() -> Option<Invitations> {
     invitations_from(is_scm, machine_global, default)
 }
 
+pub(crate) fn is_unknown_variant_error(e: &impl std::fmt::Display) -> bool {
+    e.to_string().contains("unknown variant")
+}
+
+fn format_localapi_error(e: &impl std::fmt::Display) -> String {
+    let raw = e.to_string();
+    raw.strip_prefix("localapi error: ")
+        .unwrap_or(&raw)
+        .to_string()
+}
+
+pub(crate) fn invitations_from_localapi(info: localapi::InvitationsInfo) -> Invitations {
+    let mut grants: Vec<(String, meshharbor_node_core::device_invite::GrantInfo)> = info
+        .grants
+        .into_iter()
+        .map(|g| {
+            let features = g.features.and_then(|v| serde_json::from_value(v).ok());
+            (
+                g.agent_id,
+                meshharbor_node_core::device_invite::GrantInfo {
+                    invite_id: g.invite_id,
+                    inviter: g.inviter,
+                    org: g.org,
+                    access_until_ms: g.access_until_ms,
+                    features,
+                    features_revision: g.features_revision,
+                    revocation_pending: g.revocation_pending,
+                },
+            )
+        })
+        .collect();
+    grants.sort_by_key(|(_, g)| g.access_until_ms);
+    Invitations {
+        own_account: info.own_account,
+        grants,
+    }
+}
+
 #[tauri::command]
 pub async fn cmd_invitations() -> Result<Option<Invitations>, String> {
+    if let Ok(mut client) = localapi::connect().await {
+        match client.invitations_list().await {
+            Ok(info) => return Ok(Some(invitations_from_localapi(info))),
+            Err(e) if is_unknown_variant_error(&e) => {
+                tracing::debug!(
+                    error = %e,
+                    "daemon predates LocalAPI InvitationsList; falling back to local config"
+                );
+            }
+            Err(e) => return Err(format_localapi_error(&e)),
+        }
+    }
     tokio::task::spawn_blocking(invitations)
         .await
         .map_err(|e| e.to_string())
@@ -598,29 +751,56 @@ fn run_daemon_verb(args: &[&str]) -> Result<String, String> {
 }
 
 /// Accept an invitation (after [`cmd_join_preview`] showed it and the person
-/// said yes): the daemon's own `join --yes`, which attaches it to this
-/// machine's enrollment in that organization, adds an enrollment beside the
-/// machine's others, or (signed in nowhere) enrolls a fresh identity; records
-/// the marker; and starts or restarts the service.
+/// said yes): routes through the running daemon's LocalAPI `JoinInvite` first
+/// (so root/SYSTEM `0600` configs stay authoritative), falling back to
+/// `meshharbord join --yes` only when the daemon is unreachable or predates the
+/// verb (`unknown variant`).
 #[tauri::command]
 pub async fn cmd_join(
     code: String,
     device_name: String,
     features: String,
 ) -> Result<StatusReport, String> {
-    let features = meshharbor_node_core::device_invite::parse_features(&features)
+    let parsed_features = meshharbor_node_core::device_invite::parse_features(&features)
         .map_err(|e| e.to_string())?;
-    let features = meshharbor_node_core::device_invite::feature_names(&features);
+    let features_str = meshharbor_node_core::device_invite::feature_names(&parsed_features);
     let code = meshharbor_node_core::device_invite::normalize_code(&code)
         .ok_or_else(|| "An invite code is 8 digits, like 1234-5678.".to_string())?;
     let name = device_name.trim().to_string();
+
+    if let Ok(mut client) = localapi::connect().await {
+        let features_val = serde_json::to_value(&parsed_features).map_err(|e| e.to_string())?;
+        let name_opt = (!name.is_empty()).then_some(name.as_str());
+        match client
+            .join_invite(&code, name_opt, Some(features_val), None)
+            .await
+        {
+            Ok(res) => {
+                let mut report = cmd_status().await;
+                report.enrolled = true;
+                report.has_invitations = true;
+                if report.agent_id.is_none() && !res.agent_id.is_empty() {
+                    report.agent_id = Some(res.agent_id);
+                }
+                return Ok(report);
+            }
+            Err(e) if is_unknown_variant_error(&e) => {
+                tracing::debug!(
+                    error = %e,
+                    "daemon predates LocalAPI JoinInvite; falling back to CLI"
+                );
+            }
+            Err(e) => return Err(format_localapi_error(&e)),
+        }
+    }
+
     tokio::task::spawn_blocking(move || {
         let mut args = vec![
             "join",
             code.as_str(),
             "--yes",
             "--features",
-            features.as_str(),
+            features_str.as_str(),
         ];
         if !name.is_empty() {
             args.extend(["--name", name.as_str()]);
@@ -629,19 +809,61 @@ pub async fn cmd_join(
     })
     .await
     .map_err(|e| e.to_string())??;
-    Ok(tokio::task::spawn_blocking(status_report)
-        .await
-        .unwrap_or_else(|_| status_report()))
+    Ok(cmd_status().await)
 }
 
-/// End one invitation's access now (`meshharbord leave --invite <id>`), or,
-/// with no id, the machine's only one.
+/// Bounded settle after LocalAPI `LeaveInvite`:
+/// - When `signed_out` is `true`, wait until the dying daemon unbinds its
+///   LocalAPI endpoint so `cmd_status()` won't read stale in-memory state.
+/// - When `signed_out` is `false`, pause briefly and wait if the socket cycles
+///   during an in-process daemon restart so follow-up calls avoid transient EOF.
+async fn wait_after_leave_invite(signed_out: bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    if signed_out {
+        while Instant::now() < deadline {
+            if localapi::connect().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    while Instant::now() < deadline {
+        if let Ok(mut client) = localapi::connect().await
+            && client.status().await.is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// End one invitation's access now via LocalAPI `LeaveInvite` (falling back to
+/// `meshharbord leave` only when the daemon is unreachable or predates the
+/// verb), or, with no id, the machine's only one.
 #[tauri::command]
 pub async fn cmd_leave(invite_id: Option<String>) -> Result<(), String> {
     if let Some(id) = &invite_id
         && (id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err("not an invitation id".into());
+    }
+    if let Ok(mut client) = localapi::connect().await {
+        match client.leave_invite(invite_id.as_deref(), false).await {
+            Ok((_left, signed_out)) => {
+                drop(client);
+                wait_after_leave_invite(signed_out).await;
+                return Ok(());
+            }
+            Err(e) if is_unknown_variant_error(&e) => {
+                tracing::debug!(
+                    error = %e,
+                    "daemon predates LocalAPI LeaveInvite; falling back to CLI"
+                );
+            }
+            Err(e) => return Err(format_localapi_error(&e)),
+        }
     }
     tokio::task::spawn_blocking(move || match invite_id {
         Some(id) => run_daemon_verb(&["leave", "--invite", id.as_str()]),
@@ -1271,6 +1493,29 @@ async fn enroll_personal_device_user_mode(
         .map(|_| ())
 }
 
+/// Ask a running daemon to reload its config via supervisor restart and wait
+/// for the replacement process to answer LocalAPI.
+async fn reload_running_daemon(reason: &str) -> Result<(), String> {
+    let restart = cmd_restart_daemon(reason.to_string()).await?;
+    if !restart.started {
+        return Err(format!(
+            "Device enrolled, but the device service could not reload: {}",
+            restart
+                .refusal
+                .as_deref()
+                .unwrap_or("upgrade or restart the service manually")
+        ));
+    }
+    cmd_restart_wait(
+        restart.pid,
+        restart.started_at_ms,
+        restart.restart_by,
+        restart.restart_within_s,
+    )
+    .await?;
+    Ok(())
+}
+
 /// [`enroll_personal_device_user_mode`] with `replace` (FR-133's move),
 /// answering the notice when the old organization still lists the device.
 async fn enroll_personal_device_user_mode_with(
@@ -1290,23 +1535,7 @@ async fn enroll_personal_device_user_mode_with(
     let (_, notice) =
         enroll_with_token_opts(server, enrollment_token, resolved_name, true, replace).await?;
     if localapi::connect().await.is_ok() {
-        let restart = cmd_restart_daemon("personal account enrollment changed".into()).await?;
-        if !restart.started {
-            return Err(format!(
-                "Device enrolled, but the device service could not reload: {}",
-                restart
-                    .refusal
-                    .as_deref()
-                    .unwrap_or("upgrade or restart the service manually")
-            ));
-        }
-        cmd_restart_wait(
-            restart.pid,
-            restart.started_at_ms,
-            restart.restart_by,
-            restart.restart_within_s,
-        )
-        .await?;
+        reload_running_daemon("personal account enrollment changed").await?;
     } else {
         tokio::task::spawn_blocking(|| run_service_start().or_else(|_| run_service_install()))
             .await
@@ -1325,6 +1554,234 @@ async fn enroll_with_token(
     enroll_with_token_opts(server, token, device_name, personal_login, false)
         .await
         .map(|(report, _)| report)
+}
+
+const NETSTACK_PORTS: std::ops::RangeInclusive<u16> = 10800..=10899;
+
+fn is_marked_temporary(
+    markers: &std::collections::BTreeMap<
+        String,
+        meshharbor_node_core::device_invite::TemporaryInfo,
+    >,
+    agent_id: &str,
+    is_primary: bool,
+) -> bool {
+    (!agent_id.is_empty() && markers.contains_key(agent_id))
+        || (is_primary && markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY))
+}
+
+fn canonical_server_for_match(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => return format!("https://{}", trimmed.trim_start_matches('/')),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host = authority.to_ascii_lowercase();
+    let is_local = host == "localhost"
+        || host.starts_with("localhost:")
+        || host == "127.0.0.1"
+        || host.starts_with("127.0.0.1:")
+        || host == "[::1]"
+        || host.starts_with("[::1]:");
+    let effective_scheme = if scheme == "http" && !is_local {
+        "https"
+    } else {
+        scheme.as_str()
+    };
+    format!("{effective_scheme}://{host}{path}")
+}
+
+/// Choose `(machine_id, existing_agent_token)` for a permanent/personal
+/// enrollment without ever reusing a temporary invitation's `machine_id` or
+/// `agent_token`, so personal login in the same organization creates a distinct
+/// personal device instead of colliding (403).
+fn resolve_enroll_machine_id_and_identity<'a>(
+    path: &Path,
+    server: &str,
+    token: &str,
+    existing: Option<&'a AgentConfig>,
+    markers: &std::collections::BTreeMap<
+        String,
+        meshharbor_node_core::device_invite::TemporaryInfo,
+    >,
+) -> (String, Option<&'a str>) {
+    let existing_identity = existing.and_then(|cfg| {
+        enrollment::existing_identity_for_matching(cfg, server, token, |aid, is_prim| {
+            !is_marked_temporary(markers, aid, is_prim)
+        })
+    });
+
+    let mut temp_mids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if let Some(cfg) = existing {
+        if is_marked_temporary(markers, &cfg.agent_id, true) && !cfg.machine_id.is_empty() {
+            temp_mids.insert(cfg.machine_id.as_str());
+        }
+        let target_tenant = existing_identity
+            .is_none()
+            .then(|| enrollment::enrollment_token_tenant_id(token))
+            .flatten();
+        let target_server = target_tenant
+            .as_ref()
+            .map(|_| canonical_server_for_match(server));
+        for o in &cfg.orgs {
+            if !is_marked_temporary(markers, &o.agent_id, false) {
+                continue;
+            }
+            if let Some(mid) = o.machine_id.as_deref()
+                && !mid.is_empty()
+            {
+                temp_mids.insert(mid);
+            } else if let (Some(tenant), Some(srv)) =
+                (target_tenant.as_deref(), target_server.as_deref())
+                && o.tenant_id == tenant
+                && canonical_server_for_match(&o.server_url) == srv
+                && !cfg.machine_id.is_empty()
+            {
+                // A temporary secondary org without its own `machine_id` shares
+                // `cfg.machine_id` on the server; avoid colliding when enrolling
+                // a separate permanent identity into that same (server, tenant).
+                temp_mids.insert(cfg.machine_id.as_str());
+            }
+        }
+    }
+
+    let reusable_mid = existing
+        .filter(|cfg| !is_marked_temporary(markers, &cfg.agent_id, true))
+        .map(|cfg| cfg.machine_id.clone())
+        .filter(|mid| !mid.is_empty() && !temp_mids.contains(mid.as_str()));
+
+    let machine_id = reusable_mid.unwrap_or_else(|| {
+        let derived = meshharbor_node_core::machine::derive_machine_id(path);
+        if !temp_mids.contains(derived.as_str()) {
+            return derived;
+        }
+        for n in 1u32.. {
+            let ext = if n == 1 {
+                "personal".to_string()
+            } else {
+                format!("personal-{n}")
+            };
+            let candidate =
+                meshharbor_node_core::machine::derive_machine_id(&path.with_extension(ext));
+            if !temp_mids.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
+        unreachable!("unbounded counter always finds an unused SHA-256 digest")
+    });
+
+    (machine_id, existing_identity)
+}
+
+fn loopback_port_free(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+        return false;
+    }
+    std::net::TcpListener::bind(addr).is_ok()
+}
+
+/// Assign a non-colliding loopback SOCKS5 port in `10800..=10899` to any
+/// `Netstack` secondary org without one (e.g. a temporary invite demoted beside
+/// a newly promoted personal primary), so its overlay mesh stays reachable.
+fn heal_netstack_ports(cfg: &mut AgentConfig) {
+    let mut claimed: std::collections::HashSet<u16> = cfg
+        .orgs
+        .iter()
+        .filter_map(|o| o.netstack_socks_port)
+        .chain(cfg.netstack_socks_port)
+        .collect();
+    for org in &mut cfg.orgs {
+        if org.overlay_mode != config::OrgOverlayMode::Netstack || org.netstack_socks_port.is_some()
+        {
+            continue;
+        }
+        if let Some(port) = NETSTACK_PORTS
+            .filter(|p| !claimed.contains(p))
+            .find(|&p| loopback_port_free(p))
+        {
+            org.netstack_socks_port = Some(port);
+            claimed.insert(port);
+        }
+    }
+}
+
+/// Merge a newly enrolled config into `existing`, promoting a permanent
+/// enrollment to primary (and demoting an invited-only primary to a `Netstack`
+/// secondary org with a non-colliding SOCKS port while keeping its
+/// `temporary.json` marker intact).
+fn merge_and_promote_enrollment(
+    path: &Path,
+    existing: Option<AgentConfig>,
+    fresh_cfg: AgentConfig,
+    markers: &std::collections::BTreeMap<
+        String,
+        meshharbor_node_core::device_invite::TemporaryInfo,
+    >,
+    replace: bool,
+) -> Result<(AgentConfig, enrollment::EnrollOutcome), String> {
+    let old_primary = existing.as_ref().map(|c| c.agent_id.clone());
+    let primary_was_invited = !replace
+        && old_primary
+            .as_ref()
+            .is_some_and(|id| is_marked_temporary(markers, id, true));
+
+    let (mut cfg, outcome) = enrollment::apply_enrollment(existing, fresh_cfg, None, replace)
+        .map_err(|e| format!("Merging enrollment: {e}"))?;
+
+    match &outcome {
+        enrollment::EnrollOutcome::AppendedOrg { label }
+        | enrollment::EnrollOutcome::RefreshedOrg { label } => {
+            if let Some(org_id) = cfg.find_org(label).map(|o| o.agent_id.clone()) {
+                let _ = meshharbor_node_core::device_invite::write_marker_for(
+                    path, &org_id, false, None,
+                );
+            }
+            if primary_was_invited {
+                if let Some(org) = cfg.orgs.iter_mut().find(|o| &o.label == label) {
+                    org.overlay_mode = config::OrgOverlayMode::Netstack;
+                }
+                let label_owned = label.clone();
+                config::promote_keeping_mesh(&mut cfg, &label_owned, None)
+                    .map_err(|e| format!("Promoting own account: {e}"))?;
+                heal_netstack_ports(&mut cfg);
+                if let (Some(id), Some(info)) = (
+                    old_primary,
+                    markers.get(meshharbor_node_core::device_invite::PRIMARY_KEY),
+                ) {
+                    meshharbor_node_core::device_invite::write_marker_for(
+                        path,
+                        &id,
+                        true,
+                        Some(info),
+                    )
+                    .map_err(|e| format!("Preserving invitation marker: {e}"))?;
+                }
+            }
+        }
+        enrollment::EnrollOutcome::FreshPrimary
+        | enrollment::EnrollOutcome::RefreshedPrimary
+        | enrollment::EnrollOutcome::ReplacedPrimary => {
+            if let Some(ref old_id) = old_primary
+                && old_id != &cfg.agent_id
+            {
+                let _ =
+                    meshharbor_node_core::device_invite::write_marker_for(path, old_id, true, None);
+            }
+            let _ = meshharbor_node_core::device_invite::write_marker_for(
+                path,
+                &cfg.agent_id,
+                true,
+                None,
+            );
+        }
+    }
+
+    Ok((cfg, outcome))
 }
 
 /// [`enroll_with_token`] with `replace`: FR-133's move rebinds the PRIMARY
@@ -1361,10 +1818,14 @@ async fn enroll_with_token_opts(
     } else {
         None
     };
-    let machine_id = existing
-        .as_ref()
-        .map(|cfg| cfg.machine_id.clone())
-        .unwrap_or_else(|| meshharbor_node_core::machine::derive_machine_id(&path));
+    let markers = meshharbor_node_core::device_invite::read_markers(&path);
+    let (machine_id, existing_identity) = resolve_enroll_machine_id_and_identity(
+        &path,
+        &server,
+        &trimmed_token,
+        existing.as_ref(),
+        &markers,
+    );
     // FR-133 — a move out of the primary's organization is refused on a
     // protected or two-factor device, before the single-use token is spent.
     if let Some(cfg) = &existing
@@ -1378,7 +1839,7 @@ async fn enroll_with_token_opts(
     {
         return Err(why);
     }
-    let cfg = enrollment::enroll_with_existing_identity(
+    let fresh_cfg = enrollment::enroll_with_existing_identity(
         EnrollInputs {
             server_url: &server,
             enrollment_token: &trimmed_token,
@@ -1391,68 +1852,21 @@ async fn enroll_with_token_opts(
                 enrollment::InstallScope::Unknown,
             )),
         },
-        existing
-            .as_ref()
-            .and_then(|cfg| enrollment::existing_identity_for(cfg, &server, &trimmed_token)),
+        existing_identity,
     )
     .await
     .map_err(|e| format!("Enrollment failed: {e:#}"))?;
-    // An account login beside invitations must not discard those enrollments,
-    // and a refresh must not reset local opt-outs to fresh defaults.
-    let markers = meshharbor_node_core::device_invite::read_markers(&path);
-    let old_primary = existing.as_ref().map(|c| c.agent_id.clone());
-    let primary_was_invited = old_primary.as_ref().is_some_and(|id| {
-        markers.contains_key(id)
-            || markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY)
-    });
+    let primary_was_invited = existing
+        .as_ref()
+        .is_some_and(|c| is_marked_temporary(&markers, &c.agent_id, true));
     // FR-133 — the primary a move leaves behind (never a temporary one).
     let leaving = existing.as_ref().filter(|_| replace).and_then(|old| {
-        meshharbor_node_core::device_move::leaving_primary(old, &cfg, primary_was_invited)
+        meshharbor_node_core::device_move::leaving_primary(old, &fresh_cfg, primary_was_invited)
     });
-    let (mut cfg, outcome) = enrollment::apply_enrollment(existing, cfg, None, replace)
-        .map_err(|e| format!("Merging enrollment: {e}"))?;
-    if personal_login {
-        match &outcome {
-            enrollment::EnrollOutcome::AppendedOrg { label }
-            | enrollment::EnrollOutcome::RefreshedOrg { label } => {
-                if let Some(org_id) = cfg.find_org(label).map(|o| o.agent_id.clone()) {
-                    let _ = meshharbor_node_core::device_invite::write_marker_for(
-                        &path, &org_id, false, None,
-                    );
-                }
-                if primary_was_invited {
-                    if let Some(org) = cfg.orgs.iter_mut().find(|o| &o.label == label) {
-                        org.overlay_mode = config::OrgOverlayMode::Netstack;
-                    }
-                    let label_owned = label.clone();
-                    config::promote_keeping_mesh(&mut cfg, &label_owned, None)
-                        .map_err(|e| format!("Promoting own account: {e}"))?;
-                    if let (Some(id), Some(info)) = (
-                        old_primary,
-                        markers.get(meshharbor_node_core::device_invite::PRIMARY_KEY),
-                    ) {
-                        meshharbor_node_core::device_invite::write_marker_for(
-                            &path,
-                            &id,
-                            true,
-                            Some(info),
-                        )
-                        .map_err(|e| format!("Preserving invitation marker: {e}"))?;
-                    }
-                }
-            }
-            enrollment::EnrollOutcome::FreshPrimary
-            | enrollment::EnrollOutcome::RefreshedPrimary
-            | enrollment::EnrollOutcome::ReplacedPrimary => {
-                let _ = meshharbor_node_core::device_invite::write_marker_for(
-                    &path,
-                    &cfg.agent_id,
-                    true,
-                    None,
-                );
-            }
-        }
-    }
+    // An account login beside invitations must not discard those enrollments,
+    // and a refresh must not reset local opt-outs to fresh defaults.
+    let (cfg, outcome) =
+        merge_and_promote_enrollment(&path, existing, fresh_cfg, &markers, replace)?;
     config::save(&path, &cfg).map_err(|e| format!("Saving config: {e}"))?;
     if personal_login {
         let history = meshharbor_node_core::device_invite::read_history(&path);
@@ -2263,9 +2677,22 @@ fn primary_server_from(
 }
 
 /// S7 — open the MeshHarbor web app (this device's configured server) in
+pub(crate) async fn ensure_personal_web_access_live() -> Result<(), String> {
+    let primary_temp = tokio::task::spawn_blocking(active_primary_is_temporary)
+        .await
+        .unwrap_or(false);
+    ensure_personal_web_access(None, primary_temp)?;
+    if let Ok(mut client) = localapi::connect().await {
+        let status = client.status().await.map_err(|e| format!("status: {e}"))?;
+        ensure_personal_web_access(Some(&status), primary_temp)?;
+    }
+    Ok(())
+}
+
 /// the embedded window / browser.
 #[tauri::command]
 pub async fn cmd_open_meshharbor(app: tauri::AppHandle) -> Result<(), String> {
+    ensure_personal_web_access_live().await?;
     let url = server_origin().await?;
     open_authenticated_web(
         &app,
@@ -2274,6 +2701,33 @@ pub async fn cmd_open_meshharbor(app: tauri::AppHandle) -> Result<(), String> {
     )
     .await
     .map(|_| ())
+}
+
+const INVITED_ONLY_WEB_ERR: &str = "This device is connected through temporary invitation access only. Sign in with your own MeshHarbor account first.";
+
+fn ensure_personal_web_access(
+    live_status: Option<&NodeStatus>,
+    primary_marked_temporary: bool,
+) -> Result<(), String> {
+    if primary_marked_temporary || live_status.is_some_and(is_node_invited_only) {
+        return Err(INVITED_ONLY_WEB_ERR.to_string());
+    }
+    Ok(())
+}
+
+fn primary_config_is_temporary_at(path: &Path) -> bool {
+    let Some(cfg) = config::read_if_present(&path.to_path_buf()) else {
+        return false;
+    };
+    let markers = meshharbor_node_core::device_invite::read_markers(path);
+    is_marked_temporary(&markers, &cfg.agent_id, true)
+}
+
+fn active_primary_is_temporary() -> bool {
+    let is_scm = probe_service_state().0 == "scmService";
+    active_config_path(is_scm)
+        .ok()
+        .is_some_and(|path| primary_config_is_temporary_at(&path))
 }
 
 /// Resolve the primary organization's `(server_url, Option<tenant_id>)` for the
@@ -2296,6 +2750,9 @@ fn primary_globe_target_from(
                 .iter()
                 .find(|o| o.primary)
                 .ok_or_else(|| "This device isn't enrolled yet — no server to open.".to_string())?;
+            if primary.temporary {
+                return Err(INVITED_ONLY_WEB_ERR.to_string());
+            }
             let tid = primary
                 .tenant_id
                 .as_deref()
@@ -2320,8 +2777,25 @@ pub(crate) async fn open_network_globe_impl<R: tauri::Runtime>(
     lang: Option<String>,
     theme: Option<String>,
 ) -> Result<WebSurface, String> {
+    let live_status = match localapi::connect().await {
+        Ok(mut client) => Some(
+            client
+                .status()
+                .await
+                .map_err(|e| format!("reading device service status: {e}"))?,
+        ),
+        Err(_) => None,
+    };
+    let primary_temp = tokio::task::spawn_blocking(active_primary_is_temporary)
+        .await
+        .unwrap_or(false);
+    ensure_personal_web_access(live_status.as_ref(), primary_temp)?;
     let src = enrollment_sources().await;
-    let (server, tenant_id) = primary_globe_target_from(src.cfg.as_ref(), &src.orgs)?;
+    let orgs = live_status
+        .as_ref()
+        .map(|s| s.orgs.as_slice())
+        .unwrap_or(src.orgs.as_slice());
+    let (server, tenant_id) = primary_globe_target_from(src.cfg.as_ref(), orgs)?;
     let server_origin = crate::globe_url::validate_server_origin(&server)?;
     let fallback_lang = crate::tray_i18n::current_lang().code();
     let url = crate::globe_url::build_network_globe_url(
@@ -4375,11 +4849,16 @@ pub async fn cmd_gpu_users(
 /// rules) for the primary organization in the user's browser.
 #[tauri::command]
 pub async fn cmd_open_gpu_web(app: tauri::AppHandle) -> Result<(), String> {
-    let server = server_origin().await?;
+    let primary_temp = tokio::task::spawn_blocking(active_primary_is_temporary)
+        .await
+        .unwrap_or(false);
+    ensure_personal_web_access(None, primary_temp)?;
     let mut client = localapi::connect()
         .await
         .map_err(|e| format!("connect: {e}"))?;
     let status = client.status().await.map_err(|e| format!("status: {e}"))?;
+    ensure_personal_web_access(Some(&status), primary_temp)?;
+    let server = server_origin().await?;
     let base = server.trim_end_matches('/');
     let url = match status.tenant_id.filter(|s| !s.trim().is_empty()) {
         Some(tid) => format!("{base}/tenant/{tid}/gpu"),
@@ -4597,12 +5076,15 @@ pub(crate) fn has_personal_enrollment_for(is_scm: bool) -> bool {
     has_personal_enrollment_from(is_scm, machine_global, default)
 }
 
-fn load_optional_config(is_scm: bool) -> Option<AgentConfig> {
-    let path = active_config_path(is_scm).ok()?;
+fn load_optional_config(is_scm: bool) -> (Option<PathBuf>, Option<AgentConfig>) {
+    let Some(path) = active_config_path(is_scm).ok() else {
+        return (None, None);
+    };
     if !path.exists() {
-        return None;
+        return (Some(path), None);
     }
-    config::load(&path).ok()
+    let cfg = config::load(&path).ok();
+    (Some(path), cfg)
 }
 
 /// A `Command` that never flashes a console window on Windows. The tray is a GUI
@@ -5013,6 +5495,8 @@ mod tests {
     fn report(enrolled: bool) -> StatusReport {
         StatusReport {
             enrolled,
+            personal_enrolled: enrolled,
+            has_invitations: false,
             agent_id: enrolled.then(|| "from-file".to_string()),
             tenant_id: enrolled.then(|| "tenant-from-file".to_string()),
             server_url: enrolled.then(|| "https://file.example".to_string()),
@@ -6387,5 +6871,461 @@ mod system_login_purpose_tests {
             parse_cli_check_output("Update check could not reach the release server: dns error");
         assert_eq!(err.stage, "failed");
         assert!(err.message.as_deref().unwrap_or("").contains("dns error"));
+    }
+
+    #[test]
+    fn apply_daemon_invite_status_distinguishes_invited_only_and_personal_with_invites() {
+        let mut status: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000099",
+            "name": "root-box",
+            "version": "0.5.4",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "tenant_id": "65f000000000000000000001",
+            "connected": true,
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f000000000000000000001",
+                "agent_id": "65f000000000000000000099",
+                "primary": true,
+                "enabled": true,
+                "connected": true,
+                "temporary": true
+            }]
+        }))
+        .unwrap();
+        let invites = localapi::InvitationsInfo {
+            own_account: false,
+            grants: vec![localapi::InvitationGrantSummary {
+                agent_id: "65f000000000000000000099".into(),
+                invite_id: "65f0000000000000000000aa".into(),
+                inviter: "Alex".into(),
+                org: "Acme".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: None,
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+
+        let mut r = StatusReport {
+            enrolled: true,
+            personal_enrolled: false,
+            has_invitations: false,
+            agent_id: Some("65f000000000000000000099".into()),
+            tenant_id: Some("65f000000000000000000001".into()),
+            server_url: Some("https://mesh.example".into()),
+            device_name: Some("root-box".into()),
+            name_sync: None,
+            agent_version: "0.5.4".into(),
+            config_schema_version: None,
+            service_running: true,
+            service_kind: "scmService".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        };
+        apply_daemon_invite_status(&mut r, false, &status, Some(&invites));
+        assert!(!r.personal_enrolled);
+        assert!(r.has_invitations);
+
+        // Personal account with secondary invitation.
+        status.personal_enrolled = Some(true);
+        let personal_with_invite = localapi::InvitationsInfo {
+            own_account: true,
+            grants: invites.grants.clone(),
+        };
+        apply_daemon_invite_status(&mut r, false, &status, Some(&personal_with_invite));
+        assert!(r.personal_enrolled);
+        assert!(r.has_invitations);
+
+        // Older daemon without `personal_enrolled` or `invitations_list`: keep personal
+        // only when the primary org is not marked temporary.
+        status.personal_enrolled = None;
+        status.orgs[0].temporary = false;
+        r.personal_enrolled = false;
+        r.has_invitations = false;
+        apply_daemon_invite_status(&mut r, false, &status, None);
+        assert!(r.personal_enrolled);
+        assert!(!r.has_invitations);
+
+        // If `personal_enrolled` and `invites_info` are both absent but primary org is
+        // marked temporary, NEVER flip `personal_enrolled` to true.
+        status.personal_enrolled = None;
+        status.orgs[0].temporary = true;
+        r.personal_enrolled = false;
+        r.has_invitations = false;
+        apply_daemon_invite_status(&mut r, false, &status, None);
+        assert!(!r.personal_enrolled);
+        assert!(r.has_invitations);
+    }
+
+    #[test]
+    fn web_targets_fail_closed_when_invited_only() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, PRIMARY_KEY, TemporaryInfo};
+
+        let mut st: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000099",
+            "name": "invited-box",
+            "version": "0.5.4",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "tenant_id": "65f000000000000000000001",
+            "connected": true,
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f000000000000000000001",
+                "agent_id": "65f000000000000000000099",
+                "primary": true,
+                "enabled": true,
+                "connected": true,
+                "temporary": true
+            }]
+        }))
+        .unwrap();
+
+        assert!(ensure_personal_web_access(Some(&st), false).is_err());
+        assert!(primary_globe_target_from(None, &st.orgs).is_err());
+
+        // Daemon unreachable, primary config marked temporary in temporary.json -> fail closed.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let cfg: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://mesh.example",
+            "tenant_id": "65f000000000000000000001",
+            "agent_id": "65f000000000000000000099",
+            "agent_token": "tok",
+            "machine_id": "mid-temp-web",
+            "machine_name": "invited-box"
+        }))
+        .unwrap();
+        config::save(&cfg_path, &cfg).unwrap();
+        assert!(!primary_config_is_temporary_at(&cfg_path));
+        device_invite::write_marker_for(
+            &cfg_path,
+            PRIMARY_KEY,
+            true,
+            Some(&TemporaryInfo {
+                access_until_ms: 4_102_444_800_000,
+                inviter: "Alex".into(),
+                org: "Acme".into(),
+                grants: vec![GrantInfo {
+                    invite_id: "633333333333333333333333".into(),
+                    inviter: "Alex".into(),
+                    org: "Acme".into(),
+                    access_until_ms: 4_102_444_800_000,
+                    features: None,
+                    features_revision: 1,
+                    revocation_pending: false,
+                }],
+            }),
+        )
+        .unwrap();
+        assert!(primary_config_is_temporary_at(&cfg_path));
+        assert!(
+            ensure_personal_web_access(None, primary_config_is_temporary_at(&cfg_path)).is_err()
+        );
+
+        // Personal account passes both checks.
+        st.personal_enrolled = Some(true);
+        st.orgs[0].temporary = false;
+        assert!(ensure_personal_web_access(Some(&st), false).is_ok());
+        assert_eq!(
+            primary_globe_target_from(None, &st.orgs).unwrap(),
+            (
+                "https://mesh.example".to_string(),
+                Some("65f000000000000000000001".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn secondary_temp_org_without_machine_id_forces_distinct_personal_machine_id() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let primary_tenant = "611111111111111111111111";
+        let inviter_tenant = "6af73601241993a1ecbaa1f9";
+        let other_tenant = "699999999999999999999999";
+        let shared_mid = meshharbor_node_core::machine::derive_machine_id(&cfg_path);
+
+        let existing: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://mesh.example",
+            "tenant_id": primary_tenant,
+            "agent_id": "622222222222222222222221",
+            "agent_token": "primary-personal-token",
+            "machine_id": shared_mid,
+            "machine_name": "my-laptop",
+            "orgs": [{
+                "label": "inviter-org",
+                "server_url": "https://mesh.example/",
+                "tenant_id": inviter_tenant,
+                "agent_id": "622222222222222222222222",
+                "agent_token": "temp-secondary-token"
+            }]
+        }))
+        .unwrap();
+        config::save(&cfg_path, &existing).unwrap();
+        device_invite::write_marker_for(
+            &cfg_path,
+            "622222222222222222222222",
+            false,
+            Some(&TemporaryInfo {
+                access_until_ms: 4_102_444_800_000,
+                inviter: "Alex".into(),
+                org: "InviterOrg".into(),
+                grants: vec![GrantInfo {
+                    invite_id: "633333333333333333333333".into(),
+                    inviter: "Alex".into(),
+                    org: "InviterOrg".into(),
+                    access_until_ms: 4_102_444_800_000,
+                    features: None,
+                    features_revision: 1,
+                    revocation_pending: false,
+                }],
+            }),
+        )
+        .unwrap();
+        let markers = device_invite::read_markers(&cfg_path);
+
+        // 1. Enrolling personal into inviter's tenant (where secondary temp org has
+        //    machine_id: None) MUST derive a distinct machine_id rather than reusing shared_mid.
+        // Payload: {"tenant_id":"6af73601241993a1ecbaa1f9"}
+        let inviter_tenant_token =
+            "eyJhbGciOiJIUzI1NiJ9.eyJ0ZW5hbnRfaWQiOiI2YWY3MzYwMTI0MTk5M2ExZWNiYWExZjkifQ.sig";
+        let (mid, id) = resolve_enroll_machine_id_and_identity(
+            &cfg_path,
+            "https://mesh.example",
+            inviter_tenant_token,
+            Some(&existing),
+            &markers,
+        );
+        assert_eq!(id, None);
+        assert_ne!(
+            mid, existing.machine_id,
+            "temporary secondary org without machine_id shares cfg.machine_id and must not collide"
+        );
+
+        // 2. Enrolling into an unrelated tenant still reuses primary's machine_id.
+        // Payload: {"tenant_id":"699999999999999999999999"}
+        let other_tenant_token =
+            "eyJhbGciOiJIUzI1NiJ9.eyJ0ZW5hbnRfaWQiOiI2OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkifQ.sig";
+        let (other_mid, other_id) = resolve_enroll_machine_id_and_identity(
+            &cfg_path,
+            "https://mesh.example",
+            other_tenant_token,
+            Some(&existing),
+            &markers,
+        );
+        assert_eq!(other_id, None);
+        assert_eq!(other_mid, existing.machine_id);
+        assert_eq!(other_tenant, "699999999999999999999999");
+
+        // 3. Refreshing the personal primary (`existing_identity.is_some()`) preserves reusable_mid.
+        // Payload: {"tenant_id":"611111111111111111111111"}
+        let primary_tenant_token =
+            "eyJhbGciOiJIUzI1NiJ9.eyJ0ZW5hbnRfaWQiOiI2MTExMTExMTExMTExMTExMTExMTExMTEifQ.sig";
+        let (refresh_mid, refresh_id) = resolve_enroll_machine_id_and_identity(
+            &cfg_path,
+            "https://mesh.example",
+            primary_tenant_token,
+            Some(&existing),
+            &markers,
+        );
+        assert_eq!(refresh_id, Some("primary-personal-token"));
+        assert_eq!(refresh_mid, existing.machine_id);
+    }
+
+    #[test]
+    fn filter_personal_peers_drops_invited_only_and_temporary_org_peers() {
+        let mut status: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000099",
+            "name": "my-laptop",
+            "version": "0.5.4",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": true,
+            "tenant_id": "65f000000000000000000001",
+            "connected": true,
+            "orgs": [
+                {
+                    "label": "primary",
+                    "server_url": "https://mesh.example",
+                    "tenant_id": "65f000000000000000000001",
+                    "agent_id": "65f000000000000000000099",
+                    "primary": true,
+                    "enabled": true,
+                    "connected": true,
+                    "temporary": false
+                },
+                {
+                    "label": "inviter-org",
+                    "server_url": "https://mesh.example",
+                    "tenant_id": "65f000000000000000000002",
+                    "agent_id": "65f000000000000000000088",
+                    "primary": false,
+                    "enabled": true,
+                    "connected": true,
+                    "temporary": true
+                }
+            ]
+        }))
+        .unwrap();
+        let peers: Vec<PeerInfo> = serde_json::from_value(serde_json::json!([
+            {
+                "node_id": "p-primary",
+                "name": "own-desktop",
+                "org": "primary",
+                "overlay_ip": "100.64.0.10",
+                "online": true,
+                "connection": "direct"
+            },
+            {
+                "node_id": "p-empty",
+                "name": "own-single-org-peer",
+                "org": "",
+                "overlay_ip": "100.64.0.11",
+                "online": true,
+                "connection": "direct"
+            },
+            {
+                "node_id": "p-temp",
+                "name": "inviter-gpu-box",
+                "org": "inviter-org",
+                "overlay_ip": "100.64.9.9",
+                "online": true,
+                "connection": "direct"
+            }
+        ]))
+        .unwrap();
+
+        let kept = filter_personal_peers(&status, peers.clone());
+        let kept_ids: Vec<&str> = kept.iter().map(|p| p.node_id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["p-primary", "p-empty"]);
+
+        // Invited-only node drops every peer centrally.
+        status.personal_enrolled = Some(false);
+        assert!(filter_personal_peers(&status, peers).is_empty());
+    }
+
+    #[test]
+    fn personal_enroll_beside_same_tenant_temporary_invite_uses_distinct_machine_id_and_promotes() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let tenant = "6af73601241993a1ecbaa1f9";
+        let derived_mid = meshharbor_node_core::machine::derive_machine_id(&cfg_path);
+        let temp_agent_id = "611111111111111111111111";
+        let personal_agent_id = "622222222222222222222222";
+
+        let existing: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://mesh.example",
+            "tenant_id": tenant,
+            "agent_id": temp_agent_id,
+            "agent_token": "temp-invite-token",
+            "machine_id": derived_mid,
+            "machine_name": "invited-box",
+            "overlay_enabled": true
+        }))
+        .unwrap();
+        config::save(&cfg_path, &existing).unwrap();
+        device_invite::write_marker_for(
+            &cfg_path,
+            temp_agent_id,
+            true,
+            Some(&TemporaryInfo {
+                access_until_ms: 4_102_444_800_000,
+                inviter: "Alex".into(),
+                org: "Acme".into(),
+                grants: vec![GrantInfo {
+                    invite_id: "633333333333333333333333".into(),
+                    inviter: "Alex".into(),
+                    org: "Acme".into(),
+                    access_until_ms: 4_102_444_800_000,
+                    features: None,
+                    features_revision: 1,
+                    revocation_pending: false,
+                }],
+            }),
+        )
+        .unwrap();
+
+        // Build an unverified JWT carrying the SAME tenant_id as the temporary invite.
+        // Payload: {"tenant_id":"6af73601241993a1ecbaa1f9"} -> base64url
+        let same_tenant_token =
+            "eyJhbGciOiJIUzI1NiJ9.eyJ0ZW5hbnRfaWQiOiI2YWY3MzYwMTI0MTk5M2ExZWNiYWExZjkifQ.sig";
+        let markers = device_invite::read_markers(&cfg_path);
+        let (personal_mid, existing_identity) = resolve_enroll_machine_id_and_identity(
+            &cfg_path,
+            "https://mesh.example",
+            same_tenant_token,
+            Some(&existing),
+            &markers,
+        );
+        assert_ne!(
+            personal_mid, existing.machine_id,
+            "must mint a distinct machine_id rather than colliding with temporary invite"
+        );
+        assert_eq!(
+            existing_identity, None,
+            "must never send temporary invite agent_token as existing_identity"
+        );
+
+        let fresh_personal: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://mesh.example",
+            "tenant_id": tenant,
+            "agent_id": personal_agent_id,
+            "agent_token": "personal-account-token",
+            "machine_id": personal_mid,
+            "machine_name": "my-box",
+            "overlay_enabled": true
+        }))
+        .unwrap();
+
+        let (merged, _) = merge_and_promote_enrollment(
+            &cfg_path,
+            Some(existing.clone()),
+            fresh_personal,
+            &markers,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(merged.agent_id, personal_agent_id);
+        assert_eq!(merged.machine_id, personal_mid);
+        assert!(merged.overlay_enabled);
+        assert_eq!(merged.orgs.len(), 1);
+        assert_eq!(merged.orgs[0].agent_id, temp_agent_id);
+        assert_eq!(
+            merged.orgs[0].machine_id.as_deref(),
+            Some(existing.machine_id.as_str())
+        );
+        assert_eq!(
+            merged.orgs[0].overlay_mode,
+            config::OrgOverlayMode::Netstack
+        );
+        assert!(
+            merged.orgs[0].netstack_socks_port.is_some(),
+            "demoted temporary invite must receive a netstack SOCKS5 port"
+        );
+
+        let markers_after = device_invite::read_markers(&cfg_path);
+        assert!(
+            markers_after.contains_key(temp_agent_id),
+            "temporary marker must stay intact on demoted invite"
+        );
+        assert!(
+            !markers_after.contains_key(personal_agent_id),
+            "personal primary must not be marked temporary"
+        );
     }
 }

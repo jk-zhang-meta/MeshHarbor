@@ -136,7 +136,17 @@
 
   function agentPeers() {
     const dv = get('deviceView');
-    return ((dv && dv.peers) || []).filter((p) => p.agent_id);
+    if (window.MeshHarbor.isInvitedOnly && window.MeshHarbor.isInvitedOnly()) return [];
+    const tempOrgs = new Set(
+      ((dv && dv.status && dv.status.orgs) || [])
+        .filter((o) => o.temporary)
+        .map((o) => o.label),
+    );
+    return ((dv && dv.peers) || []).filter((p) => {
+      if (!p.agent_id) return false;
+      if (p.org && tempOrgs.has(p.org)) return false;
+      return true;
+    });
   }
 
   // agent-id (24-hex) → display name, for the routes/flows Device columns.

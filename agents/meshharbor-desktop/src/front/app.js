@@ -157,14 +157,41 @@ window.MeshHarbor = (function () {
       : t('conn.serverUnreachable', null, 'Server unreachable');
   }
 
+  function isInvitedOnly(s, dv) {
+    const st = s !== undefined ? s : state.status;
+    if (st && typeof st.personal_enrolled === 'boolean') {
+      return !!(st.enrolled && !st.personal_enrolled);
+    }
+    const view = dv !== undefined ? dv : state.deviceView;
+    const node = view && view.status;
+    if (node) {
+      if (node.personal_enrolled === false) return true;
+      if (Array.isArray(node.orgs) && node.orgs.some((o) => o.primary && o.temporary)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function paintNavVisibility() {
+    const invitedOnly = isInvitedOnly();
+    const devNav = document.querySelector('#nav a[data-view="devices"]');
+    if (devNav) devNav.hidden = invitedOnly;
+    const gpuNav = document.querySelector('#nav a[data-view="gpu"]');
+    if (gpuNav) gpuNav.hidden = invitedOnly;
+    const s = state.status;
+    const onboardNav = document.querySelector('#nav a[data-view="onboarding"]');
+    if (onboardNav && s) {
+      onboardNav.classList.toggle('nav-onboard', !s.enrolled || invitedOnly);
+    }
+  }
+
   function paintChrome() {
     const s = state.status;
     if (s) {
       setText('brand-version', 'v' + s.agent_version);
-      // A fresh install: spotlight Onboarding, since nothing works before it.
-      const onboardNav = document.querySelector('#nav a[data-view="onboarding"]');
-      if (onboardNav) onboardNav.classList.toggle('nav-onboard', !s.enrolled);
     }
+    paintNavVisibility();
     paintConnIndicator();
   }
 
@@ -195,7 +222,10 @@ window.MeshHarbor = (function () {
     applyRoute();
 
     on('status', paintChrome);
-    on('deviceView', paintConnIndicator);
+    on('deviceView', () => {
+      paintNavVisibility();
+      paintConnIndicator();
+    });
     document.addEventListener('meshharbor:lang', paintConnIndicator);
 
     void pollStatus();
@@ -215,6 +245,7 @@ window.MeshHarbor = (function () {
     fmtRelative,
     on,
     get(key) { return state[key]; },
+    isInvitedOnly,
     navigate,
     currentView,
     refreshStatus: pollStatus,

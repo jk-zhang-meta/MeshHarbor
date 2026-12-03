@@ -557,6 +557,38 @@ pub struct DevicesArgs {
 /// org's own record of the same set, asked by the daemon with the org's agent
 /// token. Search, sort and paging run on the server. `--json` is the page
 /// verbatim, without the merge.
+/// Pure default-org selector for `mh devices` / `mh gpu` / `mh nvitop`:
+/// explicit `--org` wins; otherwise if primary is a temporary invitation and
+/// an enabled non-temporary org exists, prefer that personal/permanent org.
+pub(crate) fn pick_default_org_from_status(
+    orgs: &[tunnel_core::localapi::OrgStatus],
+    explicit: Option<&str>,
+) -> String {
+    if let Some(org) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return org.to_string();
+    }
+    let primary_temp = orgs.iter().any(|o| o.primary && o.temporary);
+    if primary_temp && let Some(personal) = orgs.iter().find(|o| o.enabled && !o.temporary) {
+        return personal.label.clone();
+    }
+    String::new()
+}
+
+/// Resolve the target org label against the running daemon's `status()` when
+/// `--org` was not explicitly provided.
+pub(crate) async fn resolve_default_org(
+    client: &mut localapi::Client,
+    explicit: Option<&str>,
+) -> String {
+    if let Some(org) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return org.to_string();
+    }
+    match client.status().await {
+        Ok(st) => pick_default_org_from_status(&st.orgs, None),
+        Err(_) => String::new(),
+    }
+}
+
 pub async fn devices(args: DevicesArgs) -> Result<()> {
     let mut client = localapi::connect().await.map_err(daemon_err)?;
     let query = localapi::DevicesQuery {
@@ -566,7 +598,7 @@ pub async fn devices(args: DevicesArgs) -> Result<()> {
         sort: args.sort.clone(),
         dir: args.desc.then(|| "desc".to_string()),
     };
-    let org = args.org.clone().unwrap_or_default();
+    let org = resolve_default_org(&mut client, args.org.as_deref()).await;
     let page = client
         .devices(&org, &query)
         .await
@@ -3035,7 +3067,8 @@ fn print_orgs(orgs: &[tunnel_core::localapi::OrgStatus]) {
             m => format!("overlay {m}"),
         };
         let primary = if o.primary { " (primary)" } else { "" };
-        println!("    {:<14} {conn}, {overlay}{primary}", o.label);
+        let temp = if o.temporary { " (invitation)" } else { "" };
+        println!("    {:<14} {conn}, {overlay}{primary}{temp}", o.label);
         if let Some(err) = &o.terminal_error {
             println!("                   stopped: {err}");
         }
@@ -3050,7 +3083,7 @@ fn print_orgs(orgs: &[tunnel_core::localapi::OrgStatus]) {
     // no mesh looks exactly like healthy, and the operator has to be told.
     let dark: Vec<&str> = orgs
         .iter()
-        .filter(|o| o.enabled && o.overlay_mode == "off")
+        .filter(|o| o.enabled && !o.temporary && o.overlay_mode == "off")
         .map(|o| o.label.as_str())
         .collect();
     if !dark.is_empty() {
@@ -3079,7 +3112,7 @@ fn dark_orgs<'a>(
     peers: &[PeerInfo],
 ) -> Vec<&'a tunnel_core::localapi::OrgStatus> {
     orgs.iter()
-        .filter(|o| o.enabled && o.overlay_mode == "off")
+        .filter(|o| o.enabled && !o.temporary && o.overlay_mode == "off")
         .filter(|o| !peers.iter().any(|p| p.org == o.label))
         .collect()
 }
@@ -3665,7 +3698,37 @@ mod tests {
             updates_ignored: 0,
             overlay_mode: overlay_mode.into(),
             token_expires_at: None,
+            temporary: false,
         }
+    }
+
+    #[test]
+    fn temporary_orgs_are_excluded_from_dark_orgs_and_default_org_selection() {
+        let mut temp_primary = org("primary", "off", true);
+        temp_primary.primary = true;
+        temp_primary.temporary = true;
+        let personal = org("own-lab", "tun", true);
+        let mut temp_secondary = org("inviter-lab", "off", true);
+        temp_secondary.temporary = true;
+
+        let orgs = vec![
+            temp_primary.clone(),
+            personal.clone(),
+            temp_secondary.clone(),
+        ];
+        assert!(dark_orgs(&orgs, &[]).is_empty());
+        assert_eq!(pick_default_org_from_status(&orgs, None), "own-lab");
+        assert_eq!(
+            pick_default_org_from_status(&orgs, Some("inviter-lab")),
+            "inviter-lab"
+        );
+        // When primary is personal, default remains primary ("").
+        let mut pers_primary = org("primary", "tun", true);
+        pers_primary.primary = true;
+        assert_eq!(
+            pick_default_org_from_status(&[pers_primary, temp_secondary], None),
+            ""
+        );
     }
 
     /// FR-49 — an org with no mesh and an org with no peers must not render

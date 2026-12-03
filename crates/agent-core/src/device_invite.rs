@@ -100,6 +100,83 @@ pub fn base(server: &str) -> String {
     server.trim().trim_end_matches('/').to_string()
 }
 
+/// Maximum character length accepted for an invitation `device_name`.
+pub const MAX_DEVICE_NAME_CHARS: usize = 128;
+
+/// Strictly validate and normalize a MeshHarbor server base URL before any HTTP
+/// call (`preview` / `redeem_checked`).
+///
+/// Rejects control characters, whitespace inside the URL, non-`http(s)` schemes,
+/// missing hosts, userinfo (`user:pass@`), query strings (`?`), fragments (`#`),
+/// and non-loopback plaintext `http://` unless `allow_plaintext` is enabled.
+pub fn validate_server_url(raw: &str, allow_plaintext: bool) -> Result<String> {
+    if raw.chars().any(char::is_control) {
+        bail!("invalid server URL: control characters are not allowed");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        bail!("invalid server URL");
+    }
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        bail!("invalid server URL: must start with https:// or http://");
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains('@') || authority.contains('\\') {
+        bail!("invalid server URL: userinfo and backslashes are not allowed");
+    }
+    let url = reqwest::Url::parse(trimmed).context("invalid server URL")?;
+    if url.cannot_be_a_base() || url.host_str().is_none() {
+        bail!("invalid server URL: missing host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("invalid server URL: userinfo is not allowed");
+    }
+    if url.query().is_some() || trimmed.contains('?') {
+        bail!("invalid server URL: query strings are not allowed");
+    }
+    if url.fragment().is_some() || trimmed.contains('#') {
+        bail!("invalid server URL: fragments are not allowed");
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            let host_str = url.host_str().unwrap_or_default();
+            let parsed_loopback = host_str.eq_ignore_ascii_case("localhost")
+                || host_str
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            let is_loopback = parsed_loopback
+                && meshharbor_remote_control::server_url::is_loopback_authority(after_scheme);
+            if !allow_plaintext && !is_loopback {
+                bail!("plaintext http:// server URLs are only allowed for loopback hosts");
+            }
+        }
+        other => bail!("invalid server URL scheme {other:?}: only https:// or http:// is allowed"),
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Validate a caller-supplied device name at the invitation boundary: reject
+/// control characters (including NUL), empty names, and names exceeding
+/// [`MAX_DEVICE_NAME_CHARS`] characters.
+pub fn validate_device_name(raw: &str) -> Result<String> {
+    if raw.chars().any(char::is_control) {
+        bail!("device name must not contain control characters");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("device name must not be empty");
+    }
+    if trimmed.chars().count() > MAX_DEVICE_NAME_CHARS {
+        bail!("device name must be at most {MAX_DEVICE_NAME_CHARS} characters");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// The same vocabulary is used by the native picker and the CLI. Unknown
 /// names fail before a one-use invite is spent; an empty selection is explicit.
 pub fn parse_features(raw: &str) -> Result<DeviceAccessFeatures> {
@@ -287,11 +364,22 @@ async fn refusal(resp: reqwest::Response) -> anyhow::Error {
 
 /// `POST /api/native/device-invite/preview` — spends nothing.
 pub async fn preview(server: &str, code: &str) -> Result<Preview> {
+    preview_with_plaintext(server, code, false).await
+}
+
+/// Like [`preview`], allowing non-loopback `http://` only when the local
+/// config explicitly enables `allow_plaintext_server`.
+pub async fn preview_with_plaintext(
+    server: &str,
+    code: &str,
+    allow_plaintext: bool,
+) -> Result<Preview> {
+    let base_url = validate_server_url(server, allow_plaintext)?;
     let Some(code) = normalize_code(code) else {
         bail!("an invite code is 8 digits, like 1234-5678");
     };
     let resp = client()?
-        .post(format!("{}/api/native/device-invite/preview", base(server)))
+        .post(format!("{base_url}/api/native/device-invite/preview"))
         .json(&serde_json::json!({ "code": code }))
         .send()
         .await
@@ -314,37 +402,100 @@ pub async fn redeem(
     attach_token: Option<&str>,
     features: DeviceAccessFeatures,
 ) -> Result<Redeemed> {
+    redeem_with_plaintext(server, code, device_name, attach_token, features, false).await
+}
+
+/// Like [`redeem`], allowing non-loopback `http://` only when the local config
+/// explicitly enables `allow_plaintext_server`.
+pub async fn redeem_with_plaintext(
+    server: &str,
+    code: &str,
+    device_name: &str,
+    attach_token: Option<&str>,
+    features: DeviceAccessFeatures,
+    allow_plaintext: bool,
+) -> Result<Redeemed> {
+    redeem_checked_with_plaintext(
+        server,
+        code,
+        device_name,
+        attach_token,
+        features,
+        allow_plaintext,
+    )
+    .await
+    .map_err(|(_, e)| e)
+}
+
+/// Like [`redeem`], also returning the HTTP status code on server refusal so
+/// callers can detect a stale `attach_token` (`401`) and fall back to fresh
+/// redemption without string-matching error prose.
+pub async fn redeem_checked(
+    server: &str,
+    code: &str,
+    device_name: &str,
+    attach_token: Option<&str>,
+    features: DeviceAccessFeatures,
+) -> std::result::Result<Redeemed, (Option<u16>, anyhow::Error)> {
+    redeem_checked_with_plaintext(server, code, device_name, attach_token, features, false).await
+}
+
+/// Like [`redeem_checked`], allowing non-loopback `http://` only when the local
+/// config explicitly enables `allow_plaintext_server`.
+pub async fn redeem_checked_with_plaintext(
+    server: &str,
+    code: &str,
+    device_name: &str,
+    attach_token: Option<&str>,
+    features: DeviceAccessFeatures,
+    allow_plaintext: bool,
+) -> std::result::Result<Redeemed, (Option<u16>, anyhow::Error)> {
+    let base_url = validate_server_url(server, allow_plaintext).map_err(|e| (None, e))?;
+    let clean_name = validate_device_name(device_name).map_err(|e| (None, e))?;
     if !features.valid() {
-        bail!("desktop control and clipboard require desktop view");
+        return Err((
+            None,
+            anyhow::anyhow!("desktop control and clipboard require desktop view"),
+        ));
     }
     let Some(code) = normalize_code(code) else {
-        bail!("an invite code is 8 digits, like 1234-5678");
+        return Err((
+            None,
+            anyhow::anyhow!("an invite code is 8 digits, like 1234-5678"),
+        ));
     };
     let mut body =
-        serde_json::json!({ "code": code, "device_name": device_name, "device_os": os() });
+        serde_json::json!({ "code": code, "device_name": clean_name, "device_os": os() });
     if let Some(t) = attach_token {
         body["attach_token"] = serde_json::json!(t);
     }
-    body["features"] = serde_json::to_value(features)?;
-    let resp = client()?
-        .post(format!("{}/api/native/device-invite/redeem", base(server)))
+    body["features"] = serde_json::to_value(features).map_err(|e| (None, e.into()))?;
+    let resp = client()
+        .map_err(|e| (None, e))?
+        .post(format!("{base_url}/api/native/device-invite/redeem"))
         .json(&body)
         .send()
         .await
-        .context("could not reach the MeshHarbor server")?;
-    if resp.status().is_success() {
+        .context("could not reach the MeshHarbor server")
+        .map_err(|e| (None, e))?;
+    let status = resp.status();
+    if status.is_success() {
         let accepted: Redeemed = resp
             .json()
             .await
-            .context("unexpected answer from the server")?;
+            .context("unexpected answer from the server")
+            .map_err(|e| (None, e))?;
         if accepted.features != Some(features) {
-            bail!(
-                "the server did not confirm the selected capabilities; enrollment was not started"
-            );
+            return Err((
+                None,
+                anyhow::anyhow!(
+                    "the server did not confirm the selected capabilities; enrollment was not started"
+                ),
+            ));
         }
         return Ok(accepted);
     }
-    Err(refusal(resp).await)
+    Err((Some(status.as_u16()), refusal(resp).await))
 }
 
 /// One invitation an enrollment holds.
@@ -756,7 +907,8 @@ pub fn end_enrollment_locally(config_path: &Path, agent_id: &str) -> Result<Loca
     let path = config_path.to_path_buf();
     let mut cfg = crate::config::load(&path).context("reading the config")?;
     let markers = read_markers(config_path);
-    let outcome = if cfg.agent_id == agent_id {
+    let was_primary = cfg.agent_id == agent_id;
+    let outcome = if was_primary {
         if cfg.orgs.is_empty() {
             return Ok(LocalEnd::SignedOut(end_locally(config_path)?));
         }
@@ -779,7 +931,7 @@ pub fn end_enrollment_locally(config_path: &Path, agent_id: &str) -> Result<Loca
         return Ok(LocalEnd::NotFound);
     };
     crate::config::save(&path, &cfg).context("writing the config")?;
-    let _ = write_marker_for(config_path, agent_id, false, None);
+    let _ = write_marker_for(config_path, agent_id, was_primary, None);
     Ok(outcome)
 }
 
@@ -1102,5 +1254,109 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn validate_server_url_rejects_unsafe_inputs_and_allows_https_and_loopback() {
+        assert_eq!(
+            validate_server_url("https://meshharbor.example/", false).unwrap(),
+            "https://meshharbor.example"
+        );
+        assert_eq!(
+            validate_server_url("https://meshharbor.example/subpath/", false).unwrap(),
+            "https://meshharbor.example/subpath"
+        );
+        assert_eq!(
+            validate_server_url("http://127.0.0.1:41003/", false).unwrap(),
+            "http://127.0.0.1:41003"
+        );
+        assert_eq!(
+            validate_server_url("http://localhost:3000", false).unwrap(),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            validate_server_url("http://[::1]:8080/", false).unwrap(),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            validate_server_url("http://lab.internal:3000/", true).unwrap(),
+            "http://lab.internal:3000"
+        );
+
+        for bad in [
+            "http://evil.example",
+            "http://10.0.0.5:3000",
+            "http://127.0.0.1.evil.example",
+            "http://0x7f.1",
+            "https://user:pass@host",
+            "https://user@host",
+            "https://@host",
+            "https://host/path?x=1",
+            "https://host/path?",
+            "https://host/path#frag",
+            "https://host#",
+            "ftp://host",
+            "javascript:alert(1)",
+            "https:host",
+            "https://host\n",
+            "https://host\0",
+            "https://host with spaces",
+            "",
+        ] {
+            assert!(
+                validate_server_url(bad, false).is_err(),
+                "expected validate_server_url({bad:?}, false) to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_device_name_rejects_control_chars_empty_and_overlong() {
+        assert_eq!(validate_device_name("  my-laptop  ").unwrap(), "my-laptop");
+        let max_ok = "a".repeat(MAX_DEVICE_NAME_CHARS);
+        assert_eq!(validate_device_name(&max_ok).unwrap(), max_ok);
+
+        let too_long = "a".repeat(MAX_DEVICE_NAME_CHARS + 1);
+        assert!(validate_device_name(&too_long).is_err());
+        assert!(validate_device_name("").is_err());
+        assert!(validate_device_name("   ").is_err());
+        assert!(validate_device_name("bad\0name").is_err());
+        assert!(validate_device_name("bad\nname").is_err());
+        assert!(validate_device_name("bad\rname").is_err());
+        assert!(validate_device_name("\x1b[31mred").is_err());
+    }
+
+    #[tokio::test]
+    async fn preview_and_redeem_reject_invalid_urls_before_any_network_call() {
+        for bad in [
+            "http://evil.example",
+            "https://user:pass@host",
+            "https://host/path?x=1",
+        ] {
+            let err = preview(bad, "1234-5678")
+                .await
+                .expect_err("preview must reject bad URL");
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains("could not reach"),
+                "preview({bad:?}) attempted a network call: {msg}"
+            );
+
+            let (status, err) = redeem_checked(
+                bad,
+                "1234-5678",
+                "my-box",
+                None,
+                DeviceAccessFeatures::all(),
+            )
+            .await
+            .expect_err("redeem_checked must reject bad URL");
+            assert_eq!(status, None);
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains("could not reach"),
+                "redeem_checked({bad:?}) attempted a network call: {msg}"
+            );
+        }
     }
 }

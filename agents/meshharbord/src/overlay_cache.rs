@@ -231,23 +231,41 @@ fn load_verified_at(
     if !cache_enabled(cfg) {
         return None;
     }
-    if is_suspended(config_path, &cfg.tenant_id) {
-        warn!(tenant = %cfg.tenant_id, "overlay cache: skipping cold seed while tenant auth is suspended");
+    let org_key = cfg.org_runtime_key();
+    if is_suspended(config_path, &org_key) {
+        warn!(org = %org_key, tenant = %cfg.tenant_id, "overlay cache: skipping cold seed while enrollment auth is suspended");
         return None;
     }
-    let path = cache_path(config_path, &cfg.tenant_id)?;
+    let primary_path = cache_path(config_path, &org_key)?;
+    let path = if primary_path.exists() || org_key == cfg.tenant_id {
+        primary_path
+    } else {
+        // Read-only upgrade fallback from legacy `netmap-<tenant_id>.json`;
+        // `open_and_verify` binds `node_id` + WG key cryptographically.
+        let legacy = cache_path(config_path, &cfg.tenant_id).unwrap_or(primary_path);
+        if suspend_marker_path_for_cache(&legacy).exists() {
+            warn!(
+                org = %org_key,
+                tenant = %cfg.tenant_id,
+                path = %legacy.display(),
+                "overlay cache: skipping legacy cold seed while auth-suspension marker is present"
+            );
+            return None;
+        }
+        legacy
+    };
     let raw = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            warn!(tenant = %cfg.tenant_id, path = %path.display(), %e, "overlay cache: read failed");
+            warn!(org = %org_key, tenant = %cfg.tenant_id, path = %path.display(), %e, "overlay cache: read failed");
             return None;
         }
     };
     let envelope: SignedNetmapCache = match serde_json::from_str(&raw) {
         Ok(env) => env,
         Err(e) => {
-            warn!(tenant = %cfg.tenant_id, path = %path.display(), %e, "overlay cache: invalid envelope JSON");
+            warn!(org = %org_key, tenant = %cfg.tenant_id, path = %path.display(), %e, "overlay cache: invalid envelope JSON");
             return None;
         }
     };
@@ -265,17 +283,17 @@ fn load_verified_at(
             // learned-endpoint updates preserve the exact original authoritative
             // timestamp and revision without ever extending them.
             let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            let entry =
-                reg.writers
-                    .entry(cfg.tenant_id.clone())
-                    .or_insert_with(|| TenantWriteState {
-                        last_authoritative_at_ms: payload.last_authoritative_at_ms,
-                        last_authoritative_revision: payload.last_authoritative_revision,
-                        monotonic_clock_floor_ms: payload.monotonic_clock_floor_ms.max(now_ms),
-                        generation: 0,
-                        first_dirty_at: None,
-                        pending_timer: None,
-                    });
+            let entry = reg
+                .writers
+                .entry(org_key.clone())
+                .or_insert_with(|| TenantWriteState {
+                    last_authoritative_at_ms: payload.last_authoritative_at_ms,
+                    last_authoritative_revision: payload.last_authoritative_revision,
+                    monotonic_clock_floor_ms: payload.monotonic_clock_floor_ms.max(now_ms),
+                    generation: 0,
+                    first_dirty_at: None,
+                    pending_timer: None,
+                });
             entry.last_authoritative_at_ms = payload.last_authoritative_at_ms;
             entry.last_authoritative_revision = payload.last_authoritative_revision;
             entry.monotonic_clock_floor_ms = entry
@@ -283,6 +301,7 @@ fn load_verified_at(
                 .max(payload.monotonic_clock_floor_ms)
                 .max(now_ms);
             info!(
+                org = %org_key,
                 tenant = %cfg.tenant_id,
                 peers = payload.peers.len(),
                 revision = payload.last_authoritative_revision,
@@ -291,7 +310,7 @@ fn load_verified_at(
             Some(payload)
         }
         Err(e) => {
-            warn!(tenant = %cfg.tenant_id, path = %path.display(), %e, "overlay cache: verification refused cached netmap");
+            warn!(org = %org_key, tenant = %cfg.tenant_id, path = %path.display(), %e, "overlay cache: verification refused cached netmap");
             None
         }
     }
@@ -306,7 +325,8 @@ pub fn snapshot_sink(
     if !cache_enabled(cfg) {
         return None;
     }
-    let path = cache_path(config_path, &cfg.tenant_id)?;
+    let org_key = cfg.org_runtime_key();
+    let path = cache_path(config_path, &org_key)?;
     let tenant_id = cfg.tenant_id.clone();
     let node_id = cfg.agent_id.clone();
     let wg_secret = keypair.secret.to_bytes();
@@ -314,6 +334,7 @@ pub fn snapshot_sink(
     Some(Arc::new(move |snap: NetmapSnapshot| {
         handle_snapshot(
             &path,
+            &org_key,
             &tenant_id,
             &node_id,
             &wg_secret,
@@ -328,6 +349,7 @@ pub fn snapshot_sink(
 #[allow(clippy::too_many_arguments)]
 fn handle_snapshot(
     path: &Path,
+    org_key: &str,
     tenant_id: &str,
     node_id: &str,
     wg_secret: &[u8; 32],
@@ -339,11 +361,11 @@ fn handle_snapshot(
     let (payload, urgent_flush, effective_debounce, gen_now, authoritative) = {
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         if snap.authoritative {
-            reg.suspended.remove(tenant_id);
+            reg.suspended.remove(org_key);
         }
         let st = reg
             .writers
-            .entry(tenant_id.to_string())
+            .entry(org_key.to_string())
             .or_insert_with(|| TenantWriteState {
                 last_authoritative_at_ms: 0,
                 last_authoritative_revision: 0,
@@ -401,7 +423,7 @@ fn handle_snapshot(
 
     if authoritative {
         let marker = suspend_marker_path_for_cache(path);
-        let io_lock = tenant_io_lock(tenant_id);
+        let io_lock = tenant_io_lock(org_key);
         let _io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(marker);
     }
@@ -414,14 +436,14 @@ fn handle_snapshot(
     let sealed = match seal(wg_secret, &id, &payload) {
         Ok(s) => s,
         Err(e) => {
-            warn!(tenant = %tenant_id, %e, "overlay cache: failed to seal snapshot");
+            warn!(org = %org_key, tenant = %tenant_id, %e, "overlay cache: failed to seal snapshot");
             return;
         }
     };
     let bytes = match serde_json::to_vec(&sealed) {
         Ok(b) => b,
         Err(e) => {
-            warn!(tenant = %tenant_id, %e, "overlay cache: failed to serialize envelope");
+            warn!(org = %org_key, tenant = %tenant_id, %e, "overlay cache: failed to serialize envelope");
             return;
         }
     };
@@ -430,19 +452,19 @@ fn handle_snapshot(
         || effective_debounce.is_zero()
         || tokio::runtime::Handle::try_current().is_err()
     {
-        let io_lock = tenant_io_lock(tenant_id);
+        let io_lock = tenant_io_lock(org_key);
         let _io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let still_current = {
             let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
             reg.writers
-                .get(tenant_id)
+                .get(org_key)
                 .is_some_and(|st| st.generation == gen_now)
         };
         if !still_current {
             return;
         }
         if let Err(e) = write_private_atomic(path, &bytes) {
-            warn!(tenant = %tenant_id, path = %path.display(), %e, "overlay cache: synchronous flush failed");
+            warn!(org = %org_key, tenant = %tenant_id, path = %path.display(), %e, "overlay cache: synchronous flush failed");
             // Fail closed on authority-reducing writes: never leave a stale
             // broader-permission cache file on disk if we cannot replace it.
             if urgent_flush {
@@ -450,12 +472,13 @@ fn handle_snapshot(
             }
         } else {
             let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(st) = reg.writers.get_mut(tenant_id)
+            if let Some(st) = reg.writers.get_mut(org_key)
                 && st.generation == gen_now
             {
                 st.first_dirty_at = None;
             }
             debug!(
+                org = %org_key,
                 tenant = %tenant_id,
                 urgent_flush,
                 revision = payload.last_authoritative_revision,
@@ -466,34 +489,34 @@ fn handle_snapshot(
     }
 
     let path_owned = path.to_path_buf();
-    let tenant_owned = tenant_id.to_string();
+    let org_owned = org_key.to_string();
     let timer = tokio::spawn(async move {
         tokio::time::sleep(effective_debounce).await;
-        let io_lock = tenant_io_lock(&tenant_owned);
+        let io_lock = tenant_io_lock(&org_owned);
         let _io = io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let still_current = {
             let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
             reg.writers
-                .get(&tenant_owned)
+                .get(&org_owned)
                 .is_some_and(|st| st.generation == gen_now)
         };
         if !still_current {
             return;
         }
         if let Err(e) = write_private_atomic(&path_owned, &bytes) {
-            warn!(tenant = %tenant_owned, path = %path_owned.display(), %e, "overlay cache: debounced write failed");
+            warn!(org = %org_owned, path = %path_owned.display(), %e, "overlay cache: debounced write failed");
         } else {
             let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(st) = reg.writers.get_mut(&tenant_owned)
+            if let Some(st) = reg.writers.get_mut(&org_owned)
                 && st.generation == gen_now
             {
                 st.first_dirty_at = None;
             }
-            debug!(tenant = %tenant_owned, "overlay cache: debounced snapshot persisted");
+            debug!(org = %org_owned, "overlay cache: debounced snapshot persisted");
         }
     });
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(st) = reg.writers.get_mut(tenant_id)
+    if let Some(st) = reg.writers.get_mut(org_key)
         && st.generation == gen_now
     {
         st.pending_timer = Some(timer);
@@ -566,7 +589,7 @@ mod tests {
     fn test_cfg(tenant: &str, keypair: &WgKeypair) -> AgentConfig {
         let mut cfg = crate::config::test_fixture();
         cfg.tenant_id = tenant.to_string();
-        cfg.agent_id = "507f1f77bcf86cd799439011".to_string();
+        cfg.agent_id = format!("aid-{}", ObjectId::new().to_hex());
         cfg.overlay_enabled = true;
         cfg.overlay_wg_secret_key = Some(keypair.secret_base64());
         cfg
@@ -638,7 +661,8 @@ mod tests {
         let kp = WgKeypair::generate();
         let tenant = format!("tenant-urgent-{}", ObjectId::new().to_hex());
         let cfg = test_cfg(&tenant, &kp);
-        let path = cache_path(&cfg_path, &tenant).unwrap();
+        let org_key = cfg.org_runtime_key();
+        let path = cache_path(&cfg_path, &org_key).unwrap();
 
         let p1 = sample_peer("100.64.0.2", "peer-one");
         let p2 = sample_peer("100.64.0.3", "peer-revoked");
@@ -646,6 +670,7 @@ mod tests {
         // 1. Schedule a debounced write with 2 peers (simulates pending write).
         handle_snapshot(
             &path,
+            &org_key,
             &tenant,
             &cfg.agent_id,
             &kp.secret.to_bytes(),
@@ -666,6 +691,7 @@ mod tests {
         // 2. Immediately revoke `p2` with `urgent_flush = true`.
         handle_snapshot(
             &path,
+            &org_key,
             &tenant,
             &cfg.agent_id,
             &kp.secret.to_bytes(),
@@ -703,7 +729,7 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        delete_cache(&cfg_path, &tenant);
+        delete_cache(&cfg_path, &org_key);
     }
 
     #[test]
@@ -713,12 +739,14 @@ mod tests {
         let kp = WgKeypair::generate();
         let tenant = format!("tenant-learned-{}", ObjectId::new().to_hex());
         let cfg = test_cfg(&tenant, &kp);
-        let path = cache_path(&cfg_path, &tenant).unwrap();
+        let org_key = cfg.org_runtime_key();
+        let path = cache_path(&cfg_path, &org_key).unwrap();
         let p1 = sample_peer("100.64.0.2", "peer-one");
 
         let auth_t = 1_700_000_000_000u64;
         handle_snapshot(
             &path,
+            &org_key,
             &tenant,
             &cfg.agent_id,
             &kp.secret.to_bytes(),
@@ -748,6 +776,7 @@ mod tests {
         );
         handle_snapshot(
             &path,
+            &org_key,
             &tenant,
             &cfg.agent_id,
             &kp.secret.to_bytes(),
@@ -773,7 +802,7 @@ mod tests {
             loaded.learned_endpoints[&p1.node_id.to_hex()][0].addr,
             "192.168.50.10:43649"
         );
-        delete_cache(&cfg_path, &tenant);
+        delete_cache(&cfg_path, &org_key);
     }
 
     #[test]
@@ -783,12 +812,14 @@ mod tests {
         let kp = WgKeypair::generate();
         let tenant = format!("tenant-suspend-{}", ObjectId::new().to_hex());
         let cfg = test_cfg(&tenant, &kp);
-        let path = cache_path(&cfg_path, &tenant).unwrap();
+        let org_key = cfg.org_runtime_key();
+        let path = cache_path(&cfg_path, &org_key).unwrap();
         let p1 = sample_peer("100.64.0.2", "peer-one");
         let t0 = 1_700_000_000_000u64;
 
         handle_snapshot(
             &path,
+            &org_key,
             &tenant,
             &cfg.agent_id,
             &kp.secret.to_bytes(),
@@ -808,7 +839,7 @@ mod tests {
         assert!(path.exists());
 
         // HTTP 401 suspends seeding both in memory and across restarts without deleting file.
-        suspend_cache(&cfg_path, &tenant);
+        suspend_cache(&cfg_path, &org_key);
         assert!(load_verified_at(&cfg_path, &cfg, &kp, t0 + 1_000).is_none());
         assert!(path.exists(), "401 must NOT delete the cache file");
 
@@ -817,18 +848,62 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .suspended
-            .remove(&tenant);
+            .remove(&org_key);
         assert!(
             load_verified_at(&cfg_path, &cfg, &kp, t0 + 1_500).is_none(),
             "persisted .suspended marker must survive restart"
         );
 
         // Auth recovery re-enables seeding.
-        unsuspend_cache(&cfg_path, &tenant);
+        unsuspend_cache(&cfg_path, &org_key);
         assert!(load_verified_at(&cfg_path, &cfg, &kp, t0 + 2_000).is_some());
 
         // Goodbye / terminal refusal deletes the cache file.
-        delete_cache(&cfg_path, &tenant);
+        delete_cache(&cfg_path, &org_key);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn fr139_legacy_fallback_honors_legacy_suspended_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let kp = WgKeypair::generate();
+        let tenant = format!("tenant-legacy-susp-{}", ObjectId::new().to_hex());
+        let cfg = test_cfg(&tenant, &kp);
+        assert_ne!(cfg.org_runtime_key(), cfg.tenant_id);
+
+        // Write cache under the legacy `netmap-<tenant_id>.json` path (no new
+        // `netmap-<agent_id>.json` exists yet).
+        let legacy_path = cache_path(&cfg_path, &cfg.tenant_id).unwrap();
+        let t0 = 1_700_000_000_000u64;
+        handle_snapshot(
+            &legacy_path,
+            &cfg.tenant_id,
+            &tenant,
+            &cfg.agent_id,
+            &kp.secret.to_bytes(),
+            &kp.public_base64(),
+            NetmapSnapshot {
+                self_ip: "100.64.0.1".into(),
+                network: sample_net(1),
+                peers: vec![sample_peer("100.64.0.2", "peer-one")],
+                auth_revision: 1,
+                authoritative: true,
+                urgent_flush: true,
+                learned_endpoints: BTreeMap::new(),
+            },
+            t0,
+            Duration::ZERO,
+        );
+        assert!(load_verified_at(&cfg_path, &cfg, &kp, t0 + 1_000).is_some());
+
+        // Creating the legacy `.suspended` marker must block the fallback load.
+        let legacy_marker = suspend_marker_path_for_cache(&legacy_path);
+        std::fs::write(&legacy_marker, b"auth_rejected\n").unwrap();
+        assert!(
+            load_verified_at(&cfg_path, &cfg, &kp, t0 + 1_500).is_none(),
+            "legacy .suspended marker must block legacy cache fallback"
+        );
+        delete_cache(&cfg_path, &cfg.tenant_id);
     }
 }

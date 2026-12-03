@@ -187,14 +187,9 @@ pub fn resolve_install_from(
     Ok(InstallInfo::new(method, scope))
 }
 
-/// Decode only enough UNVERIFIED JWT payload to select an existing local
-/// proof. No decoded claim authorizes anything; the server validates it.
-/// Never send a different tenant's or another server's agent credential.
-pub fn existing_identity_for<'a>(
-    cfg: &'a AgentConfig,
-    server: &str,
-    enrollment_token: &str,
-) -> Option<&'a str> {
+/// Extract the unverified `tenant_id` claim from an enrollment JWT. Used only
+/// to select a matching local identity; never authorizes anything.
+pub fn enrollment_token_tenant_id(enrollment_token: &str) -> Option<String> {
     use base64::Engine as _;
     if enrollment_token.len() > 16 * 1024 {
         return None;
@@ -204,14 +199,47 @@ pub fn existing_identity_for<'a>(
         .decode(payload)
         .ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let tenant = claims.get("tenant_id")?.as_str()?;
+    claims.get("tenant_id")?.as_str().map(str::to_string)
+}
+
+/// Decode only enough UNVERIFIED JWT payload to select an existing local
+/// proof. No decoded claim authorizes anything; the server validates it.
+/// Never send a different tenant's or another server's agent credential.
+pub fn existing_identity_for<'a>(
+    cfg: &'a AgentConfig,
+    server: &str,
+    enrollment_token: &str,
+) -> Option<&'a str> {
+    existing_identity_for_matching(cfg, server, enrollment_token, |_, _| true)
+}
+
+/// Like [`existing_identity_for`], filtering candidate enrollments by
+/// `allow(agent_id, is_primary)` (e.g. to skip temporary invitations during a
+/// personal account login into the same organization).
+pub fn existing_identity_for_matching<'a, F>(
+    cfg: &'a AgentConfig,
+    server: &str,
+    enrollment_token: &str,
+    allow: F,
+) -> Option<&'a str>
+where
+    F: Fn(&str, bool) -> bool,
+{
+    let tenant = enrollment_token_tenant_id(enrollment_token)?;
     let server = normalize_server_url(server);
-    if normalize_server_url(&cfg.server_url) == server && cfg.tenant_id == tenant {
+    if normalize_server_url(&cfg.server_url) == server
+        && cfg.tenant_id == tenant
+        && allow(&cfg.agent_id, true)
+    {
         return Some(&cfg.agent_token);
     }
     cfg.orgs
         .iter()
-        .find(|org| normalize_server_url(&org.server_url) == server && org.tenant_id == tenant)
+        .find(|org| {
+            normalize_server_url(&org.server_url) == server
+                && org.tenant_id == tenant
+                && allow(&org.agent_id, false)
+        })
         .map(|org| org.agent_token.as_str())
 }
 
@@ -641,16 +669,33 @@ pub fn apply_enrollment(
         return Ok((fresh, EnrollOutcome::FreshPrimary));
     };
 
+    let old_primary_mid = existing.machine_id.clone();
+
     if force_replace {
         let mut merged = preserve_operator_config(fresh, existing);
-        let (server, tenant) = (merged.server_url.clone(), merged.tenant_id.clone());
-        merged
-            .orgs
-            .retain(|o| !(o.server_url == server && o.tenant_id == tenant));
+        let (server, tenant, aid, mid) = (
+            merged.server_url.clone(),
+            merged.tenant_id.clone(),
+            merged.agent_id.clone(),
+            merged.machine_id.clone(),
+        );
+        merged.orgs.retain(|o| {
+            let same_org = o.server_url == server && o.tenant_id == tenant;
+            let same_device = o.agent_id.is_empty()
+                || aid.is_empty()
+                || o.agent_id == aid
+                || (!mid.is_empty() && o.machine_id.as_deref().unwrap_or(&old_primary_mid) == mid);
+            !(same_org && same_device)
+        });
         return Ok((merged, EnrollOutcome::ReplacedPrimary));
     }
 
-    if existing.is_primary_identity(&fresh.server_url, &fresh.tenant_id) {
+    let matches_primary = existing.is_primary_identity(&fresh.server_url, &fresh.tenant_id)
+        && (existing.agent_id.is_empty()
+            || fresh.agent_id.is_empty()
+            || existing.agent_id == fresh.agent_id
+            || (!fresh.machine_id.is_empty() && existing.machine_id == fresh.machine_id));
+    if matches_primary {
         return Ok((
             preserve_operator_config(fresh, existing),
             EnrollOutcome::RefreshedPrimary,
@@ -658,9 +703,20 @@ pub fn apply_enrollment(
     }
 
     let mut cfg = existing;
-    if let Some(org) = cfg.find_org_by_identity_mut(&fresh.server_url, &fresh.tenant_id) {
+    if let Some(org) = cfg.orgs.iter_mut().find(|o| {
+        o.server_url == fresh.server_url
+            && o.tenant_id == fresh.tenant_id
+            && (o.agent_id.is_empty()
+                || fresh.agent_id.is_empty()
+                || o.agent_id == fresh.agent_id
+                || (!fresh.machine_id.is_empty()
+                    && o.machine_id.as_deref().unwrap_or(&old_primary_mid) == fresh.machine_id))
+    }) {
         org.agent_token = fresh.agent_token;
         org.agent_id = fresh.agent_id;
+        if !fresh.machine_id.is_empty() && fresh.machine_id != cfg.machine_id {
+            org.machine_id = Some(fresh.machine_id);
+        }
         org.ws_url = None;
         let label = org.label.clone();
         return Ok((cfg, EnrollOutcome::RefreshedOrg { label }));
@@ -686,6 +742,8 @@ pub fn apply_enrollment(
         overlay_exit_node_enabled: false,
         advertise_routes: Vec::new(),
         netstack_socks_port: None,
+        machine_id: (!fresh.machine_id.is_empty() && fresh.machine_id != cfg.machine_id)
+            .then_some(fresh.machine_id),
     };
     // Mint this org's OWN WireGuard identity now (builds without an overlay
     // surface leave it None; P2's first overlay-enabled start mints then,
@@ -1321,6 +1379,7 @@ mod tests {
             overlay_exit_node_enabled: false,
             advertise_routes: Vec::new(),
             netstack_socks_port: None,
+            machine_id: None,
         }
     }
 
@@ -1513,5 +1572,23 @@ mod tests {
                 label: "meshharbor-itachi-fans-2".into()
             }
         );
+    }
+
+    #[test]
+    fn apply_enrollment_distinct_agent_and_machine_in_same_tenant_appends_secondary() {
+        let existing = crate::config::test_fixture(); // example.invalid / tid / aid / mid
+        let mut invite = fresh_for("https://example.invalid", "tid", "tok-invite");
+        invite.agent_id = "aid-invite".into();
+        invite.machine_id = "mid-invite".into();
+        let (cfg, outcome) = apply_enrollment(Some(existing), invite, None, false).unwrap();
+        let EnrollOutcome::AppendedOrg { label } = outcome else {
+            panic!("expected AppendedOrg, got {outcome:?}");
+        };
+        assert_eq!(cfg.agent_id, "aid", "primary must not be overwritten");
+        assert_eq!(cfg.machine_id, "mid");
+        let entry = cfg.find_org(&label).unwrap();
+        assert_eq!(entry.agent_id, "aid-invite");
+        assert_eq!(entry.machine_id.as_deref(), Some("mid-invite"));
+        assert!(cfg.validate_orgs().is_empty(), "{:?}", cfg.validate_orgs());
     }
 }

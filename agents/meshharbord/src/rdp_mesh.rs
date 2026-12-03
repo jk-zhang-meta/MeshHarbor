@@ -37,7 +37,7 @@ pub const AUDIT: &str = "meshharbor_rdp_mesh";
 const RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
 
 struct State {
-    tenant_id: String,
+    org_key: String,
     /// The opt-in as last read from the file.
     opted_in: AtomicBool,
     /// A netstack listener is armed on the reported RDP port right now.
@@ -95,8 +95,8 @@ pub fn mesh_reachable(rdp_available: bool) -> bool {
     let Some(st) = STATE.get() else {
         return false;
     };
-    let netstack_mode = crate::overlay_supervision::is_org_in_netstack_mode(&st.tenant_id);
-    let tun_up = crate::overlay_supervision::effective_overlay_mode(&st.tenant_id, "") == "tun";
+    let netstack_mode = crate::overlay_supervision::is_org_in_netstack_mode(&st.org_key);
+    let tun_up = crate::overlay_supervision::effective_overlay_mode(&st.org_key, "") == "tun";
     reachable_from(
         rdp_available,
         tun_up,
@@ -122,9 +122,10 @@ async fn opted_in_now(path: &Path) -> bool {
 /// Start reporting, and on a netstack node supervise the opted-in forward for
 /// the primary org. Idempotent; a no-op on the second call.
 pub fn start(cfg: &crate::config::AgentConfig, config_path: &Path) {
+    let org_key = cfg.org_runtime_key();
     if STATE
         .set(State {
-            tenant_id: cfg.tenant_id.clone(),
+            org_key: org_key.clone(),
             opted_in: AtomicBool::new(cfg.rdp_over_mesh_allowed()),
             listening: AtomicBool::new(false),
         })
@@ -134,7 +135,7 @@ pub fn start(cfg: &crate::config::AgentConfig, config_path: &Path) {
     }
     #[cfg(feature = "overlay-netstack")]
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        let rx = crate::overlay::netstack_handle_rx(&cfg.tenant_id);
+        let rx = crate::overlay::netstack_handle_rx(&org_key);
         rt.spawn(supervise(rx, config_path.to_path_buf()));
     }
     #[cfg(not(feature = "overlay-netstack"))]

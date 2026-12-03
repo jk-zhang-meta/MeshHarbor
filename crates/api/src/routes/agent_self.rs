@@ -223,6 +223,38 @@ async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibilit
     })
 }
 
+/// Fail-closed check for whether `agent` is a temporary invited guest in `tid`,
+/// returning `(temporary_caller, temporary_agents)`.
+///
+/// Always consults existing temporary-invitation records regardless of
+/// `native_device_invite_enabled` (disabling new invitations must never
+/// upgrade an already-enrolled guest to permanent inventory access), and
+/// propagates any DB lookup error (`?`) so failures fail closed.
+async fn resolve_temporary_caller(
+    fleet: &meshharbor_mod_fleet::FleetState,
+    tid: bson::oid::ObjectId,
+    agent_id: bson::oid::ObjectId,
+    self_temporary: bool,
+) -> Result<(bool, HashSet<bson::oid::ObjectId>), ApiError> {
+    let temporary_agents =
+        meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(fleet, tid).await?;
+    let temporary_caller = self_temporary
+        || temporary_agents.contains(&agent_id)
+        || meshharbor_mod_fleet::device_invite::grant_for_agent(fleet, agent_id)
+            .await?
+            .is_some();
+    Ok((temporary_caller, temporary_agents))
+}
+
+fn should_include_agent_row(
+    is_self: bool,
+    in_netmap: bool,
+    temporary_caller: bool,
+    is_temp_peer: bool,
+) -> bool {
+    is_self || (!temporary_caller && (in_netmap || !is_temp_peer))
+}
+
 /// GET /api/agent/self/devices — the devices this device may see (itself
 /// included), with the admin's display names; searched, sorted and paged on
 /// the server with the admin grid's own query contract (`page`, `per_page`,
@@ -248,22 +280,13 @@ pub async fn devices(
     let vis = visibility(&state, &agent).await?;
     let reach_by_node = vis.reachable_by_node();
 
-    // Always consult existing temporary-invitation records regardless of
-    // `native_device_invite_enabled` (disabling new invitations must never
-    // upgrade an already-enrolled guest to permanent inventory access), and
-    // propagate any DB lookup error (`?`) so failures fail closed.
-    let temporary_agents =
-        meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(fleet, tid).await?;
-    let temporary_caller = vis.self_temporary
-        || temporary_agents.contains(&agent.agent_id)
-        || meshharbor_mod_fleet::device_invite::grant_for_agent(fleet, agent.agent_id)
-            .await?
-            .is_some();
+    let (temporary_caller, temporary_agents) =
+        resolve_temporary_caller(fleet, tid, agent.agent_id, vis.self_temporary).await?;
     // Permanent account devices see 100% of active non-temporary permanent
     // devices in `/api/agent/self/devices` regardless of `acl_mode` or
     // `business_isolation` (`reachable: bool` continues to reflect actual
     // shaped netmap reachability, and `/api/agent/self/mesh` remains strictly
-    // shaped). Temporary invited guests remain strictly isolated.
+    // shaped). Temporary invited guests see ONLY themselves.
     let full_account_inventory = !temporary_caller;
 
     // Nodes are attached from the shaped set; for a permanent account device,
@@ -306,7 +329,8 @@ pub async fn devices(
         .as_ref()
         .filter(|_| !temporary_caller)
         .map(|t| t.name.clone());
-    let dns_domain = if node_by_agent.is_empty() && node_by_client.is_empty() {
+    let dns_domain = if temporary_caller || (node_by_agent.is_empty() && node_by_client.is_empty())
+    {
         None
     } else {
         tenant.and_then(|t| t.settings.magic_dns_domain)
@@ -334,16 +358,27 @@ pub async fn devices(
             .overlay_node_id
             .as_deref()
             .is_some_and(|id| reach_by_node.contains_key(id));
-        if row.id == self_hex || in_netmap || (full_account_inventory && !is_temp_peer) {
+        if should_include_agent_row(
+            row.id == self_hex,
+            in_netmap,
+            temporary_caller,
+            is_temp_peer,
+        ) {
             rows.push(row);
         }
     }
     // Tunnel clients exist only as overlay nodes from a device's point of
     // view: listed when the module is here and one of them is visible (or part
-    // of permanent account inventory).
+    // of permanent account inventory). Temporary guests never see inviter
+    // tunnel clients.
     #[cfg(feature = "network")]
     {
-        if should_query_tunnel_clients(full_account_inventory, !node_by_client.is_empty())
+        if !temporary_caller
+            && should_query_tunnel_clients(
+                temporary_caller,
+                full_account_inventory,
+                !node_by_client.is_empty(),
+            )
             && let Some(network) = state.modules.network.as_ref()
         {
             for c in network
@@ -363,7 +398,8 @@ pub async fn devices(
                     .overlay_node_id
                     .as_deref()
                     .is_some_and(|id| reach_by_node.contains_key(id));
-                if should_include_tunnel_client(in_netmap, full_account_inventory) {
+                if should_include_tunnel_client(temporary_caller, in_netmap, full_account_inventory)
+                {
                     rows.push(row);
                 }
             }
@@ -378,6 +414,8 @@ pub async fn devices(
         r.overlay_public_key = None;
         r.overlay_key_epoch = None;
         if temporary_caller {
+            r.magic_dns_name = None;
+            r.magic_dns_fqdn = None;
             r.public_ip = None;
             r.physical_public_ip = None;
             r.physical_seen_at = None;
@@ -482,13 +520,26 @@ pub async fn mesh(
     if !state.settings.stats.enabled {
         return Ok(disabled_payload());
     }
+    let Some(fleet) = state.modules.fleet.as_ref() else {
+        return Err(ApiError::ServiceUnavailable(
+            "the fleet module is not mounted on this server".to_string(),
+        ));
+    };
     let vis = visibility(&state, &agent).await?;
-    let visible: HashSet<String> = vis.reachable_by_node().into_keys().collect();
-    // No node ⇒ nothing to draw; the org's graph is not read at all.
-    let built = if visible.is_empty() {
-        BuiltMesh::default()
+    let (temporary_caller, _) =
+        resolve_temporary_caller(fleet, agent.tenant_id, agent.agent_id, vis.self_temporary)
+            .await?;
+    let (visible, built) = if temporary_caller {
+        (HashSet::new(), BuiltMesh::default())
     } else {
-        build_mesh(&state.core, agent.tenant_id).await?
+        let visible: HashSet<String> = vis.reachable_by_node().into_keys().collect();
+        // No node ⇒ nothing to draw; the org's graph is not read at all.
+        let built = if visible.is_empty() {
+            BuiltMesh::default()
+        } else {
+            build_mesh(&state.core, agent.tenant_id).await?
+        };
+        (visible, built)
     };
     tracing::debug!(
         tenant_id = %agent.tenant_id, agent_id = %agent.agent_id,
@@ -728,13 +779,12 @@ pub struct SelfGpuUsersQuery {
     pub range: Option<String>,
 }
 
-/// Resolve the GPU servers visible to `agent` under the EXACT same visibility
-/// contract as `GET /api/agent/self/devices`:
+/// Resolve the GPU servers visible to `agent`:
 /// - Permanent account devices see all active non-temporary marked GPU servers
 ///   in their org, plus any temporary invited GPU servers present in their
 ///   shaped overlay netmap.
-/// - Temporary invited guests remain strictly isolated to their shaped netmap
-///   (plus themselves).
+/// - Temporary invited guests see NO GPU servers at all (neither inviter GPU
+///   servers nor GPU user rollups).
 async fn self_visible_gpu_agents(
     state: &AppState,
     fleet: &meshharbor_mod_fleet::FleetState,
@@ -742,14 +792,11 @@ async fn self_visible_gpu_agents(
 ) -> Result<Vec<(meshharbor_remote_control::models::Agent, &'static str, bool)>, ApiError> {
     let tid = agent.tenant_id;
     let vis = visibility(state, agent).await?;
-    let temporary_agents =
-        meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(fleet, tid).await?;
-    let temporary_caller = vis.self_temporary
-        || temporary_agents.contains(&agent.agent_id)
-        || meshharbor_mod_fleet::device_invite::grant_for_agent(fleet, agent.agent_id)
-            .await?
-            .is_some();
-    let full_account_inventory = !temporary_caller;
+    let (temporary_caller, temporary_agents) =
+        resolve_temporary_caller(fleet, tid, agent.agent_id, vis.self_temporary).await?;
+    if temporary_caller {
+        return Ok(Vec::new());
+    }
 
     let mut shaped_agent_ids: HashSet<bson::oid::ObjectId> = HashSet::new();
     shaped_agent_ids.insert(agent.agent_id);
@@ -769,7 +816,7 @@ async fn self_visible_gpu_agents(
             if in_netmap {
                 out.push((a, "invited", false));
             }
-        } else if full_account_inventory || in_netmap {
+        } else {
             out.push((a, "org", false));
         }
     }
@@ -894,13 +941,21 @@ pub async fn gpu_users(
 }
 
 #[cfg(any(feature = "network", test))]
-fn should_query_tunnel_clients(full_account_inventory: bool, has_client_nodes: bool) -> bool {
-    full_account_inventory || has_client_nodes
+fn should_query_tunnel_clients(
+    temporary_caller: bool,
+    full_account_inventory: bool,
+    has_client_nodes: bool,
+) -> bool {
+    !temporary_caller && (full_account_inventory || has_client_nodes)
 }
 
 #[cfg(any(feature = "network", test))]
-fn should_include_tunnel_client(in_netmap: bool, full_account_inventory: bool) -> bool {
-    in_netmap || full_account_inventory
+fn should_include_tunnel_client(
+    temporary_caller: bool,
+    in_netmap: bool,
+    full_account_inventory: bool,
+) -> bool {
+    !temporary_caller && (in_netmap || full_account_inventory)
 }
 
 #[cfg(test)]
@@ -908,18 +963,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permanent_inventory_includes_nodeless_tunnel_clients_while_guest_requires_netmap() {
-        // Permanent caller (`full_account_inventory == true`) queries and includes
-        // active tunnel clients even when `node_by_client` is empty and `in_netmap == false`.
-        assert!(should_query_tunnel_clients(true, false));
-        assert!(should_include_tunnel_client(false, true));
-        assert!(should_include_tunnel_client(true, true));
+    fn permanent_inventory_includes_nodeless_tunnel_clients_while_guest_excludes_all_peers() {
+        // Permanent caller (`temporary_caller == false, full_account_inventory == true`)
+        // queries and includes active tunnel clients even without overlay nodes.
+        assert!(should_query_tunnel_clients(false, true, false));
+        assert!(should_include_tunnel_client(false, false, true));
+        assert!(should_include_tunnel_client(false, true, true));
 
-        // Temporary guest (`full_account_inventory == false`) skips querying when no
-        // client nodes exist and includes ONLY shaped `in_netmap` tunnel clients.
-        assert!(!should_query_tunnel_clients(false, false));
-        assert!(should_query_tunnel_clients(false, true));
-        assert!(!should_include_tunnel_client(false, false));
-        assert!(should_include_tunnel_client(true, false));
+        // Temporary guest (`temporary_caller == true`) never queries or includes
+        // tunnel clients, even if a client node appears in its shaped netmap.
+        assert!(!should_query_tunnel_clients(true, false, false));
+        assert!(!should_query_tunnel_clients(true, false, true));
+        assert!(!should_include_tunnel_client(true, false, false));
+        assert!(!should_include_tunnel_client(true, true, false));
+
+        // Temporary guest emits ONLY itself in `/api/agent/self/devices`, never
+        // inviter peers even when `in_netmap == true`.
+        assert!(should_include_agent_row(true, true, true, true));
+        assert!(should_include_agent_row(true, false, true, true));
+        assert!(!should_include_agent_row(false, true, true, false));
+        assert!(!should_include_agent_row(false, true, true, true));
+
+        // Permanent caller sees permanent devices plus netmap-visible invited devices.
+        assert!(should_include_agent_row(false, false, false, false));
+        assert!(should_include_agent_row(false, true, false, true));
+        assert!(!should_include_agent_row(false, false, false, true));
     }
 }

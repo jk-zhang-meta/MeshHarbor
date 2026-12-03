@@ -674,7 +674,7 @@ async function testVizModeToggle() {
       },
       fmtRelative: () => 'now',
       on: () => {},
-      get: (k) => (k === 'deviceView' ? dvState : null),
+      get: (k) => (k === 'deviceView' ? dvState : k === 'status' ? { enrolled: true, personal_enrolled: true } : null),
       currentView: () => 'devices',
       Grid: {
         create: () => ({

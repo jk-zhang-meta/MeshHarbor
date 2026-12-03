@@ -11,9 +11,13 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, on, get, navigate, currentView } = window.MeshHarbor;
+  const { $, invoke, show, hide, setText, on, get, isInvitedOnly, navigate, currentView } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
+
+  function invitedOnlyNow(s) {
+    return Boolean(isInvitedOnly ? isInvitedOnly(s) : s && s.enrolled && s.personal_enrolled === false);
+  }
 
   let routesActive = null; // painted by tunnels.js via the shared event below
   let grantHintActive = false;
@@ -34,9 +38,12 @@
 
   function paintStatus(s) {
     if (!s) return;
+    const invitedOnly = invitedOnlyNow(s);
     // Banners.
     if (s.enrolled) hide($('ov-not-enrolled'));
     else show($('ov-not-enrolled'));
+    if (invitedOnly) show($('ov-invited-only'));
+    else hide($('ov-invited-only'));
     if (s.attention) {
       show($('ov-attention'));
       // S1b: show WHAT needs attention, not just where the sentinel sits.
@@ -55,11 +62,22 @@
 
     const chip = $('ov-enrolled-chip');
     if (chip) {
-      chip.textContent = s.enrolled
-        ? t('ov.device.enrolled', null, 'Enrolled')
-        : t('ov.device.notEnrolled', null, 'Not enrolled');
-      chip.className = 'chip ' + (s.enrolled ? 'chip-ok' : 'chip-warn');
+      if (invitedOnly) {
+        chip.textContent = t('ov.device.invitedOnly', null, 'Invited-only');
+        chip.className = 'chip chip-warn';
+      } else if (s.enrolled) {
+        chip.textContent = t('ov.device.enrolled', null, 'Enrolled');
+        chip.className = 'chip chip-ok';
+      } else {
+        chip.textContent = t('ov.device.notEnrolled', null, 'Not enrolled');
+        chip.className = 'chip chip-warn';
+      }
     }
+
+    const openWebActions = $('ov-open-web-actions');
+    const openWebBtn = $('ov-btn-open-web');
+    if (openWebActions) openWebActions.hidden = invitedOnly;
+    if (openWebBtn) openWebBtn.hidden = invitedOnly;
 
     setText('ov-server', s.server_url || '—');
     setText('ov-app-version', s.agent_version);
@@ -69,6 +87,7 @@
     if (!get('deviceView') || !get('deviceView').available) {
       setText('ov-name', s.device_name || '—');
     }
+    paintCounts(get('deviceView'));
   }
 
   function paintDeviceView(dv) {
@@ -101,6 +120,12 @@
     paintExit(st.exit_node);
     paintDns(st.dns);
     paintCounts(dv);
+    if (!get('status') && invitedOnlyNow()) {
+      const openWebActions = $('ov-open-web-actions');
+      const openWebBtn = $('ov-btn-open-web');
+      if (openWebActions) openWebActions.hidden = true;
+      if (openWebBtn) openWebBtn.hidden = true;
+    }
   }
 
   // S2 — MagicDNS status: hidden unless the overlay publishes a magic
@@ -133,7 +158,22 @@
   }
 
   function paintCounts(dv) {
-    const peers = (dv && dv.peers) || [];
+    const label = $('ov-counts-label');
+    const dd = $('ov-counts');
+    if (invitedOnlyNow()) {
+      if (label) label.hidden = true;
+      if (dd) dd.hidden = true;
+      setText('ov-counts', '—');
+      return;
+    }
+    if (label) label.hidden = false;
+    if (dd) dd.hidden = false;
+    const tempOrgs = new Set(
+      ((dv && dv.status && dv.status.orgs) || [])
+        .filter((o) => o.temporary)
+        .map((o) => o.label),
+    );
+    const peers = ((dv && dv.peers) || []).filter((p) => !p.org || !tempOrgs.has(p.org));
     const online = peers.filter((p) => p.online).length;
     let text = t(
       'ov.device.counts',
@@ -1151,6 +1191,8 @@
     }
 
     $('ov-btn-onboard').addEventListener('click', () => navigate('onboarding'));
+    const signInOwnBtn = $('ov-btn-signin-own');
+    if (signInOwnBtn) signInOwnBtn.addEventListener('click', () => navigate('onboarding'));
     $('ov-attention-reenroll').addEventListener('click', () => navigate('onboarding'));
 
     // S7 — the embedded MeshHarbor web window (WebView2 on Windows).

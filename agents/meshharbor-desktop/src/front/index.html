@@ -118,6 +118,18 @@
           </div>
         </div>
 
+        <div id="ov-invited-only" class="banner banner-warn" hidden>
+          <div>
+            <strong data-i18n="ov.invitedOnly.title">Invited-only mode</strong>
+            <p class="muted small" style="margin: 4px 0 8px" data-i18n="ov.invitedOnly.body">
+              This device currently holds temporary invitation access only. Sign in with your
+              own MeshHarbor account to see your devices and GPU servers — your existing
+              invitations will be kept.
+            </p>
+            <button type="button" class="primary" id="ov-btn-signin-own" data-i18n="ov.invitedOnly.btn">Sign in with your account</button>
+          </div>
+        </div>
+
         <!--
           A personal device signed in before sign-in granted system rights (or
           that declined the prompt) runs as the signed-in user. Your OS account
@@ -195,7 +207,7 @@
             <dd id="ov-app-version" class="mono">—</dd>
             <dt data-i18n="ov.device.serviceVersion">Service version</dt>
             <dd id="ov-daemon-version" class="mono">—</dd>
-            <dt data-i18n="ov.device.network">Network</dt>
+            <dt id="ov-counts-label" data-i18n="ov.device.network">Network</dt>
             <dd id="ov-counts">—</dd>
             <!-- S2: MagicDNS status — row hidden unless the overlay
                  publishes a magic domain for this tenant. -->
@@ -204,7 +216,7 @@
           </dl>
           <!-- S7: the embedded web-app window (WebView2 on Windows;
                default browser elsewhere). -->
-          <div class="actions" style="margin-top: 8px">
+          <div class="actions" id="ov-open-web-actions" style="margin-top: 8px">
             <button type="button" class="primary" id="ov-btn-open-web" data-i18n="ov.device.openWeb">Open MeshHarbor</button>
           </div>
         </div>
@@ -332,6 +344,18 @@
               The MeshHarbor service isn't running on this machine, so live device
               state is unavailable.
             </p>
+          </div>
+        </div>
+
+        <div id="devices-invited-gate" class="banner banner-warn" hidden>
+          <div>
+            <strong data-i18n="dv.invitedGate.title">Sign in to view your devices</strong>
+            <p class="muted small" style="margin: 4px 0 8px" data-i18n="dv.invitedGate.body">
+              This device is currently connected through temporary invitation access only.
+              Sign in with your own MeshHarbor account to browse and reach your devices — your
+              existing invitations stay active.
+            </p>
+            <button type="button" class="primary" id="dv-btn-signin-own" data-i18n="dv.invitedGate.btn">Sign in with your account</button>
           </div>
         </div>
 
@@ -571,7 +595,7 @@
               Live utilization, VRAM, processes, and per-user GPU-hours across marked GPU servers.
             </p>
           </div>
-          <div class="gpu-head-actions">
+          <div class="gpu-head-actions" id="gpu-head-actions" hidden>
             <div class="gpu-live-controls" id="gpu-live-wrap">
               <label class="gpu-live-toggle">
                 <input type="checkbox" id="gpu-live-toggle" checked />
@@ -588,6 +612,18 @@
           </div>
         </div>
 
+        <div id="gpu-invited-gate" class="banner banner-warn" hidden>
+          <div>
+            <strong data-i18n="gpu.invitedGate.title">Sign in to view GPU servers</strong>
+            <p class="muted small" style="margin: 4px 0 8px" data-i18n="gpu.invitedGate.body">
+              Sign in with your own MeshHarbor account to view GPU servers and usage.
+              If this device holds temporary invitations, they will stay active.
+            </p>
+            <button type="button" class="primary" id="gpu-btn-signin-own" data-i18n="gpu.invitedGate.btn">Sign in with your account</button>
+          </div>
+        </div>
+
+        <div id="gpu-content" hidden>
         <div id="gpu-summary" class="gpu-summary-grid">
           <button type="button" class="gpu-kpi" data-gpu-kpi-filter="all" aria-pressed="true">
             <div class="gpu-kpi-label" data-i18n="gpu.kpi.hosts">Online hosts</div>
@@ -684,6 +720,7 @@
               <tbody id="gpu-users-tbody"></tbody>
             </table>
           </div>
+        </div>
         </div>
       </section>
 

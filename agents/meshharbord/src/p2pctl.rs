@@ -207,26 +207,23 @@ fn parse_unverified_cap_claims(token: &str) -> Option<OfflineCapClaims> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Cache a server-issued `offline_cap` JWT daemon-internally. Never logs the
-/// token and never exposes it on LocalAPI.
-pub fn store_offline_cap(tenant_id: &str, token: &str) {
+/// Cache a server-issued `offline_cap` JWT daemon-internally, indexed by
+/// `(org_key, claims.tgt, claims.verb)` while verifying `claims.tid == expected_tid`.
+/// Never logs the token and never exposes it on LocalAPI.
+pub fn store_offline_cap(org_key: &str, expected_tid: &str, token: &str) {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
         let Some(claims) = parse_unverified_cap_claims(token) else {
             return;
         };
-        if claims.tid != tenant_id
+        if claims.tid != expected_tid
             || (claims.verb != VERB_SSH && claims.verb != VERB_EXEC)
             || claims.tgt.trim().is_empty()
             || claims.exp <= now_unix_secs()
         {
             return;
         }
-        let key = (
-            tenant_id.to_string(),
-            claims.tgt.clone(),
-            claims.verb.clone(),
-        );
+        let key = (org_key.to_string(), claims.tgt.clone(), claims.verb.clone());
         let mut guard = cap_cache().lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(
             key,
@@ -236,7 +233,8 @@ pub fn store_offline_cap(tenant_id: &str, token: &str) {
             },
         );
         debug!(
-            tenant = %tenant_id,
+            org = %org_key,
+            tenant = %expected_tid,
             target = %claims.tgt,
             verb = %claims.verb,
             "p2pctl: cached offline capability daemon-internally"
@@ -244,16 +242,16 @@ pub fn store_offline_cap(tenant_id: &str, token: &str) {
     }
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     {
-        let _ = (tenant_id, token);
+        let _ = (org_key, expected_tid, token);
     }
 }
 
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-fn get_offline_cap(tenant_id: &str, target_agent_id: &str, verb: &str) -> Option<String> {
+fn get_offline_cap(org_key: &str, target_agent_id: &str, verb: &str) -> Option<String> {
     let now = now_unix_secs();
     let mut guard = cap_cache().lock().unwrap_or_else(|e| e.into_inner());
     let key = (
-        tenant_id.to_string(),
+        org_key.to_string(),
         target_agent_id.to_string(),
         verb.to_string(),
     );
@@ -711,10 +709,13 @@ pub fn drain_offline_audit_on_reconnect(config_path: &Path, tenant_id: &str) -> 
     }
 }
 
-/// Update the in-memory `PeerDirectory` for `tenant_id` from a live or
-/// cache-seeded netmap snapshot. Runs even when on-disk netmap caching is off.
+/// Update the in-memory `PeerDirectory` for `org_key` (storing the real
+/// `tenant_id` for `p2pctl` / JWT verification) from a live or cache-seeded
+/// netmap snapshot. Runs even when on-disk netmap caching is off.
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+#[allow(clippy::too_many_arguments)]
 pub fn update_tenant_directory(
+    org_key: &str,
     tenant_id: &str,
     self_agent_id: &str,
     keypair: &tunnel_core::overlay::WgKeypair,
@@ -748,7 +749,7 @@ pub fn update_tenant_directory(
     }
     let mut guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
     let prev_cache = guard
-        .get(tenant_id)
+        .get(org_key)
         .map(|d| d.info_cache.clone())
         .unwrap_or_default();
     let info_cache = prev_cache
@@ -756,7 +757,7 @@ pub fn update_tenant_directory(
         .filter(|((ip, pk), _)| by_ip.get(ip).is_some_and(|p| p.wg_public_key == *pk))
         .collect();
     guard.insert(
-        tenant_id.to_string(),
+        org_key.to_string(),
         TenantDirectory {
             tenant_id: tenant_id.to_string(),
             self_agent_id: self_agent_id.to_string(),
@@ -881,6 +882,9 @@ pub fn tenant_acl_mode(tenant_id: &str) -> Option<String> {
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 #[derive(Clone)]
 pub struct ServerCtx {
+    /// Per-enrollment runtime key indexing `peer_directory()` & SSH grants.
+    pub org_key: String,
+    /// Authoritative tenant id used for wire/JWT `expected_tid` verification.
     pub tenant_id: String,
     pub self_agent_id: String,
     pub self_wg_pubkey: String,
@@ -909,6 +913,7 @@ impl ServerCtx {
         remote_cfg: crate::remote_config::RemoteConfigServices,
     ) -> Self {
         Self {
+            org_key: cfg.org_runtime_key(),
             tenant_id: cfg.tenant_id.clone(),
             self_agent_id: cfg.agent_id.clone(),
             self_wg_pubkey: keypair.public_base64(),
@@ -942,7 +947,7 @@ impl ServerCtx {
                 .get(&peer_ip)
                 .cloned();
         }
-        lookup_by_ip(&self.tenant_id, peer_ip)
+        lookup_by_ip(&self.org_key, peer_ip)
     }
 
     fn current_network(&self) -> Option<(String, OverlayNetworkInfo)> {
@@ -950,7 +955,7 @@ impl ServerCtx {
             return Some(ov.clone());
         }
         let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
-        let dir = guard.get(&self.tenant_id)?;
+        let dir = guard.get(&self.org_key)?;
         Some((dir.self_ip.clone(), dir.network.clone()))
     }
 
@@ -1208,7 +1213,7 @@ fn handle_offline_ssh_grant(
             allow_via_service: false,
             one_command: false,
             two_factor_code,
-            org_id: Some(ctx.tenant_id.clone()),
+            org_id: Some(ctx.org_key.clone()),
             principal_id: None,
             // Offline P2P grants have no live server revocation channel; do not
             // open persistent resumable sessions on offline grants.
@@ -1886,20 +1891,20 @@ async fn dial_peer(
 /// Refuses to dial peers without `supports_p2pctl` or marked `backbone_only`.
 /// Caches verified results for [`DEVICE_INFO_CACHE_TTL`].
 pub async fn query_device_info(
-    tenant_id: &str,
+    org_key: &str,
     peer_ip: Ipv4Addr,
     timeout: Duration,
 ) -> Option<P2pDeviceInfo> {
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     {
-        let _ = (tenant_id, peer_ip, timeout);
+        let _ = (org_key, peer_ip, timeout);
         None
     }
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
-        let (self_secret, peer, socks_port) = {
+        let (tenant_id, self_secret, peer, socks_port) = {
             let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
-            let dir = guard.get(tenant_id)?;
+            let dir = guard.get(org_key)?;
             let peer = dir.peers_by_ip.get(&peer_ip)?;
             if !peer.supports_p2pctl || peer.backbone_only {
                 return None;
@@ -1910,7 +1915,12 @@ pub async fn query_device_info(
             {
                 return Some(info.clone());
             }
-            (dir.self_wg_secret, peer.clone(), dir.socks_port)
+            (
+                dir.tenant_id.clone(),
+                dir.self_wg_secret,
+                peer.clone(),
+                dir.socks_port,
+            )
         };
         let keypair = tunnel_core::overlay::WgKeypair::from_secret_bytes(self_secret);
         let stream = match dial_peer(peer_ip, socks_port, timeout).await {
@@ -1922,7 +1932,7 @@ pub async fn query_device_info(
         };
         match exchange_on_stream(
             stream,
-            tenant_id,
+            &tenant_id,
             &keypair,
             &peer.wg_public_key,
             &peer.wg_public_bytes,
@@ -1933,7 +1943,7 @@ pub async fn query_device_info(
         {
             Ok(P2pResp::DeviceInfo(info)) => {
                 let mut guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(dir) = guard.get_mut(tenant_id)
+                if let Some(dir) = guard.get_mut(org_key)
                     && dir
                         .peers_by_ip
                         .get(&peer_ip)
@@ -1961,7 +1971,7 @@ pub async fn query_device_info(
 
 /// Origin-side offline fallback for `LocalAPI::SshSession` (`mh ssh` / `mh scp` / SFTP).
 pub async fn ssh_session_offline(
-    tenant_id: &str,
+    org_key: &str,
     node: &str,
     public_key: &str,
     session_secs: u64,
@@ -1969,7 +1979,7 @@ pub async fn ssh_session_offline(
 ) -> Response {
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     {
-        let _ = (tenant_id, node, public_key, session_secs, two_factor_code);
+        let _ = (org_key, node, public_key, session_secs, two_factor_code);
         Response::Error {
             message: "not connected to the server — SSH grants need the control connection (check `mh status`)".into(),
         }
@@ -1977,9 +1987,9 @@ pub async fn ssh_session_offline(
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
         let request_id = bson::oid::ObjectId::new().to_hex();
-        let Some((self_secret, peer, socks_port)) = ({
+        let Some((tenant_id, self_secret, peer, socks_port)) = ({
             let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
-            let dir = guard.get(tenant_id);
+            let dir = guard.get(org_key);
             dir.and_then(|d| {
                 let q = node.trim();
                 let ip_q = q.parse::<Ipv4Addr>().ok();
@@ -1991,7 +2001,12 @@ pub async fn ssh_session_offline(
                             .is_some_and(|a| a.eq_ignore_ascii_case(q))
                         || p.name.eq_ignore_ascii_case(q)
                 })?;
-                Some((d.self_wg_secret, peer.clone(), d.socks_port))
+                Some((
+                    d.tenant_id.clone(),
+                    d.self_wg_secret,
+                    peer.clone(),
+                    d.socks_port,
+                ))
             })
         }) else {
             return Response::Error {
@@ -2012,7 +2027,7 @@ pub async fn ssh_session_offline(
                 message: format!("peer {node:?} has no agent_id for offline SSH"),
             };
         };
-        let Some(offline_cap) = get_offline_cap(tenant_id, target_agent_id, VERB_SSH) else {
+        let Some(offline_cap) = get_offline_cap(org_key, target_agent_id, VERB_SSH) else {
             return Response::Error {
                 message: format!(
                     "not connected to the server and no cached offline SSH capability is available for {node:?}"
@@ -2037,7 +2052,7 @@ pub async fn ssh_session_offline(
         };
         match exchange_on_stream(
             stream,
-            tenant_id,
+            &tenant_id,
             &keypair,
             &peer.wg_public_key,
             &peer.wg_public_bytes,
@@ -2077,7 +2092,7 @@ pub async fn ssh_session_offline(
 
 /// Origin-side offline fallback for `LocalAPI::ExecRemote` (`mh exec`).
 pub async fn exec_offline(
-    tenant_id: &str,
+    org_key: &str,
     node: &str,
     shell: &str,
     command: &str,
@@ -2086,7 +2101,7 @@ pub async fn exec_offline(
 ) -> Response {
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     {
-        let _ = (tenant_id, node, shell, command, timeout_ms, two_factor_code);
+        let _ = (org_key, node, shell, command, timeout_ms, two_factor_code);
         Response::Error {
             message: "not connected to the server — remote commands need the control connection (check `mh status`)".into(),
         }
@@ -2094,9 +2109,9 @@ pub async fn exec_offline(
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
         let request_id = bson::oid::ObjectId::new().to_hex();
-        let Some((self_secret, peer, socks_port)) = ({
+        let Some((tenant_id, self_secret, peer, socks_port)) = ({
             let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
-            let dir = guard.get(tenant_id);
+            let dir = guard.get(org_key);
             dir.and_then(|d| {
                 let q = node.trim();
                 let ip_q = q.parse::<Ipv4Addr>().ok();
@@ -2108,7 +2123,12 @@ pub async fn exec_offline(
                             .is_some_and(|a| a.eq_ignore_ascii_case(q))
                         || p.name.eq_ignore_ascii_case(q)
                 })?;
-                Some((d.self_wg_secret, peer.clone(), d.socks_port))
+                Some((
+                    d.tenant_id.clone(),
+                    d.self_wg_secret,
+                    peer.clone(),
+                    d.socks_port,
+                ))
             })
         }) else {
             return Response::Error {
@@ -2129,7 +2149,7 @@ pub async fn exec_offline(
                 message: format!("peer {node:?} has no agent_id for offline exec"),
             };
         };
-        let Some(offline_cap) = get_offline_cap(tenant_id, target_agent_id, VERB_EXEC) else {
+        let Some(offline_cap) = get_offline_cap(org_key, target_agent_id, VERB_EXEC) else {
             return Response::Error {
                 message: format!(
                     "not connected to the server and no cached offline exec capability is available for {node:?}"
@@ -2157,7 +2177,7 @@ pub async fn exec_offline(
         };
         match exchange_on_stream(
             stream,
-            tenant_id,
+            &tenant_id,
             &keypair,
             &peer.wg_public_key,
             &peer.wg_public_bytes,
@@ -2509,6 +2529,7 @@ mod tests {
             backbone_only: false,
         };
         update_tenant_directory(
+            &tid,
             &tid,
             "self-a",
             &origin_kp,

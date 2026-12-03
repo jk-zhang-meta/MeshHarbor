@@ -2093,3 +2093,279 @@ async fn device_listings_emit_mmdb_coords_accuracy_and_geo_level_and_redact_for_
     drop(guest_ws);
     drop(coords_ws);
 }
+
+#[tokio::test]
+async fn overlay_joined_temporary_guest_cannot_see_inviter_devices_mesh_magicdns_or_gpu_servers() {
+    let app = TestApp::spawn_with_settings(|s| {
+        s.auth.native_device_invite_enabled = true;
+        s.gpu.enabled = true;
+    })
+    .await;
+    let seeded = app.seed_tenant("self-temp-iso").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let admin = &seeded.admin.access_token;
+
+    // Configure MagicDNS on the inviter's org.
+    app.db
+        .collection::<bson::Document>("tenants")
+        .update_one(
+            doc! { "_id": tid },
+            doc! { "$set": {
+                "settings.magic_dns_domain": "corp.meshharbor.internal",
+                "settings.magic_dns_nameservers": ["1.1.1.1"],
+            } },
+        )
+        .await
+        .unwrap();
+
+    // Inviter's permanent device (also marked as a GPU server with user history).
+    let (inv_id, inv_tok) = enroll(&app, &seeded, "self-temp-iso-inv", "inviter-gpu-box").await;
+    let inv_oid = ObjectId::parse_str(&inv_id).unwrap();
+    app.state
+        .fleet()
+        .agents
+        .set_gpu_server(tid, inv_oid, true)
+        .await
+        .unwrap();
+    app.db
+        .collection::<bson::Document>("stats_gpu")
+        .insert_one(doc! {
+            "tenant_id": tid,
+            "agent_id": inv_oid,
+            "uuid": "GPU-inviter-0",
+            "ts": bson::DateTime::now(),
+            "users": {
+                "alice-gpu": {
+                    "held_secs": 3600_i64,
+                    "busy_secs": 1800_i64,
+                }
+            },
+        })
+        .await
+        .unwrap();
+
+    // Inviter joins the overlay with invite-deadline support.
+    let mut inv_ws = connect(&app, &inv_tok, "inviter-gpu-box").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let inv_join = json!({
+        "t": "rc:overlay.join",
+        "wg_public_key": BASE64.encode([31u8; 32]),
+        "mtu": 1280,
+        "endpoints": ["203.0.113.31:41641"],
+        "supports_server_relay_strategy": true,
+        "supports_invite_deadlines": true,
+        "supports_p2pctl": true,
+        "org_primary": true,
+    });
+    inv_ws
+        .send(Message::Text(inv_join.to_string().into()))
+        .await
+        .unwrap();
+    let inv_netmap = recv_t(&mut inv_ws, "rc:overlay.netmap", Duration::from_secs(5))
+        .await
+        .expect("inviter netmap");
+    assert_eq!(
+        inv_netmap["network"]["magic_domain"],
+        json!("corp.meshharbor.internal"),
+        "inviter keeps org MagicDNS: {inv_netmap}"
+    );
+    let inv_node = node_id_of(&app, &seeded, "self-temp-iso-inv").await;
+
+    // Create, redeem, and enroll a temporary invited guest with network access.
+    let inv_resp: Value = app
+        .auth_post(&tenant_url(&seeded, "/device-invite"), admin)
+        .json(&json!({ "duration_secs": 3600, "label": "guest" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = inv_resp["code"].as_str().unwrap();
+    let redeem: Value = app
+        .client
+        .post(app.url("/api/native/device-invite/redeem"))
+        .json(&json!({
+            "code": code,
+            "device_name": "guest-box",
+            "device_os": "linux",
+            "features": {
+                "desktop_view": true,
+                "desktop_control": true,
+                "clipboard": true,
+                "files": true,
+                "ssh": true,
+                "exec": true,
+                "rdp": true,
+                "network": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let enrolled: Value = app
+        .client
+        .post(app.url("/api/agent/enroll"))
+        .json(&json!({
+            "enrollment_token": redeem["enrollment_token"].as_str().unwrap(),
+            "machine_id": "self-temp-iso-guest",
+            "machine_name": "guest-box",
+            "os": "linux",
+            "agent_version": "0.5.0",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let guest_id = enrolled["agent_id"].as_str().unwrap().to_string();
+    let guest_tok = enrolled["agent_token"].as_str().unwrap().to_string();
+
+    // Guest connects and joins the overlay (so inviter IS in its WireGuard netmap).
+    let mut guest_ws = connect(&app, &guest_tok, "guest-box").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let guest_join = json!({
+        "t": "rc:overlay.join",
+        "wg_public_key": BASE64.encode([32u8; 32]),
+        "mtu": 1280,
+        "endpoints": ["203.0.113.32:41641"],
+        "supports_server_relay_strategy": true,
+        "supports_invite_deadlines": true,
+        "org_primary": true,
+    });
+    guest_ws
+        .send(Message::Text(guest_join.to_string().into()))
+        .await
+        .unwrap();
+    let guest_netmap = recv_t(&mut guest_ws, "rc:overlay.netmap", Duration::from_secs(5))
+        .await
+        .expect("guest netmap");
+
+    // 1. Guest netmap withholds inviter MagicDNS and strips inviter peer identity
+    //    while keeping transport/ingress fields intact.
+    assert!(
+        guest_netmap["network"]["magic_domain"].is_null(),
+        "guest must not receive inviter MagicDNS domain: {guest_netmap}"
+    );
+    assert!(
+        guest_netmap["network"]["nameservers"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "guest must not receive inviter MagicDNS nameservers: {guest_netmap}"
+    );
+    let guest_peers = guest_netmap["peers"].as_array().expect("guest peers");
+    assert_eq!(
+        guest_peers.len(),
+        1,
+        "inviter peer present for inbound WG: {guest_netmap}"
+    );
+    let inv_peer = &guest_peers[0];
+    assert_eq!(inv_peer["node_id"], json!(inv_node));
+    assert_eq!(inv_peer["name"], json!(""));
+    assert!(inv_peer.get("agent_id").is_none() || inv_peer["agent_id"].is_null());
+    assert!(
+        !inv_peer["supports_p2pctl"].as_bool().unwrap_or(false),
+        "supports_p2pctl must be false/omitted for temporary viewer: {inv_peer}"
+    );
+    assert!(!inv_peer["wg_public_key"].as_str().unwrap_or("").is_empty());
+    assert!(
+        !inv_peer["ingress_rules"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .is_empty(),
+        "ingress rules remain intact for inbound inviter connections: {inv_peer}"
+    );
+
+    // 2. GET /api/agent/self/devices emits ONLY self (no inviter peers, no MagicDNS, no org_name).
+    let (st, guest_devices) = get_devices(&app, &guest_tok, "").await;
+    assert_eq!(st, 200, "{guest_devices}");
+    assert_eq!(guest_devices["total"], json!(1), "{guest_devices}");
+    assert_eq!(
+        item_ids(&guest_devices),
+        BTreeSet::from([guest_id.clone()]),
+        "overlay-joined temporary guest must see ONLY itself: {guest_devices}"
+    );
+    assert!(guest_devices.get("org_name").is_none());
+    let g_row = item(&guest_devices, &guest_id);
+    assert!(g_row.get("magic_dns_name").is_none());
+    assert!(g_row.get("magic_dns_fqdn").is_none());
+
+    // 3. GET /api/agent/self/mesh returns empty nodes/edges/agents even with reported links.
+    let guest_node = node_id_of(&app, &seeded, "self-temp-iso-guest").await;
+    report_links(&app, tid, &inv_id, &[guest_node.as_str()]).await;
+    report_links(&app, tid, &guest_id, &[inv_node.as_str()]).await;
+    let (st, guest_mesh) = get_mesh(&app, &guest_tok).await;
+    assert_eq!(st, 200, "{guest_mesh}");
+    assert!(
+        guest_mesh["nodes"].as_array().unwrap().is_empty(),
+        "guest mesh must expose zero nodes: {guest_mesh}"
+    );
+    assert!(
+        guest_mesh["edges"].as_array().unwrap().is_empty(),
+        "guest mesh must expose zero edges: {guest_mesh}"
+    );
+    assert!(
+        guest_mesh["agents"].as_array().unwrap().is_empty(),
+        "guest mesh must expose zero agents: {guest_mesh}"
+    );
+
+    // 4. GET /api/agent/self/gpu/fleet and /gpu/users expose ZERO inviter GPU servers/users,
+    //    while the inviter's own permanent device DOES see them (negative control).
+    let inv_fleet: Value = app
+        .auth_get("/api/agent/self/gpu/fleet", &inv_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        inv_fleet["hosts"].as_array().unwrap().len(),
+        1,
+        "negative control: inviter sees its GPU server: {inv_fleet}"
+    );
+    let inv_users: Value = app
+        .auth_get("/api/agent/self/gpu/users?range=24h", &inv_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        inv_users["users"].as_array().unwrap().len(),
+        1,
+        "negative control: inviter sees Linux GPU user: {inv_users}"
+    );
+
+    let guest_fleet_resp = app
+        .auth_get("/api/agent/self/gpu/fleet", &guest_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_fleet_resp.status().as_u16(), 200);
+    let guest_fleet: Value = guest_fleet_resp.json().await.unwrap();
+    assert!(
+        guest_fleet["hosts"].as_array().unwrap().is_empty(),
+        "temporary guest must see zero GPU servers: {guest_fleet}"
+    );
+
+    let guest_users_resp = app
+        .auth_get("/api/agent/self/gpu/users?range=24h", &guest_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_users_resp.status().as_u16(), 200);
+    let guest_users: Value = guest_users_resp.json().await.unwrap();
+    assert!(
+        guest_users["users"].as_array().unwrap().is_empty(),
+        "temporary guest must see zero GPU users: {guest_users}"
+    );
+
+    drop(guest_ws);
+    drop(inv_ws);
+}

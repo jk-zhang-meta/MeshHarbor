@@ -28,7 +28,7 @@
 //! `show_window` navigates by evaluating `location.hash = '#/<view>'`.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
@@ -54,6 +54,33 @@ static RECORD_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new()
 static KEEP_BUSY_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static UPDATE_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static GPU_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+const TRAY_ACCOUNT_UNKNOWN: u8 = 0;
+const TRAY_ACCOUNT_PERSONAL: u8 = 1;
+const TRAY_ACCOUNT_INVITED: u8 = 2;
+
+/// 3-state mirror of the account watcher (`UNKNOWN` until the first poll,
+/// `PERSONAL` when confirmed enrolled with own account, `INVITED` when
+/// invited-only) so GPU watchers fail closed on startup and skip polling
+/// immediately when the device holds only temporary invitation access.
+static TRAY_ACCOUNT_STATE: AtomicU8 = AtomicU8::new(TRAY_ACCOUNT_UNKNOWN);
+
+fn is_node_invited_only(node: &meshharbor_localapi::NodeStatus) -> bool {
+    crate::commands::is_node_invited_only(node)
+}
+
+/// Fail-closed gate for GPU tray/alert watchers.
+fn gpu_poll_allowed(node: Option<&meshharbor_localapi::NodeStatus>, account_state: u8) -> bool {
+    if account_state == TRAY_ACCOUNT_INVITED {
+        return false;
+    }
+    let Some(node) = node else {
+        return false;
+    };
+    if is_node_invited_only(node) {
+        return false;
+    }
+    node.personal_enrolled == Some(true) || account_state == TRAY_ACCOUNT_PERSONAL
+}
 
 /// Refresh every tray label immediately after the user switches UI language.
 pub fn refresh_language<R: Runtime>(app: &AppHandle<R>) {
@@ -115,7 +142,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         false,
         None::<&str>,
     )?;
-    let devices = Submenu::with_id(app, "devices", tray_i18n::network_devices(lang), true)?;
+    let devices = Submenu::with_id(app, "devices", tray_i18n::network_devices(lang), false)?;
     // Every invitation this machine holds, each with its own leave.
     let invites = Submenu::with_id(app, "invites", tray_i18n::invitations(lang), false)?;
     let sep = PredefinedMenuItem::separator(app)?;
@@ -128,20 +155,22 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
     // T8b — open the primary org's live 3D globe in the embedded web window
     // (Windows) or Chromium app window / default browser (macOS & Linux).
+    // Disabled until `spawn_account_watch` confirms a personal account.
     let open_globe = MenuItem::with_id(
         app,
         "open_globe",
         tray_i18n::open_globe(lang),
-        true,
+        false,
         None::<&str>,
     )?;
     // S7 — the embedded web-app window (WebView2 on Windows; browser
     // elsewhere). Distinct from the LOCAL status window above.
+    // Disabled until `spawn_account_watch` confirms a personal account.
     let open_web = MenuItem::with_id(
         app,
         "open_web",
         tray_i18n::admin_console(lang),
-        true,
+        false,
         None::<&str>,
     )?;
     // FR-85 — disabled until the service says it has a recorder.
@@ -861,6 +890,7 @@ fn open_meshharbor_web<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = async {
+            crate::commands::ensure_personal_web_access_live().await?;
             let server = crate::commands::server_origin().await?;
             crate::commands::open_authenticated_web(
                 &app,
@@ -970,18 +1000,46 @@ fn gpu_menu_state(
 /// FR-139 — poll LocalAPI `GpuFleet { live: false }` every 30 s when GPU
 /// servers exist, backing off to 5 min ONLY after a confirmed 0-host response.
 /// Transient LocalAPI errors preserve the last known tray item instead of
-/// hiding the entry for 5 minutes.
+/// hiding the entry for 5 minutes. Never polls or displays GPU status when
+/// this device holds only temporary invitation access.
 fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
     const MENU_INSERT_POS: usize = 6; // immediately after `devices`, before `sep`
     tauri::async_runtime::spawn(async move {
         let mut inserted = false;
         let mut last_label: Option<String> = None;
         loop {
-            let fetched = match meshharbor_localapi::connect().await {
-                Ok(mut c) => c.gpu_fleet("", false, 0, &[]).await.ok(),
-                Err(_) => None,
+            let state = TRAY_ACCOUNT_STATE.load(Ordering::Relaxed);
+            let mut invited_only = state == TRAY_ACCOUNT_INVITED;
+            let fetched = if invited_only {
+                None
+            } else {
+                match meshharbor_localapi::connect().await {
+                    Ok(mut c) => match c.status().await {
+                        Ok(node) => {
+                            let cur_state = TRAY_ACCOUNT_STATE.load(Ordering::Relaxed);
+                            if !gpu_poll_allowed(Some(&node), cur_state) {
+                                if is_node_invited_only(&node) || cur_state == TRAY_ACCOUNT_INVITED
+                                {
+                                    invited_only = true;
+                                }
+                                None
+                            } else {
+                                c.gpu_fleet("", false, 0, &[]).await.ok()
+                            }
+                        }
+                        Err(_) => None,
+                    },
+                    Err(_) => None,
+                }
             };
-            let sleep_secs = if let Some(page) = fetched {
+            let sleep_secs = if invited_only {
+                if inserted {
+                    let _ = menu.remove(&item);
+                    inserted = false;
+                    last_label = None;
+                }
+                30
+            } else if let Some(page) = fetched {
                 let (visible, label) = gpu_menu_state(Some(&page), tray_i18n::current_lang());
                 if visible {
                     if last_label.as_deref() != Some(label.as_str()) {
@@ -1046,7 +1104,10 @@ fn spawn_gpu_alert_watch() {
         let mut last_seq: u64 = 0;
         let mut first_poll = true;
         loop {
-            if let Ok(mut client) = meshharbor_localapi::connect().await
+            if TRAY_ACCOUNT_STATE.load(Ordering::Relaxed) != TRAY_ACCOUNT_INVITED
+                && let Ok(mut client) = meshharbor_localapi::connect().await
+                && let Ok(node) = client.status().await
+                && gpu_poll_allowed(Some(&node), TRAY_ACCOUNT_STATE.load(Ordering::Relaxed))
                 && let Ok(page) = client.gpu_alerts(last_seq).await
             {
                 let now_s = std::time::SystemTime::now()
@@ -1529,6 +1590,7 @@ fn start_login<R: Runtime>(app: &AppHandle<R>) {
             offer_move(&app, name).await;
             LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
             ACCOUNT_WATCH_WAKE.notify_one();
+            GPU_WATCH_WAKE.notify_one();
         }
     });
 }
@@ -1674,6 +1736,9 @@ fn start_leave<R: Runtime>(app: &AppHandle<R>, invite_id: String) {
                 ui.error = Some((e, std::time::Instant::now()));
             }
         }
+        drop(ui);
+        ACCOUNT_WATCH_WAKE.notify_one();
+        GPU_WATCH_WAKE.notify_one();
     });
 }
 
@@ -1685,12 +1750,24 @@ struct AccountView {
     login_enabled: bool,
     sign_out_enabled: bool,
     join_enabled: bool,
+    /// Confirmed personal account enrollment (enrolled and not invited-only).
+    personal: bool,
     /// The machine holds only invitations (no account of its own): no device
     /// list and no admin console.
     temporary: bool,
     devices: Vec<String>,
     /// (invitation id, menu text), soonest end first.
     invitations: Vec<(String, String)>,
+}
+
+fn tray_account_state_for(view: &AccountView) -> u8 {
+    if view.temporary {
+        TRAY_ACCOUNT_INVITED
+    } else if view.personal {
+        TRAY_ACCOUNT_PERSONAL
+    } else {
+        TRAY_ACCOUNT_UNKNOWN
+    }
 }
 
 fn now_ms() -> i64 {
@@ -1747,7 +1824,7 @@ fn account_view_at_in(
     });
     let file_enrolled = enrolled;
     let enrolled = file_enrolled || daemon_enrolled;
-    let invitations = invitations.filter(|_| file_enrolled);
+    let invitations = invitations.filter(|_| enrolled);
     let grants = invitations
         .as_ref()
         .map(|i| i.grants.clone())
@@ -1755,7 +1832,7 @@ fn account_view_at_in(
     // Signed in nowhere but by invitations (either from readable temporary.json
     // or reported over LocalAPI by a root/SYSTEM daemon whose config is 0600).
     let temporary = invitations.as_ref().is_some_and(|i| !i.own_account)
-        || (!file_enrolled && node.is_some_and(|n| n.personal_enrolled == Some(false)));
+        || node.is_some_and(is_node_invited_only);
     let ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
     let recent_error = ui
         .error
@@ -1819,15 +1896,28 @@ fn account_view_at_in(
         // Signing in keeps every invitation this machine holds.
         (tray_i18n::login_ellipsis(lang).to_string(), true)
     };
-    let shown_peers: &[meshharbor_localapi::PeerInfo] = if temporary { &[] } else { peers };
-    let mut devices: Vec<String> = shown_peers
-        .iter()
-        .map(|p| {
-            let ip = p.overlay_ip.as_deref().unwrap_or("-");
-            let mark = if p.online { "●" } else { "○" };
-            format!("{mark} {}  {ip}", p.name)
+    let temp_orgs: std::collections::HashSet<&str> = node
+        .map(|n| {
+            n.orgs
+                .iter()
+                .filter(|o| o.temporary)
+                .map(|o| o.label.as_str())
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
+    let mut devices: Vec<String> = if temporary {
+        Vec::new()
+    } else {
+        peers
+            .iter()
+            .filter(|p| p.org.is_empty() || !temp_orgs.contains(p.org.as_str()))
+            .map(|p| {
+                let ip = p.overlay_ip.as_deref().unwrap_or("-");
+                let mark = if p.online { "●" } else { "○" };
+                format!("{mark} {}  {ip}", p.name)
+            })
+            .collect()
+    };
     devices.sort_by(|a, b| a.get(4..).cmp(&b.get(4..)));
     let invitations = grants
         .iter()
@@ -1848,6 +1938,7 @@ fn account_view_at_in(
         login_enabled,
         sign_out_enabled: false,
         join_enabled: !ui.busy,
+        personal: enrolled && !temporary,
         temporary,
         devices,
         invitations,
@@ -1891,7 +1982,7 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                             meshharbor_node_core::device_login::DEFAULT_SERVER.to_string(),
                         )
                     });
-            let (node, peers) = match meshharbor_localapi::connect().await {
+            let (node, peers, daemon_invites) = match meshharbor_localapi::connect().await {
                 Ok(mut c) => {
                     let node = c.status().await.ok();
                     let peers = if node.is_some() {
@@ -1899,19 +1990,30 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                     } else {
                         Vec::new()
                     };
-                    (node, peers)
+                    let daemon_invites = c
+                        .invitations_list()
+                        .await
+                        .ok()
+                        .map(crate::commands::invitations_from_localapi);
+                    (node, peers, daemon_invites)
                 }
-                Err(_) => (None, Vec::new()),
+                Err(_) => (None, Vec::new(), None),
             };
+            let effective_invites = daemon_invites.or(active_invites);
             let server = resolve_tray_server(enrolled, server, node.as_ref());
             let mut view = account_view_at_in(
                 enrolled,
                 node.as_ref(),
                 &peers,
-                active_invites,
+                effective_invites,
                 now_ms(),
                 lang,
             );
+            let next_state = tray_account_state_for(&view);
+            let prev_state = TRAY_ACCOUNT_STATE.swap(next_state, Ordering::Relaxed);
+            if prev_state != next_state {
+                GPU_WATCH_WAKE.notify_one();
+            }
             let busy_now = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy;
             if !view.temporary {
                 crate::user_account::load_cached_identity(server.clone()).await;
@@ -1934,9 +2036,9 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 let _ = login.set_enabled(view.login_enabled);
                 let _ = sign_out.set_enabled(view.sign_out_enabled);
                 let _ = join.set_enabled(view.join_enabled);
-                let _ = devices.set_enabled(!view.temporary);
-                let _ = open_globe.set_enabled(!view.temporary);
-                let _ = admin.set_enabled(!view.temporary);
+                let _ = devices.set_enabled(view.personal);
+                let _ = open_globe.set_enabled(view.personal);
+                let _ = admin.set_enabled(view.personal);
                 let _ = invites.set_enabled(!view.invitations.is_empty());
                 if shown.as_ref().map(|s| &s.invitations) != Some(&view.invitations) || lang_changed
                 {
@@ -2053,10 +2155,166 @@ mod account_tests {
         );
 
         st.personal_enrolled = Some(false);
-        let v_temp = account_view_at(false, Some(&st), &[], None, 0);
+        let daemon_temp_invites = crate::commands::Invitations {
+            own_account: false,
+            grants: vec![grant("cc", "Alex", 50 * 3_600_000)],
+        };
+        let v_temp = account_view_at(false, Some(&st), &[], Some(daemon_temp_invites), 0);
         assert!(v_temp.temporary);
         assert_eq!(v_temp.login_text, "Log in…");
         assert!(v_temp.login_enabled);
+        assert_eq!(
+            v_temp.invitations,
+            vec![(
+                "cc".to_string(),
+                "Leave · Alex (Acme) · 2 d 2 h left".to_string()
+            )],
+            "root/SYSTEM daemon invitations from LocalAPI must appear even when config file is 0600"
+        );
+    }
+
+    #[test]
+    fn tray_devices_hide_peers_from_temporary_orgs_and_gpu_detects_invited_only() {
+        let st: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000099",
+            "name": "my-laptop",
+            "version": "0.5.4",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": true,
+            "tenant_id": "65f000000000000000000001",
+            "overlay_ip": "100.64.0.42",
+            "connected": true,
+            "orgs": [
+                {
+                    "label": "primary",
+                    "server_url": "https://mesh.example",
+                    "tenant_id": "65f000000000000000000001",
+                    "agent_id": "65f000000000000000000099",
+                    "primary": true,
+                    "enabled": true,
+                    "connected": true,
+                    "temporary": false
+                },
+                {
+                    "label": "inviter-org",
+                    "server_url": "https://mesh.example",
+                    "tenant_id": "65f000000000000000000002",
+                    "agent_id": "65f000000000000000000088",
+                    "primary": false,
+                    "enabled": true,
+                    "connected": true,
+                    "temporary": true
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(!is_node_invited_only(&st));
+
+        let peers: Vec<meshharbor_localapi::PeerInfo> = serde_json::from_value(serde_json::json!([
+            {
+                "node_id": "own-peer",
+                "name": "home-desktop",
+                "org": "primary",
+                "overlay_ip": "100.64.0.10",
+                "online": true,
+                "connection": "direct"
+            },
+            {
+                "node_id": "inviter-peer",
+                "name": "inviter-gpu-server",
+                "org": "inviter-org",
+                "overlay_ip": "100.64.9.9",
+                "online": true,
+                "connection": "direct"
+            }
+        ]))
+        .unwrap();
+        let own_with_inv = crate::commands::Invitations {
+            own_account: true,
+            grants: vec![grant("dd", "Alex", 3_600_000)],
+        };
+        let v = account_view_at(false, Some(&st), &peers, Some(own_with_inv), 0);
+        assert!(!v.temporary);
+        assert_eq!(v.devices, vec!["● home-desktop  100.64.0.10".to_string()]);
+        assert_eq!(v.invitations.len(), 1);
+
+        let mut invited_only_st = st.clone();
+        invited_only_st.personal_enrolled = None;
+        invited_only_st.orgs[0].temporary = true;
+        assert!(is_node_invited_only(&invited_only_st));
+    }
+
+    #[test]
+    fn gpu_poll_gate_fails_closed_until_personal_confirmed() {
+        let mut personal_st: meshharbor_localapi::NodeStatus =
+            serde_json::from_value(serde_json::json!({
+                "node_id": "65f000000000000000000099",
+                "name": "my-laptop",
+                "version": "0.5.4",
+                "mode": "service",
+                "privileged": true,
+                "personal_enrolled": true,
+                "tenant_id": "65f000000000000000000001",
+                "connected": true,
+                "orgs": [{
+                    "label": "primary",
+                    "server_url": "https://mesh.example",
+                    "tenant_id": "65f000000000000000000001",
+                    "agent_id": "65f000000000000000000099",
+                    "primary": true,
+                    "enabled": true,
+                    "connected": true,
+                    "temporary": false
+                }]
+            }))
+            .unwrap();
+
+        // Missing status (Err from LocalAPI) always fails closed.
+        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_UNKNOWN));
+        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_PERSONAL));
+        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_INVITED));
+
+        // Confirmed personal node is allowed unless account watcher marked INVITED.
+        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_UNKNOWN));
+        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_PERSONAL));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_INVITED));
+
+        // Older daemon without `personal_enrolled`: fail closed while UNKNOWN,
+        // allow once account watcher confirms PERSONAL, fail closed if temporary.
+        personal_st.personal_enrolled = None;
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_UNKNOWN));
+        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_PERSONAL));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_INVITED));
+
+        personal_st.orgs[0].temporary = true;
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_PERSONAL));
+
+        personal_st.orgs[0].temporary = false;
+        personal_st.personal_enrolled = Some(false);
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_PERSONAL));
+
+        // AccountView personal flag & 3-state mapping.
+        let unenrolled = account_view_at(false, None, &[], None, 0);
+        assert!(!unenrolled.personal);
+        assert_eq!(tray_account_state_for(&unenrolled), TRAY_ACCOUNT_UNKNOWN);
+
+        let invited = account_view_at(
+            true,
+            None,
+            &[],
+            Some(crate::commands::Invitations {
+                own_account: false,
+                grants: vec![grant("aa", "Alex", 3_600_000)],
+            }),
+            0,
+        );
+        assert!(!invited.personal);
+        assert_eq!(tray_account_state_for(&invited), TRAY_ACCOUNT_INVITED);
+
+        let personal = account_view_at(true, None, &[], None, 0);
+        assert!(personal.personal);
+        assert_eq!(tray_account_state_for(&personal), TRAY_ACCOUNT_PERSONAL);
     }
 
     #[test]

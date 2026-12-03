@@ -551,6 +551,7 @@ fn resolve_peer_scope_enforces_real_tenant_id_and_node_id_and_fails_closed() {
                 updates_ignored: 0,
                 overlay_mode: "tun".to_string(),
                 token_expires_at: None,
+                temporary: false,
             },
             OrgStatus {
                 label: "acme-corp".to_string(),
@@ -564,6 +565,7 @@ fn resolve_peer_scope_enforces_real_tenant_id_and_node_id_and_fails_closed() {
                 updates_ignored: 0,
                 overlay_mode: "tun".to_string(),
                 token_expires_at: None,
+                temporary: false,
             },
         ],
         direct_socks: vec![],

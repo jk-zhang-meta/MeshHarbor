@@ -585,6 +585,10 @@ pub struct OrgStatus {
     /// readable expiry: "not reported", never "does not expire".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<i64>,
+    /// True when this enrollment is a temporary device invitation (tracked in
+    /// `temporary.json`), so Desktop and CLI hide inviter org peers/GPUs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -1718,6 +1722,80 @@ pub enum Request {
         #[serde(default)]
         after_seq: u64,
     },
+    /// List active temporary device invitations held by this daemon's config.
+    InvitationsList,
+    /// Accept an 8-digit device invitation through the running daemon so
+    /// privileged (`0600`) system configs remain authoritative.
+    JoinInvite {
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        /// Feature selection: either a string (`"all"`, `"none"`, `"ssh,files"`)
+        /// or a `DeviceAccessFeatures` JSON object.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        features: Option<serde_json::Value>,
+        /// Optional server URL override (defaults to the daemon's primary server).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
+    },
+    /// Leave one (`invite_id`) or all (`all: true`) active temporary invitations.
+    LeaveInvite {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite_id: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+}
+
+/// One active temporary invitation grant held by an enrollment on this daemon.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct InvitationGrantSummary {
+    /// Enrollment `agent_id` holding this grant.
+    pub agent_id: String,
+    #[serde(default)]
+    pub invite_id: String,
+    #[serde(default)]
+    pub inviter: String,
+    #[serde(default)]
+    pub org: String,
+    pub access_until_ms: i64,
+    /// Serialized `DeviceAccessFeatures` JSON object, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<serde_json::Value>,
+    #[serde(default)]
+    pub features_revision: u32,
+    #[serde(default)]
+    pub revocation_pending: bool,
+}
+
+/// Answer to [`Request::InvitationsList`].
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct InvitationsInfo {
+    /// True when the daemon's primary enrollment is a personal/permanent
+    /// account (not marked temporary).
+    #[serde(default)]
+    pub own_account: bool,
+    #[serde(default)]
+    pub grants: Vec<InvitationGrantSummary>,
+}
+
+/// Answer to [`Request::JoinInvite`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct JoinInviteResult {
+    pub agent_id: String,
+    #[serde(default)]
+    pub invite_id: String,
+    #[serde(default)]
+    pub inviter: String,
+    #[serde(default)]
+    pub org: String,
+    pub access_until_ms: i64,
+    /// True when the grant attached to an existing temporary enrollment.
+    #[serde(default)]
+    pub attached: bool,
+    /// True when the daemon armed a restart so the updated enrollment takes effect.
+    #[serde(default)]
+    pub restart_triggered: bool,
 }
 
 /// Snapshot of the daemon's self-update lifecycle, shared across
@@ -2112,6 +2190,16 @@ pub enum Response {
     GpuUsers(GpuUsersPage),
     /// FR-139 — answer to [`Request::GpuAlerts`].
     GpuAlerts(GpuAlertsPage),
+    /// Answer to [`Request::InvitationsList`].
+    Invitations(InvitationsInfo),
+    /// Answer to [`Request::JoinInvite`].
+    JoinInviteResult(JoinInviteResult),
+    /// Answer to [`Request::LeaveInvite`].
+    LeaveInviteResult {
+        left: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        signed_out: bool,
+    },
 }
 
 /// FR-85 — options for a LOCAL recording. The microphone and system audio are
@@ -3152,6 +3240,30 @@ pub trait LocalApiState: Send + Sync {
     fn gpu_alerts(&self, _after_seq: u64) -> GpuAlertsPage {
         GpuAlertsPage::default()
     }
+    /// List active temporary invitations held by this daemon's config.
+    async fn invitations_list(&self) -> Response {
+        Response::Error {
+            message: "listing invitations is not supported on this daemon".into(),
+        }
+    }
+    /// Accept an 8-digit invitation on this daemon's authoritative config.
+    async fn join_invite(
+        &self,
+        _code: &str,
+        _device_name: Option<&str>,
+        _features: Option<&serde_json::Value>,
+        _server: Option<&str>,
+    ) -> Response {
+        Response::Error {
+            message: "accepting invitations over LocalAPI is not supported on this daemon".into(),
+        }
+    }
+    /// Leave one or all temporary invitations on this daemon's authoritative config.
+    async fn leave_invite(&self, _invite_id: Option<&str>, _all: bool) -> Response {
+        Response::Error {
+            message: "leaving invitations over LocalAPI is not supported on this daemon".into(),
+        }
+    }
 }
 
 /// FR-85 — the refusal a non-console caller gets for a recording verb.
@@ -3180,6 +3292,15 @@ fn not_the_person_for_keep_busy() -> Response {
         message: "only the person at this device's console can turn keep busy on here — \
                   not root or SYSTEM, not a background service, not another session \
                   (anyone may stop it)"
+            .into(),
+    }
+}
+
+/// Refusal when a non-console, non-admin caller tries to accept or leave invitations.
+fn not_the_console_user_for_invitations() -> Response {
+    Response::Error {
+        message: "only the person at this device's console (or an administrator) can accept or \
+                  leave invitations"
             .into(),
     }
 }
@@ -3292,7 +3413,10 @@ pub fn person_may(req: &Request) -> bool {
         | Request::AccessReady { .. }
         | Request::CloseAccess { .. }
         | Request::RestartDaemon { .. }
-        | Request::EncoderCaps => false,
+        | Request::EncoderCaps
+        | Request::InvitationsList
+        | Request::JoinInvite { .. }
+        | Request::LeaveInvite { .. } => false,
     }
 }
 
@@ -3403,7 +3527,10 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::CheckUpdate
         | Request::ApplyUpdate
         | Request::GpuFleet { .. }
-        | Request::GpuUsers { .. } => Response::Error {
+        | Request::GpuUsers { .. }
+        | Request::InvitationsList
+        | Request::JoinInvite { .. }
+        | Request::LeaveInvite { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
     }
@@ -3744,6 +3871,32 @@ where
                         .await
                 }
                 Ok(Request::GpuUsers { org, range }) => state.gpu_users(&org, &range).await,
+                Ok(Request::InvitationsList) => state.invitations_list().await,
+                Ok(Request::JoinInvite { .. } | Request::LeaveInvite { .. })
+                    if !peer.is_console_user()
+                        && peer.system_account != Some(true)
+                        && peer.elevated != Some(true) =>
+                {
+                    not_the_console_user_for_invitations()
+                }
+                Ok(Request::JoinInvite {
+                    code,
+                    device_name,
+                    features,
+                    server,
+                }) => {
+                    state
+                        .join_invite(
+                            &code,
+                            device_name.as_deref(),
+                            features.as_ref(),
+                            server.as_deref(),
+                        )
+                        .await
+                }
+                Ok(Request::LeaveInvite { invite_id, all }) => {
+                    state.leave_invite(invite_id.as_deref(), all).await
+                }
                 Ok(req) => handle(&req, state),
                 Err(e) => Response::Error {
                     message: format!("bad request: {e}"),
@@ -3756,7 +3909,12 @@ where
             } else {
                 resp
             };
-            let restart_accepted = matches!(resp, Response::DaemonRestarting { .. });
+            let restart_accepted = matches!(
+                resp,
+                Response::DaemonRestarting { .. }
+                    | Response::JoinInviteResult(_)
+                    | Response::LeaveInviteResult { .. }
+            );
             // A Response always serialises; fall back to an Error line if a
             // custom serializer ever failed, so we never break the frame.
             let mut out = serde_json::to_vec(&resp).unwrap_or_else(|e| {
@@ -5413,6 +5571,51 @@ impl Client {
         }
     }
 
+    /// List active temporary invitations held by the running daemon.
+    pub async fn invitations_list(&mut self) -> std::io::Result<InvitationsInfo> {
+        match self.request(&Request::InvitationsList).await? {
+            Response::Invitations(info) => Ok(info),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Accept a temporary device invitation through the running daemon.
+    pub async fn join_invite(
+        &mut self,
+        code: &str,
+        device_name: Option<&str>,
+        features: Option<serde_json::Value>,
+        server: Option<&str>,
+    ) -> std::io::Result<JoinInviteResult> {
+        let req = Request::JoinInvite {
+            code: code.to_string(),
+            device_name: device_name.map(str::to_string),
+            features,
+            server: server.map(str::to_string),
+        };
+        match self.request(&req).await? {
+            Response::JoinInviteResult(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Leave one (`invite_id`) or all (`all = true`) temporary invitations
+    /// through the running daemon. Returns `(left, signed_out)`.
+    pub async fn leave_invite(
+        &mut self,
+        invite_id: Option<&str>,
+        all: bool,
+    ) -> std::io::Result<(usize, bool)> {
+        let req = Request::LeaveInvite {
+            invite_id: invite_id.map(str::to_string),
+            all,
+        };
+        match self.request(&req).await? {
+            Response::LeaveInviteResult { left, signed_out } => Ok((left, signed_out)),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
     /// FR-84 D3 — ask the daemon to restart itself through its supervisor.
     /// `Err` only when the exchange itself failed; the daemon's decision —
     /// accepted, refused, or "I predate the verb" — is the [`RestartAnswer`].
@@ -6599,6 +6802,66 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn invitation_verbs_refuse_person_scope_and_gate_mutations_on_console_or_admin() {
+        for req in [
+            Request::InvitationsList,
+            Request::JoinInvite {
+                code: "12345678".into(),
+                device_name: Some("lab".into()),
+                features: Some(serde_json::json!("ssh,files")),
+                server: None,
+            },
+            Request::LeaveInvite {
+                invite_id: Some("0123456789abcdef01234567".into()),
+                all: false,
+            },
+        ] {
+            assert_eq!(
+                serde_json::from_str::<Request>(&serde_json::to_string(&req).unwrap()).unwrap(),
+                req
+            );
+            assert!(!person_may(&req));
+            assert!(matches!(handle(&req, &Mock), Response::Error { .. }));
+        }
+
+        // Non-console, non-admin peer on Scope::Full is refused before reaching state.
+        let unpriv = ClientPeer::UNKNOWN;
+        for req in [
+            Request::JoinInvite {
+                code: "12345678".into(),
+                device_name: None,
+                features: None,
+                server: None,
+            },
+            Request::LeaveInvite {
+                invite_id: None,
+                all: true,
+            },
+        ] {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(serve_connection_scoped(
+                server_io,
+                &Mock,
+                unpriv.clone(),
+                Scope::Full,
+            ));
+            let mut client = Client::new(Box::new(client_io));
+            let resp = client.request(&req).await.unwrap();
+            match resp {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains("console"),
+                        "expected console/admin refusal, got: {message}"
+                    );
+                }
+                other => panic!("expected Error refusal, got {other:?}"),
+            }
+            drop(client);
+            srv.await.unwrap().unwrap();
+        }
+    }
+
     #[test]
     fn restart_daemon_verb_is_on_the_wire() {
         let req: Result<Request, _> =
@@ -7443,10 +7706,21 @@ mod tests {
             updates_ignored: 0,
             overlay_mode: String::new(),
             token_expires_at: None,
+            temporary: false,
         };
         assert_eq!(
             serde_json::to_string(&row).unwrap(),
             r#"{"label":"acme","server_url":"https://acme.invalid","tenant_id":"aabbccddeeff001122334455","agent_id":"554433221100ffeeddccbbaa","primary":false,"enabled":true,"connected":false}"#
+        );
+        let temp_row = OrgStatus {
+            temporary: true,
+            ..row.clone()
+        };
+        let temp_wire = serde_json::to_string(&temp_row).unwrap();
+        assert!(temp_wire.contains(r#""temporary":true"#), "{temp_wire}");
+        assert_eq!(
+            serde_json::from_str::<OrgStatus>(&temp_wire).unwrap(),
+            temp_row
         );
         // Old-daemon JSON (no orgs field) parses to an empty list; a
         // populated one round-trips.

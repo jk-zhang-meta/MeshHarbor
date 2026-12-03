@@ -1544,6 +1544,7 @@ async fn login_cmd(
             let markers = device_invite::read_markers(config_path);
             let old_primary = cfg.agent_id.clone();
             config::promote_keeping_mesh(&mut cfg, &label, None)?;
+            let _ = meshharbord::org_join::heal_netstack_ports(&mut cfg);
             config::save(config_path, &cfg).context("saving the config")?;
             if let Some(info) = markers.get(device_invite::PRIMARY_KEY) {
                 let _ =
@@ -1669,12 +1670,13 @@ async fn link_history(config_path: &std::path::Path) {
 }
 
 /// `meshharbord join <code>` / `mh join`: look at the invitation, ask, then
-/// redeem it — onto the enrollment this machine already has in that
-/// organization, as an additional enrollment beside the ones it has, or (a
-/// machine signed in nowhere) as its first enrollment under a FRESH machine
-/// identity — and bring the service up.
+/// redeem it — routing through the running daemon's LocalAPI when `--config`
+/// was not explicitly passed (preventing root/`0600` config split-brain), or
+/// operating on `config_path` directly when the daemon is not running.
+#[allow(clippy::too_many_arguments)]
 async fn join_cmd(
     config_path: &std::path::PathBuf,
+    explicit_config: bool,
     server: &str,
     code: &str,
     name: Option<&str>,
@@ -1682,20 +1684,39 @@ async fn join_cmd(
     features: Option<&str>,
 ) -> Result<()> {
     use meshharbor_node_core::device_invite;
-    let existing = if config_path.exists() {
+    let live_daemon_server = if !explicit_config {
+        match tunnel_core::localapi::connect().await {
+            Ok(mut c) => c.status().await.ok().and_then(|st| {
+                st.orgs
+                    .iter()
+                    .find(|o| o.primary)
+                    .map(|o| o.server_url.clone())
+            }),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let existing = if live_daemon_server.is_none() && config_path.exists() {
         Some(config::load(config_path).context("reading this machine's enrollment")?)
     } else {
         None
     };
     // Where the invitation is from: the code's server, or the server this
     // machine already talks to.
-    let server = match (&existing, server) {
-        (Some(cfg), s) if s == meshharbor_node_core::device_login::DEFAULT_SERVER => {
+    let server = match (&live_daemon_server, &existing, server) {
+        (Some(s_live), _, s)
+            if s == meshharbor_node_core::device_login::DEFAULT_SERVER && !s_live.is_empty() =>
+        {
+            s_live.clone()
+        }
+        (_, Some(cfg), s) if s == meshharbor_node_core::device_login::DEFAULT_SERVER => {
             cfg.server_url.clone()
         }
-        (_, s) => s.to_string(),
+        (_, _, s) => s.to_string(),
     };
-    let pv = device_invite::preview(&server, code).await?;
+    let allow_plaintext = existing.as_ref().is_some_and(|c| c.allow_plaintext_server);
+    let pv = device_invite::preview_with_plaintext(&server, code, allow_plaintext).await?;
     if !pv.features_supported {
         bail!(
             "this server cannot enforce selected invitation capabilities; update it before accepting"
@@ -1767,130 +1788,59 @@ async fn join_cmd(
             return Ok(());
         }
     }
-    let name = match name {
+    let name_str = match name {
         Some(n) => n.trim().to_string(),
         None => meshharbord::machine::hostname().unwrap_or_else(|_| "my-device".to_string()),
     };
-    // This machine's enrollment in that organization, if it has one.
-    let here = existing.as_ref().and_then(|cfg| {
-        enrollments(cfg).into_iter().find(|(_, s, t, ..)| {
-            device_invite::base(s) == device_invite::base(&server) && *t == pv.tenant_id
-        })
-    });
-    let redeemed = device_invite::redeem(
-        &server,
+
+    // Route through the running daemon's LocalAPI when `--config` is not
+    // explicitly given, so system-service `0600` configs stay authoritative.
+    if !explicit_config && let Ok(mut client) = tunnel_core::localapi::connect().await {
+        let features_val = serde_json::to_value(selected)?;
+        match client
+            .join_invite(code, Some(&name_str), Some(features_val), Some(&server))
+            .await
+        {
+            Ok(res) => {
+                println!();
+                println!(
+                    "Accepted. {from} can reach this device for {}.",
+                    device_invite::remaining_words(res.access_until_ms, now_ms())
+                );
+                println!("`mh leave` ends it now.");
+                return Ok(());
+            }
+            Err(e) if e.to_string().contains("unknown variant") => {
+                tracing::debug!(error = %e, "daemon predates LocalAPI JoinInvite; falling back to local config");
+            }
+            Err(e) => bail!("{e}"),
+        }
+    }
+
+    let outcome = meshharbord::localapi_state::join_invite_at_config(
+        config_path,
+        None,
         code,
-        &name,
-        here.as_ref().map(|(.., token, _)| token.as_str()),
+        Some(&name_str),
         selected,
+        Some(&server),
+        false,
     )
     .await?;
-    let (agent_id, primary) = if redeemed.attached {
-        let (_, _, _, aid, _, primary) = here.clone().expect("attached to an enrollment we sent");
-        (aid, primary)
-    } else {
-        let token = redeemed
-            .enrollment_token
-            .clone()
-            .context("the server sent no enrollment token")?;
-        enroll_cmd(
-            config_path,
-            EnrollOptions {
-                server: &server,
-                enrollment_token: &token,
-                machine_name: &name,
-                machine_global: false,
-                label: None,
-                replace: false,
-                ephemeral: false,
-                // A machine signed in nowhere is a new device by definition;
-                // beside an existing enrollment it is this machine.
-                fresh_identity: existing.is_none(),
-                overlay: true,
-                relay_server: false,
-                install_method: None,
-                install_scope: None,
-                starts_service_itself: false,
-            },
-        )
-        .await?;
-        let mut cfg = config::load(config_path).context("reading the new enrollment")?;
-        if existing.is_none() {
-            device_invite::apply_fresh_features(&mut cfg, &selected);
-            config::save(config_path, &cfg).context("saving the selected local services")?;
-            (cfg.agent_id.clone(), true)
-        } else {
-            // An additional enrollment: on its mesh through the userspace
-            // stack (no adapter, no routes), so the inviter's devices reach it.
-            let Some(org) = cfg.orgs.iter_mut().find(|o| {
-                o.tenant_id == redeemed.tenant_id
-                    && device_invite::base(&o.server_url) == device_invite::base(&server)
-            }) else {
-                bail!("the new enrollment is not in the config");
-            };
-            org.overlay_mode = config::OrgOverlayMode::Netstack;
-            let aid = org.agent_id.clone();
-            config::save(config_path, &cfg).context("saving the config")?;
-            (aid, false)
-        }
-    };
-    // What the tray shows until the daemon's own look refreshes it.
-    let mut info = device_invite::marker_for(config_path, &agent_id, primary).unwrap_or(
-        device_invite::TemporaryInfo {
-            access_until_ms: 0,
-            inviter: redeemed.inviter.clone(),
-            org: redeemed.org.clone(),
-            grants: Vec::new(),
-        },
-    );
-    info.grants
-        .retain(|g| g.invite_id != redeemed.invite_id && !g.invite_id.is_empty());
-    info.grants.push(device_invite::GrantInfo {
-        invite_id: redeemed.invite_id.clone(),
-        inviter: redeemed.inviter.clone(),
-        org: redeemed.org.clone(),
-        access_until_ms: redeemed.access_until_ms,
-        features: redeemed.features,
-        features_revision: redeemed.features_revision,
-        revocation_pending: false,
-    });
-    info.access_until_ms = info.access_until_ms.max(redeemed.access_until_ms);
-    if let Err(e) = device_invite::write_marker_for(config_path, &agent_id, primary, Some(&info)) {
-        tracing::warn!(error = %e, "join: could not record the temporary marker");
-    }
-    if !redeemed.invite_id.is_empty()
-        && let Err(e) = device_invite::append_history(
-            config_path,
-            device_invite::HistoryEntry {
-                invite_id: redeemed.invite_id.clone(),
-                proof: redeemed.device_proof.clone(),
-                server_url: server.clone(),
-                tenant_id: redeemed.tenant_id.clone(),
-                org: redeemed.org.clone(),
-                inviter: redeemed.inviter.clone(),
-                access_until_ms: redeemed.access_until_ms,
-                accepted_at_ms: now_ms(),
-            },
-        )
-    {
-        tracing::warn!(error = %e, "join: could not record the invitation in the history");
-    }
     println!();
     println!(
         "Accepted. {from} can reach this device for {}.",
-        device_invite::remaining_words(redeemed.access_until_ms, now_ms())
+        device_invite::remaining_words(outcome.access_until_ms, now_ms())
     );
     println!("`mh leave` ends it now.");
-    if redeemed.attached {
+    if outcome.attached {
         // Same enrollment, one more grant: nothing to restart.
-        link_history(config_path).await;
-    } else if existing.is_none() {
+    } else if outcome.fresh_primary {
         match meshharbord::service::start() {
             Ok(()) => println!("The MeshHarbor service is starting."),
             Err(e) => tracing::debug!(error = %e, "join: service start not available here"),
         }
-    } else {
-        link_history(config_path).await;
+    } else if outcome.needs_restart {
         restart_service(config_path).await;
     }
     Ok(())
@@ -2040,124 +1990,117 @@ async fn invite_features_cmd(
 }
 
 /// `meshharbord leave` / `mh leave`: end invitations' access from the machine.
+/// Routes through the running daemon's LocalAPI when `--config` is not
+/// explicitly passed; falls back to direct local config when no daemon runs.
 async fn leave_cmd(
     config_path: &std::path::PathBuf,
+    explicit_config: bool,
     invite: Option<&str>,
     all: bool,
 ) -> Result<()> {
     use meshharbor_node_core::device_invite;
-    let cfg = config::load(config_path).context("this machine is not signed in")?;
-    // Every invitation of every enrollment, as the server sees it now.
-    let mut held = Vec::new(); // (label, server, agent_id, token, primary, grant)
-    for (label, server, _, agent_id, token, primary) in enrollments(&cfg) {
-        let info = match device_invite::self_status(&server, &token).await {
-            Ok(i) => i,
-            // No answer: what the machine recorded.
-            Err(_) => device_invite::marker_for(config_path, &agent_id, primary),
-        };
-        if let Some(info) = info {
-            for g in info.each() {
-                held.push((
-                    label.clone(),
-                    server.clone(),
-                    agent_id.clone(),
-                    token.clone(),
-                    primary,
-                    g,
-                ));
+    if !explicit_config && let Ok(mut client) = tunnel_core::localapi::connect().await {
+        let mut daemon_supported = true;
+        if invite.is_none() && !all {
+            match client.invitations_list().await {
+                Ok(info) => {
+                    if info.grants.is_empty() {
+                        bail!(
+                            "this machine holds no invitation; removing its own enrollment is the \
+                             organization's call (an administrator removes it from the Devices page)"
+                        );
+                    }
+                    if info.grants.len() > 1 {
+                        println!("This machine holds {} invitations:", info.grants.len());
+                        for g in &info.grants {
+                            println!(
+                                "  {}  {}{}  {} left",
+                                g.invite_id,
+                                g.inviter,
+                                if g.org.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", g.org)
+                                },
+                                device_invite::remaining_words(g.access_until_ms, now_ms())
+                            );
+                        }
+                        println!(
+                            "Leave one with `mh leave --invite <id>`, or all with `mh leave --all`."
+                        );
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.to_string().contains("unknown variant") => {
+                    tracing::debug!(error = %e, "daemon predates LocalAPI InvitationsList; falling back to local config");
+                    daemon_supported = false;
+                }
+                Err(e) => bail!("{e}"),
+            }
+        }
+        if daemon_supported {
+            match client.leave_invite(invite, all).await {
+                Ok((left, signed_out)) => {
+                    println!(
+                        "Left {left} invitation{}.",
+                        if left == 1 { "" } else { "s" }
+                    );
+                    if signed_out {
+                        println!("This machine is no longer signed in.");
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.to_string().contains("unknown variant") => {
+                    tracing::debug!(error = %e, "daemon predates LocalAPI LeaveInvite; falling back to local config");
+                }
+                Err(e) => bail!("{e}"),
             }
         }
     }
-    if held.is_empty() {
-        bail!(
-            "this machine holds no invitation; removing its own enrollment is the \
-             organization's call (an administrator removes it from the Devices page)"
-        );
-    }
-    let chosen: Vec<_> = match (invite, all) {
-        (Some(id), _) => held.iter().filter(|h| h.5.invite_id == id).collect(),
-        (None, true) => held.iter().collect(),
-        (None, false) if held.len() == 1 => held.iter().collect(),
-        (None, false) => {
-            println!("This machine holds {} invitations:", held.len());
-            for h in &held {
+
+    if invite.is_none() && !all {
+        let info = meshharbord::localapi_state::list_invitations_at_config(config_path)?;
+        if info.grants.len() > 1 {
+            println!("This machine holds {} invitations:", info.grants.len());
+            for g in &info.grants {
                 println!(
                     "  {}  {}{}  {} left",
-                    h.5.invite_id,
-                    h.5.inviter,
-                    if h.5.org.is_empty() {
+                    g.invite_id,
+                    g.inviter,
+                    if g.org.is_empty() {
                         String::new()
                     } else {
-                        format!(" ({})", h.5.org)
+                        format!(" ({})", g.org)
                     },
-                    device_invite::remaining_words(h.5.access_until_ms, now_ms())
+                    device_invite::remaining_words(g.access_until_ms, now_ms())
                 );
             }
             println!("Leave one with `mh leave --invite <id>`, or all with `mh leave --all`.");
             return Ok(());
         }
-    };
-    if chosen.is_empty() {
-        bail!(
-            "this machine holds no invitation {:?}",
-            invite.unwrap_or("")
-        );
     }
-    let mut ended_enrollments: Vec<(String, bool)> = Vec::new();
-    for h in &chosen {
-        let gone = if h.5.invite_id.is_empty() {
-            // A server older than several per device: the enrollment's only one.
-            enrollment::self_unenroll(&h.1, &h.3)
-                .await
-                .context("the server did not accept the leave")?;
-            true
-        } else {
-            device_invite::leave_one(&h.1, &h.3, &h.5.invite_id).await?
-        };
-        println!(
-            "Left the invitation from {}.",
-            if h.5.inviter.is_empty() {
-                "the organization"
-            } else {
-                &h.5.inviter
-            }
-        );
-        if gone && !ended_enrollments.iter().any(|(a, _)| a == &h.2) {
-            ended_enrollments.push((h.2.clone(), h.4));
-        }
+
+    let outcome =
+        meshharbord::localapi_state::leave_invite_at_config(config_path, None, invite, all).await?;
+    for inviter in &outcome.left_inviters {
+        println!("Left the invitation from {inviter}.");
     }
-    // An enrollment that keeps other invitations: the tray shows the rest now,
-    // not at the daemon's next look.
-    for h in &chosen {
-        if ended_enrollments.iter().any(|(a, _)| a == &h.2) {
-            continue;
-        }
-        if let Ok(info) = device_invite::self_status(&h.1, &h.3).await {
-            let _ = device_invite::write_marker_for(config_path, &h.2, h.4, info.as_ref());
-        }
-    }
-    if ended_enrollments.is_empty() {
+    if !outcome.ended_any_enrollment {
         return Ok(());
     }
-    // An enrollment with no invitation left ends here too.
-    let only = enrollments(&cfg).len() == ended_enrollments.len();
-    if only {
+    if outcome.signed_out {
         match meshharbord::service::stop(config_path) {
             Ok(what) => tracing::info!(%what, "leave: service stopped"),
             Err(e) => tracing::debug!(error = %e, "leave: no service to stop"),
         }
-        let aside = device_invite::end_locally(config_path)?;
         println!(
             "This machine is no longer signed in.{}",
-            aside
+            outcome
+                .aside
                 .map(|p| format!(" (The old enrollment was set aside at {}.)", p.display()))
                 .unwrap_or_default()
         );
         return Ok(());
-    }
-    for (aid, _) in &ended_enrollments {
-        let done = device_invite::end_enrollment_locally(config_path, aid)?;
-        tracing::info!(?done, "leave: enrollment ended locally");
     }
     restart_service(config_path).await;
     Ok(())
@@ -2657,6 +2600,7 @@ async fn daemon_main() -> Result<()> {
         } => {
             join_cmd(
                 &config_path,
+                cli.config.is_some(),
                 &server,
                 &code,
                 name.as_deref(),
@@ -2670,7 +2614,9 @@ async fn daemon_main() -> Result<()> {
             features,
             expected_revision,
         } => invite_features_cmd(&config_path, &invite, &features, expected_revision).await,
-        Command::Leave { invite, all } => leave_cmd(&config_path, invite.as_deref(), all).await,
+        Command::Leave { invite, all } => {
+            leave_cmd(&config_path, cli.config.is_some(), invite.as_deref(), all).await
+        }
         Command::ReEnroll { token, org } => {
             re_enroll_cmd(&config_path, &token, org.as_deref()).await
         }
@@ -3676,27 +3622,70 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     }
     // FR-90 P2h-1 — before the single-use token is spent, so a refusal
     // leaves no device row behind.
-    let machine_id = match &existing {
-        Some(cfg) => {
-            tracing::info!(
-                machine_id = %cfg.machine_id,
-                "existing config found — reusing its machine fingerprint"
-            );
-            cfg.machine_id.clone()
-        }
-        None if ephemeral || fresh_identity => {
-            // Random per enrollment, never derived: N replicas of one image
-            // share hostname+OS+arch+path, so the derived fingerprint would
-            // collapse them onto ONE server row displacing each other
-            // (FR-51 F1). Same 64-hex shape as the derived id.
-            let random = hex::encode(rand::random::<[u8; 32]>());
-            tracing::info!(machine_id = %random, "minted RANDOM machine fingerprint (--ephemeral)");
-            random
-        }
-        None => {
-            let derived = machine::derive_machine_id(&target_path);
-            tracing::info!(machine_id = %derived, machine_global, "derived machine fingerprint");
-            derived
+    let markers = meshharbor_node_core::device_invite::read_markers(&target_path);
+    let is_temp = |aid: &str, is_primary: bool| -> bool {
+        (!aid.is_empty() && markers.contains_key(aid))
+            || (is_primary
+                && markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY))
+    };
+    let existing_identity = if ephemeral || fresh_identity {
+        None
+    } else {
+        existing.as_ref().and_then(|cfg| {
+            enrollment::existing_identity_for_matching(
+                cfg,
+                server,
+                enrollment_token,
+                |aid, prim| !is_temp(aid, prim),
+            )
+        })
+    };
+    let machine_id = if ephemeral || fresh_identity {
+        // Random per enrollment, never derived: N replicas of one image share
+        // hostname+OS+arch+path, and temporary invites must never collide with
+        // a personal `(tenant_id, machine_id)` row. Same 64-hex shape.
+        let random = hex::encode(rand::random::<[u8; 32]>());
+        tracing::info!(machine_id = %random, ephemeral, fresh_identity, "minted RANDOM machine fingerprint");
+        random
+    } else {
+        match &existing {
+            Some(cfg) if !is_temp(&cfg.agent_id, true) => {
+                tracing::info!(
+                    machine_id = %cfg.machine_id,
+                    "existing config found — reusing its machine fingerprint"
+                );
+                cfg.machine_id.clone()
+            }
+            Some(cfg) => {
+                // Existing primary is a temporary invitation: derive a fresh
+                // fingerprint for the personal enrollment so it coexists cleanly
+                // with the temporary invite (even in the same organization!).
+                let derived = machine::derive_machine_id(&target_path);
+                let collides = derived == cfg.machine_id
+                    || cfg
+                        .orgs
+                        .iter()
+                        .any(|o| o.machine_id.as_deref() == Some(derived.as_str()));
+                if collides {
+                    let random = hex::encode(rand::random::<[u8; 32]>());
+                    tracing::info!(
+                        machine_id = %random,
+                        "existing primary is temporary; minted distinct machine fingerprint for personal enrollment"
+                    );
+                    random
+                } else {
+                    tracing::info!(
+                        machine_id = %derived,
+                        "existing primary is temporary; derived distinct machine fingerprint for personal enrollment"
+                    );
+                    derived
+                }
+            }
+            None => {
+                let derived = machine::derive_machine_id(&target_path);
+                tracing::info!(machine_id = %derived, machine_global, "derived machine fingerprint");
+                derived
+            }
         }
     };
 
@@ -3723,9 +3712,7 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
             machine_name,
             install: Some(install),
         },
-        existing
-            .as_ref()
-            .and_then(|cfg| enrollment::existing_identity_for(cfg, server, enrollment_token)),
+        existing_identity,
     )
     .await
     .context("enrollment failed")?;
@@ -4704,7 +4691,7 @@ async fn run_cmd(
         // can resolve the right DERP mux for the quic-derp-v1 flavor
         // (declared routes are primary-org-scoped by the reconciler).
         #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-        let _ = meshharbord::overlay::PRIMARY_TENANT_ID.set(cfg.tenant_id.clone());
+        let _ = meshharbord::overlay::PRIMARY_TENANT_ID.set(cfg.org_runtime_key());
     }
 
     // ICE env bridge: the media-ICE hatches live in the VENDORED webrtc-ice
@@ -5317,12 +5304,7 @@ async fn run_cmd(
             let ssh_enabled = cfg.ssh_enabled;
             let resume_enabled = meshharbord::ssh_persist::resume_enabled_globally();
             let deny_daemon = cfg.ssh_max_privilege.as_deref() == Some("console_user");
-            let joined_orgs: std::collections::HashSet<String> = cfg
-                .orgs
-                .iter()
-                .map(|o| o.tenant_id.clone())
-                .chain(std::iter::once(cfg.tenant_id.clone()))
-                .collect();
+            let joined_orgs = joined_ssh_persist_orgs(&cfg);
             let authorized_fps: std::collections::HashSet<String> = cfg
                 .ssh_authorized_keys
                 .iter()
@@ -5817,10 +5799,13 @@ async fn run_cmd(
     // inside the runtime, because it initialises the input arbiter. Every
     // org this configuration is enrolled in, so other configurations'
     // stored policies are preserved without applying to this daemon.
-    let enrolled_tenants: Vec<String> = std::iter::once(cfg.tenant_id.clone())
-        .chain(cfg.orgs.iter().map(|o| o.tenant_id.clone()))
-        .collect();
-    meshharbord::keep_busy::start(cfg.keep_busy_enabled, enrolled_tenants);
+    let enrolled_orgs: Vec<String> =
+        std::iter::once(cfg.org_runtime_key())
+            .chain(cfg.orgs.iter().map(|o| {
+                meshharbord::config::AgentConfig::runtime_org_key(&o.tenant_id, &o.agent_id)
+            }))
+            .collect();
+    meshharbord::keep_busy::start(cfg.keep_busy_enabled, enrolled_orgs);
     // FR-93 P2b — the desktop brief's refresher (Linux; nothing elsewhere), so
     // the first hello can carry it. It reads logind on its own thread; the
     // signalling loop only ever reads its cache.
@@ -6150,7 +6135,8 @@ async fn run_cmd(
                 // when its loop ends, unless a re-spawn replaced us (see below).
                 let cleanup_stops = org_stops.clone();
                 let cleanup_label = org.label.clone();
-                let cleanup_tenant = org.tenant_id.clone();
+                let cleanup_tenant =
+                    config::AgentConfig::runtime_org_key(&org.tenant_id, &org.agent_id);
                 let my_stop = match org_stops.lock() {
                     Ok(m) => m.get(&org.label).cloned(),
                     Err(_) => None,
@@ -8240,6 +8226,34 @@ fn peer_presence_status_cmd() -> Result<()> {
 #[cfg(any(windows, test))]
 mod msi_task_transaction;
 
+/// FR-141 — build the set of `SessionDescriptor.org_id` values accepted when
+/// adopting surviving persistent SSH sessions across a daemon restart.
+///
+/// Includes BOTH each enrollment's `org_runtime_key()` (`agent_id` when
+/// non-empty) AND its legacy `tenant_id`, so both new `agent_id`-keyed
+/// descriptors and pre-upgrade `tenant_id`-keyed descriptors survive rolling
+/// restarts cleanly.
+#[cfg(any(feature = "ssh-server", test))]
+fn joined_ssh_persist_orgs(
+    cfg: &meshharbord::config::AgentConfig,
+) -> std::collections::HashSet<String> {
+    let mut joined = std::collections::HashSet::new();
+    let mut push = |tenant_id: &str, agent_id: &str| {
+        let key = meshharbord::config::AgentConfig::runtime_org_key(tenant_id, agent_id);
+        if !key.is_empty() {
+            joined.insert(key);
+        }
+        if !tenant_id.is_empty() {
+            joined.insert(tenant_id.to_string());
+        }
+    };
+    push(&cfg.tenant_id, &cfg.agent_id);
+    for o in &cfg.orgs {
+        push(&o.tenant_id, &o.agent_id);
+    }
+    joined
+}
+
 #[cfg(test)]
 mod tests {
     //! Locks the CLI parses that wizard Done-page snippets rely on:
@@ -8946,5 +8960,44 @@ mod tests {
             pick_self_update_config_path(None, peruser.to_path_buf(), Some(mg), |_| false),
             peruser
         );
+    }
+
+    #[test]
+    fn joined_ssh_persist_orgs_accepts_both_runtime_keys_and_legacy_tenant_ids() {
+        let mut cfg = meshharbord::config::test_fixture();
+        cfg.tenant_id = "tid-primary".into();
+        cfg.agent_id = "aid-primary".into();
+        cfg.orgs.push(meshharbord::config::OrgEntry {
+            label: "secondary".into(),
+            server_url: cfg.server_url.clone(),
+            ws_url: None,
+            agent_token: "tok-sec".into(),
+            agent_id: "aid-secondary".into(),
+            tenant_id: "tid-secondary".into(),
+            enabled: true,
+            overlay_mode: meshharbord::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(1082),
+            machine_id: None,
+        });
+
+        let joined = joined_ssh_persist_orgs(&cfg);
+        assert!(joined.contains(&cfg.org_runtime_key()));
+        assert!(joined.contains("aid-primary"));
+        assert!(joined.contains("tid-primary"));
+        assert!(
+            joined.contains(&meshharbord::config::AgentConfig::runtime_org_key(
+                "tid-secondary",
+                "aid-secondary",
+            ))
+        );
+        assert!(joined.contains("aid-secondary"));
+        assert!(joined.contains("tid-secondary"));
+        assert!(!joined.contains("aid-unjoined"));
+        assert!(!joined.contains("tid-unjoined"));
     }
 }

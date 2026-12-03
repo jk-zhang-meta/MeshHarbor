@@ -816,6 +816,7 @@ async fn a_secondary_org_renews_against_its_own_server() {
         overlay_exit_node_enabled: false,
         advertise_routes: Vec::new(),
         netstack_socks_port: None,
+        machine_id: None,
     });
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

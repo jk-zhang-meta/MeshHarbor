@@ -80,6 +80,7 @@ struct RuntimeFingerprint {
     advertised_routes: Vec<String>,
     exit_node: Option<String>,
     tenant_id: String,
+    agent_id: String,
     server_url: String,
     /// The local LAN interface IP set (sorted). The config-derived fields
     /// above are process-immutable (config changes restart the daemon), so
@@ -107,6 +108,7 @@ impl RuntimeFingerprint {
             && self.advertised_routes == other.advertised_routes
             && self.exit_node == other.exit_node
             && self.tenant_id == other.tenant_id
+            && self.agent_id == other.agent_id
             && self.server_url == other.server_url
     }
 }
@@ -1043,6 +1045,7 @@ pub async fn maybe_start(
     services: crate::ssh::SessionServices,
 ) -> Option<OverlayEventTx> {
     let config_path = remote_cfg.config_path();
+    let org_key = cfg.org_runtime_key();
     if !cfg.overlay_enabled {
         // Drop THIS org's persistent-runtime slot entry: once the sessions'
         // event-sender clones are gone too, its channel closes and it tears
@@ -1050,8 +1053,8 @@ pub async fn maybe_start(
         RUNTIME_SLOTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&cfg.tenant_id);
-        crate::overlay_supervision::clear_org_state(&cfg.tenant_id);
+            .remove(&org_key);
+        crate::overlay_supervision::clear_org_state(&org_key);
         return None;
     }
     let Some(keypair) = cfg
@@ -1068,10 +1071,11 @@ pub async fn maybe_start(
     let fingerprint = RuntimeFingerprint {
         wg_public_key: keypair.public_base64(),
         netstack_port: netstack_socks_port(cfg)
-            .or_else(|| crate::overlay_supervision::effective_socks5_port(&cfg.tenant_id)),
+            .or_else(|| crate::overlay_supervision::effective_socks5_port(&org_key)),
         advertised_routes: cfg.effective_overlay_advertised_routes(),
         exit_node: cfg.overlay_exit_node.clone(),
         tenant_id: cfg.tenant_id.clone(),
+        agent_id: cfg.agent_id.clone(),
         server_url: cfg.server_url.clone(),
         lan_ips: {
             let mut ips: Vec<String> = tunnel_core::overlay::direct::gather_lan_interfaces()
@@ -1085,7 +1089,7 @@ pub async fn maybe_start(
     let existing = {
         let slots = RUNTIME_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         slots
-            .get(&cfg.tenant_id)
+            .get(&org_key)
             .filter(|s| s.fingerprint.same_shape(&fingerprint))
             .map(|s| {
                 (
@@ -1134,7 +1138,7 @@ pub async fn maybe_start(
                     if let Some(s) = RUNTIME_SLOTS
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get_mut(&cfg.tenant_id)
+                        .get_mut(&org_key)
                     {
                         s.fingerprint = fingerprint.clone();
                     }
@@ -1145,7 +1149,7 @@ pub async fn maybe_start(
                 RUNTIME_SLOTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&cfg.tenant_id);
+                    .remove(&org_key);
                 info!("overlay: previous node runtime exited; starting fresh");
             }
         }
@@ -1153,13 +1157,13 @@ pub async fn maybe_start(
 
     let shape_key = crate::overlay_supervision::shape_key_for_config(cfg);
     if !crate::overlay_supervision::can_attempt_start(
-        &cfg.tenant_id,
+        &org_key,
         &shape_key,
         std::time::Instant::now(),
     ) {
         warn!(
-            org = %cfg.tenant_id,
-            mode = %crate::overlay_supervision::effective_overlay_mode(&cfg.tenant_id, "tun"),
+            org = %org_key,
+            mode = %crate::overlay_supervision::effective_overlay_mode(&org_key, "tun"),
             "overlay: start suppressed by bounded failure backoff; not sending rc:overlay.join"
         );
         return None;
@@ -1180,7 +1184,7 @@ pub async fn maybe_start(
                  the primary's netstack yields to that flag; using its own OS TUN instead"
             );
         }
-        per_org_systun_factory(cfg.tenant_id.clone(), !cfg.derived_org)
+        per_org_systun_factory(org_key.clone(), !cfg.derived_org)
     } else {
         systun_tun_factory()
     };
@@ -1236,13 +1240,14 @@ pub async fn maybe_start(
     let derp_factory: Option<DerpMuxFactory> = if tunnel_core::overlay::direct::derp_enabled() {
         let ws_url = cfg.ws_url();
         let tenant = cfg.tenant_id.clone();
+        let derp_key = org_key.clone();
         let pubkey = keypair.public.to_bytes();
         Some(Box::new(move || {
             let (mux, outbound_rx) = tunnel_core::transport::derp::DerpMux::new(pubkey);
             crate::derp::spawn(&ws_url, token.clone(), &tenant, &mux, outbound_rx);
-            // R4 — expose this tenant's central mux to the tunnel plane
+            // R4 — expose this enrollment's central mux to the tunnel plane
             // (the quic-derp-v1 flavor multiplexes over it).
-            register_derp_tunnel_mux(&tenant, &mux);
+            register_derp_tunnel_mux(&derp_key, &mux);
             info!("overlay derp: /derp carrier opened (UDP-blocked tier, or the always-on floor)");
             mux
         }))
@@ -1276,12 +1281,14 @@ pub async fn maybe_start(
         };
 
     let disk_sink = crate::overlay_cache::snapshot_sink(config_path, cfg, &keypair);
+    let dir_key = org_key.clone();
     let dir_tenant = cfg.tenant_id.clone();
     let dir_agent = cfg.agent_id.clone();
     let dir_kp = keypair.clone();
     let snapshot_sink: Option<tunnel_core::overlay::runtime::NetmapSnapshotSink> =
         Some(Arc::new(move |snap| {
             crate::p2pctl::update_tenant_directory(
+                &dir_key,
                 &dir_tenant,
                 &dir_agent,
                 &dir_kp,
@@ -1327,7 +1334,7 @@ pub async fn maybe_start(
         .with_peer_view(peer_view)
         .with_org_primary(!cfg.derived_org)
         .with_relay_listener_readiness(crate::relay_server::readiness());
-    if let Some(demote_path) = relay_demotion_path(config_path, &cfg.tenant_id) {
+    if let Some(demote_path) = relay_demotion_path(config_path, &org_key) {
         rt = rt.with_relay_demotion_path(demote_path);
     }
     // FIELD: endpoints are advertised lazily — the relay coordinator
@@ -1342,7 +1349,7 @@ pub async fn maybe_start(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(
-            cfg.tenant_id.clone(),
+            org_key,
             RuntimeSlot {
                 fingerprint,
                 evt_tx: evt_tx.clone(),
@@ -1380,8 +1387,10 @@ pub async fn seed_from_cache(
         .as_deref()
         .and_then(WgKeypair::from_secret_base64)?;
     let cached = crate::overlay_cache::load_verified(config_path, cfg, &keypair)?;
+    let org_key = cfg.org_runtime_key();
     let learned_endpoints = tunnel_core::overlay::netmap_cache::learned_socket_addrs(&cached);
     crate::p2pctl::update_tenant_directory(
+        &org_key,
         &cfg.tenant_id,
         &cfg.agent_id,
         &keypair,
@@ -1389,7 +1398,7 @@ pub async fn seed_from_cache(
         &cached.network,
         &cached.peers,
         netstack_socks_port(cfg)
-            .or_else(|| crate::overlay_supervision::effective_socks5_port(&cfg.tenant_id)),
+            .or_else(|| crate::overlay_supervision::effective_socks5_port(&org_key)),
     );
 
     let (closed_tx, closed_rx) = mpsc::channel(1);
@@ -1601,21 +1610,22 @@ fn build_tun_factory_with_fallback(
     base_os_tun: Option<TunFactory>,
     now_fn: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
 ) -> Option<(TunFactory, Option<u16>)> {
+    let org_key = cfg.org_runtime_key();
     let shape_key = crate::overlay_supervision::shape_key_for_config(cfg);
 
     // 1. Explicitly configured netstack mode (`netstack_socks_port` or env).
     if (!cfg.overlay_multi_org || cfg.derived_netstack)
         && let Some(port) = netstack_socks_port(cfg)
     {
-        let f = netstack_tun_factory(port, view_rx, &cfg.tenant_id)?;
+        let f = netstack_tun_factory(port, view_rx, &org_key)?;
         crate::overlay_supervision::record_overlay_running(
-            &cfg.tenant_id,
+            &org_key,
             &shape_key,
             "netstack",
             Some(port),
             false,
         );
-        let org = cfg.tenant_id.clone();
+        let org = org_key.clone();
         let shape = shape_key.clone();
         let wrapped: TunFactory = Box::new(move |ip, nm, mtu| {
             let dev = f(ip, nm, mtu)?;
@@ -1638,15 +1648,12 @@ fn build_tun_factory_with_fallback(
     // netstack fallback for this org, build the runtime in netstack mode up
     // front (`effective_socks_port = Some(port)`) so `OverlayRuntime`
     // withdraws route offers and disables host-wide DNS steering (FR-97 P0c-3).
-    if !os_tun_permitted
-        || crate::overlay_supervision::has_latched_netstack_fallback(&cfg.tenant_id)
-    {
+    if !os_tun_permitted || crate::overlay_supervision::has_latched_netstack_fallback(&org_key) {
         #[cfg(feature = "overlay-netstack")]
         {
-            let (f, port) =
-                allocate_fallback_netstack_tun_factory(view_rx, &cfg.tenant_id, &shape_key)?;
+            let (f, port) = allocate_fallback_netstack_tun_factory(view_rx, &org_key, &shape_key)?;
             info!(
-                org = %cfg.tenant_id,
+                org = %org_key,
                 socks_port = port,
                 "overlay: this account cannot create a TUN device (no administrator / root privilege); automatically using the userspace network stack (127.0.0.1 SOCKS5) — the mesh works, without host-wide routes"
             );
@@ -1656,7 +1663,7 @@ fn build_tun_factory_with_fallback(
         {
             let _ = (&view_rx, is_windows);
             crate::overlay_supervision::record_overlay_failure(
-                &cfg.tenant_id,
+                &org_key,
                 &shape_key,
                 "OS TUN requires administrator / root privileges and overlay-netstack is not compiled in"
                     .to_string(),
@@ -1673,7 +1680,7 @@ fn build_tun_factory_with_fallback(
     // `netstack_socks = Some(port)`. Other failures record bounded-interval
     // backoff.
     let os_tun = base_os_tun?;
-    let org = cfg.tenant_id.clone();
+    let org = org_key;
     let shape = shape_key.clone();
 
     let wrapped: TunFactory = Box::new(move |ip, nm, mtu| match os_tun(ip, nm, mtu) {
@@ -2159,10 +2166,11 @@ pub fn netstack_pinger(
         }
     }
 
+    let org_key = cfg.org_runtime_key();
     Some(Arc::new(NsPinger {
-        tenant_id: cfg.tenant_id.clone(),
+        tenant_id: org_key.clone(),
         explicit_netstack,
-        handle: ns_handle_tx(&cfg.tenant_id).subscribe(),
+        handle: ns_handle_tx(&org_key).subscribe(),
     }))
 }
 
@@ -2254,10 +2262,11 @@ pub fn managed_forward_dialer(
         }
     }
 
+    let org_key = cfg.org_runtime_key();
     Some(Arc::new(NsDial {
-        tenant_id: cfg.tenant_id.clone(),
+        tenant_id: org_key.clone(),
         explicit_netstack,
-        handle: ns_handle_tx(&cfg.tenant_id).subscribe(),
+        handle: ns_handle_tx(&org_key).subscribe(),
     }))
 }
 
@@ -2321,10 +2330,11 @@ pub fn netstack_dialer(cfg: &AgentConfig) -> Option<Arc<dyn crate::ssh_client::O
         }
     }
 
+    let org_key = cfg.org_runtime_key();
     Some(Arc::new(NsDialer {
-        tenant_id: cfg.tenant_id.clone(),
+        tenant_id: org_key.clone(),
         explicit_netstack,
-        handle: ns_handle_tx(&cfg.tenant_id).subscribe(),
+        handle: ns_handle_tx(&org_key).subscribe(),
     }))
 }
 
@@ -2735,6 +2745,7 @@ mod fingerprint_tests {
             advertised_routes: vec!["10.0.0.0/24".into()],
             exit_node: None,
             tenant_id: "t1".into(),
+            agent_id: "a1".into(),
             server_url: "https://meshharbor.itachi.fans".into(),
             lan_ips: vec!["192.168.68.5".into()],
         }
@@ -2758,6 +2769,7 @@ mod fingerprint_tests {
             |f: &mut RuntimeFingerprint| f.advertised_routes = vec![],
             |f: &mut RuntimeFingerprint| f.exit_node = Some("exit".into()),
             |f: &mut RuntimeFingerprint| f.tenant_id = "t2".into(),
+            |f: &mut RuntimeFingerprint| f.agent_id = "a2".into(),
             |f: &mut RuntimeFingerprint| f.server_url = "https://other".into(),
         ] {
             let mut m = base();
@@ -2913,6 +2925,7 @@ mod overlay_fallback_tests {
     fn sample_cfg(tenant_id: &str) -> AgentConfig {
         let mut cfg = crate::config::test_fixture();
         cfg.tenant_id = tenant_id.to_string();
+        cfg.agent_id = tenant_id.to_string();
         cfg.overlay_enabled = true;
         cfg.netstack_socks_port = None;
         cfg.overlay_wg_secret_key = Some(WgKeypair::generate().secret_base64());

@@ -1808,6 +1808,55 @@ impl AgentDao {
         Ok(n > 0)
     }
 
+    /// Remove an agent row outright by `(tenant_id, agent_id)`.
+    ///
+    /// Used when removing a live pure invite-created temporary device so its
+    /// `(tenant_id, machine_id)` unique index slot is freed without setting
+    /// `ephemeral: true`. Callers are responsible for verifying the row is not
+    /// a permanent, converted, or personal device. For soft-deleted tombstones,
+    /// use [`Self::hard_delete_tombstone_by_id`] instead.
+    pub async fn hard_delete_by_id(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> DaoResult<bool> {
+        let n = self
+            .base
+            .hard_delete(doc! {
+                "_id": agent_id,
+                "tenant_id": tenant_id,
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    fn tombstone_row(tenant_id: ObjectId, agent_id: ObjectId) -> Document {
+        doc! {
+            "_id": agent_id,
+            "tenant_id": tenant_id,
+            "deleted_at": { "$ne": bson::Bson::Null },
+        }
+    }
+
+    /// Remove a soft-deleted agent tombstone outright by `(tenant_id, agent_id)`.
+    ///
+    /// Guarded on `deleted_at: { $ne: null }` so a concurrent rehydration that
+    /// revived the row between lookup and delete can never have its live row
+    /// deleted. Used for pre-upgrade stale former-temporary tombstones so their
+    /// `(tenant_id, machine_id)` unique index slot is freed cleanly before
+    /// inserting a fresh device row.
+    pub async fn hard_delete_tombstone_by_id(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> DaoResult<bool> {
+        let n = self
+            .base
+            .hard_delete(Self::tombstone_row(tenant_id, agent_id))
+            .await?;
+        Ok(n > 0)
+    }
+
     /// FR-51 — rows the reaper should LOOK AT: live, ephemeral, and silent for
     /// at least the floor TTL. Deliberately its own query, never the presence
     /// sweep's scan set — `run_presence_sweep` settles an absent row to
@@ -1873,5 +1922,23 @@ impl AgentDao {
             doc! { "owner_user_id": owner_user_id },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tombstone_row_filter_guards_on_non_null_deleted_at() {
+        let tid = ObjectId::new();
+        let aid = ObjectId::new();
+        let filter = AgentDao::tombstone_row(tid, aid);
+        assert_eq!(filter.get_object_id("_id").unwrap(), aid);
+        assert_eq!(filter.get_object_id("tenant_id").unwrap(), tid);
+        assert_eq!(
+            filter.get_document("deleted_at").unwrap(),
+            &doc! { "$ne": bson::Bson::Null }
+        );
     }
 }

@@ -59,6 +59,17 @@ pub fn install(runtime: JoinRuntime) {
     let _ = JOIN_RUNTIME.set(runtime);
 }
 
+/// Spawn a newly added secondary enrollment in the running daemon, if the
+/// live join runtime is installed. Returns `true` when spawned live.
+pub fn spawn_org_live(org: OrgEntry) -> bool {
+    if let Some(rt) = JOIN_RUNTIME.get() {
+        (rt.spawn_org)(org);
+        true
+    } else {
+        false
+    }
+}
+
 /// Handle a pushed `rc:agent.join_org` using the installed runtime.
 /// `cfg` is the calling loop's config (its `server_url` / `machine_id` are
 /// what the enrollment is performed with).
@@ -805,6 +816,7 @@ mod fr49_tests {
             overlay_exit_node_enabled: false,
             advertise_routes: Vec::new(),
             netstack_socks_port: None,
+            machine_id: None,
         });
         cfg
     }

@@ -59,12 +59,16 @@
     return () => featureLabels.filter(([name]) => inputs[name].checked).map(([name]) => name).join(',') || 'none';
   }
 
+  let invitesSeq = 0;
+
   async function refreshInvitations() {
     const target = $('held-invitations');
     if (!target) return;
-    target.replaceChildren();
+    const seq = ++invitesSeq;
     try {
       const held = await invoke('cmd_invitations');
+      if (seq !== invitesSeq) return;
+      target.replaceChildren();
       if (!held || !held.grants.length) {
         target.textContent = t('ob.held.none', null, 'No invitation is recorded on this device.');
         return;
@@ -96,16 +100,23 @@
           card.appendChild(note);
         }
         const selection = featurePicker(card, grant.features || {});
+        const actions = document.createElement('div');
+        actions.className = 'actions';
         const save = document.createElement('button');
         save.type = 'button';
         save.textContent = grant.revocation_pending
           ? t('ob.held.saveRetry', null, 'Save / retry confirmed cleanup')
           : t('ob.held.saveFeatures', null, 'Save features and restart connections');
         save.disabled = !grant.invite_id;
+        const leave = document.createElement('button');
+        leave.type = 'button';
+        leave.className = 'danger';
+        leave.textContent = t('ob.held.leave', null, 'Leave invitation');
         const result = document.createElement('p');
         result.className = 'small';
         save.addEventListener('click', async () => {
           save.disabled = true;
+          leave.disabled = true;
           result.textContent = t(
             'ob.held.saving',
             null,
@@ -116,12 +127,35 @@
             await refreshInvitations();
           }
           catch (e) { result.textContent = t('ob.held.notCompleted', { err: e }, 'Not fully completed: ' + e); }
-          finally { save.disabled = false; }
+          finally {
+            save.disabled = !grant.invite_id;
+            leave.disabled = false;
+          }
         });
-        card.append(save, result);
+        leave.addEventListener('click', async () => {
+          save.disabled = true;
+          leave.disabled = true;
+          result.textContent = t('ob.held.leaving', null, 'Leaving invitation…');
+          try {
+            await invoke('cmd_leave', { inviteId: grant.invite_id || null });
+            await refreshStatus();
+            if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
+            await refreshInvitations();
+          } catch (e) {
+            result.textContent = t('ob.held.leaveFailed', { err: e }, 'Could not leave invitation: ' + e);
+            save.disabled = !grant.invite_id;
+            leave.disabled = false;
+          }
+        });
+        actions.append(save, leave);
+        card.append(actions, result);
         target.appendChild(card);
       }
-    } catch (e) { target.textContent = t('ob.held.readFailed', { err: e }, 'Could not read invitations: ' + e); }
+    } catch (e) {
+      if (seq !== invitesSeq) return;
+      target.replaceChildren();
+      target.textContent = t('ob.held.readFailed', { err: e }, 'Could not read invitations: ' + e);
+    }
   }
 
   async function prefillDeviceName() {
@@ -247,9 +281,12 @@
     }
 
     on('status', (s) => {
-      enrolledMode = !!s.enrolled;
+      const personal = !!(
+        s && (typeof s.personal_enrolled === 'boolean' ? s.personal_enrolled : s.enrolled)
+      );
+      enrolledMode = personal;
       const loginCard = $('login-card');
-      if (loginCard) loginCard.hidden = enrolledMode;
+      if (loginCard) loginCard.hidden = personal;
       // A machine may hold several invitations, signed in or not.
       paintEnrollBtn();
       const note = $('onboard-reenroll-note');
@@ -266,6 +303,10 @@
           name.value = s.device_name;
         }
       }
+    });
+
+    document.addEventListener('meshharbor:view', (ev) => {
+      if (ev.detail === 'onboarding') void refreshInvitations();
     });
 
     // Device login: start → show the code (and the link, if no browser
@@ -314,6 +355,8 @@
         box.hidden = true;
         showEnrolled(s);
         void refreshStatus();
+        if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
+        void refreshInvitations();
       } catch (e) {
         box.hidden = true;
         if (!String(e).includes('sign-in cancelled')) {
@@ -397,6 +440,7 @@
           $('join-code').value = '';
           showEnrolled(s);
           void refreshStatus();
+          if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
           void refreshInvitations();
         } catch (e) {
           reset();
@@ -444,6 +488,8 @@
         $('token').value = '';
         showEnrolled(s);
         void refreshStatus();
+        if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
+        void refreshInvitations();
       } catch (e) {
         showError(t('ob.form.enrollFailed', { err: e }, 'Enrollment failed: ' + e));
       } finally {

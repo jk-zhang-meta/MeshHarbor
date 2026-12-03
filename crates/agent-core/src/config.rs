@@ -2200,6 +2200,11 @@ pub struct OrgEntry {
     /// answers for someone else — see [`AgentConfig::netstack_socks_port`].
     #[serde(default)]
     pub netstack_socks_port: Option<u16>,
+    /// Per-enrollment machine fingerprint when this enrollment uses its own
+    /// identity distinct from the primary's (e.g. a temporary invitation
+    /// coexisting with a personal enrollment in the same organization).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
 }
 
 impl OrgEntry {
@@ -2301,6 +2306,35 @@ impl AgentConfig {
         self.server_url == server_url && self.tenant_id == tenant_id
     }
 
+    /// Does the `(server_url, tenant_id, agent_id)` triple name the PRIMARY
+    /// enrollment? Empty `agent_id` falls back to `(server_url, tenant_id)`.
+    pub fn is_same_enrollment_as_primary(
+        &self,
+        server_url: &str,
+        tenant_id: &str,
+        agent_id: &str,
+    ) -> bool {
+        self.is_primary_identity(server_url, tenant_id)
+            && (agent_id.is_empty() || self.agent_id.is_empty() || self.agent_id == agent_id)
+    }
+
+    /// Process-wide runtime key for per-enrollment daemon maps/caches/slots.
+    /// Uses `agent_id` when non-empty so two enrollments in the SAME
+    /// `(server_url, tenant_id)` never collide; falls back to `tenant_id` for
+    /// unit-test fixtures that leave `agent_id` empty.
+    pub fn runtime_org_key(tenant_id: &str, agent_id: &str) -> String {
+        if !agent_id.trim().is_empty() {
+            agent_id.to_string()
+        } else {
+            tenant_id.to_string()
+        }
+    }
+
+    /// Runtime isolation key for this enrollment's daemon maps/caches/slots.
+    pub fn org_runtime_key(&self) -> String {
+        Self::runtime_org_key(&self.tenant_id, &self.agent_id)
+    }
+
     /// The AgentConfig an org supervisor runs with: machine identity +
     /// operator knobs from `self`, enrollment identity + org-scoped fields
     /// from the entry.
@@ -2329,6 +2363,11 @@ impl AgentConfig {
         c.agent_token = org.agent_token.clone();
         c.agent_id = org.agent_id.clone();
         c.tenant_id = org.tenant_id.clone();
+        if let Some(mid) = &org.machine_id
+            && !mid.is_empty()
+        {
+            c.machine_id = mid.clone();
+        }
         let tun = self.overlay_multi_org
             && org.overlay_mode == OrgOverlayMode::Tun
             && org.server_url == self.server_url;
@@ -2366,10 +2405,14 @@ impl AgentConfig {
                 Some(format!("invalid org label {:?}", o.label))
             } else if !seen_labels.insert(o.label.clone()) {
                 Some(format!("duplicate org label {:?}", o.label))
-            } else if self.is_primary_identity(&o.server_url, &o.tenant_id) {
+            } else if self.is_same_enrollment_as_primary(&o.server_url, &o.tenant_id, &o.agent_id) {
                 Some("duplicates the primary enrollment".to_string())
-            } else if !seen_identities.insert((o.server_url.clone(), o.tenant_id.clone())) {
-                Some("duplicates another entry's (server, tenant) pair".to_string())
+            } else if !seen_identities.insert((
+                o.server_url.clone(),
+                o.tenant_id.clone(),
+                o.agent_id.clone(),
+            )) {
+                Some("duplicates another entry's (server, tenant, agent) identity".to_string())
             } else {
                 None
             };
@@ -2396,15 +2439,19 @@ impl AgentConfig {
             if !seen_labels.insert(o.label.clone()) {
                 problems.push(format!("duplicate org label {:?}", o.label));
             }
-            let identity = (o.server_url.clone(), o.tenant_id.clone());
-            if self.is_primary_identity(&o.server_url, &o.tenant_id) {
+            let identity = (
+                o.server_url.clone(),
+                o.tenant_id.clone(),
+                o.agent_id.clone(),
+            );
+            if self.is_same_enrollment_as_primary(&o.server_url, &o.tenant_id, &o.agent_id) {
                 problems.push(format!(
                     "org {:?} duplicates the primary enrollment ({} / tenant {})",
                     o.label, o.server_url, o.tenant_id
                 ));
             } else if !seen_identities.insert(identity) {
                 problems.push(format!(
-                    "org {:?} duplicates another entry's (server, tenant) pair",
+                    "org {:?} duplicates another entry's (server, tenant, agent) identity",
                     o.label
                 ));
             }
@@ -2519,6 +2566,9 @@ pub fn promote_org_to_primary(
     } else {
         OrgOverlayMode::Off
     };
+    let demoted_socks_port = entry
+        .netstack_socks_port
+        .filter(|p| !cfg.orgs.iter().any(|o| o.netstack_socks_port == Some(*p)));
     let demoted = OrgEntry {
         label: demoted_label.clone(),
         server_url: cfg.server_url.clone(),
@@ -2533,13 +2583,27 @@ pub fn promote_org_to_primary(
         overlay_advertised_routes: cfg.overlay_advertised_routes.clone(),
         overlay_exit_node_enabled: cfg.overlay_exit_node_enabled,
         advertise_routes: cfg.advertise_routes.clone(),
-        netstack_socks_port: entry.netstack_socks_port,
+        netstack_socks_port: demoted_socks_port,
+        machine_id: (!cfg.machine_id.is_empty()).then(|| cfg.machine_id.clone()),
     };
     cfg.server_url = entry.server_url;
     cfg.ws_url = entry.ws_url;
     cfg.agent_token = entry.agent_token;
     cfg.agent_id = entry.agent_id;
     cfg.tenant_id = entry.tenant_id;
+    if let Some(mid) = entry.machine_id
+        && !mid.is_empty()
+    {
+        if !cfg.machine_id.is_empty() {
+            let old_primary_mid = cfg.machine_id.clone();
+            for o in &mut cfg.orgs {
+                if o.machine_id.as_deref().is_none_or(str::is_empty) {
+                    o.machine_id = Some(old_primary_mid.clone());
+                }
+            }
+        }
+        cfg.machine_id = mid;
+    }
     cfg.overlay_wg_secret_key = entry.overlay_wg_secret_key;
     cfg.overlay_wg_key_epoch = entry.overlay_wg_key_epoch;
     cfg.overlay_advertised_routes = entry.overlay_advertised_routes;
@@ -4517,6 +4581,7 @@ tenant_id = "tid2"
             overlay_exit_node_enabled: false,
             advertise_routes: Vec::new(),
             netstack_socks_port: None,
+            machine_id: None,
         }
     }
 
@@ -4759,12 +4824,16 @@ tenant_id = "tid2"
     #[test]
     fn validate_orgs_flags_dupes_and_bad_labels() {
         let mut cfg = fixture();
+        let mut dup_primary = org_fixture("beta", "tid");
+        dup_primary.agent_id = cfg.agent_id.clone(); // same (server, tenant, agent_id) as primary
+        let mut dup_sec = org_fixture("gamma", "tid-a");
+        dup_sec.agent_id = "aid-acme".into(); // same (server, tenant, agent_id) as first entry
         cfg.orgs = vec![
             org_fixture("acme", "tid-a"),
             org_fixture("acme", "tid-b"),    // dup label
             org_fixture("primary", "tid-c"), // reserved
-            org_fixture("beta", "tid"), // duplicates the PRIMARY identity (fixture tenant "tid")
-            org_fixture("gamma", "tid-a"), // dup (server, tenant) with the first entry
+            dup_primary,
+            dup_sec,
         ];
         let problems = cfg.validate_orgs();
         assert!(problems.iter().any(|p| p.contains("duplicate org label")));
@@ -4776,15 +4845,52 @@ tenant_id = "tid2"
         assert!(
             problems
                 .iter()
-                .any(|p| p.contains("another entry's (server, tenant)")),
+                .any(|p| p.contains("another entry's (server, tenant, agent)")),
             "{problems:?}"
         );
 
+        // Two distinct agent_ids in the SAME (server_url, tenant_id) coexist cleanly
+        // (e.g. personal enrollment + temporary invitation in the same org).
         let clean = AgentConfig {
-            orgs: vec![org_fixture("acme", "tid-a"), org_fixture("beta", "tid-b")],
+            orgs: vec![
+                org_fixture("same-tenant-invite", "tid"),
+                org_fixture("acme", "tid-a"),
+                org_fixture("beta", "tid-b"),
+            ],
             ..fixture()
         };
-        assert!(clean.validate_orgs().is_empty());
+        assert!(
+            clean.validate_orgs().is_empty(),
+            "{:?}",
+            clean.validate_orgs()
+        );
+        assert!(
+            clean
+                .partition_runnable_orgs()
+                .iter()
+                .all(|(_, prob)| prob.is_none())
+        );
+    }
+
+    #[test]
+    fn promote_keeping_mesh_preserves_distinct_machine_ids() {
+        let mut cfg = fixture();
+        cfg.machine_id = "mid-temp-invite".into();
+        cfg.overlay_enabled = true;
+        let mut own = org_fixture("own", "tid");
+        own.agent_id = "aid-personal".into();
+        own.machine_id = Some("mid-personal".into());
+        cfg.orgs = vec![own];
+
+        let done = promote_keeping_mesh(&mut cfg, "own", Some("invited")).unwrap();
+        assert_eq!(cfg.agent_id, "aid-personal");
+        assert_eq!(cfg.machine_id, "mid-personal");
+        assert!(cfg.overlay_enabled);
+        let demoted = cfg.find_org(&done.demoted_label).unwrap();
+        assert_eq!(demoted.agent_id, "aid");
+        assert_eq!(demoted.machine_id.as_deref(), Some("mid-temp-invite"));
+        assert_eq!(demoted.overlay_mode, OrgOverlayMode::Netstack);
+        assert!(cfg.validate_orgs().is_empty(), "{:?}", cfg.validate_orgs());
     }
 
     #[test]
@@ -4979,6 +5085,48 @@ tenant_id = "tid2"
         assert_eq!(cfg.orgs[0].label, "old-home");
         assert_eq!(cfg.orgs[0].tenant_id, "tid");
         assert_eq!(cfg.tenant_id, "tid-a");
+    }
+
+    /// Promoting an org with its own `machine_id` must backfill the old primary's
+    /// `machine_id` onto remaining sibling orgs whose `machine_id` was `None`,
+    /// so they never silently inherit the newly promoted primary's `machine_id`.
+    #[test]
+    fn promote_backfills_old_primary_machine_id_on_inheriting_siblings() {
+        let mut cfg = fixture();
+        cfg.machine_id = "mid-primary".into();
+
+        let mut promoted_org = org_fixture("promoted", "tid-promoted");
+        promoted_org.machine_id = Some("mid-promoted".into());
+
+        let mut inheriting_sibling = org_fixture("inheriting", "tid-inh");
+        inheriting_sibling.machine_id = None;
+
+        let mut explicit_sibling = org_fixture("explicit", "tid-exp");
+        explicit_sibling.machine_id = Some("mid-explicit".into());
+
+        cfg.orgs = vec![promoted_org, inheriting_sibling, explicit_sibling];
+
+        promote_org_to_primary(&mut cfg, "promoted", Some("old-primary")).unwrap();
+
+        assert_eq!(cfg.machine_id, "mid-promoted");
+        let demoted = cfg.orgs.iter().find(|o| o.label == "old-primary").unwrap();
+        assert_eq!(demoted.machine_id.as_deref(), Some("mid-primary"));
+
+        let inh = cfg.orgs.iter().find(|o| o.label == "inheriting").unwrap();
+        assert_eq!(
+            inh.machine_id.as_deref(),
+            Some("mid-primary"),
+            "inheriting sibling must retain the old primary's machine_id"
+        );
+        assert_eq!(cfg.for_org(inh).machine_id, "mid-primary");
+
+        let exp = cfg.orgs.iter().find(|o| o.label == "explicit").unwrap();
+        assert_eq!(
+            exp.machine_id.as_deref(),
+            Some("mid-explicit"),
+            "explicit sibling machine_id must not be overwritten"
+        );
+        assert_eq!(cfg.for_org(exp).machine_id, "mid-explicit");
     }
 
     #[test]

@@ -1143,6 +1143,96 @@ pub async fn grant_for_agent(
     }))
 }
 
+/// Whether the `"agents"` document carries a non-null `personal_access_owner_id`.
+/// Fails closed on DB error.
+pub async fn has_personal_access_owner(
+    state: &FleetState,
+    agent_id: ObjectId,
+) -> Result<bool, ApiError> {
+    Ok(storage(
+        state
+            .core
+            .db
+            .collection::<bson::Document>("agents")
+            .find_one(doc! {
+                "_id": agent_id,
+                "personal_access_owner_id": { "$exists": true, "$ne": bson::Bson::Null },
+            })
+            .await,
+    )?
+    .is_some())
+}
+
+fn classify_pure_invite_temporary(
+    has_any_invite: bool,
+    has_permanent_marker: bool,
+    has_personal_owner: bool,
+) -> bool {
+    has_any_invite && !has_permanent_marker && !has_personal_owner
+}
+
+/// Whether `agent_id` is a pure invite-created temporary device: at least one
+/// `device_invites` row points at it, none converted an existing permanent
+/// device (`converted: true`) or promoted it to permanent, and it has no
+/// `personal_access_owner_id`. Fails closed on DB error.
+pub async fn is_pure_invite_temporary_agent(
+    state: &FleetState,
+    agent_id: ObjectId,
+) -> Result<bool, ApiError> {
+    if has_personal_access_owner(state, agent_id).await? {
+        return Ok(false);
+    }
+    let c = coll!(state);
+    let has_any = storage(c.find_one(doc! { "agent_id": agent_id }).await)?.is_some();
+    if !has_any {
+        return Ok(false);
+    }
+    let has_permanent = storage(
+        c.find_one(doc! {
+            "agent_id": agent_id,
+            "$or": [
+                { "converted": true },
+                { "end_reason": REASON_MADE_PERMANENT },
+            ],
+        })
+        .await,
+    )?
+    .is_some();
+    Ok(classify_pure_invite_temporary(
+        has_any,
+        has_permanent,
+        false,
+    ))
+}
+
+/// Whether a soft-deleted agent tombstone is a pure former-temporary invite
+/// row with no live or pending invitations, safe to hard-delete before
+/// re-enrolling a fresh temporary device for the same `machine_id`.
+/// Fails closed on DB error.
+pub async fn is_stale_former_temporary_tombstone(
+    state: &FleetState,
+    agent_id: ObjectId,
+) -> Result<bool, ApiError> {
+    if !is_pure_invite_temporary_agent(state, agent_id).await? {
+        return Ok(false);
+    }
+    let has_live_or_pending = storage(
+        coll!(state)
+            .find_one(doc! {
+                "agent_id": agent_id,
+                "$or": [
+                    { "state": { "$ne": STATE_ENDED } },
+                    { "removal_pending": true },
+                    { "revocation_pending": true },
+                    { "activation_pending": true },
+                ],
+            })
+            .await,
+    )?
+    .is_some();
+    Ok(!has_live_or_pending)
+}
+
 /// All `agent_id`s in `tenant_id` currently bound to an enrolled or
 /// pending-removal temporary invitation.
 pub async fn temporary_agent_ids_in_tenant(
@@ -2483,5 +2573,14 @@ mod tests {
             !throttled(me, t0 + FAIL_WINDOW_SECS * 1000),
             "a new window reopens"
         );
+    }
+
+    #[test]
+    fn pure_invite_temporary_classifier_protects_permanent_converted_and_personal_rows() {
+        assert!(classify_pure_invite_temporary(true, false, false));
+        assert!(!classify_pure_invite_temporary(false, false, false));
+        assert!(!classify_pure_invite_temporary(true, true, false));
+        assert!(!classify_pure_invite_temporary(true, false, true));
+        assert!(!classify_pure_invite_temporary(true, true, true));
     }
 }

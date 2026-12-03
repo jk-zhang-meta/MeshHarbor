@@ -1287,7 +1287,7 @@ pub async fn run(
         )
         .await;
         #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-        crate::overlay::note_control_detached(&cfg.tenant_id);
+        crate::overlay::note_control_detached(&cfg.org_runtime_key());
         // FR-130 — an exit that skipped its arm (a `?`) strands no session.
         table.close_stranded().await;
         if !matches!(attempt, Err(ConnectError::AuthRejected)) {
@@ -1304,7 +1304,10 @@ pub async fn run(
                         "auth recovered; clearing attention sentinel"
                     );
                     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-                    crate::overlay_cache::unsuspend_cache(remote_cfg.config_path(), &cfg.tenant_id);
+                    crate::overlay_cache::unsuspend_cache(
+                        remote_cfg.config_path(),
+                        &cfg.org_runtime_key(),
+                    );
                     // Multi-org P1: sentinels are primary-owned (no per-org
                     // files) — a secondary's recovery must not clear one.
                     if ctx.is_primary {
@@ -1319,8 +1322,9 @@ pub async fn run(
                 // its p2pctl directory while the server refuses our token.
                 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                 {
-                    crate::overlay_cache::suspend_cache(remote_cfg.config_path(), &cfg.tenant_id);
-                    crate::overlay::drop_runtime_slot(&cfg.tenant_id);
+                    let org_key = cfg.org_runtime_key();
+                    crate::overlay_cache::suspend_cache(remote_cfg.config_path(), &org_key);
+                    crate::overlay::drop_runtime_slot(&org_key);
                 }
                 // FR-130 — a refused token: the device's credential is gone,
                 // so the sessions it kept go with it.
@@ -1391,8 +1395,9 @@ pub async fn run(
             Err(ConnectError::FatalGoodbye { reason, message }) => {
                 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                 {
-                    crate::overlay_cache::delete_cache(remote_cfg.config_path(), &cfg.tenant_id);
-                    crate::overlay::drop_runtime_slot(&cfg.tenant_id);
+                    let org_key = cfg.org_runtime_key();
+                    crate::overlay_cache::delete_cache(remote_cfg.config_path(), &org_key);
+                    crate::overlay::drop_runtime_slot(&org_key);
                 }
                 // Multi-org P1: a SECONDARY org's goodbye (row deleted /
                 // policy refused in THAT org) terminates only its own loop.
@@ -2347,12 +2352,13 @@ async fn connect_once(
     // FR-40 P1c — if the PREVIOUS session of this org ended in a key
     // rotation, say so again on this healthy socket: the copy sent on the
     // dying session can be lost (it was, in the second field run).
-    drain_pending_rotation_report(&cfg.tenant_id, &outbound_tx);
+    let org_key = cfg.org_runtime_key();
+    drain_pending_rotation_report(&org_key, &outbound_tx);
     // FR-130 — and what the device ended while no socket was up.
     peers.connected(&outbound_tx);
     // FR-99 P1d — the curtains the previous process died holding, reported as
     // `worker_exit` on the first healthy connection of the org each belonged to.
-    crate::privacy::drain_leftovers(&cfg.tenant_id, &outbound_tx);
+    crate::privacy::drain_leftovers(&org_key, &outbound_tx);
     let _sink_guard = tunnel_hub.publish_sink(outbound_tx.clone());
     // FR-139 — GPU telemetry & host-load reporting belong strictly to the
     // primary organization (data is host-global; secondary orgs must neither
@@ -2526,7 +2532,7 @@ async fn connect_once(
     // live until `TunnelTerminate` / WS disconnect.
     // R3 — reclaim any QUIC peers stashed by a prior session's TRANSIENT exit
     // (empty unless `tunnel_peers_survive_reattach` is on ⇒ pre-R3 identical).
-    let mut tunnel_quic_peers = reclaim_survived_quic_peers(&cfg.tenant_id);
+    let mut tunnel_quic_peers = reclaim_survived_quic_peers(&org_key);
     // #1761 — the TURN-relayed QUIC setups this connection has in flight,
     // each on its own task, with the candidates that arrived meanwhile and
     // a cancel flag. Fresh per connection like the maps above: a setup
@@ -2659,7 +2665,7 @@ async fn connect_once(
                     heartbeat.reset_immediately();
                 }
             }
-            _ = wait_overlay_immediate_respawn(&cfg.tenant_id, &overlay_evt_tx) => {
+            _ = wait_overlay_immediate_respawn(&org_key, &overlay_evt_tx) => {
                 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                 {
                     let _stage = watchdog::enter(ctx.pump, "overlay.fallback_respawn");
@@ -2774,7 +2780,7 @@ async fn connect_once(
                     peers.end_connection(ConnExit::ResumeFromSuspend).await;
                     close_side(side, ConnExit::ResumeFromSuspend.label()).await;
                     close_all_tunnel_peers(&mut tunnel_peers).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                     return Err(ConnectError::Transient(anyhow::anyhow!(
                         "resume-from-suspend (napped ~{} s)",
                         (wall_gap - mono_gap).as_secs()
@@ -2797,7 +2803,7 @@ async fn connect_once(
                         close_side(side, ConnExit::ResumeFromSuspend.label()).await;
                     }
                     close_all_tunnel_peers(&mut tunnel_peers).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                     return Err(ConnectError::Transient(anyhow::anyhow!(
                         "ws rx deadline: no inbound frames for {} s",
                         last_rx.elapsed().as_secs()
@@ -2823,7 +2829,7 @@ async fn connect_once(
                             );
                             peers.end_connection(ConnExit::NetChangeProbe).await;
                             close_all_tunnel_peers(&mut tunnel_peers).await;
-                            park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                            park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                             return Err(ConnectError::Transient(anyhow::anyhow!(
                                 "net-change probe: {} windows of {} s unanswered after a \
                                  Major network change",
@@ -2842,7 +2848,7 @@ async fn connect_once(
                             warn!(%e, "net-change re-probe ping failed — reconnecting");
                             peers.end_connection(ConnExit::NetChangeReprobe).await;
                             close_all_tunnel_peers(&mut tunnel_peers).await;
-                            park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                            park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                             return Err(ConnectError::Transient(e.context("net-change re-probe")));
                         }
                         netchange_probe = Some((std::time::Instant::now(), misses));
@@ -2877,7 +2883,7 @@ async fn connect_once(
                             } else {
                                 peers.end_connection(ConnExit::KeepaliveUnanswered).await;
                                 close_all_tunnel_peers(&mut tunnel_peers).await;
-                                park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                                park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                                 return Err(ConnectError::Transient(anyhow::anyhow!(
                                     "control WS degraded: keepalive ping unanswered for {} s \
                                      ({} strikes) — cycling to a fresh connection",
@@ -2899,7 +2905,7 @@ async fn connect_once(
                         warn!(%e, "keepalive ping failed — will reconnect");
                         peers.end_connection(ConnExit::KeepaliveSendFailed).await;
                         close_all_tunnel_peers(&mut tunnel_peers).await;
-                        park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                        park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                         return Err(ConnectError::Transient(e.context("ws ping")));
                     }
                     ping_tracker.record_sent(std::time::Instant::now(), payload);
@@ -2946,7 +2952,7 @@ async fn connect_once(
                         warn!(%e, "net-change probe ping failed — reconnecting");
                         peers.end_connection(ConnExit::NetChangePingFailed).await;
                         close_all_tunnel_peers(&mut tunnel_peers).await;
-                        park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                        park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                         return Err(ConnectError::Transient(e.context("net-change probe ping")));
                     }
                     if !ping_tracker.is_in_flight() {
@@ -3117,7 +3123,7 @@ async fn connect_once(
                     warn!(%e, "heartbeat send failed — will reconnect");
                     peers.end_connection(ConnExit::HeartbeatSendFailed).await;
                     close_all_tunnel_peers(&mut tunnel_peers).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                     return Err(ConnectError::Transient(e.context("heartbeat send")));
                 }
                 // Wave 2 — one `rc:session.stats` per LIVE session, on the
@@ -3182,7 +3188,7 @@ async fn connect_once(
                     warn!(%e, "failed to flush peer-originated message — will reconnect");
                     peers.end_connection(ConnExit::OutboundFlushFailed).await;
                     close_all_tunnel_peers(&mut tunnel_peers).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                     return Err(ConnectError::Transient(e.context("outbound flush")));
                 }
                 watchdog::tick(ctx.pump);
@@ -3708,11 +3714,12 @@ async fn connect_once(
                                 && !reason.is_retryable()
                             {
                                 // FR-139 — terminal join refusal revokes local offline cache.
+                                let org_key = cfg.org_runtime_key();
                                 crate::overlay_cache::delete_cache(
                                     remote_cfg.config_path(),
-                                    &cfg.tenant_id,
+                                    &org_key,
                                 );
-                                crate::overlay::drop_runtime_slot(&cfg.tenant_id);
+                                crate::overlay::drop_runtime_slot(&org_key);
                             }
                             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                             let parsed = match &overlay_evt_tx {
@@ -3815,7 +3822,7 @@ async fn connect_once(
                         warn!(%e, "pong reply failed — will reconnect");
                         peers.end_connection(ConnExit::PongReplyFailed).await;
                         close_all_tunnel_peers(&mut tunnel_peers).await;
-                        park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                        park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                         return Err(ConnectError::Transient(e.context("ws pong")));
                     }
                     watchdog::tick(ctx.pump);
@@ -3825,14 +3832,14 @@ async fn connect_once(
                     info!("ws closed by peer");
                     peers.end_connection(ConnExit::ServerClosed).await;
                     close_all_tunnel_peers(&mut tunnel_peers).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                     return Ok(());
                 }
                 Some(Err(e)) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.error");
                     peers.end_connection(ConnExit::ReadError).await;
                     close_all_tunnel_peers(&mut tunnel_peers).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(&mut tunnel_quic_peers, &org_key).await;
                     return Err(ConnectError::Transient(anyhow::Error::new(e).context("ws read")));
                 }
                 Some(Ok(Message::Pong(payload))) => {
@@ -3871,7 +3878,7 @@ async fn connect_once(
                                         close_all_tunnel_peers(&mut tunnel_peers).await;
                                         park_survived_quic_peers(
                                             &mut tunnel_quic_peers,
-                                            &cfg.tenant_id,
+                                            &org_key,
                                         )
                                         .await;
                                         return Err(ConnectError::Transient(anyhow::anyhow!(
@@ -4605,9 +4612,10 @@ async fn handle_server_msg(
                 && shared_lease.is_none()
                 && external.is_none()
             {
+                let org_key = agent_cfg.org_runtime_key();
                 let prior_ask_bits = crate::rc_continuity::peek_approved_ask_bits(
                     prev_sid,
-                    &agent_cfg.tenant_id,
+                    &org_key,
                     controller_user_id,
                 );
                 let pre_mask = crate::session_policy::mask_with_prior_ask_approvals(
@@ -4623,7 +4631,7 @@ async fn handle_server_msg(
                     && !crate::encode::caps::detect().audio.is_empty();
                 crate::rc_continuity::take_matching(crate::rc_continuity::MatchRequest {
                     prev_sid,
-                    org_id: &agent_cfg.tenant_id,
+                    org_id: &org_key,
                     controller_user_id,
                     requested_permissions_bits: pre_mask.permissions.bits(),
                     requested_audio: pre_audio,
@@ -5576,7 +5584,7 @@ async fn handle_server_msg(
             let link = (!silent_monitor
                 && peers.keeps_sessions()
                 && (delegated.is_none() || peers.is_worker()))
-                .then(|| peers.link(session_id, delegated.unwrap_or(outbound_tx)));
+            .then(|| peers.link(session_id, delegated.unwrap_or(outbound_tx)));
             let session_tx = link.as_ref().map_or_else(
                 || delegated.unwrap_or(outbound_tx).clone(),
                 crate::session_table::SessionLink::sender,
@@ -5694,7 +5702,7 @@ async fn handle_server_msg(
                     // the org that asked, and the server looks it up there.
                     report: crate::privacy::Reporter {
                         outbound: session_tx,
-                        tenant_id: tenant_id.to_string(),
+                        tenant_id: agent_cfg.org_runtime_key(),
                         ledger: crate::privacy::ledger(),
                     },
                     // P4 — the host's speakers, muted while the curtain is up.
@@ -5853,7 +5861,7 @@ async fn handle_server_msg(
                 };
                 crate::rc_continuity::register_active(crate::rc_continuity::ActiveRcSession {
                     session_id,
-                    org_id: agent_cfg.tenant_id.clone(),
+                    org_id: agent_cfg.org_runtime_key(),
                     controller_user_id: rm.controller_user_id,
                     permissions_bits: permissions.bits(),
                     audio_enabled,
@@ -6019,11 +6027,9 @@ async fn handle_server_msg(
                 AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
                     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                     {
-                        crate::overlay_cache::delete_cache(
-                            remote_cfg.config_path(),
-                            &agent_cfg.tenant_id,
-                        );
-                        crate::overlay::drop_runtime_slot(&agent_cfg.tenant_id);
+                        let org_key = agent_cfg.org_runtime_key();
+                        crate::overlay_cache::delete_cache(remote_cfg.config_path(), &org_key);
+                        crate::overlay::drop_runtime_slot(&org_key);
                     }
                     Err(ConnectError::FatalGoodbye { reason, message })
                 }
@@ -6365,7 +6371,8 @@ async fn handle_server_msg(
             // logs + sends no ready — the client times out and soft-falls
             // back to webrtc-dc, exactly the TURN-alloc-failure shape.
             if transport.as_deref() == Some(tunnel_core::transport::TRANSPORT_QUIC_DERP_V1) {
-                let Some(handle) = crate::tunnel::netwatch::derp_tunnel_handle(tenant_id) else {
+                let org_key = agent_cfg.org_runtime_key();
+                let Some(handle) = crate::tunnel::netwatch::derp_tunnel_handle(&org_key) else {
                     warn!(%session_id, "tunnel quic-derp: no live derp mux for this tenant — no ready");
                     return Ok(());
                 };
@@ -6754,14 +6761,15 @@ async fn handle_server_msg(
         }
         ServerMsg::KeepBusyPolicy { denied } => {
             info!(org = %ctx.label, denied, "keep-busy: org policy received");
-            crate::keep_busy::set_org_policy(tenant_id, denied);
+            let org_key = agent_cfg.org_runtime_key();
+            crate::keep_busy::set_org_policy(&org_key, denied);
             // P3 — on a supervised Mac keep busy runs in the GUI worker,
             // which hears no org itself: hand it every org's word (the
             // strictest), now and on each attach. Deliberately NOT through
             // `delegable_inbound`: that path is primary-only, and a
             // secondary org's deny must reach the worker too.
             if let Some(delegate) = delegate {
-                delegate.note_keep_busy_policy(tenant_id, denied);
+                delegate.note_keep_busy_policy(&org_key, denied);
             }
         }
 
@@ -7137,7 +7145,7 @@ async fn handle_server_msg(
                     allow_via_service: true,
                     one_command,
                     two_factor_code: two_factor_code.map(|c| c.as_str().to_string()),
-                    org_id: Some(agent_cfg.tenant_id.clone()),
+                    org_id: Some(agent_cfg.org_runtime_key()),
                     principal_id,
                     resume_allowed: Some(resume_allowed),
                 },
@@ -7211,7 +7219,11 @@ async fn handle_server_msg(
             if error.is_none()
                 && let Some(cap) = offline_cap.as_deref()
             {
-                crate::p2pctl::store_offline_cap(&agent_cfg.tenant_id, cap);
+                crate::p2pctl::store_offline_cap(
+                    &agent_cfg.org_runtime_key(),
+                    &agent_cfg.tenant_id,
+                    cap,
+                );
             }
             // The key itself is never logged — only whether one arrived. It is
             // public, but a log line is the wrong place to start treating key
@@ -7261,7 +7273,7 @@ async fn handle_server_msg(
             sid,
             reason,
         } => {
-            let org_id = agent_cfg.tenant_id.clone();
+            let org_id = agent_cfg.org_runtime_key();
             let killed_persist = match scope.as_str() {
                 "session" => {
                     if let Some(sid_hex) = sid.as_deref() {
@@ -7331,7 +7343,11 @@ async fn handle_server_msg(
             if error.is_none()
                 && let Some(cap) = offline_cap.as_deref()
             {
-                crate::p2pctl::store_offline_cap(&agent_cfg.tenant_id, cap);
+                crate::p2pctl::store_offline_cap(
+                    &agent_cfg.org_runtime_key(),
+                    &agent_cfg.tenant_id,
+                    cap,
+                );
             }
             let delivered = crate::exec::deliver_response(
                 &request_id,
@@ -7384,7 +7400,7 @@ async fn handle_server_msg(
             }
             // The device's OWN ceiling. The server has one too, but a bound
             // that exists only on the ordering side is not a bound.
-            if !key_rotation_ceiling_ok(tenant_id) {
+            if !key_rotation_ceiling_ok(&agent_cfg.org_runtime_key()) {
                 warn!(
                     %request_id,
                     "rc:agent.key_rotate refused — a rotation ran less than a minute ago"
@@ -7431,7 +7447,12 @@ async fn handle_server_msg(
                 // lost at the next restart, and the device would come back as
                 // the key it just retired.
                 let key_epoch = match remote_cfg
-                    .rotate_overlay_key(ctx.is_primary, tenant_id, new_secret.clone())
+                    .rotate_overlay_key(
+                        ctx.is_primary,
+                        tenant_id,
+                        &agent_cfg.agent_id,
+                        new_secret.clone(),
+                    )
                     .await
                 {
                     Ok(epoch) => epoch,
@@ -7467,7 +7488,7 @@ async fn handle_server_msg(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(
-                        tenant_id.to_string(),
+                        agent_cfg.org_runtime_key(),
                         PendingRotationReport {
                             request_id: request_id.clone(),
                             old_public_key: old_public.clone(),
@@ -9942,7 +9963,10 @@ mod tests {
 
         // Replacement Ping B goes out immediately after.
         let ping_b = tracker.next_payload(epoch);
-        assert_ne!(ping_a, ping_b, "replacement ping must have a distinct stamp");
+        assert_ne!(
+            ping_a, ping_b,
+            "replacement ping must have a distinct stamp"
+        );
         tracker.record_sent(epoch, ping_b.clone());
 
         // Delayed Pong A arrives: must be classified as LateAlreadyCounted and

@@ -346,7 +346,8 @@ async fn serve(
     let turn_on = enabled();
     let mut overlay_view = overlay_view;
     let mut host: Option<LocalTurnHost> = None;
-    let mut ns = ns_rx(&tenant_id);
+    let org_key = crate::config::AgentConfig::runtime_org_key(&tenant_id, &agent_id);
+    let mut ns = ns_rx(&org_key);
     if turn_on {
         reconcile_host_on(
             &mut host,

@@ -37,9 +37,11 @@ use crate::FleetState;
 /// [`Hub::kick_removed_agent`]: crate::Hub::kick_removed_agent
 ///
 /// The row delete is chosen by the ROW's own nature, not by the caller: an
-/// ephemeral row is hard-deleted (its tombstone would reserve a random
-/// machine_id forever — FR-51 F4), a permanent row is tombstoned exactly as
-/// before. Returns what the lease holders freed, for the route's response.
+/// ephemeral row or pure invite-created temporary row is hard-deleted (its
+/// tombstone would reserve `(tenant_id, machine_id)` forever — FR-51 F4 and
+/// temporary device re-invites), while permanent, `converted: true`, and
+/// personal rows are tombstoned via `soft_delete` as before. Returns what the
+/// lease holders freed, for the route's response.
 pub async fn remove_agent_device(
     state: &FleetState,
     agent: &Agent,
@@ -48,6 +50,18 @@ pub async fn remove_agent_device(
     let aid = agent
         .id
         .ok_or_else(|| DaoError::Validation("agent missing _id".into()))?;
+
+    let pure_invite_temp = if agent.ephemeral {
+        false
+    } else if reason == "temporary_unbound" {
+        !crate::device_invite::has_personal_access_owner(state, aid)
+            .await
+            .map_err(|e| DaoError::Validation(format!("temporary device check failed: {e}")))?
+    } else {
+        crate::device_invite::is_pure_invite_temporary_agent(state, aid)
+            .await
+            .map_err(|e| DaoError::Validation(format!("temporary device check failed: {e}")))?
+    };
 
     // Holders first (remote: sessions; network: the overlay lease). A holder
     // that fails stops the cascade — deleting the row while a lease is still
@@ -75,6 +89,8 @@ pub async fn remove_agent_device(
                 tracing::debug!(agent_id = %aid, %e, "ephemeral removal stamp failed")
             }
         }
+    } else if pure_invite_temp {
+        state.agents.hard_delete_by_id(agent.tenant_id, aid).await?;
     } else {
         state.agents.soft_delete(agent.tenant_id, aid).await?;
     }

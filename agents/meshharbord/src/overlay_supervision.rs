@@ -64,7 +64,8 @@ pub fn shape_key_for_config(cfg: &AgentConfig) -> String {
         Some(secret) => format!("sha256:{}", hex::encode(Sha256::digest(secret.as_bytes()))),
     };
     format!(
-        "{}|{}|{}|{:?}|{:?}|{}",
+        "{}|{}|{}|{}|{:?}|{:?}|{}",
+        cfg.agent_id,
         cfg.tenant_id,
         cfg.server_url,
         wg_identity,
@@ -423,8 +424,9 @@ pub fn should_respawn_after_exit_at(cfg: &AgentConfig, now: Instant) -> bool {
     if !cfg.overlay_enabled {
         return false;
     }
+    let org_key = cfg.org_runtime_key();
     let shape = shape_key_for_config(cfg);
-    can_attempt_start(&cfg.tenant_id, &shape, now)
+    can_attempt_start(&org_key, &shape, now)
 }
 
 /// Whether `signaling::run` may respawn the overlay runtime after it exited.
@@ -461,9 +463,10 @@ pub fn should_poll_start_at(cfg: &AgentConfig, evt_tx_closed: Option<bool>, now:
         Some(false) => false,
         Some(true) => should_respawn_after_exit_at(cfg, now),
         None => {
+            let org_key = cfg.org_runtime_key();
             let has_pending_retry = {
                 let guard = ORG_OVERLAY_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                guard.get(&cfg.tenant_id).is_some_and(|s| {
+                guard.get(&org_key).is_some_and(|s| {
                     s.pending_immediate_respawn || (s.failures > 0 && s.next_retry_at.is_some())
                 })
             };
@@ -471,7 +474,7 @@ pub fn should_poll_start_at(cfg: &AgentConfig, evt_tx_closed: Option<bool>, now:
                 return false;
             }
             let shape = shape_key_for_config(cfg);
-            can_attempt_start(&cfg.tenant_id, &shape, now)
+            can_attempt_start(&org_key, &shape, now)
         }
     }
 }
@@ -587,14 +590,16 @@ mod overlay_fallback_supervision_tests {
     fn continuous_retry_caps_backoff_at_600s_and_never_halts_permanently() {
         let mut cfg = crate::config::test_fixture();
         cfg.tenant_id = "tenant-sup-continuous-backoff".to_string();
+        cfg.agent_id = "agent-sup-continuous-backoff".to_string();
         cfg.overlay_enabled = true;
+        let org_key = cfg.org_runtime_key();
         let shape = shape_key_for_config(&cfg);
         let mut now = Instant::now();
 
         let expected_delays = [30u64, 60, 120, 300, 600, 600, 600];
         for (idx, &delay_secs) in expected_delays.iter().enumerate() {
             let attempt = (idx + 1) as u32;
-            record_overlay_failure(&cfg.tenant_id, &shape, "adapter not ready".into(), now);
+            record_overlay_failure(&org_key, &shape, "adapter not ready".into(), now);
             assert!(
                 !should_respawn_after_exit_at(&cfg, now + Duration::from_secs(delay_secs - 1)),
                 "attempt {attempt} must remain in backoff before {delay_secs}s"
@@ -603,7 +608,7 @@ mod overlay_fallback_supervision_tests {
                 should_respawn_after_exit_at(&cfg, now + Duration::from_secs(delay_secs)),
                 "attempt {attempt} must be allowed to retry at {delay_secs}s (never halt permanently)"
             );
-            let mode = effective_overlay_mode(&cfg.tenant_id, "tun");
+            let mode = effective_overlay_mode(&org_key, "tun");
             assert!(
                 mode.contains(&format!("attempt {attempt}")) && mode.contains("adapter not ready"),
                 "status must report attempt count and reason, got: {mode}"
@@ -615,18 +620,20 @@ mod overlay_fallback_supervision_tests {
             now += Duration::from_secs(delay_secs);
         }
 
-        record_overlay_running(&cfg.tenant_id, &shape, "tun", None, false);
-        assert_eq!(effective_overlay_mode(&cfg.tenant_id, "tun"), "tun");
-        clear_org_state(&cfg.tenant_id);
+        record_overlay_running(&org_key, &shape, "tun", None, false);
+        assert_eq!(effective_overlay_mode(&org_key, "tun"), "tun");
+        clear_org_state(&org_key);
     }
 
     #[test]
     fn ws_reconnect_during_backoff_still_retries_after_backoff_expires_without_further_reconnect() {
         let mut cfg = crate::config::test_fixture();
         cfg.tenant_id = "tenant-sup-ws-reconnect-backoff".to_string();
+        cfg.agent_id = "agent-sup-ws-reconnect-backoff".to_string();
         cfg.overlay_enabled = true;
         cfg.overlay_wg_secret_key =
             Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string());
+        let org_key = cfg.org_runtime_key();
         let shape = shape_key_for_config(&cfg);
         let t0 = Instant::now();
 
@@ -634,11 +641,11 @@ mod overlay_fallback_supervision_tests {
         assert!(!should_poll_start_at(&cfg, None, t0));
 
         // Attempt 1 fails at t0 -> 30s backoff.
-        record_overlay_failure(&cfg.tenant_id, &shape, "transient driver busy".into(), t0);
+        record_overlay_failure(&org_key, &shape, "transient driver busy".into(), t0);
 
         // At t0 + 10s, WS reconnects: maybe_start is suppressed by backoff and returns None.
         assert!(!can_attempt_start(
-            &cfg.tenant_id,
+            &org_key,
             &shape,
             t0 + Duration::from_secs(10)
         ));
@@ -655,6 +662,6 @@ mod overlay_fallback_supervision_tests {
             "keepalive must retry overlay start after backoff expires even when WS reconnected during backoff (overlay_evt_tx == None)"
         );
 
-        clear_org_state(&cfg.tenant_id);
+        clear_org_state(&org_key);
     }
 }
