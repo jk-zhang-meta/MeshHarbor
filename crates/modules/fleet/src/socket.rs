@@ -842,6 +842,12 @@ pub async fn handle_agent_socket(
         if !state.settings.auth.account_approval.enabled {
             std::future::pending::<()>().await;
         }
+        // Deterministically stagger the first probe (0..=1020 ms) so a fleet
+        // reconnecting together does not synchronize its 5 s Mongo reads.
+        let initial_stagger_ms = u64::from(agent_id.bytes()[11]) * 4;
+        if initial_stagger_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(initial_stagger_ms)).await;
+        }
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let result = tokio::time::timeout(
@@ -854,8 +860,20 @@ pub async fn handle_agent_socket(
                 ),
             )
             .await;
-            if !matches!(result, Ok(Ok(_))) {
+            if meshharbor_core::admission::is_authoritative_revocation(
+                &state.settings.auth.account_approval,
+                &result,
+            ) {
                 break;
+            }
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    warn!(%agent_id, %e, "agent admission watchdog transient lookup error; retaining active socket");
+                }
+                Err(_) => {
+                    warn!(%agent_id, "agent admission watchdog timed out; retaining active socket");
+                }
             }
         }
     };

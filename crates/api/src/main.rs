@@ -78,17 +78,23 @@ async fn main() -> anyhow::Result<()> {
     if stall_watchdog {
         let dump_dir = std::path::PathBuf::from(&settings.diag.stall_dump_dir);
         let threshold = std::time::Duration::from_secs(settings.diag.stall_threshold_secs.max(2));
+        let exit_on_persistent_stall = !matches!(
+            std::env::var("MESHHARBOR_STALL_WATCHDOG_EXIT").as_deref(),
+            Ok("0") | Ok("false") | Ok("off") | Ok("no")
+        );
         match meshharbor_api::stall_watchdog::start(
             &tokio::runtime::Handle::current(),
             meshharbor_api::stall_watchdog::Config {
                 threshold,
                 dump_dir: dump_dir.clone(),
                 echo_stderr: true,
+                exit_on_persistent_stall,
             },
         ) {
             Ok(_running) => info!(
                 dump_dir = %dump_dir.display(),
                 threshold_secs = threshold.as_secs(),
+                exit_on_persistent_stall,
                 "stall watchdog armed (#1731)"
             ),
             Err(e) => warn!(error = %e, "stall watchdog did not start (#1731)"),

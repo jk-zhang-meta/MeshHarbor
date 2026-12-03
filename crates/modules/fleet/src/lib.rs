@@ -364,24 +364,29 @@ impl Module for FleetState {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    for entry in tokens.iter() {
-                        let (agent_id, token) = (*entry.key(), entry.value().clone());
-                        if !hub.is_agent_online(agent_id) {
-                            continue;
-                        }
-                        let key =
-                            meshharbor_core::cluster::directory::agent_key(&agent_id.to_hex());
-                        match dir.refresh_if_mine(&key, &token, 90).await {
-                            Ok(true) => {}
-                            Ok(false) => tracing::warn!(
-                                agent = %agent_id,
-                                "directory heartbeat CONFLICT — foreign pod owns this agent's record"
-                            ),
-                            Err(e) => {
-                                tracing::debug!(agent = %agent_id, %e, "directory heartbeat failed");
+                    refresh_agent_presence_tokens(
+                        &tokens,
+                        |agent_id| hub.is_agent_online(agent_id),
+                        |agent_id, token| {
+                            let dir = dir.clone();
+                            async move {
+                                let key = meshharbor_core::cluster::directory::agent_key(
+                                    &agent_id.to_hex(),
+                                );
+                                match dir.refresh_if_mine(&key, &token, 90).await {
+                                    Ok(true) => {}
+                                    Ok(false) => tracing::warn!(
+                                        agent = %agent_id,
+                                        "directory heartbeat CONFLICT — foreign pod owns this agent's record"
+                                    ),
+                                    Err(e) => {
+                                        tracing::debug!(agent = %agent_id, %e, "directory heartbeat failed");
+                                    }
+                                }
                             }
-                        }
-                    }
+                        },
+                    )
+                    .await;
                 }
             });
         }
@@ -1071,5 +1076,101 @@ impl Module for FleetState {
                 }
             }
         }
+    }
+}
+
+/// Snapshot online `(agent_id, token)` entries out of `agent_presence_tokens`
+/// BEFORE running the async Redis refresh loop, so no `DashMap` shard read
+/// guard is ever held across an `.await` point.
+async fn refresh_agent_presence_tokens<O, F, Fut>(
+    tokens: &DashMap<ObjectId, String>,
+    is_online: O,
+    mut refresh: F,
+) where
+    O: Fn(ObjectId) -> bool,
+    F: FnMut(ObjectId, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let snapshot: Vec<(ObjectId, String)> = tokens
+        .iter()
+        .filter(|entry| is_online(*entry.key()))
+        .map(|entry| (*entry.key(), entry.value().clone()))
+        .collect();
+    for (agent_id, token) in snapshot {
+        refresh(agent_id, token).await;
+    }
+}
+
+#[cfg(test)]
+mod presence_refresh_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn refresh_agent_presence_tokens_drops_shard_locks_before_await() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("2-worker runtime");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = done.clone();
+        let worker = std::thread::spawn(move || {
+            rt.block_on(async move {
+                let map: Arc<DashMap<ObjectId, String>> = Arc::new(DashMap::new());
+                let agent_id = ObjectId::new();
+                let offline_id = ObjectId::new();
+                map.insert(agent_id, "tok-agent".to_string());
+                map.insert(offline_id, "tok-offline".to_string());
+
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+
+                let map_r = map.clone();
+                let entered_r = entered.clone();
+                let release_r = release.clone();
+                let refresh_task = tokio::spawn(async move {
+                    refresh_agent_presence_tokens(
+                        &map_r,
+                        |id| id == agent_id,
+                        |id, _tok| {
+                            assert_eq!(id, agent_id, "offline agent must be filtered out");
+                            let entered = entered_r.clone();
+                            let release = release_r.clone();
+                            async move {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                        },
+                    )
+                    .await;
+                });
+
+                entered.notified().await;
+
+                let m1 = map.clone();
+                let m2 = map.clone();
+                let r1 = tokio::spawn(async move { m1.remove(&agent_id) });
+                let r2 = tokio::spawn(async move { m2.remove(&agent_id) });
+                let (o1, o2) = tokio::join!(r1, r2);
+                assert!(o1.unwrap().is_some() || o2.unwrap().is_some());
+
+                release.notify_one();
+                refresh_task.await.unwrap();
+                done_flag.store(true, Ordering::Release);
+            });
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            done.load(Ordering::Acquire),
+            "refresh_agent_presence_tokens deadlocked concurrent DashMap::remove on a 2-worker runtime"
+        );
+        worker.join().unwrap();
     }
 }

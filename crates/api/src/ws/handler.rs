@@ -327,10 +327,10 @@ async fn handle_socket(
         },
         async {
             loop {
-                if !admission_current(&state.core, &claims).await {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if admission_revoked(&state.core, &claims).await {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         },
     )
@@ -400,6 +400,29 @@ async fn admission_current(
     meshharbor_core::admission::authorize_claims(core, claims)
         .await
         .is_ok()
+}
+
+/// Periodic live-socket admission probe: expires immediately on JWT expiry or
+/// authoritative revocation, but tolerates transient DB blips/timeouts instead
+/// of mass-disconnecting healthy user sessions.
+async fn admission_revoked(
+    core: &meshharbor_core::Core,
+    claims: &meshharbor_services::auth::Claims,
+) -> bool {
+    if claims.exp <= chrono::Utc::now().timestamp() {
+        return true;
+    }
+    let result = Ok(meshharbor_core::admission::authorize_claims(core, claims).await);
+    if meshharbor_core::admission::is_authoritative_revocation(
+        &core.settings.auth.account_approval,
+        &result,
+    ) {
+        return true;
+    }
+    if let Ok(Err(e)) = result {
+        warn!(%e, "user WS admission watchdog transient lookup error; retaining active socket");
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]

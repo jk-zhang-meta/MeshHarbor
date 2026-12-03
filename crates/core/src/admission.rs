@@ -215,6 +215,29 @@ pub async fn authorize_user_id(
     require_user(core, &user, revision)
 }
 
+/// Classify a periodic live-socket admission probe outcome.
+///
+/// Returns `true` only on an authoritative refusal (`Unauthorized`, `Forbidden`,
+/// `NotFound`) or a misconfigured approval policy (`owner_id` invalid).
+/// Transient database errors (`Internal`, `ServiceUnavailable` from lookup
+/// timeouts) and outer `Elapsed` timeouts return `false` so a momentary Mongo
+/// hiccup cannot mass-disconnect an already-authenticated fleet into a
+/// reconnect storm. Initial connection upgrades remain strictly fail-closed.
+pub fn is_authoritative_revocation<T>(
+    policy: &AccountApprovalSettings,
+    result: &Result<Result<T, ApiError>, tokio::time::error::Elapsed>,
+) -> bool {
+    if owner_id(policy).is_err() {
+        return true;
+    }
+    matches!(
+        result,
+        Ok(Err(ApiError::Unauthorized(_)
+            | ApiError::Forbidden(_)
+            | ApiError::NotFound(_)))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +302,60 @@ mod tests {
         let id = ObjectId::new();
         assert!(verdict(&p, id, AccountApprovalState::Approved, false, 2, Some(1)).is_err());
         assert!(verdict(&p, id, AccountApprovalState::Approved, false, 2, Some(2)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn live_watchdog_revokes_only_on_authoritative_denial_or_bad_policy() {
+        let owner = ObjectId::new();
+        let valid_policy = AccountApprovalSettings {
+            enabled: true,
+            owner_user_id: Some(owner.to_hex()),
+        };
+        let bad_policy = AccountApprovalSettings {
+            enabled: true,
+            owner_user_id: None,
+        };
+
+        // Admitted -> stay open.
+        assert!(!is_authoritative_revocation::<()>(
+            &valid_policy,
+            &Ok(Ok(()))
+        ));
+
+        // Authoritative denials -> revoke immediately.
+        assert!(is_authoritative_revocation::<()>(
+            &valid_policy,
+            &Ok(Err(ApiError::Unauthorized("deleted".into())))
+        ));
+        assert!(is_authoritative_revocation::<()>(
+            &valid_policy,
+            &Ok(Err(ApiError::Forbidden("suspended".into())))
+        ));
+        assert!(is_authoritative_revocation::<()>(
+            &valid_policy,
+            &Ok(Err(ApiError::NotFound("owner gone".into())))
+        ));
+
+        // Misconfigured policy -> fail closed even if probe succeeded.
+        assert!(is_authoritative_revocation::<()>(&bad_policy, &Ok(Ok(()))));
+
+        // Transient DB/timeout errors -> keep socket open (no reconnect storm).
+        assert!(!is_authoritative_revocation::<()>(
+            &valid_policy,
+            &Ok(Err(ApiError::Internal("mongo monitor timeout".into())))
+        ));
+        assert!(!is_authoritative_revocation::<()>(
+            &valid_policy,
+            &Ok(Err(ApiError::ServiceUnavailable(
+                "Account admission lookup timed out".into()
+            )))
+        ));
+        let elapsed = tokio::time::timeout(
+            std::time::Duration::from_nanos(1),
+            std::future::pending::<Result<(), ApiError>>(),
+        )
+        .await;
+        assert!(elapsed.is_err());
+        assert!(!is_authoritative_revocation(&valid_policy, &elapsed));
     }
 }

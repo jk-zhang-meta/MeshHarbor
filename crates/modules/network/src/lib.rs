@@ -449,13 +449,17 @@ impl Module for NetworkState {
                     for sid in dead {
                         tunnel_tokens.remove(&sid);
                     }
-                    for entry in tunnel_tokens.iter() {
-                        let (sid, token) = (*entry.key(), entry.value().clone());
-                        let key = meshharbor_core::cluster::directory::tunnel_key(&sid.to_hex());
-                        if let Err(e) = dir.refresh_if_mine(&key, &token, 90).await {
-                            tracing::debug!(session = %sid, %e, "tunnel directory refresh failed");
+                    refresh_presence_tokens(&tunnel_tokens, |sid, token| {
+                        let dir = dir.clone();
+                        async move {
+                            let key =
+                                meshharbor_core::cluster::directory::tunnel_key(&sid.to_hex());
+                            if let Err(e) = dir.refresh_if_mine(&key, &token, 90).await {
+                                tracing::debug!(session = %sid, %e, "tunnel directory refresh failed");
+                            }
                         }
-                    }
+                    })
+                    .await;
                     // C-5 — derp registration records: prune tokens whose
                     // registry entry is gone (socket closed / displaced),
                     // refresh the rest. A CONFLICT here just means the
@@ -469,16 +473,19 @@ impl Module for NetworkState {
                     for k in dead {
                         derp_tokens.remove(&k);
                     }
-                    for entry in derp_tokens.iter() {
-                        let ((net, pk), token) = (*entry.key(), entry.value().clone());
-                        let key = meshharbor_core::cluster::directory::derp_key(
-                            &net.to_hex(),
-                            &derp_cluster::pk_hex(&pk),
-                        );
-                        if let Err(e) = dir.refresh_if_mine(&key, &token, 90).await {
-                            tracing::debug!(network = %net, %e, "derp directory refresh failed");
+                    refresh_presence_tokens(&derp_tokens, |(net, pk), token| {
+                        let dir = dir.clone();
+                        async move {
+                            let key = meshharbor_core::cluster::directory::derp_key(
+                                &net.to_hex(),
+                                &derp_cluster::pk_hex(&pk),
+                            );
+                            if let Err(e) = dir.refresh_if_mine(&key, &token, 90).await {
+                                tracing::debug!(network = %net, %e, "derp directory refresh failed");
+                            }
                         }
-                    }
+                    })
+                    .await;
                 }
             });
         }
@@ -1151,5 +1158,102 @@ impl Module for NetworkState {
                 }
             }
         }
+    }
+}
+
+/// Snapshot `(key, token)` entries out of a `DashMap` BEFORE running an async
+/// refresh loop. Iterating `DashMap::iter()` directly across an `.await` holds
+/// a shard `RawRwLock` read guard while suspended; on a small worker pool
+/// (e.g. 2 vCPUs), concurrent `.remove()` calls on the same shard block every
+/// Tokio worker synchronously in `lock_exclusive_slow`, starving the suspended
+/// task that holds the read guard and permanently deadlocking the runtime.
+async fn refresh_presence_tokens<K, F, Fut>(tokens: &DashMap<K, String>, mut refresh: F)
+where
+    K: Copy + Eq + std::hash::Hash,
+    F: FnMut(K, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let snapshot: Vec<(K, String)> = tokens
+        .iter()
+        .map(|entry| (*entry.key(), entry.value().clone()))
+        .collect();
+    for (key, token) in snapshot {
+        refresh(key, token).await;
+    }
+}
+
+#[cfg(test)]
+mod presence_refresh_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Regression test for the production 2-worker `meshharbor-api` deadlock:
+    /// holding a `DashMap::iter()` read guard across a Redis `.await` while
+    /// concurrent DERP teardowns call `DashMap::remove()` on the same shard
+    /// wedges every Tokio worker thread inside `lock_exclusive_slow`.
+    #[test]
+    fn refresh_presence_tokens_drops_shard_locks_before_await() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("2-worker runtime");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = done.clone();
+        let worker = std::thread::spawn(move || {
+            rt.block_on(async move {
+                let map: Arc<DashMap<derp_types::DerpKey, String>> = Arc::new(DashMap::new());
+                let net = ObjectId::new();
+                let pk = [0x42u8; 32];
+                let key = (net, pk);
+                map.insert(key, "tok-1".to_string());
+
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+
+                let map_r = map.clone();
+                let entered_r = entered.clone();
+                let release_r = release.clone();
+                let refresh_task = tokio::spawn(async move {
+                    refresh_presence_tokens(&map_r, |_k, _tok| {
+                        let entered = entered_r.clone();
+                        let release = release_r.clone();
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                    })
+                    .await;
+                });
+
+                // Wait until the refresh callback is suspended at `.await`.
+                entered.notified().await;
+
+                // Two concurrent removals on the exact same key/shard must
+                // complete immediately without blocking the 2 Tokio workers.
+                let m1 = map.clone();
+                let m2 = map.clone();
+                let r1 = tokio::spawn(async move { m1.remove(&key) });
+                let r2 = tokio::spawn(async move { m2.remove(&key) });
+                let (o1, o2) = tokio::join!(r1, r2);
+                assert!(o1.unwrap().is_some() || o2.unwrap().is_some());
+
+                release.notify_one();
+                refresh_task.await.unwrap();
+                done_flag.store(true, Ordering::Release);
+            });
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            done.load(Ordering::Acquire),
+            "refresh_presence_tokens deadlocked concurrent DashMap::remove on a 2-worker runtime"
+        );
+        worker.join().unwrap();
     }
 }

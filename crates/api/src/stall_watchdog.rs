@@ -58,6 +58,10 @@ const DUMP_SUFFIX: &str = ".txt";
 /// Written next to a dump once a later process has reported it.
 const REPORTED_SUFFIX: &str = ".reported";
 
+/// Exit code used when the stall watchdog forces a permanently-wedged process
+/// out so Docker (`restart: unless-stopped`) or Kubernetes can respawn it cleanly.
+pub const STALL_EXIT_CODE: i32 = 2;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// How long the heartbeat may go unseen before it counts as a stall.
@@ -66,6 +70,15 @@ pub struct Config {
     pub dump_dir: PathBuf,
     /// Also write each sample to stderr (production: yes).
     pub echo_stderr: bool,
+    /// Force `std::process::exit(STALL_EXIT_CODE)` after all
+    /// `SAMPLES_PER_STALL` dumps have been written and synced and the runtime
+    /// still has not resumed. Ensures Docker Compose deployments (which mark
+    /// unhealthy containers without restarting them) self-heal automatically.
+    pub exit_on_persistent_stall: bool,
+}
+
+pub(crate) fn should_force_exit(samples: u32, exit_on_persistent_stall: bool) -> bool {
+    exit_on_persistent_stall && samples >= SAMPLES_PER_STALL
 }
 
 /// A running watchdog. Dropping this handle leaves it running, and production
@@ -195,6 +208,13 @@ fn watch(
                     s.last_sample = Instant::now();
                     let mut out = DumpOut::append_to(s.dump.clone());
                     sample(handle, &mut out, now - last, s.samples, &exe);
+                    if should_force_exit(s.samples, cfg.exit_on_persistent_stall) {
+                        out.write(&format!(
+                            "\n=== stall watchdog: runtime remained deadlocked across all {SAMPLES_PER_STALL} samples; forcing exit({STALL_EXIT_CODE}) ===\n"
+                        ));
+                        let _ = out.finish(cfg.echo_stderr);
+                        std::process::exit(STALL_EXIT_CODE);
+                    }
                     let _ = out.finish(cfg.echo_stderr);
                 }
                 Some(_) => {}
@@ -1088,6 +1108,7 @@ mod tests {
                     threshold: Duration::from_secs(1),
                     dump_dir: dir.path().to_path_buf(),
                     echo_stderr: false,
+                    exit_on_persistent_stall: false,
                 },
             )
             .expect("start");
@@ -1155,6 +1176,7 @@ mod tests {
                     threshold: Duration::from_secs(1),
                     dump_dir: dir.path().to_path_buf(),
                     echo_stderr: false,
+                    exit_on_persistent_stall: false,
                 },
             )
             .expect("start");
@@ -1166,6 +1188,14 @@ mod tests {
                 "a runtime that shut down is never dumped"
             );
             watchdog.stop();
+        }
+
+        #[test]
+        fn should_force_exit_fires_only_after_final_sample_when_enabled() {
+            assert!(!should_force_exit(1, true));
+            assert!(!should_force_exit(SAMPLES_PER_STALL - 1, true));
+            assert!(should_force_exit(SAMPLES_PER_STALL, true));
+            assert!(!should_force_exit(SAMPLES_PER_STALL, false));
         }
     }
 }

@@ -576,6 +576,12 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
     }
     let key_epoch = node.key_epoch;
     let admission_watchdog = async {
+        // Deterministically stagger the first probe (0..=1020 ms) so peers
+        // re-registering together do not synchronize their 5 s Mongo reads.
+        let initial_stagger_ms = u64::from(agent_id.bytes()[11]) * 4;
+        if initial_stagger_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(initial_stagger_ms)).await;
+        }
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             if zone_refused() {
@@ -609,10 +615,23 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
                 }
                 return;
             }
-            if state.settings.auth.account_approval.enabled
-                && !matches!(admission_check().await, Ok(Ok(_)))
-            {
-                return;
+            if state.settings.auth.account_approval.enabled {
+                let result = admission_check().await;
+                if meshharbor_core::admission::is_authoritative_revocation(
+                    &state.settings.auth.account_approval,
+                    &result,
+                ) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(%agent_id, %e, "derp: admission watchdog transient lookup error; retaining relay socket");
+                    }
+                    Err(_) => {
+                        tracing::warn!(%agent_id, "derp: admission watchdog timed out; retaining relay socket");
+                    }
+                }
             }
         }
     };
