@@ -3826,6 +3826,12 @@ async fn rerank_young(state: &NetworkState, reporter: &OverlayNode) {
 }
 
 const BOUND_UPGRADE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Minimum interval between re-evaluating the same bound pair on inbound
+/// `rc:overlay.relay_probe` frames in production. Without this floor, every
+/// probe re-ran up to 16 full `find_by_id` + graph-search passes whenever
+/// `plan_bound_upgrade` returned `None` (no better path), pinning both
+/// `meshharbor-api` and MongoDB at >150% CPU (~1,600 `overlay_nodes` reads/s).
+const BOUND_UPGRADE_RECHECK_MIN: Duration = Duration::from_secs(10);
 
 /// SOTA Upgrade 2B — continuously re-optimize bound single-hop `OrgRelay`
 /// sessions via bilateral make-before-break `PathTrial` when a newly measured
@@ -3840,6 +3846,11 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
         return;
     }
     let now = Instant::now();
+    let min_recheck = if crate::hot_cache_ttl(state).is_zero() {
+        Duration::ZERO
+    } else {
+        BOUND_UPGRADE_RECHECK_MIN
+    };
     if state.org_relay.bound_upgrade_cooldown.len() > 1024 {
         state
             .org_relay
@@ -3890,6 +3901,15 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
             .bound_upgrade_cooldown
             .get(&session.pair_key)
             .is_some_and(|until| *until > now)
+        {
+            continue;
+        }
+        if !min_recheck.is_zero()
+            && state
+                .org_relay
+                .bound_upgrade_considered
+                .get(&session.pair_key)
+                .is_some_and(|at| now.saturating_duration_since(*at) < min_recheck)
         {
             continue;
         }
