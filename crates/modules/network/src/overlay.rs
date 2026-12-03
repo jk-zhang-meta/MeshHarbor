@@ -2997,13 +2997,8 @@ async fn handle_org_relay_loss(
         state
             .org_relay
             .mark_lossy(&pk, member_relay, Instant::now() + ORG_LOSS_PIN_TTL);
-        if crate::org_relay::has_alternate_line_without_relay(
-            state,
-            &reporter,
-            &peer,
-            member_relay,
-        )
-        .await
+        if crate::org_relay::has_alternate_line_without_relay(state, &reporter, &peer, member_relay)
+            .await
         {
             tracing::info!(
                 %pk,
@@ -5126,7 +5121,7 @@ impl AclCtx {
 
 /// Whether [`try_load_acl`] reads the policy rows when the tenant's mode is
 /// `Off`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PolicyLoad {
     /// Netmap shaping: under `Off` the rules are never consulted, so the read
     /// is skipped — the pre-FR-19 read profile, byte for byte.
@@ -5146,24 +5141,43 @@ pub enum PolicyLoad {
 /// while its author believed it refused (FR-19 §4). The relay mint uses this
 /// and answers `PolicyUnreadable`; the netmap path keeps its open posture via
 /// the wrapper below.
+static ACL_HOT_CACHE: std::sync::LazyLock<
+    dashmap::DashMap<(ObjectId, PolicyLoad), (Instant, AclCtx)>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
 pub async fn try_load_acl(
     state: &NetworkState,
     tenant_id: ObjectId,
     load: PolicyLoad,
 ) -> Result<AclCtx, DaoError> {
+    let ttl = crate::hot_cache_ttl(state);
+    if !ttl.is_zero()
+        && let Some(entry) = ACL_HOT_CACHE.get(&(tenant_id, load))
+        && entry.value().0.elapsed() < ttl
+    {
+        return Ok(entry.value().1.clone());
+    }
     let mode = state
         .overlay_networks
         .get_or_create(tenant_id)
         .await?
         .acl_mode;
     if load == PolicyLoad::WhenGating && matches!(mode, OverlayAclMode::Off) {
-        return Ok(AclCtx::off());
+        let off = AclCtx::off();
+        if !ttl.is_zero() {
+            ACL_HOT_CACHE.insert((tenant_id, load), (Instant::now(), off.clone()));
+        }
+        return Ok(off);
     }
     let policies = state
         .overlay_policies
         .list_active_for_tenant(tenant_id)
         .await?;
-    Ok(AclCtx { mode, policies })
+    let ctx = AclCtx { mode, policies };
+    if !ttl.is_zero() {
+        ACL_HOT_CACHE.insert((tenant_id, load), (Instant::now(), ctx.clone()));
+    }
+    Ok(ctx)
 }
 
 /// Load the tenant's ACL posture and rules for NETMAP shaping.
@@ -5217,10 +5231,31 @@ fn settle_acl<E: std::fmt::Display>(tenant_id: ObjectId, read: Result<AclCtx, E>
 /// capability (the FR-19 relay grant) must refuse rather than fall through to
 /// "matches only `AllNodes`". Netmap shaping keeps its degrading posture via
 /// [`overlay_source_of`].
+static OVERLAY_SOURCE_HOT_CACHE: std::sync::LazyLock<
+    dashmap::DashMap<(ObjectId, bool, ObjectId), (Instant, OverlaySource)>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn overlay_source_cache_key(node: &OverlayNode) -> (ObjectId, bool, ObjectId) {
+    match &node.node_ref {
+        NodeRef::Agent { agent_id } => (node.tenant_id, true, *agent_id),
+        NodeRef::TunnelClient { tunnel_client_id } => (node.tenant_id, false, *tunnel_client_id),
+    }
+}
+
 pub async fn try_overlay_source_of(
     state: &NetworkState,
     node: &OverlayNode,
 ) -> Result<OverlaySource, DaoError> {
+    let ttl = crate::hot_cache_ttl(state);
+    let key = overlay_source_cache_key(node);
+    if !ttl.is_zero()
+        && let Some(entry) = OVERLAY_SOURCE_HOT_CACHE.get(&key)
+        && entry.value().0.elapsed() < ttl
+    {
+        let mut cached = entry.value().1.clone();
+        cached.node_id = node.id.unwrap_or_default();
+        return Ok(cached);
+    }
     let owner_user_id = match &node.node_ref {
         NodeRef::Agent { agent_id } => {
             state
@@ -5244,11 +5279,15 @@ pub async fn try_overlay_source_of(
         .tenants
         .member_role_ids(node.tenant_id, owner_user_id)
         .await?;
-    Ok(OverlaySource {
+    let source = OverlaySource {
         node_id: node.id.unwrap_or_default(),
         owner_user_id: Some(owner_user_id),
         role_ids,
-    })
+    };
+    if !ttl.is_zero() {
+        OVERLAY_SOURCE_HOT_CACHE.insert(key, (Instant::now(), source.clone()));
+    }
+    Ok(source)
 }
 
 /// [`try_overlay_source_of`] for NETMAP shaping: degrades instead of failing —
@@ -5260,6 +5299,16 @@ pub async fn try_overlay_source_of(
 /// trace to explain a peer that vanished from a netmap.
 pub async fn overlay_source_of(state: &NetworkState, node: &OverlayNode) -> OverlaySource {
     let node_id = node.id.unwrap_or_default();
+    let ttl = crate::hot_cache_ttl(state);
+    let key = overlay_source_cache_key(node);
+    if !ttl.is_zero()
+        && let Some(entry) = OVERLAY_SOURCE_HOT_CACHE.get(&key)
+        && entry.value().0.elapsed() < ttl
+    {
+        let mut cached = entry.value().1.clone();
+        cached.node_id = node_id;
+        return cached;
+    }
     let owner = match &node.node_ref {
         NodeRef::Agent { agent_id } => state
             .fleet
@@ -5283,9 +5332,13 @@ pub async fn overlay_source_of(state: &NetworkState, node: &OverlayNode) -> Over
             None
         }
     };
+    let mut roles_ok = false;
     let role_ids = match owner_user_id {
         Some(uid) => match state.tenants.member_role_ids(node.tenant_id, uid).await {
-            Ok(roles) => roles,
+            Ok(roles) => {
+                roles_ok = true;
+                roles
+            }
             Err(e) => {
                 warn!(%node_id, %e,
                     "overlay acl: roles unreadable; role-scoped rules will not match this node");
@@ -5294,11 +5347,15 @@ pub async fn overlay_source_of(state: &NetworkState, node: &OverlayNode) -> Over
         },
         None => Vec::new(),
     };
-    OverlaySource {
+    let source = OverlaySource {
         node_id,
         owner_user_id,
         role_ids,
+    };
+    if !ttl.is_zero() && owner_user_id.is_some() && roles_ok {
+        OVERLAY_SOURCE_HOT_CACHE.insert(key, (Instant::now(), source.clone()));
     }
+    source
 }
 
 /// Shape one peer for one recipient. `None` = withhold it entirely.

@@ -167,10 +167,9 @@ impl RelayDeviceView {
             DeviceZoneResolution::Resolved(z) => (Some(z.id.clone()), Some(z.name.clone())),
             _ => (None, None),
         };
-        let ingress_quality = a
-            .id
-            .and_then(|aid| state.org_relay.ingress_quality_for_agent(aid))
-            .map(RelayIngressQualityView::from);
+        let ingress_quality =
+            a.id.and_then(|aid| state.org_relay.ingress_quality_for_agent(aid))
+                .map(RelayIngressQualityView::from);
         Self {
             id: a.id.map(|i| i.to_hex()).unwrap_or_default(),
             name: a.name,
@@ -388,6 +387,8 @@ pub async fn set_policy(
         return Err(ApiError::NotFound("Agent not found".to_string()));
     };
     let updated_net = state.overlay_networks.bump_zone_revision(tid).await?;
+    crate::network_zones::invalidate_tenant_cache(tid);
+    crate::org_relay::invalidate_relay_approved_cache(tid);
     let zones_configured = !updated_net.zones.is_empty();
     state.org_relay.note_probe_policy_change(aid);
     // Remove all affected live multi-hop sessions/trials synchronously before audit IO;

@@ -30,7 +30,16 @@ use tracing::warn;
 use crate::NetworkState;
 
 /// Process-local per-tenant mutex serializing zone policy & backbone endpoint publications.
-pub fn tenant_zone_publish_lock(tenant_id: ObjectId) -> Arc<tokio::sync::Mutex<()>> {
+pub static ZONE_SNAPSHOT_CACHE: std::sync::LazyLock<
+    dashmap::DashMap<ObjectId, (std::time::Instant, TenantZoneSnapshot)>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Drop any cached zone snapshot for `tenant_id`.
+pub fn invalidate_tenant_cache(tenant_id: ObjectId) {
+    ZONE_SNAPSHOT_CACHE.remove(&tenant_id);
+}
+
+fn tenant_zone_publish_lock(tenant_id: ObjectId) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<dashmap::DashMap<ObjectId, Arc<tokio::sync::Mutex<()>>>> =
         std::sync::OnceLock::new();
     LOCKS
@@ -246,10 +255,20 @@ impl TenantZoneSnapshot {
             };
             match (net1, net2) {
                 (None, None) => {
-                    return Self::from_parts(state, 0, Vec::new(), &active_agents);
+                    let snap = Self::from_parts(state, 0, Vec::new(), &active_agents);
+                    if !crate::hot_cache_ttl(state).is_zero() {
+                        ZONE_SNAPSHOT_CACHE
+                            .insert(tenant_id, (std::time::Instant::now(), snap.clone()));
+                    }
+                    return snap;
                 }
                 (Some(n1), Some(n2)) if n1.zone_revision == n2.zone_revision => {
-                    return Self::from_parts(state, n1.zone_revision, n1.zones, &active_agents);
+                    let snap = Self::from_parts(state, n1.zone_revision, n1.zones, &active_agents);
+                    if !crate::hot_cache_ttl(state).is_zero() {
+                        ZONE_SNAPSHOT_CACHE
+                            .insert(tenant_id, (std::time::Instant::now(), snap.clone()));
+                    }
+                    return snap;
                 }
                 _ => continue,
             }
@@ -258,6 +277,13 @@ impl TenantZoneSnapshot {
     }
 
     pub async fn load(state: &NetworkState, tenant_id: ObjectId) -> Self {
+        let ttl = crate::hot_cache_ttl(state);
+        if !ttl.is_zero()
+            && let Some(entry) = ZONE_SNAPSHOT_CACHE.get(&tenant_id)
+            && entry.value().0.elapsed() < ttl
+        {
+            return entry.value().1.clone();
+        }
         let snap = Self::load_consistent(state, tenant_id).await;
         if snap.superseded {
             // Read-only callers (`derp_acl`, `business_isolation`, `path_candidate`)
@@ -979,6 +1005,7 @@ impl TenantZoneSnapshot {
         }
         if let Ok(Some(_)) = state.overlay_networks.find_for_tenant(tenant_id).await {
             let _ = state.overlay_networks.bump_zone_revision(tenant_id).await;
+            invalidate_tenant_cache(tenant_id);
         }
         self.sync_relay_backbone_endpoints_at_current_revision(state, tenant_id, None)
             .await;

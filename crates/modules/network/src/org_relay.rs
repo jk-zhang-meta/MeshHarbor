@@ -2374,6 +2374,32 @@ fn scoped_sla_verdict(
     }
 }
 
+static RELAY_APPROVED_HOT_CACHE: std::sync::LazyLock<
+    dashmap::DashMap<ObjectId, (Instant, Vec<meshharbor_remote_control::models::Agent>)>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+pub(crate) fn invalidate_relay_approved_cache(tenant_id: ObjectId) {
+    RELAY_APPROVED_HOT_CACHE.remove(&tenant_id);
+}
+
+async fn list_relay_approved_cached(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> meshharbor_services::dao::base::DaoResult<Vec<meshharbor_remote_control::models::Agent>> {
+    let ttl = crate::hot_cache_ttl(state);
+    if !ttl.is_zero()
+        && let Some(entry) = RELAY_APPROVED_HOT_CACHE.get(&tenant_id)
+        && entry.value().0.elapsed() < ttl
+    {
+        return Ok(entry.value().1.clone());
+    }
+    let relays = state.fleet.agents.list_relay_approved(tenant_id).await?;
+    if !ttl.is_zero() {
+        RELAY_APPROVED_HOT_CACHE.insert(tenant_id, (Instant::now(), relays.clone()));
+    }
+    Ok(relays)
+}
+
 /// The tenant's peer-relay posture, cached briefly. A read failure is `Off`:
 /// the wrong answer here costs one un-minted relay session (the pair stays
 /// on TURN/DERP), while the wrong answer in the other direction would mint
@@ -2740,7 +2766,7 @@ async fn probe_targets_inner(
     let Ok(src) = try_overlay_source_of(state, member).await else {
         return Vec::new();
     };
-    let Ok(mut relays) = state.fleet.agents.list_relay_approved(tenant_id).await else {
+    let Ok(mut relays) = list_relay_approved_cached(state, tenant_id).await else {
         return Vec::new();
     };
     let mut servers: Vec<ObjectId> = Vec::new();
@@ -2942,12 +2968,7 @@ async fn backbone_probe_targets_inner(
             );
         }
     }
-    let Ok(relays) = state
-        .fleet
-        .agents
-        .list_relay_approved(relay.tenant_id)
-        .await
-    else {
+    let Ok(relays) = list_relay_approved_cached(state, relay.tenant_id).await else {
         return Vec::new();
     };
     let Some(own) = relays.iter().find(|a| a.machine_id == relay.machine_id) else {
@@ -3194,12 +3215,9 @@ pub(crate) async fn has_alternate_line_without_relay(
         };
         za == zb
     };
-    let Ok(Some(selected)) = path_select::select_for_mint_avoiding(
-        state,
-        prepared,
-        same_zone_only,
-        Some(avoided_relay),
-    ) else {
+    let Ok(Some(selected)) =
+        path_select::select_for_mint_avoiding(state, prepared, same_zone_only, Some(avoided_relay))
+    else {
         return false;
     };
     if selected.path.path.class >= 2 || selected.path.path.relays.is_empty() {
@@ -3404,10 +3422,7 @@ async fn plan_mint_candidates_with_trial_diagnostics(
         warn!(%tenant_id, node = %peer_id, %e, "org-relay: peer identity unreadable; refusing");
         D::PolicyUnreadable
     })?;
-    let mut relays = state
-        .fleet
-        .agents
-        .list_relay_approved(tenant_id)
+    let mut relays = list_relay_approved_cached(state, tenant_id)
         .await
         .map_err(|e| {
             warn!(%tenant_id, %e, "org-relay: approved-relay list unreadable; refusing");
@@ -3698,7 +3713,9 @@ fn sla_rank_key(
     };
     (
         class,
-        eff_cost.saturating_add(ingress_pen).saturating_add(exit_pen),
+        eff_cost
+            .saturating_add(ingress_pen)
+            .saturating_add(exit_pen),
         rtt,
         jitter_ms,
         loss_permille,
@@ -3999,7 +4016,7 @@ pub(crate) async fn cross_border_lines_with_roles(
     tenant_id: ObjectId,
     preloaded_roles: Option<PreloadedRoles<'_>>,
 ) -> Vec<(BusinessZone, BusinessZone)> {
-    let Ok(relays) = state.fleet.agents.list_relay_approved(tenant_id).await else {
+    let Ok(relays) = list_relay_approved_cached(state, tenant_id).await else {
         return Vec::new();
     };
     let owned_roles: std::collections::HashSet<(
@@ -4297,7 +4314,9 @@ fn line_rank_key(
     let exit_pen = u128::from(o.ingress_penalty_ms(far, exit, now));
     (
         class,
-        eff_cost.saturating_add(ingress_pen).saturating_add(exit_pen),
+        eff_cost
+            .saturating_add(ingress_pen)
+            .saturating_add(exit_pen),
         load_in + load_out,
     )
 }
@@ -6926,9 +6945,7 @@ pub async fn handle_relay_probe(
         let is_backbone = state
             .org_relay
             .is_backbone_offer(node_id, relay_node_id, &endpoint);
-        if !is_backbone
-            && let Some(ref bucket) = bucket
-        {
+        if !is_backbone && let Some(ref bucket) = bucket {
             let now = Instant::now();
             if let Some(bl) = burst_loss_permille
                 && burst_samples.unwrap_or(0) >= 4

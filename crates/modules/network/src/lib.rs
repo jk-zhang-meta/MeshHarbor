@@ -959,7 +959,15 @@ impl Module for NetworkState {
                     ),
                     // Backs the by-node_ref lookups on the removal paths.
                     index(bson::doc! { "tenant_id": 1, "node_ref.id": 1 }),
+                    // Backs `find_by_machine_id` (`{ tenant_id, machine_id, deleted_at: null }`):
+                    // the `$type: "null"` partial unique index above cannot serve equality-to-null.
+                    index(bson::doc! { "tenant_id": 1, "machine_id": 1, "deleted_at": 1 }),
                 ],
+            },
+            IndexSet {
+                collection: "overlay_policies",
+                pre_ops: Vec::new(),
+                indexes: vec![index(bson::doc! { "tenant_id": 1, "deleted_at": 1 })],
             },
             // Tunnel policies — tenant-scoped allowlists. The server-side ACL
             // gate fetches `list_active_for_tenant(tenant_id)` on every
@@ -1159,6 +1167,34 @@ impl Module for NetworkState {
             }
         }
     }
+}
+
+/// Short-TTL cache duration for hot read-only overlay/zone/ACL/relay lookups.
+///
+/// Defaults to 3 s in `production` (preventing thousands of redundant per-frame
+/// Mongo reads on 25+ node fleets with logical network zones), and 0 ms in
+/// non-production/test environments so direct-DB integration tests observe
+/// mutations immediately. Override with `MESHHARBOR_HOT_CACHE_MS` (`0` disables).
+pub(crate) fn hot_cache_ttl(state: &NetworkState) -> std::time::Duration {
+    static OVERRIDE_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let override_ms = *OVERRIDE_MS.get_or_init(|| {
+        std::env::var("MESHHARBOR_HOT_CACHE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    let ms = override_ms.unwrap_or_else(|| {
+        if state
+            .settings
+            .app
+            .environment
+            .eq_ignore_ascii_case("production")
+        {
+            3_000
+        } else {
+            0
+        }
+    });
+    std::time::Duration::from_millis(ms)
 }
 
 /// Snapshot `(key, token)` entries out of a `DashMap` BEFORE running an async
