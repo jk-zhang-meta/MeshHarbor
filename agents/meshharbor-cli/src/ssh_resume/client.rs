@@ -38,6 +38,8 @@ const SSH_USER: &str = "meshharbor";
 const PING_EVERY: Duration = Duration::from_secs(2);
 const SUSPECT_AFTER: Duration = Duration::from_secs(6);
 const HARD_DROP_AFTER: Duration = Duration::from_secs(20);
+const CLASSIC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const CLASSIC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 const OVERLAY_SHOW_DELAY: Duration = Duration::from_secs(1);
 const DIAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONSECUTIVE_AUTH_REJECTS: u32 = 3;
@@ -177,6 +179,59 @@ async fn dial_target(
     .context("connection attempt timed out")?
 }
 
+/// Build the `russh` client transport config shared by resumable and classic
+/// fallback sessions.
+///
+/// `keepalive_interval` is intentionally left `None` here because `russh 0.62.7`
+/// does not reset an elapsed `keepalive_timer` before authentication completes
+/// (causing a 100% CPU spin that also suppresses `inactivity_timeout` on stalled
+/// KEX/auth). Instead:
+/// - `inactivity_timeout` (45 s) covers the 35 s operator-consent wait on `Open`
+///   and bounds stalled handshakes;
+/// - resumable `meshharbor-pty@v1` sends `WireFrame::Ping` every 2 s;
+/// - classic interactive fallback drives post-auth `Handle::send_ping()` via
+///   [`spawn_classic_keepalive`], resetting `inactivity_timeout` indefinitely on
+///   live idle sessions while detecting dead peers within ~40 s.
+fn ssh_client_config() -> russh::client::Config {
+    russh::client::Config {
+        keepalive_interval: None,
+        inactivity_timeout: Some(Duration::from_secs(45)),
+        ..Default::default()
+    }
+}
+
+/// Drive post-auth SSH keepalives (`keepalive@openssh.com` via `Handle::send_ping`)
+/// for classic fallback sessions so idle shells survive past `inactivity_timeout`
+/// without blocking stdin/stdout, while signaling `dead_rx` if a peer stops
+/// replying within `reply_timeout` or closes the transport.
+fn spawn_classic_keepalive<H: russh::client::Handler + 'static>(
+    handle: Arc<russh::client::Handle<H>>,
+    interval: Duration,
+    reply_timeout: Duration,
+) -> (tokio::task::JoinHandle<()>, tokio::sync::oneshot::Receiver<()>) {
+    let (dead_tx, dead_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // consume immediate first tick
+        loop {
+            tick.tick().await;
+            if handle.is_closed() {
+                let _ = dead_tx.send(());
+                break;
+            }
+            match tokio::time::timeout(reply_timeout, handle.send_ping()).await {
+                Ok(Ok(())) if !handle.is_closed() => continue,
+                _ => {
+                    let _ = dead_tx.send(());
+                    break;
+                }
+            }
+        }
+    });
+    (task, dead_rx)
+}
+
 /// Establish an authenticated `russh` session with pinned host-key verification.
 async fn connect_and_auth(
     address: &str,
@@ -186,6 +241,7 @@ async fn connect_and_auth(
     session_key: &PrivateKey,
     timeout: Duration,
 ) -> std::result::Result<russh::client::Handle<PinnedHostKey>, ConnectError> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let stream = dial_target(address, port, socks_port, timeout)
         .await
         .map_err(|e| ConnectError::Transient(e.to_string()))?;
@@ -194,37 +250,50 @@ async fn connect_and_auth(
         expected: expected_host_key.clone(),
         mismatch: mismatch.clone(),
     };
-    let config = Arc::new(russh::client::Config {
-        inactivity_timeout: Some(Duration::from_secs(30)),
-        ..Default::default()
-    });
-    let mut handle = match russh::client::connect_stream(config, stream, handler).await {
-        Ok(h) => h,
-        Err(_) if mismatch.load(Ordering::SeqCst) => {
+    let config = Arc::new(ssh_client_config());
+    let rem = || {
+        deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .unwrap_or(Duration::from_millis(1))
+    };
+    let mut handle = match tokio::time::timeout(
+        rem(),
+        russh::client::connect_stream(config, stream, handler),
+    )
+    .await
+    {
+        Ok(Ok(h)) => h,
+        Ok(Err(_)) if mismatch.load(Ordering::SeqCst) => {
             return Err(ConnectError::HostKeyMismatch(
                 "HOST KEY MISMATCH — refusing to connect (pinned key verification failed)".into(),
             ));
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             return Err(ConnectError::Transient(format!(
                 "SSH handshake failed: {e}"
             )));
         }
+        Err(_) => {
+            return Err(ConnectError::Transient("SSH handshake timed out".into()));
+        }
     };
 
-    let hash = handle
-        .best_supported_rsa_hash()
+    let hash = tokio::time::timeout(rem(), handle.best_supported_rsa_hash())
         .await
+        .map_err(|_| ConnectError::Transient("SSH authentication timed out".into()))?
         .ok()
         .flatten()
         .flatten();
-    let auth = handle
-        .authenticate_publickey(
+    let auth = tokio::time::timeout(
+        rem(),
+        handle.authenticate_publickey(
             SSH_USER,
             russh::keys::PrivateKeyWithHashAlg::new(Arc::new(session_key.clone()), hash),
-        )
-        .await
-        .map_err(|e| ConnectError::Transient(format!("SSH publickey authentication: {e}")))?;
+        ),
+    )
+    .await
+    .map_err(|_| ConnectError::Transient("SSH publickey authentication timed out".into()))?
+    .map_err(|e| ConnectError::Transient(format!("SSH publickey authentication: {e}")))?;
     if !auth.success() {
         return Err(ConnectError::AuthRejected(
             "authentication rejected by target".into(),
@@ -1613,6 +1682,13 @@ async fn run_classic_fallback(
             .context("starting classic shell")?,
     }
 
+    let handle = Arc::new(handle);
+    let (keepalive_task, mut keepalive_dead_rx) = spawn_classic_keepalive(
+        handle.clone(),
+        CLASSIC_KEEPALIVE_INTERVAL,
+        CLASSIC_KEEPALIVE_TIMEOUT,
+    );
+
     let mut raw_guard = RawModeGuard::enter(device);
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
     spawn_stdin_reader(stdin_tx);
@@ -1647,9 +1723,13 @@ async fn run_classic_fallback(
             Some((c, r)) = resize_rx.recv() => {
                 let _ = channel.window_change(u32::from(c), u32::from(r), 0, 0).await;
             }
+            _ = &mut keepalive_dead_rx => {
+                break;
+            }
         }
     }
 
+    keepalive_task.abort();
     raw_guard.restore_now();
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, "", "")
@@ -1871,5 +1951,235 @@ fn format_refuse(reason: &RefuseReason, zh: bool) -> String {
             format!("unsupported protocol version (target max v{server_max})")
         }
         RefuseReason::Internal { detail } => detail.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_client_config_avoids_pre_auth_keepalive_livelock_and_covers_consent_wait() {
+        let cfg = ssh_client_config();
+        assert!(
+            cfg.keepalive_interval.is_none(),
+            "Config::keepalive_interval must stay None in russh 0.62 to avoid pre-auth livelock"
+        );
+        let inactivity = cfg
+            .inactivity_timeout
+            .expect("inactivity_timeout must bound stalled transports");
+        assert!(
+            inactivity > Duration::from_secs(35),
+            "inactivity_timeout ({inactivity:?}) must exceed the 35s consent wait"
+        );
+        assert!(
+            CLASSIC_KEEPALIVE_INTERVAL < inactivity,
+            "classic keepalive interval must fire before inactivity_timeout"
+        );
+        assert!(CLASSIC_KEEPALIVE_TIMEOUT >= CLASSIC_KEEPALIVE_INTERVAL * 2);
+    }
+
+    #[tokio::test]
+    async fn classic_keepalive_keeps_idle_session_alive_and_detects_silent_peer_stall() {
+        struct NoopServer;
+        impl russh::server::Handler for NoopServer {
+            type Error = russh::Error;
+
+            async fn auth_none(
+                &mut self,
+                _user: &str,
+            ) -> std::result::Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<russh::server::Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+        }
+
+        struct AcceptAnyHost;
+        impl russh::client::Handler for AcceptAnyHost {
+            type Error = russh::Error;
+
+            async fn check_server_key(
+                &mut self,
+                _key: &PublicKey,
+            ) -> std::result::Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+
+        let host_key = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]));
+        let server_cfg = Arc::new(russh::server::Config {
+            inactivity_timeout: Some(Duration::from_secs(5)),
+            keys: vec![host_key],
+            ..Default::default()
+        });
+
+        // 1. With post-auth `spawn_classic_keepalive` (80ms ping, 250ms timeout) and
+        //    `inactivity_timeout = 260ms`, a completely idle classic session stays open
+        //    well past 2x `inactivity_timeout` (600ms > 260ms).
+        {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let srv = tokio::spawn(russh::server::run_stream(
+                server_cfg.clone(),
+                server_io,
+                NoopServer,
+            ));
+            let client_cfg = Arc::new(russh::client::Config {
+                keepalive_interval: None,
+                inactivity_timeout: Some(Duration::from_millis(260)),
+                ..Default::default()
+            });
+            let mut handle = russh::client::connect_stream(client_cfg, client_io, AcceptAnyHost)
+                .await
+                .expect("connect");
+            assert!(
+                handle.authenticate_none(SSH_USER).await.expect("auth").success(),
+                "auth_none accepted"
+            );
+            let mut ch = handle.channel_open_session().await.expect("channel");
+            let handle = Arc::new(handle);
+            let (ka_task, mut ka_dead) = spawn_classic_keepalive(
+                handle.clone(),
+                Duration::from_millis(80),
+                Duration::from_millis(250),
+            );
+            let idle = tokio::time::timeout(Duration::from_millis(600), async {
+                tokio::select! {
+                    m = ch.wait() => format!("channel closed unexpectedly: {m:?}"),
+                    _ = &mut ka_dead => "keepalive falsely declared live peer dead".to_string(),
+                }
+            })
+            .await;
+            assert!(
+                idle.is_err(),
+                "idle session must stay alive past inactivity_timeout when classic keepalive runs: {idle:?}"
+            );
+            assert!(!handle.is_closed(), "handle must remain open while idle");
+            ka_task.abort();
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await;
+            srv.abort();
+        }
+
+        // 2. Regression proof: without `spawn_classic_keepalive`, `inactivity_timeout`
+        //    kills an idle session right after 260 ms.
+        {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let srv = tokio::spawn(russh::server::run_stream(
+                server_cfg.clone(),
+                server_io,
+                NoopServer,
+            ));
+            let client_cfg = Arc::new(russh::client::Config {
+                keepalive_interval: None,
+                inactivity_timeout: Some(Duration::from_millis(260)),
+                ..Default::default()
+            });
+            let mut handle = russh::client::connect_stream(client_cfg, client_io, AcceptAnyHost)
+                .await
+                .expect("connect");
+            assert!(handle.authenticate_none(SSH_USER).await.expect("auth").success());
+            let mut ch = handle.channel_open_session().await.expect("channel");
+            let idle = tokio::time::timeout(Duration::from_millis(700), ch.wait()).await;
+            assert!(
+                matches!(idle, Ok(None) | Ok(Some(russh::ChannelMsg::Close))),
+                "without classic keepalive, inactivity_timeout kills idle session; got {idle:?}"
+            );
+            srv.abort();
+        }
+
+        // 3. Dead/stalled peer detection: when the carrier silently blackholes all
+        //    packets after auth (socket stays open, no FIN/RST), `ka_dead` fires
+        //    within `interval + reply_timeout`.
+        {
+            struct FreezeIo<T> {
+                inner: T,
+                frozen: Arc<AtomicBool>,
+            }
+            impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FreezeIo<T> {
+                fn poll_read(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &mut tokio::io::ReadBuf<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    if self.frozen.load(Ordering::SeqCst) {
+                        return std::task::Poll::Pending;
+                    }
+                    std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+                }
+            }
+            impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FreezeIo<T> {
+                fn poll_write(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &[u8],
+                ) -> std::task::Poll<std::io::Result<usize>> {
+                    if self.frozen.load(Ordering::SeqCst) {
+                        return std::task::Poll::Ready(Ok(buf.len()));
+                    }
+                    std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+                }
+                fn poll_flush(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    if self.frozen.load(Ordering::SeqCst) {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+
+            let frozen = Arc::new(AtomicBool::new(false));
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let client_io = FreezeIo {
+                inner: client_io,
+                frozen: frozen.clone(),
+            };
+            let _srv = tokio::spawn(russh::server::run_stream(
+                server_cfg,
+                server_io,
+                NoopServer,
+            ));
+            let client_cfg = Arc::new(russh::client::Config {
+                keepalive_interval: None,
+                inactivity_timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            });
+            let mut handle = russh::client::connect_stream(client_cfg, client_io, AcceptAnyHost)
+                .await
+                .expect("connect");
+            assert!(handle.authenticate_none(SSH_USER).await.expect("auth").success());
+            let _ch = handle.channel_open_session().await.expect("channel");
+            let handle = Arc::new(handle);
+            let (ka_task, ka_dead) = spawn_classic_keepalive(
+                handle.clone(),
+                Duration::from_millis(60),
+                Duration::from_millis(180),
+            );
+            frozen.store(true, Ordering::SeqCst);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), ka_dead)
+                    .await
+                    .is_ok(),
+                "classic keepalive must signal dead peer promptly once carrier blackholes"
+            );
+            ka_task.abort();
+        }
     }
 }

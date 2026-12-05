@@ -489,30 +489,13 @@ pub async fn spawn_session(
             }
         }
     }
-    // Register `pending_spawns` FIRST — BEFORE awaiting any eviction — so a
-    // revoke arriving during eviction fences this spawn immediately instead of
-    // letting a revoked shell boot afterward!
+    // Atomically check capacity, choose any single own-detached LRU eviction
+    // target, and register `pending_spawns` under ONE lock acquisition so:
+    // - doomed `Busy` callers never transiently inflate `pending_spawns` and
+    //   never futilely evict a detached session when still over cap;
+    // - revocations arriving during eviction fence this spawn immediately.
     let sid = descriptor.sid;
-    let mut slot_guard = {
-        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
-        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done = std::sync::Arc::new(tokio::sync::Notify::new());
-        g.pending_spawns.insert(
-            sid,
-            PendingSpawn {
-                descriptor: descriptor.clone(),
-                revoked: None,
-                finished: finished.clone(),
-                done: done.clone(),
-            },
-        );
-        SpawnSlotGuard {
-            slot: Some((sid, finished, done)),
-            launched: None,
-        }
-    };
-
-    let evict_target: Option<SessionEntry> = {
+    let (mut slot_guard, evict_target): (SpawnSlotGuard, Option<SessionEntry>) = {
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
         let mut own_detached: Vec<&SessionEntry> = g
             .sessions
@@ -524,7 +507,20 @@ pub async fn spawn_session(
                     && !e.attached
             })
             .collect();
-        if own_detached.len() >= MAX_DETACHED_PER_PRINCIPAL {
+        let total_after_self = g.sessions.len() + g.pending_spawns.len() + 1;
+        let need_evict_for_principal = own_detached.len() >= MAX_DETACHED_PER_PRINCIPAL;
+        let need_evict_for_cap = total_after_self == ssh_limits::MAX_CONCURRENT_PER_AGENT + 1
+            && !own_detached.is_empty();
+        let will_evict = need_evict_for_principal || need_evict_for_cap;
+        if total_after_self > ssh_limits::MAX_CONCURRENT_PER_AGENT + usize::from(will_evict) {
+            return Err(RefuseReason::Busy {
+                detail: format!(
+                    "device reached limit of {} concurrent SSH sessions",
+                    ssh_limits::MAX_CONCURRENT_PER_AGENT
+                ),
+            });
+        }
+        let evict_target = if will_evict {
             own_detached.sort_by_key(|e| e.last_detached_ms);
             let old = own_detached[0].clone();
             if let Some(e) = g.sessions.get_mut(&old.sid) {
@@ -533,7 +529,25 @@ pub async fn spawn_session(
             Some(old)
         } else {
             None
-        }
+        };
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::new(tokio::sync::Notify::new());
+        g.pending_spawns.insert(
+            sid,
+            PendingSpawn {
+                descriptor: descriptor.clone(),
+                revoked: None,
+                finished: finished.clone(),
+                done: done.clone(),
+            },
+        );
+        (
+            SpawnSlotGuard {
+                slot: Some((sid, finished, done)),
+                launched: None,
+            },
+            evict_target,
+        )
     };
     if let Some(old) = evict_target
         && let Err(err) = terminate_entry(&old, TerminateReason::DetachTimeout).await
@@ -1422,7 +1436,7 @@ pub async fn list_sessions_readonly() -> Vec<PersistentSessionInfo> {
 #[cfg(feature = "ssh-server")]
 pub async fn adopt_all<F>(gate_allows: F) -> usize
 where
-    F: Fn(&SessionDescriptor) -> Result<(), String>,
+    F: Fn(&mut SessionDescriptor) -> Result<(), String>,
 {
     let Ok(master) = master_key() else {
         return 0;
@@ -1622,7 +1636,7 @@ where
         }
 
         // 2. Parse descriptor and check sid matches filename.
-        let desc = match serde_json::from_slice::<SessionDescriptor>(&hello.descriptor_json) {
+        let mut desc = match serde_json::from_slice::<SessionDescriptor>(&hello.descriptor_json) {
             Ok(d) if d.sid == expected_sid => d,
             _ => {
                 warn!(sid = %expected_sid.short_hex(), "ssh-persist: killing host with invalid or mismatched descriptor");
@@ -1668,13 +1682,15 @@ where
             }
         };
 
-        // 3. Deadline + device-local gate re-check: confirm termination before
-        //    recording tombstone; if confirmation fails, retain the host in
-        //    `reg().sessions` as `revoking = true, failed_revoke = true` so
-        //    subsequent revocations never lose track of a surviving child!
+        // 3. Deadline + device-local gate re-check: run `gate_allows(&mut desc)`
+        //    BEFORE short-circuiting on `now >= desc.deadline_ms` so legacy
+        //    (<= 0.5.4) expired descriptors still normalize `desc.org_id` onto the
+        //    active runtime org key for both tombstones and failed-revoke retries.
+        //    Deadline expiry still takes precedence over policy refusal.
+        let gate_res = gate_allows(&mut desc);
         let reject_reason: Option<(TerminateReason, RefuseReason)> = if now >= desc.deadline_ms {
             Some((TerminateReason::Expired, RefuseReason::Expired))
-        } else if let Err(why) = gate_allows(&desc) {
+        } else if let Err(why) = gate_res {
             warn!(sid = %desc.sid.short_hex(), %why, "ssh-persist: terminating adopted host disallowed by current policy");
             Some((
                 TerminateReason::PolicyChanged,
@@ -1731,11 +1747,13 @@ where
                     revoking: true,
                     failed_revoke: true,
                 };
+                let retry_entry = failed_entry.clone();
                 reg()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .sessions
                     .insert(sid, failed_entry);
+                spawn_background_terminate_retry(retry_entry);
             }
             continue;
         }
@@ -1780,7 +1798,7 @@ where
 #[cfg(not(feature = "ssh-server"))]
 pub async fn adopt_all<F>(_gate_allows: F) -> usize
 where
-    F: Fn(&()) -> Result<(), String>,
+    F: Fn(&mut ()) -> Result<(), String>,
 {
     0
 }
@@ -3005,6 +3023,166 @@ mod tests {
             terminate_session_in_org("org-real-1", &entry.sid.to_hex(), TerminateReason::UserCancelled).await,
             1
         );
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    #[tokio::test]
+    async fn adopted_legacy_tenant_id_session_normalizes_org_id_and_resumes_with_sealed_proof() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        // Simulate a <= 0.5.4 session whose sealed descriptor_json recorded
+        // `org_id = tenant_id` while `agent_id` holds the enrollment's runtime key.
+        let mut desc = make_test_descriptor("tid-legacy-054", "SHA256:client-fp-legacy", 600_000);
+        desc.agent_id = "aid-runtime-055".to_string();
+        let (entry, secret, mut stream, host_task) = start_real_pty_host_session(
+            desc.clone(),
+            Some("stty -echo; while IFS= read -r l; do printf 'ECHO:%s\\n' \"$l\"; done".into()),
+        )
+        .await;
+        let init_proof = compute_server_proof(&secret, &entry.sid, &[1u8; 32], &[2u8; 32]);
+        IpcFrame::AttachStart(AttachStartFrame {
+            last_rx: 0,
+            c2s_next_client: 0,
+            cols: 80,
+            rows: 24,
+            snapshot_allowed: true,
+            server_proof: init_proof,
+        })
+        .write_to(&mut stream)
+        .await
+        .unwrap();
+        let cmd1 = b"BEFORE_UPGRADE\n";
+        IpcFrame::Wire(WireFrame::Data {
+            stream: STREAM_STDIN,
+            seq: 0,
+            bytes: cmd1.to_vec(),
+        })
+        .write_to(&mut stream)
+        .await
+        .unwrap();
+        let (out1, rx1) =
+            read_stdout_until(&mut stream, b"ECHO:BEFORE_UPGRADE", Duration::from_secs(4)).await;
+        assert!(String::from_utf8_lossy(&out1).contains("ECHO:BEFORE_UPGRADE"));
+        drop(stream);
+
+        // Simulate 0.5.4 -> 0.5.6 daemon upgrade: in-memory registry clears,
+        // `adopt_all` normalizes in-memory `desc.org_id` to `agent_id` WITHOUT
+        // touching `descriptor_json` or `seal`.
+        reset_in_memory_registry_for_restart_simulation();
+        init_state_dir(tmp.path()).unwrap();
+        let adopted = adopt_all(|d| {
+            if d.org_id == "tid-legacy-054" && d.agent_id == "aid-runtime-055" {
+                d.org_id = d.agent_id.clone();
+                Ok(())
+            } else {
+                Err("unexpected org".into())
+            }
+        })
+        .await;
+        assert_eq!(adopted, 1);
+
+        // Resume key lookup matches the new runtime org key (not the legacy tenant_id).
+        assert!(matches!(
+            lookup_resume_key("aid-runtime-055", "SHA256:client-fp-legacy"),
+            ResumeLookup::Live(sid) if sid == entry.sid
+        ));
+        assert!(matches!(
+            lookup_resume_key("tid-legacy-054", "SHA256:client-fp-legacy"),
+            ResumeLookup::None
+        ));
+
+        // Client reattaches with the original sealed `secret` under the new `aid-runtime-055` key!
+        let s_nonce = [7u8; 32];
+        let c_nonce = [8u8; 32];
+        let proof = meshharbor_node_core::pty_resume::proof::compute_client_proof(
+            &secret,
+            &entry.sid,
+            &s_nonce,
+            &c_nonce,
+            "SHA256:host-fp",
+            "SHA256:client-fp-legacy",
+        );
+        let mut attached = verify_and_attach(
+            "aid-runtime-055",
+            &entry.sid,
+            &s_nonce,
+            &c_nonce,
+            &proof,
+            "SHA256:host-fp",
+            "SHA256:client-fp-legacy",
+            true,
+            rx1,
+            cmd1.len() as u64,
+            80,
+            24,
+        )
+        .await
+        .expect("adopted legacy session must reattach using untouched sealed descriptor_json");
+
+        let cmd2 = b"AFTER_UPGRADE\n";
+        IpcFrame::Wire(WireFrame::Data {
+            stream: STREAM_STDIN,
+            seq: cmd1.len() as u64,
+            bytes: cmd2.to_vec(),
+        })
+        .write_to(&mut attached.stream)
+        .await
+        .unwrap();
+        let (out2, _) =
+            read_stdout_until(&mut attached.stream, b"ECHO:AFTER_UPGRADE", Duration::from_secs(4))
+                .await;
+        assert!(String::from_utf8_lossy(&out2).contains("ECHO:AFTER_UPGRADE"));
+
+        // Org-scoped termination under the new runtime key cleanly terminates the adopted session.
+        assert_eq!(
+            terminate_session_in_org(
+                "aid-runtime-055",
+                &entry.sid.to_hex(),
+                TerminateReason::Revoked,
+            )
+            .await,
+            1
+        );
+        assert_eq!(live_session_count(), 0);
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    #[tokio::test]
+    async fn adopted_expired_legacy_session_records_tombstone_under_normalized_runtime_key() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let mut desc = make_test_descriptor("tid-legacy-exp", "SHA256:client-fp-exp", 150);
+        desc.agent_id = "aid-runtime-exp".to_string();
+        let (entry, _secret, stream, host_task) =
+            start_real_pty_host_session(desc.clone(), Some("sleep 30".into())).await;
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+
+        reset_in_memory_registry_for_restart_simulation();
+        init_state_dir(tmp.path()).unwrap();
+        let adopted = adopt_all(|d| {
+            if d.org_id == "tid-legacy-exp" && d.agent_id == "aid-runtime-exp" {
+                d.org_id = d.agent_id.clone();
+                Ok(())
+            } else {
+                Err("unjoined".into())
+            }
+        })
+        .await;
+        assert_eq!(adopted, 0);
+        assert!(matches!(
+            lookup_resume_key("aid-runtime-exp", "SHA256:client-fp-exp"),
+            ResumeLookup::Tombstone {
+                sid,
+                reason: RefuseReason::Expired
+            } if sid == entry.sid
+        ));
         let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
     }
 

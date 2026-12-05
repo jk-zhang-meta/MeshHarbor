@@ -5304,7 +5304,6 @@ async fn run_cmd(
             let ssh_enabled = cfg.ssh_enabled;
             let resume_enabled = meshharbord::ssh_persist::resume_enabled_globally();
             let deny_daemon = cfg.ssh_max_privilege.as_deref() == Some("console_user");
-            let joined_orgs = joined_ssh_persist_orgs(&cfg);
             let authorized_fps: std::collections::HashSet<String> = cfg
                 .ssh_authorized_keys
                 .iter()
@@ -5316,14 +5315,23 @@ async fn run_cmd(
                 .collect();
             let two_factor_on = meshharbor_node_core::two_factor::active();
             let adopted = meshharbord::ssh_persist::adopt_all(|desc| {
+                // Always normalize legacy (<= 0.5.4) `tenant_id` org_id BEFORE
+                // any rejection check so tombstones and failed-revoke entries
+                // remain visible to org-scoped lookups/revocations under the
+                // active runtime org key.
+                let resolved_org = resolve_adopted_ssh_persist_org(&cfg, desc);
+                if let Some(ref canonical_org) = resolved_org {
+                    desc.org_id = canonical_org.clone();
+                }
                 if !resume_enabled {
                     return Err("persistent SSH resume is disabled on this device".into());
                 }
                 if !ssh_enabled {
                     return Err("ssh_enabled is false".into());
                 }
-                if !joined_orgs.contains(&desc.org_id) {
-                    return Err(format!("org {} is no longer joined", desc.org_id));
+                if resolved_org.is_none() {
+                    let old_org = std::mem::take(&mut desc.org_id);
+                    return Err(format!("org {old_org} is no longer joined"));
                 }
                 if deny_daemon
                     && matches!(
@@ -8226,32 +8234,79 @@ fn peer_presence_status_cmd() -> Result<()> {
 #[cfg(any(windows, test))]
 mod msi_task_transaction;
 
-/// FR-141 — build the set of `SessionDescriptor.org_id` values accepted when
-/// adopting surviving persistent SSH sessions across a daemon restart.
+/// FR-141 — resolve a surviving `SessionDescriptor` from before a daemon
+/// restart to the active enrollment's canonical runtime org key
+/// (`org_runtime_key()`, i.e. `agent_id` when non-empty, else `tenant_id`).
 ///
-/// Includes BOTH each enrollment's `org_runtime_key()` (`agent_id` when
-/// non-empty) AND its legacy `tenant_id`, so both new `agent_id`-keyed
-/// descriptors and pre-upgrade `tenant_id`-keyed descriptors survive rolling
-/// restarts cleanly.
+/// Accepts both current `agent_id`-keyed descriptors (`0.5.5+`) and legacy
+/// `tenant_id`-keyed descriptors (`<= 0.5.4`) while preserving strict
+/// multi-enrollment isolation:
+/// - Exact runtime-key matching requires a non-empty `agent_id` on the
+///   enrollment so an empty-`agent_id` enrollment cannot hijack another
+///   enrollment's legacy `tenant_id` descriptor.
+/// - When multiple configured enrollments (enabled or disabled) share one
+///   `tenant_id`, a legacy descriptor maps strictly via `desc.agent_id` and
+///   fails closed if `desc.agent_id` is empty.
 #[cfg(any(feature = "ssh-server", test))]
-fn joined_ssh_persist_orgs(
+fn resolve_adopted_ssh_persist_org(
     cfg: &meshharbord::config::AgentConfig,
-) -> std::collections::HashSet<String> {
-    let mut joined = std::collections::HashSet::new();
-    let mut push = |tenant_id: &str, agent_id: &str| {
-        let key = meshharbord::config::AgentConfig::runtime_org_key(tenant_id, agent_id);
-        if !key.is_empty() {
-            joined.insert(key);
-        }
-        if !tenant_id.is_empty() {
-            joined.insert(tenant_id.to_string());
-        }
-    };
-    push(&cfg.tenant_id, &cfg.agent_id);
-    for o in &cfg.orgs {
-        push(&o.tenant_id, &o.agent_id);
+    desc: &meshharbor_node_core::pty_resume::SessionDescriptor,
+) -> Option<String> {
+    let mut enrollments: Vec<(String, String, bool)> = Vec::with_capacity(1 + cfg.orgs.len());
+    enrollments.push((cfg.tenant_id.clone(), cfg.agent_id.clone(), true));
+    for (o, problem) in cfg.partition_runnable_orgs() {
+        enrollments.push((
+            o.tenant_id.clone(),
+            o.agent_id.clone(),
+            o.enabled && problem.is_none(),
+        ));
     }
-    joined
+
+    let desc_agent = desc.agent_id.trim();
+
+    // 1. Exact runtime key match (0.5.5+ format, non-empty `agent_id` only).
+    for (tenant_id, agent_id, active) in &enrollments {
+        if !*active || agent_id.trim().is_empty() {
+            continue;
+        }
+        let key = meshharbord::config::AgentConfig::runtime_org_key(tenant_id, agent_id);
+        if desc.org_id == key && (desc_agent.is_empty() || desc_agent == agent_id.as_str()) {
+            return Some(key);
+        }
+    }
+
+    // 2. Legacy (<= 0.5.4) descriptor whose `org_id` recorded `tenant_id`:
+    //    when `desc.agent_id` is present, match strictly by `(tenant_id, agent_id)`.
+    if !desc_agent.is_empty() {
+        for (tenant_id, agent_id, active) in &enrollments {
+            if *active
+                && !tenant_id.is_empty()
+                && desc.org_id == *tenant_id
+                && !agent_id.trim().is_empty()
+                && desc_agent == agent_id.as_str()
+            {
+                return Some(meshharbord::config::AgentConfig::runtime_org_key(
+                    tenant_id, agent_id,
+                ));
+            }
+        }
+        return None;
+    }
+
+    // 3. Legacy descriptor with empty `agent_id`: accept ONLY if exactly one
+    //    configured enrollment (across both enabled and disabled entries) owns
+    //    `tenant_id`, and that unique enrollment is active.
+    let mut matched: Option<(String, bool)> = None;
+    for (tenant_id, agent_id, active) in &enrollments {
+        if !tenant_id.is_empty() && desc.org_id == *tenant_id {
+            if matched.is_some() {
+                return None;
+            }
+            let key = meshharbord::config::AgentConfig::runtime_org_key(tenant_id, agent_id);
+            matched = Some((key, *active));
+        }
+    }
+    matched.and_then(|(key, active)| active.then_some(key))
 }
 
 #[cfg(test)]
@@ -8963,41 +9018,135 @@ mod tests {
     }
 
     #[test]
-    fn joined_ssh_persist_orgs_accepts_both_runtime_keys_and_legacy_tenant_ids() {
+    fn resolve_adopted_ssh_persist_org_normalizes_legacy_tenant_ids_and_isolates_enrollments() {
         let mut cfg = meshharbord::config::test_fixture();
         cfg.tenant_id = "tid-primary".into();
         cfg.agent_id = "aid-primary".into();
-        cfg.orgs.push(meshharbord::config::OrgEntry {
-            label: "secondary".into(),
-            server_url: cfg.server_url.clone(),
-            ws_url: None,
-            agent_token: "tok-sec".into(),
-            agent_id: "aid-secondary".into(),
-            tenant_id: "tid-secondary".into(),
-            enabled: true,
-            overlay_mode: meshharbord::config::OrgOverlayMode::Netstack,
-            overlay_wg_secret_key: None,
-            overlay_wg_key_epoch: 0,
-            overlay_advertised_routes: Vec::new(),
-            overlay_exit_node_enabled: false,
-            advertise_routes: Vec::new(),
-            netstack_socks_port: Some(1082),
-            machine_id: None,
-        });
+        let make_org = |label: &str, tenant_id: &str, agent_id: &str, enabled: bool| {
+            meshharbord::config::OrgEntry {
+                label: label.into(),
+                server_url: cfg.server_url.clone(),
+                ws_url: None,
+                agent_token: "tok".into(),
+                agent_id: agent_id.into(),
+                tenant_id: tenant_id.into(),
+                enabled,
+                overlay_mode: meshharbord::config::OrgOverlayMode::Netstack,
+                overlay_wg_secret_key: None,
+                overlay_wg_key_epoch: 0,
+                overlay_advertised_routes: Vec::new(),
+                overlay_exit_node_enabled: false,
+                advertise_routes: Vec::new(),
+                netstack_socks_port: Some(1082),
+                machine_id: None,
+            }
+        };
+        cfg.orgs
+            .push(make_org("secondary", "tid-secondary", "aid-secondary", true));
+        // Second enrollment in the SAME tenant_id (multi-invite coexistence).
+        cfg.orgs
+            .push(make_org("same-tenant", "tid-primary", "aid-primary-2", true));
+        cfg.orgs
+            .push(make_org("disabled", "tid-disabled", "aid-disabled", false));
 
-        let joined = joined_ssh_persist_orgs(&cfg);
-        assert!(joined.contains(&cfg.org_runtime_key()));
-        assert!(joined.contains("aid-primary"));
-        assert!(joined.contains("tid-primary"));
-        assert!(
-            joined.contains(&meshharbord::config::AgentConfig::runtime_org_key(
-                "tid-secondary",
-                "aid-secondary",
-            ))
+        let desc_with = |org_id: &str, agent_id: &str| {
+            meshharbor_node_core::pty_resume::SessionDescriptor {
+                sid: meshharbor_node_core::pty_resume::SessionId::generate(),
+                org_id: org_id.into(),
+                agent_id: agent_id.into(),
+                principal: "p".into(),
+                grant_id: None,
+                client_key_fp: "SHA256:k".into(),
+                host_key_fp: "SHA256:h".into(),
+                run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
+                mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+                cmd_digest: None,
+                created_ms: 1,
+                deadline_ms: 2,
+                detach_ttl_ms: 1,
+                orphan_ttl_ms: 1,
+                two_factor_at_ms: None,
+                offline_iat_ms: None,
+                offline_exp_ms: None,
+                via_service: false,
+                key_list_auth: false,
+                policy_digest: String::new(),
+                epoch: 0,
+            }
+        };
+
+        // Current 0.5.5+ descriptors match their exact runtime key.
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("aid-primary", "aid-primary"))
+                .as_deref(),
+            Some("aid-primary")
         );
-        assert!(joined.contains("aid-secondary"));
-        assert!(joined.contains("tid-secondary"));
-        assert!(!joined.contains("aid-unjoined"));
-        assert!(!joined.contains("tid-unjoined"));
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("aid-secondary", "aid-secondary"))
+                .as_deref(),
+            Some("aid-secondary")
+        );
+        // Legacy <= 0.5.4 descriptor (org_id == tenant_id) normalizes to its exact agent_id.
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("tid-primary", "aid-primary"))
+                .as_deref(),
+            Some("aid-primary")
+        );
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("tid-primary", "aid-primary-2"))
+                .as_deref(),
+            Some("aid-primary-2")
+        );
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("tid-secondary", "aid-secondary"))
+                .as_deref(),
+            Some("aid-secondary")
+        );
+        // Legacy descriptor with empty agent_id succeeds only when tenant_id is unambiguous.
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("tid-secondary", "")).as_deref(),
+            Some("aid-secondary")
+        );
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("tid-primary", "")),
+            None
+        );
+        // Unknown / disabled / mismatched-agent descriptors are rejected.
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("tid-primary", "aid-unknown")),
+            None
+        );
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("aid-disabled", "aid-disabled")),
+            None
+        );
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg, &desc_with("tid-unjoined", "aid-unjoined")),
+            None
+        );
+
+        // Disabled secondary sharing `tenant_id` still makes empty-agent_id ambiguous (fail closed).
+        let mut cfg_ambig = meshharbord::config::test_fixture();
+        cfg_ambig.tenant_id = "tid-shared".into();
+        cfg_ambig.agent_id = "aid-1".into();
+        cfg_ambig
+            .orgs
+            .push(make_org("disabled-peer", "tid-shared", "aid-2", false));
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg_ambig, &desc_with("tid-shared", "")),
+            None
+        );
+        // Empty-agent_id enrollment never hijacks another agent_id's legacy descriptor.
+        let mut cfg_empty = meshharbord::config::test_fixture();
+        cfg_empty.tenant_id = "tid-only".into();
+        cfg_empty.agent_id = String::new();
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg_empty, &desc_with("tid-only", "aid-other")),
+            None
+        );
+        assert_eq!(
+            resolve_adopted_ssh_persist_org(&cfg_empty, &desc_with("tid-only", "")).as_deref(),
+            Some("tid-only")
+        );
     }
 }
