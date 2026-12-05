@@ -702,16 +702,19 @@ impl TenantZoneSnapshot {
         if self.has_zones()
             && !self.read_failed
             && !self.superseded
-            && let Ok(rows) = state.fleet.agents.list_relay_approved(tenant_id).await
+            && let Ok(rows) = crate::org_relay::list_relay_approved_cached(state, tenant_id).await
         {
-            for peer in &rows {
-                let Some(peer_aid) = peer.id else { continue };
-                if let Ok(Some(node)) = state
-                    .overlay_nodes
-                    .find_live_by_tenant_and_machine(tenant_id, &peer.machine_id)
-                    .await
-                {
-                    live_nodes.insert(peer_aid, node);
+            let machine_ids: Vec<String> = rows.iter().map(|p| p.machine_id.clone()).collect();
+            if let Ok(mut by_machine) = state
+                .overlay_nodes
+                .find_live_by_tenant_and_machines(tenant_id, &machine_ids)
+                .await
+            {
+                for peer in &rows {
+                    let Some(peer_aid) = peer.id else { continue };
+                    if let Some(node) = by_machine.remove(&peer.machine_id) {
+                        live_nodes.insert(peer_aid, node);
+                    }
                 }
             }
             relays = rows;
@@ -725,7 +728,7 @@ impl TenantZoneSnapshot {
         )
     }
 
-    fn effective_backbone_endpoints_from_consistent_parts(
+    pub(crate) fn effective_backbone_endpoints_from_consistent_parts(
         &self,
         state: &NetworkState,
         overlay_cidr: &str,
@@ -892,26 +895,19 @@ impl TenantZoneSnapshot {
             let has_zones = net_before.as_ref().is_some_and(|n| !n.zones.is_empty());
             let mut live_nodes = HashMap::new();
             if has_zones {
-                let mut node_err = false;
+                let machine_ids: Vec<String> = relays.iter().map(|p| p.machine_id.clone()).collect();
+                let Ok(mut by_machine) = state
+                    .overlay_nodes
+                    .find_live_by_tenant_and_machines(tenant_id, &machine_ids)
+                    .await
+                else {
+                    return;
+                };
                 for peer in &relays {
                     let Some(peer_aid) = peer.id else { continue };
-                    match state
-                        .overlay_nodes
-                        .find_live_by_tenant_and_machine(tenant_id, &peer.machine_id)
-                        .await
-                    {
-                        Ok(Some(node)) => {
-                            live_nodes.insert(peer_aid, node);
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
-                            node_err = true;
-                            break;
-                        }
+                    if let Some(node) = by_machine.remove(&peer.machine_id) {
+                        live_nodes.insert(peer_aid, node);
                     }
-                }
-                if node_err {
-                    return;
                 }
             }
             let net_after = match state.overlay_networks.find_for_tenant(tenant_id).await {

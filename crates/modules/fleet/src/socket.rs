@@ -2476,20 +2476,24 @@ async fn load_consistent_connect_zone_and_relay_state(
         };
         let mut relay_nodes = std::collections::HashMap::new();
         if has_zones && fresh_agent.peer_relay_policy.serve {
+            let peer_machines: Vec<String> = approved_relays
+                .iter()
+                .filter(|p| p.id.is_some_and(|id| id != agent_id))
+                .map(|p| p.machine_id.clone())
+                .collect();
+            let Ok(mut by_machine) = node_dao
+                .find_live_by_tenant_and_machines(tenant_id, &peer_machines)
+                .await
+            else {
+                return ConnectZoneSnapshot::Failed;
+            };
             for peer in &approved_relays {
                 let Some(peer_aid) = peer.id else { continue };
                 if peer_aid == agent_id {
                     continue;
                 }
-                match node_dao
-                    .find_live_by_tenant_and_machine(tenant_id, &peer.machine_id)
-                    .await
-                {
-                    Ok(Some(node)) => {
-                        relay_nodes.insert(peer_aid, node);
-                    }
-                    Ok(None) => {}
-                    Err(_) => return ConnectZoneSnapshot::Failed,
+                if let Some(node) = by_machine.remove(&peer.machine_id) {
+                    relay_nodes.insert(peer_aid, node);
                 }
             }
         }
@@ -2519,25 +2523,35 @@ async fn load_consistent_connect_zone_and_relay_state(
             effective_peer_relay_serve_revision(zone_revision, fresh_agent.peer_relay_revision);
         // FR-128 — the device's zone entries, at their nodes' public addresses.
         let mut gateway_nodes = std::collections::HashMap::new();
-        for gw in crate::management_path::zone_entry_gateways(
+        let entry_gateways = crate::management_path::zone_entry_gateways(
             net1.as_ref(),
             &ice_policy,
             &approved_relays,
-        ) {
+        );
+        let mut missing_gw_machines: Vec<String> = Vec::new();
+        for gw in &entry_gateways {
             let Some(gw_id) = gw.id else { continue };
             if let Some(node) = relay_nodes.get(&gw_id) {
                 gateway_nodes.insert(gw_id, node.clone());
-                continue;
+            } else {
+                missing_gw_machines.push(gw.machine_id.clone());
             }
-            match node_dao
-                .find_live_by_tenant_and_machine(tenant_id, &gw.machine_id)
+        }
+        if !missing_gw_machines.is_empty() {
+            let Ok(mut by_machine) = node_dao
+                .find_live_by_tenant_and_machines(tenant_id, &missing_gw_machines)
                 .await
-            {
-                Ok(Some(node)) => {
+            else {
+                return ConnectZoneSnapshot::Failed;
+            };
+            for gw in &entry_gateways {
+                let Some(gw_id) = gw.id else { continue };
+                if gateway_nodes.contains_key(&gw_id) {
+                    continue;
+                }
+                if let Some(node) = by_machine.remove(&gw.machine_id) {
                     gateway_nodes.insert(gw_id, node);
                 }
-                Ok(None) => {}
-                Err(_) => return ConnectZoneSnapshot::Failed,
             }
         }
         let management_path = crate::management_path::path_for(

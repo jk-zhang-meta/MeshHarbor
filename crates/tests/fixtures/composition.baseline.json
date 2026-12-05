@@ -1547,6 +1547,12 @@
                 "$exists": true
               }
             }
+          },
+          {
+            "key": {
+              "gpu_server": 1,
+              "deleted_at": 1
+            }
           }
         ]
       },
@@ -2725,6 +2731,50 @@
             "key": {
               "tenant_id": 1,
               "node_ref.id": 1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "machine_id": 1,
+              "deleted_at": 1
+            }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "retired_wg_keys.public_key": 1
+            }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "wg_public_key": 1
+            }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "deleted_at": 1,
+              "key_expires_at": 1
+            }
+          },
+          {
+            "key": {
+              "node_ref.id": 1,
+              "node_ref.kind": 1,
+              "deleted_at": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "overlay_policies",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "deleted_at": 1
             }
           }
         ]
@@ -4218,6 +4268,12 @@
                 "$exists": true
               }
             }
+          },
+          {
+            "key": {
+              "gpu_server": 1,
+              "deleted_at": 1
+            }
           }
         ]
       },
@@ -5394,6 +5450,50 @@
             "key": {
               "tenant_id": 1,
               "node_ref.id": 1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "machine_id": 1,
+              "deleted_at": 1
+            }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "retired_wg_keys.public_key": 1
+            }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "wg_public_key": 1
+            }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "deleted_at": 1,
+              "key_expires_at": 1
+            }
+          },
+          {
+            "key": {
+              "node_ref.id": 1,
+              "node_ref.kind": 1,
+              "deleted_at": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "overlay_policies",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "deleted_at": 1
             }
           }
         ]

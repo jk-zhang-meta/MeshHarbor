@@ -203,6 +203,9 @@ where
     }
 
     pub async fn find_by_ids(&self, ids: &[ObjectId]) -> DaoResult<Vec<T>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let filter = doc! { "_id": { "$in": ids } };
         self.find_many(filter, None).await
     }

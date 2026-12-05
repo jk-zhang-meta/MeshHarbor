@@ -60,7 +60,7 @@ use crate::business_isolation::{self, Zones};
 
 /// Which underlying host an overlay message arrived from, captured at
 /// the WS handler so the broker can resolve the node + route replies.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeIdentity {
     Agent(ObjectId),
     TunnelClient(ObjectId),
@@ -591,6 +591,7 @@ async fn handle_overlay_join(
             }
         }
     };
+    NODE_IDENTITY_HOT_CACHE.remove(&ident);
     let Some((tenant_id, machine_id, display_name)) =
         resolve_tenant_and_machine(state, ident).await
     else {
@@ -2072,6 +2073,7 @@ pub async fn handle_overlay_disconnect(state: &NetworkState, ident: NodeIdentity
 }
 
 async fn overlay_leave(state: &NetworkState, ident: NodeIdentity, graceful: bool) {
+    NODE_IDENTITY_HOT_CACHE.remove(&ident);
     let Some((tenant_id, machine_id, _name)) = resolve_tenant_and_machine(state, ident).await
     else {
         return;
@@ -3755,6 +3757,8 @@ async fn refresh_access_projection(
 ) -> anyhow::Result<u64> {
     state.org_relay.invalidate_mode(tenant_id);
     state.org_relay.invalidate_eligibility();
+    crate::org_relay::invalidate_relay_approved_cache(tenant_id);
+    crate::network_zones::invalidate_tenant_cache(tenant_id);
     access_refresh_checkpoint(state, tenant_id, "network")?;
     let Some(network) = state.overlay_networks.find_for_tenant(tenant_id).await? else {
         return Ok(0);
@@ -4002,6 +4006,8 @@ pub async fn refan_tenant_authority_local(state: &NetworkState, tenant_id: Objec
     // allocating a new `OverlayNetwork` row via `get_or_create`.
     state.org_relay.invalidate_mode(tenant_id);
     state.org_relay.invalidate_eligibility();
+    crate::org_relay::invalidate_relay_approved_cache(tenant_id);
+    crate::network_zones::invalidate_tenant_cache(tenant_id);
     let Ok(Some(network)) = state.overlay_networks.find_for_tenant(tenant_id).await else {
         return;
     };
@@ -4732,6 +4738,10 @@ pub async fn send_to_node_ref(state: &NetworkState, node_ref: &NodeRef, msg: Ser
     }
 }
 
+static NODE_IDENTITY_HOT_CACHE: std::sync::LazyLock<
+    dashmap::DashMap<NodeIdentity, (std::time::Instant, (ObjectId, String))>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
 /// Resolve the underlying `(tenant_id, machine_id)` for a node identity.
 /// Returns `(tenant_id, machine_id, display_name)` for the identity — the
 /// display name is the underlying agent/tunnel-client `name` (Phase 0, for the
@@ -4741,14 +4751,7 @@ async fn resolve_tenant_and_machine(
     ident: NodeIdentity,
 ) -> Option<(ObjectId, String, String)> {
     match ident {
-        NodeIdentity::Agent(id) => state
-            .fleet
-            .agents
-            .base
-            .find_by_id(id)
-            .await
-            .ok()
-            .map(|a| (a.tenant_id, a.machine_id, a.name)),
+        NodeIdentity::Agent(id) => state.fleet.agents.find_identity_by_id(id).await.ok(),
         NodeIdentity::TunnelClient(id) => state
             .tunnel_clients
             .base
@@ -4759,6 +4762,35 @@ async fn resolve_tenant_and_machine(
     }
 }
 
+/// Short-TTL cached `(tenant_id, machine_id)` for hot post-join frame paths
+/// (`current_node`), invalidated on join/leave and disabled outside production.
+async fn resolve_tenant_and_machine_cached(
+    state: &NetworkState,
+    ident: NodeIdentity,
+) -> Option<(ObjectId, String)> {
+    let ttl = crate::hot_cache_ttl(state);
+    if !ttl.is_zero() {
+        let cached = NODE_IDENTITY_HOT_CACHE
+            .get(&ident)
+            .filter(|e| e.value().0.elapsed() < ttl)
+            .map(|e| e.value().1.clone());
+        if let Some(hit) = cached {
+            return Some(hit);
+        }
+    }
+    let (tenant_id, machine_id, _name) = resolve_tenant_and_machine(state, ident).await?;
+    if !ttl.is_zero() {
+        if NODE_IDENTITY_HOT_CACHE.len() > 4096 {
+            NODE_IDENTITY_HOT_CACHE.retain(|_, (at, _)| at.elapsed() < ttl);
+        }
+        NODE_IDENTITY_HOT_CACHE.insert(
+            ident,
+            (std::time::Instant::now(), (tenant_id, machine_id.clone())),
+        );
+    }
+    Some((tenant_id, machine_id))
+}
+
 /// Fetch the joined `OverlayNode` row for an identity (post-join ops).
 ///
 /// Live-only, so every post-join handler (endpoints, srflx, leave,
@@ -4766,7 +4798,7 @@ async fn resolve_tenant_and_machine(
 /// is correct: the release already fanned its `removes`. The `deleted_at` filter
 /// below is redundant now that the lookup is scoped; kept as belt and braces.
 pub async fn current_node(state: &NetworkState, ident: NodeIdentity) -> Option<OverlayNode> {
-    let (tenant_id, machine_id, _name) = resolve_tenant_and_machine(state, ident).await?;
+    let (tenant_id, machine_id) = resolve_tenant_and_machine_cached(state, ident).await?;
     let now = bson::DateTime::now();
     state
         .overlay_nodes

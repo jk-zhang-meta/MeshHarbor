@@ -95,11 +95,7 @@ pub(super) async fn check(state: &NetworkState, session: &OrgRelaySession) -> De
             if !first_ok || !last_ok {
                 return Decision::Invalid;
             }
-            let Ok(relays) = state
-                .fleet
-                .agents
-                .list_relay_approved(session.tenant_id)
-                .await
+            let Ok(relays) = super::list_relay_approved_cached(state, session.tenant_id).await
             else {
                 return Decision::Uncertain { retryable: true };
             };

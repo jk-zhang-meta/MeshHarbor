@@ -2382,7 +2382,7 @@ pub(crate) fn invalidate_relay_approved_cache(tenant_id: ObjectId) {
     RELAY_APPROVED_HOT_CACHE.remove(&tenant_id);
 }
 
-async fn list_relay_approved_cached(
+pub(crate) async fn list_relay_approved_cached(
     state: &NetworkState,
     tenant_id: ObjectId,
 ) -> meshharbor_services::dao::base::DaoResult<Vec<meshharbor_remote_control::models::Agent>> {
@@ -2821,6 +2821,12 @@ async fn probe_targets_inner(
     } else {
         None
     };
+    let relay_machine_ids: Vec<String> = relays.iter().map(|a| a.machine_id.clone()).collect();
+    let relay_nodes_by_machine = state
+        .overlay_nodes
+        .find_live_by_tenant_and_machines(tenant_id, &relay_machine_ids)
+        .await
+        .unwrap_or_default();
     let mut out = Vec::new();
     for agent in relays {
         if out.len() >= MAX_PROBE_TARGETS {
@@ -2855,11 +2861,7 @@ async fn probe_targets_inner(
         if !serves_relay || !state.fleet.rc_hub.is_agent_online(agent_id) {
             continue;
         }
-        let Ok(Some(node)) = state
-            .overlay_nodes
-            .find_live_by_tenant_and_machine(tenant_id, &agent.machine_id)
-            .await
-        else {
+        let Some(node) = relay_nodes_by_machine.get(&agent.machine_id) else {
             continue;
         };
         if !node.is_key_authorized_at(bson::DateTime::now()) {
@@ -2880,7 +2882,7 @@ async fn probe_targets_inner(
             overlay_ip: &node.overlay_ip,
             approved_routes: &relay_routes,
         };
-        let relay_zone = agent_zone(state, &agent).filter(|z| addresses_agree(state, &node, *z));
+        let relay_zone = agent_zone(state, &agent).filter(|z| addresses_agree(state, node, *z));
         let granted = agent.peer_relay_policy.serve
             && evaluate_overlay(&acl.policies, &src, relay_ref).visible;
         let implicit = !nz_active
@@ -2895,7 +2897,7 @@ async fn probe_targets_inner(
             continue;
         }
         let port = extras.relay_port.unwrap_or(limits::DEFAULT_RELAY_PORT);
-        let Ok(endpoints) = relay_endpoints(&node, port, &agent.peer_relay_policy.static_endpoints)
+        let Ok(endpoints) = relay_endpoints(node, port, &agent.peer_relay_policy.static_endpoints)
         else {
             continue;
         };
@@ -2977,6 +2979,12 @@ async fn backbone_probe_targets_inner(
     let Ok(network) = state.overlay_networks.get_or_create(relay.tenant_id).await else {
         return Vec::new();
     };
+    let relay_machine_ids: Vec<String> = relays.iter().map(|a| a.machine_id.clone()).collect();
+    let relay_nodes_by_machine = state
+        .overlay_nodes
+        .find_live_by_tenant_and_machines(relay.tenant_id, &relay_machine_ids)
+        .await
+        .unwrap_or_default();
     let mut out: Vec<RelayProbeTargetWire> = Vec::new();
     for edge in own
         .peer_relay_policy
@@ -3001,11 +3009,7 @@ async fn backbone_probe_targets_inner(
         let Some(exit) = relays.iter().find(|a| a.id == Some(target)) else {
             continue;
         };
-        let Ok(Some(exit_node)) = state
-            .overlay_nodes
-            .find_live_by_tenant_and_machine(relay.tenant_id, &exit.machine_id)
-            .await
-        else {
+        let Some(exit_node) = relay_nodes_by_machine.get(&exit.machine_id) else {
             continue;
         };
         if !exit_node.is_key_authorized_at(bson::DateTime::now()) {
@@ -3014,7 +3018,7 @@ async fn backbone_probe_targets_inner(
         let Some(exit_id) = exit_node.id else {
             continue;
         };
-        if !topo.node_role_known(&exit_node) {
+        if !topo.node_role_known(exit_node) {
             if iso_mode == crate::business_isolation::Mode::Enforce
                 && topo.unknown_role == crate::business_isolation::Mode::Enforce
             {
@@ -3022,7 +3026,7 @@ async fn backbone_probe_targets_inner(
             }
             if topo.unknown_role != crate::business_isolation::Mode::Off {
                 let unknown_devices =
-                    vec![crate::business_isolation::Lines::node_label(&exit_node)];
+                    vec![crate::business_isolation::Lines::node_label(exit_node)];
                 crate::business_isolation::log_unknown_role_with_peers(
                     relay.tenant_id,
                     "backbone_probe_targets_exit",
@@ -3052,11 +3056,25 @@ async fn backbone_probe_targets_inner(
         let auto_links = relay_auto_links(state);
         // FR-125: offer exactly what the relay may dial (its allow-list, the
         // same computation its `peer_relay_serve` carries), so no offer is one
-        // the device's prober would silently skip.
+        // the device's prober would silently skip. Reuse the already-loaded
+        // network CIDR, relays, and live nodes to avoid duplicate DB reads.
         let allowed = if auto_links {
+            let live_by_aid: std::collections::HashMap<ObjectId, OverlayNode> = relays
+                .iter()
+                .filter_map(|peer| {
+                    let aid = peer.id?;
+                    let node = relay_nodes_by_machine.get(&peer.machine_id)?.clone();
+                    Some((aid, node))
+                })
+                .collect();
             topo.network_zones
-                .effective_backbone_endpoints_for_relay(state, relay.tenant_id, own)
-                .await
+                .effective_backbone_endpoints_from_consistent_parts(
+                    state,
+                    &network.cidr,
+                    own,
+                    &relays,
+                    &live_by_aid,
+                )
         } else {
             Vec::new()
         };
@@ -3085,11 +3103,7 @@ async fn backbone_probe_targets_inner(
             if out.len() >= MAX_PROBE_TARGETS {
                 break;
             }
-            let Ok(Some(exit_node)) = state
-                .overlay_nodes
-                .find_live_by_tenant_and_machine(relay.tenant_id, &exit.machine_id)
-                .await
-            else {
+            let Some(exit_node) = relay_nodes_by_machine.get(&exit.machine_id) else {
                 continue;
             };
             if !exit_node.is_key_authorized_at(bson::DateTime::now()) {
@@ -3107,7 +3121,7 @@ async fn backbone_probe_targets_inner(
                 .relay_port
                 .unwrap_or(limits::DEFAULT_RELAY_PORT);
             let Ok(eps) =
-                relay_endpoints(&exit_node, port, &exit.peer_relay_policy.static_endpoints)
+                relay_endpoints(exit_node, port, &exit.peer_relay_policy.static_endpoints)
             else {
                 continue;
             };
@@ -3464,6 +3478,12 @@ async fn plan_mint_candidates_with_trial_diagnostics(
     let mut acl_denied = 0usize;
     let mut zone_denied = 0usize;
     let mut bad_static = false;
+    let relay_machine_ids: Vec<String> = relays.iter().map(|a| a.machine_id.clone()).collect();
+    let mut relay_nodes_by_machine = state
+        .overlay_nodes
+        .find_live_by_tenant_and_machines(tenant_id, &relay_machine_ids)
+        .await
+        .unwrap_or_default();
     for agent in relays {
         let Some(agent_id) = agent.id else { continue };
         if let Some(ref gw_set) = nz_pair_gateways
@@ -3494,11 +3514,7 @@ async fn plan_mint_candidates_with_trial_diagnostics(
         if !serves_relay || !state.fleet.rc_hub.is_agent_online(agent_id) {
             continue;
         }
-        let Ok(Some(node)) = state
-            .overlay_nodes
-            .find_live_by_tenant_and_machine(tenant_id, &agent.machine_id)
-            .await
-        else {
+        let Some(node) = relay_nodes_by_machine.remove(&agent.machine_id) else {
             continue;
         };
         if !node.is_key_authorized_at(bson::DateTime::now()) {
@@ -3783,6 +3799,29 @@ async fn rerank_young(state: &NetworkState, reporter: &OverlayNode) {
         .filter(|e| e.hops.is_empty() && now < e.bind_by && e.member_index(reporter_id).is_some())
         .map(|e| e.value().clone())
         .collect();
+    if young.is_empty() {
+        return;
+    }
+    let peer_ids: Vec<ObjectId> = young
+        .iter()
+        .filter_map(|s| {
+            s.members
+                .iter()
+                .map(|m| m.party.node_id)
+                .find(|id| *id != reporter_id)
+        })
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let peers_by_id: std::collections::HashMap<ObjectId, OverlayNode> = state
+        .overlay_nodes
+        .base
+        .find_by_ids(&peer_ids)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|n| Some((n.id?, n)))
+        .collect();
     for session in young {
         let Some(peer_id) = session
             .members
@@ -3792,17 +3831,14 @@ async fn rerank_young(state: &NetworkState, reporter: &OverlayNode) {
         else {
             continue;
         };
-        let peer = match state.overlay_nodes.base.find_by_id(peer_id).await {
-            Ok(p)
-                if p.tenant_id == reporter.tenant_id
-                    && p.deleted_at.is_none()
-                    && p.is_key_authorized_at(bson::DateTime::now()) =>
-            {
-                p
-            }
-            _ => continue,
+        let Some(peer) = peers_by_id.get(&peer_id).filter(|p| {
+            p.tenant_id == reporter.tenant_id
+                && p.deleted_at.is_none()
+                && p.is_key_authorized_at(bson::DateTime::now())
+        }) else {
+            continue;
         };
-        let Some(best) = next_relay(state, reporter, &peer).await else {
+        let Some(best) = next_relay(state, reporter, peer).await else {
             continue;
         };
         let current_relay = session.relay.node_id;
@@ -3821,7 +3857,7 @@ async fn rerank_young(state: &NetworkState, reporter: &OverlayNode) {
                 && s.generation == session.generation
         })
         .await;
-        maybe_mint(state, reporter, &peer).await;
+        maybe_mint(state, reporter, peer).await;
     }
 }
 
@@ -3895,6 +3931,7 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
             .take(rem),
         );
     }
+    let mut due: Vec<OrgRelaySession> = Vec::with_capacity(bound.len());
     for session in bound {
         if state
             .org_relay
@@ -3917,12 +3954,28 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
             .org_relay
             .bound_upgrade_considered
             .insert(session.pair_key.clone(), now);
+        due.push(session);
+    }
+    if due.is_empty() {
+        return;
+    }
+    let member_ids: Vec<ObjectId> = due
+        .iter()
+        .flat_map(|s| [s.members[0].party.node_id, s.members[1].party.node_id])
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let Ok(member_rows) = state.overlay_nodes.base.find_by_ids(&member_ids).await else {
+        return;
+    };
+    let members_by_id: std::collections::HashMap<ObjectId, OverlayNode> = member_rows
+        .into_iter()
+        .filter_map(|n| Some((n.id?, n)))
+        .collect();
+    for session in due {
         let m0_id = session.members[0].party.node_id;
         let m1_id = session.members[1].party.node_id;
-        let (Ok(m0), Ok(m1)) = (
-            state.overlay_nodes.base.find_by_id(m0_id).await,
-            state.overlay_nodes.base.find_by_id(m1_id).await,
-        ) else {
+        let (Some(m0), Some(m1)) = (members_by_id.get(&m0_id), members_by_id.get(&m1_id)) else {
             continue;
         };
         let now_dt = bson::DateTime::now();
@@ -3936,7 +3989,7 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
             continue;
         }
         let Some((path, requester_at_exit)) =
-            path_trial_plan::plan_bound_upgrade(state, &m0, &m1, &session).await
+            path_trial_plan::plan_bound_upgrade(state, m0, m1, &session).await
         else {
             continue;
         };
@@ -3945,7 +3998,7 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
             Instant::now() + BOUND_UPGRADE_COOLDOWN,
         );
         if let Some(trial_id) =
-            trial::start_bound_upgrade(state, &m0, &m1, path.clone(), requester_at_exit).await
+            trial::start_bound_upgrade(state, m0, m1, path.clone(), requester_at_exit).await
         {
             info!(
                 pair = %session.pair_key,
@@ -6435,6 +6488,7 @@ pub async fn recheck_zones(state: &NetworkState, agent_id: ObjectId, reason: &st
 /// approvals change.
 pub async fn recheck_tenant_zones(state: &NetworkState, tenant_id: ObjectId, reason: &str) -> bool {
     state.org_relay.invalidate_eligibility();
+    invalidate_relay_approved_cache(tenant_id);
     let sessions: Vec<OrgRelaySession> = state
         .org_relay
         .sessions
@@ -6731,6 +6785,7 @@ pub async fn revoke_node(state: &NetworkState, node_id: ObjectId, reason: &str) 
 /// "spurious deny takes the mesh down" failure `load_acl` fails open to avoid.
 pub async fn reconcile_acl(state: &NetworkState, tenant_id: ObjectId) -> bool {
     state.org_relay.invalidate_eligibility();
+    invalidate_relay_approved_cache(tenant_id);
     let mut ok = true;
     let mut zones_configured = false;
     match state.overlay_networks.find_for_tenant(tenant_id).await {

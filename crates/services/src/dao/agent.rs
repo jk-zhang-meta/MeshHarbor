@@ -787,18 +787,55 @@ impl AgentDao {
         ids: &[ObjectId],
         within_ms: i64,
     ) -> DaoResult<HashMap<ObjectId, bool>> {
+        #[derive(serde::Deserialize)]
+        struct LastSeenProjection {
+            #[serde(rename = "_id")]
+            id: ObjectId,
+            last_seen_at: DateTime,
+        }
+
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
         let cutoff = DateTime::from_millis(DateTime::now().timestamp_millis() - within_ms);
-        let rows = self
+        let mut cursor = self
             .base
-            .find_many(doc! { "_id": { "$in": ids.to_vec() } }, None)
+            .collection()
+            .clone_with_type::<LastSeenProjection>()
+            .find(doc! { "_id": { "$in": ids } })
+            .projection(doc! { "_id": 1, "last_seen_at": 1 })
             .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|a| a.id.map(|id| (id, a.last_seen_at > cutoff)))
-            .collect())
+        use futures::TryStreamExt;
+        let mut out = HashMap::with_capacity(ids.len());
+        while let Some(row) = cursor.try_next().await? {
+            out.insert(row.id, row.last_seen_at > cutoff);
+        }
+        Ok(out)
+    }
+
+    /// Lightweight projected lookup for `(tenant_id, machine_id, name)` used
+    /// by hot overlay frame handlers instead of decoding the full ~5 KB
+    /// `Agent` document.
+    pub async fn find_identity_by_id(
+        &self,
+        id: ObjectId,
+    ) -> DaoResult<(ObjectId, String, String)> {
+        #[derive(serde::Deserialize)]
+        struct IdentityProjection {
+            tenant_id: ObjectId,
+            machine_id: String,
+            name: String,
+        }
+
+        let row = self
+            .base
+            .collection()
+            .clone_with_type::<IdentityProjection>()
+            .find_one(doc! { "_id": id })
+            .projection(doc! { "_id": 0, "tenant_id": 1, "machine_id": 1, "name": 1 })
+            .await?
+            .ok_or(super::base::DaoError::NotFound)?;
+        Ok((row.tenant_id, row.machine_id, row.name))
     }
 
     pub async fn update_access_policy(

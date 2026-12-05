@@ -796,6 +796,8 @@ impl Module for FleetState {
                         bson::doc! { "connect_code": 1 },
                         bson::doc! { "connect_code": { "$exists": true } },
                     ),
+                    // FR-139 — GPU server fleet sweep (`{ gpu_server: true, deleted_at: null }`).
+                    index(bson::doc! { "gpu_server": 1, "deleted_at": 1 }),
                 ],
             },
             IndexSet {

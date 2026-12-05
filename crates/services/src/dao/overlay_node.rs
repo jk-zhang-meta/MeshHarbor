@@ -56,6 +56,34 @@ impl OverlayNodeDao {
             })
             .await
     }
+
+    /// Batch twin of [`Self::find_live_by_tenant_and_machine`]: one indexed
+    /// `$in` query over `(tenant_id, machine_id, deleted_at: null)` instead of
+    /// N sequential round-trips across relay/gateway lists.
+    pub async fn find_live_by_tenant_and_machines(
+        &self,
+        tenant_id: ObjectId,
+        machine_ids: &[String],
+    ) -> DaoResult<std::collections::HashMap<String, OverlayNode>> {
+        if machine_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows = self
+            .base
+            .find_many(
+                doc! {
+                    "tenant_id": tenant_id,
+                    "machine_id": { "$in": machine_ids },
+                    "deleted_at": null,
+                },
+                None,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|node| (node.machine_id.clone(), node))
+            .collect())
+    }
 }
 
 /// Everything [`OverlayNodeDao::create`] needs, by NAME.

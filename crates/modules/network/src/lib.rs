@@ -962,6 +962,15 @@ impl Module for NetworkState {
                     // Backs `find_by_machine_id` (`{ tenant_id, machine_id, deleted_at: null }`):
                     // the `$type: "null"` partial unique index above cannot serve equality-to-null.
                     index(bson::doc! { "tenant_id": 1, "machine_id": 1, "deleted_at": 1 }),
+                    // Backs `wg_key_retired_in_network` (`accepts_current_key`, called every 5 s per
+                    // DERP socket) and `wg_key_taken_by_other` `$or` branches without COLLSCAN.
+                    index(bson::doc! { "network_id": 1, "retired_wg_keys.public_key": 1 }),
+                    index(bson::doc! { "network_id": 1, "wg_public_key": 1 }),
+                    // Backs B4 key-expiry sweeps (`list_keys_expiring_soon`, `expire_keys_due`).
+                    index(bson::doc! { "network_id": 1, "deleted_at": 1, "key_expires_at": 1 }),
+                    // Backs heartbeat `set_warm_relay_for_agent` / `set_relay_home_for_agent` updates
+                    // that filter by `(node_ref.kind, node_ref.id, deleted_at)` without `tenant_id`.
+                    index(bson::doc! { "node_ref.id": 1, "node_ref.kind": 1, "deleted_at": 1 }),
                 ],
             },
             IndexSet {
