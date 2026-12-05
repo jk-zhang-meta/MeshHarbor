@@ -558,6 +558,26 @@ impl TemporaryInfo {
             self.grants.clone()
         }
     }
+
+    /// Whether every grant recorded for this temporary enrollment is already
+    /// past its deadline at `now_ms`. Fails closed (`false`) when no deadline
+    /// is recorded, any grant lacks a positive deadline, or host revocation
+    /// cleanup is still pending (the server retains the row until ACK).
+    pub fn is_expired_at(&self, now_ms: i64) -> bool {
+        if self
+            .grants
+            .iter()
+            .any(|g| g.access_until_ms <= 0 || g.revocation_pending)
+        {
+            return false;
+        }
+        let max_until = self
+            .grants
+            .iter()
+            .map(|g| g.access_until_ms)
+            .fold(self.access_until_ms, i64::max);
+        max_until > 0 && now_ms >= max_until
+    }
 }
 
 /// `GET /api/agent/self/temporary`. `Ok(None)` = an ordinary enrollment (or a
@@ -612,6 +632,31 @@ pub async fn leave_one(server: &str, agent_token: &str, invite_id: &str) -> Resu
         .send()
         .await
         .context("could not reach the MeshHarbor server")?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        // The server already ended/reaped this temporary agent (e.g. expired
+        // or revoked while offline), so the enrollment is already gone there.
+        return Ok(true);
+    }
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // This invite is already ended on the server. Probe `self/temporary`
+        // directly by HTTP status so we distinguish a live (permanent or
+        // multi-grant) agent from a reaped temporary agent:
+        // - 200 (temporary: true OR false) => agent is still live (`Ok(false)`),
+        //   letting the caller refresh/clear its local marker safely;
+        // - 401 => temporary agent row is already gone on server (`Ok(true)`);
+        // - anything else (404 old server, 5xx, transport error) => error out.
+        let status_resp = client()?
+            .get(format!("{}/api/agent/self/temporary", base(server)))
+            .bearer_auth(agent_token)
+            .send()
+            .await
+            .context("checking invitation status after 404 leave")?;
+        return match status_resp.status() {
+            reqwest::StatusCode::OK => Ok(false),
+            reqwest::StatusCode::UNAUTHORIZED => Ok(true),
+            other => bail!("the server did not accept the leave (404; status check {other})"),
+        };
+    }
     if !resp.status().is_success() {
         bail!("the server did not accept the leave ({})", resp.status());
     }
@@ -1010,6 +1055,105 @@ mod tests {
     }
 
     #[test]
+    fn temporary_info_is_expired_at_respects_all_grants_and_missing_deadline() {
+        let no_deadline = TemporaryInfo {
+            access_until_ms: 0,
+            inviter: String::new(),
+            org: String::new(),
+            grants: Vec::new(),
+        };
+        assert!(!no_deadline.is_expired_at(10_000));
+
+        let single_expired = TemporaryInfo {
+            access_until_ms: 5_000,
+            inviter: "owner".into(),
+            org: "org".into(),
+            grants: vec![GrantInfo {
+                invite_id: "a".repeat(24),
+                inviter: "owner".into(),
+                org: "org".into(),
+                access_until_ms: 5_000,
+                features: None,
+                features_revision: 0,
+                revocation_pending: false,
+            }],
+        };
+        assert!(!single_expired.is_expired_at(4_999));
+        assert!(single_expired.is_expired_at(5_000));
+
+        let mixed = TemporaryInfo {
+            access_until_ms: 5_000,
+            inviter: "owner".into(),
+            org: "org".into(),
+            grants: vec![
+                GrantInfo {
+                    invite_id: "a".repeat(24),
+                    inviter: "owner".into(),
+                    org: "org".into(),
+                    access_until_ms: 5_000,
+                    features: None,
+                    features_revision: 0,
+                    revocation_pending: false,
+                },
+                GrantInfo {
+                    invite_id: "b".repeat(24),
+                    inviter: "other".into(),
+                    org: "org".into(),
+                    access_until_ms: 9_000,
+                    features: None,
+                    features_revision: 0,
+                    revocation_pending: false,
+                },
+            ],
+        };
+        assert!(!mixed.is_expired_at(6_000));
+        assert!(mixed.is_expired_at(9_000));
+
+        let missing_grant_deadline = TemporaryInfo {
+            access_until_ms: 5_000,
+            inviter: "owner".into(),
+            org: "org".into(),
+            grants: vec![
+                GrantInfo {
+                    invite_id: "a".repeat(24),
+                    inviter: "owner".into(),
+                    org: "org".into(),
+                    access_until_ms: 5_000,
+                    features: None,
+                    features_revision: 0,
+                    revocation_pending: false,
+                },
+                GrantInfo {
+                    invite_id: "b".repeat(24),
+                    inviter: "other".into(),
+                    org: "org".into(),
+                    access_until_ms: 0,
+                    features: None,
+                    features_revision: 0,
+                    revocation_pending: false,
+                },
+            ],
+        };
+        assert!(!missing_grant_deadline.is_expired_at(10_000));
+
+        let pending_cleanup = TemporaryInfo {
+            access_until_ms: 5_000,
+            inviter: "owner".into(),
+            org: "org".into(),
+            grants: vec![GrantInfo {
+                invite_id: "a".repeat(24),
+                inviter: "owner".into(),
+                org: "org".into(),
+                access_until_ms: 5_000,
+                features: None,
+                features_revision: 0,
+                revocation_pending: true,
+            }],
+        };
+        assert!(!pending_cleanup.is_expired_at(10_000));
+    }
+
+    #[test]
     fn only_the_exact_pending_selection_reuses_its_revision() {
         let mut grant = info(10, "fixture").grants.remove(0);
         grant.features = Some(DeviceAccessFeatures::all());
@@ -1358,5 +1502,79 @@ mod tests {
                 "redeem_checked({bad:?}) attempted a network call: {msg}"
             );
         }
+    }
+
+    async fn spawn_http_script(responses: Vec<(u16, &'static str)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (code, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let reason = match code {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn leave_one_distinguishes_reaped_401_from_live_permanent_404() {
+        let iid = "a".repeat(24);
+
+        // Direct 401: temporary agent already reaped on server -> gone = true.
+        let s = spawn_http_script(vec![(401, r#"{"error":"unauthorized"}"#)]).await;
+        assert!(leave_one(&s, "tok", &iid).await.unwrap());
+
+        // 404 on leave + 200 temporary:false (converted/permanent live agent) -> MUST NOT delete enrollment!
+        let s = spawn_http_script(vec![
+            (404, r#"{"error":"not_found"}"#),
+            (200, r#"{"temporary":false}"#),
+        ])
+        .await;
+        assert!(!leave_one(&s, "tok", &iid).await.unwrap());
+
+        // 404 on leave + 200 temporary:true (other grants remain) -> gone = false.
+        let s = spawn_http_script(vec![
+            (404, r#"{"error":"not_found"}"#),
+            (200, r#"{"temporary":true,"access_until_ms":999999}"#),
+        ])
+        .await;
+        assert!(!leave_one(&s, "tok", &iid).await.unwrap());
+
+        // 404 on leave + 401 on status probe (reaped right after) -> gone = true.
+        let s = spawn_http_script(vec![
+            (404, r#"{"error":"not_found"}"#),
+            (401, r#"{"error":"unauthorized"}"#),
+        ])
+        .await;
+        assert!(leave_one(&s, "tok", &iid).await.unwrap());
+
+        // 404 on leave + 500 or 404 (old server / transient error) -> Err, never delete locally.
+        let s = spawn_http_script(vec![
+            (404, r#"{"error":"not_found"}"#),
+            (500, r#"{"error":"internal"}"#),
+        ])
+        .await;
+        assert!(leave_one(&s, "tok", &iid).await.is_err());
+
+        let s = spawn_http_script(vec![
+            (404, r#"{"error":"not_found"}"#),
+            (404, r#"{"error":"not_found"}"#),
+        ])
+        .await;
+        assert!(leave_one(&s, "tok", &iid).await.is_err());
     }
 }
