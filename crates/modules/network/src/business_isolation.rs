@@ -603,6 +603,23 @@ pub async fn zone_of_with_lines(
     zone_of(state, mode, node).await
 }
 
+/// Request-scoped batched twin of [`zone_of_with_lines`] for netmap fan-out
+/// and full-netmap shaping. Performs 0 Mongo reads when `mode == Mode::Off`
+/// and at most 1 projected `$in` read per backing device kind (`Agent` /
+/// `TunnelClient`) for nodes that currently hold a live connection on this
+/// pod, preserving exact [`zone_of`] semantics without any global cache.
+pub async fn zones_of_batch(
+    state: &NetworkState,
+    mode: Mode,
+    tenant_id: ObjectId,
+    nodes: &[OverlayNode],
+) -> std::collections::HashMap<ObjectId, Option<BusinessZone>> {
+    if mode == Mode::Off || nodes.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    crate::org_relay::node_zones_batch(state, tenant_id, nodes).await
+}
+
 /// How long a join waits for its own connection's zone under `enforce`.
 /// The observation is recorded beside the hello, so it is normally there
 /// already; without the wait, a joiner whose evidence lands a moment late

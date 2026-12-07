@@ -10,6 +10,18 @@ use serde::Deserialize;
 
 use super::base::{BaseDao, DaoError, DaoResult};
 
+/// Lightweight projected slice of a `User` document for admission checks
+/// (avoids decoding full profile, OAuth providers, and preferences).
+#[derive(Debug, Clone, Deserialize)]
+pub struct UserAdmissionFacts {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    #[serde(default)]
+    pub account_approval: meshharbor_db::models::AccountApproval,
+    #[serde(default)]
+    pub deleted_at: Option<DateTime>,
+}
+
 /// Domain for addresses that are recorded but **not owned**.
 ///
 /// `.invalid` is reserved by RFC 2606 precisely so it can never be delegated,
@@ -279,6 +291,21 @@ impl UserDao {
             None,
         )
         .await
+    }
+
+    /// Projected admission slice for delegated-credential and watchdog checks
+    /// (avoids decoding full `User` profile, OAuth providers, and preferences).
+    pub async fn find_admission_facts(
+        &self,
+        user_id: ObjectId,
+    ) -> DaoResult<UserAdmissionFacts> {
+        self.base
+            .collection()
+            .clone_with_type::<UserAdmissionFacts>()
+            .find_one(doc! { "_id": user_id })
+            .projection(doc! { "_id": 1, "account_approval": 1, "deleted_at": 1 })
+            .await?
+            .ok_or(DaoError::NotFound)
     }
 
     pub async fn find_by_email(&self, email: &str) -> DaoResult<User> {

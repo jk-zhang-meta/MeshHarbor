@@ -163,6 +163,8 @@ impl OverlayNodeDao {
         let now = DateTime::now();
         Ok(self
             .base
+            .collection()
+            .clone_with_type::<bson::Document>()
             .find_one(doc! {
                 "network_id": network_id,
                 "$or": [
@@ -177,6 +179,7 @@ impl OverlayNodeDao {
                     },
                 ],
             })
+            .projection(doc! { "_id": 1 })
             .await?
             .is_some())
     }
@@ -645,9 +648,17 @@ impl OverlayNodeDao {
         epoch: u32,
         now: DateTime,
     ) -> DaoResult<bool> {
+        #[derive(serde::Deserialize)]
+        struct NetworkIdProjection {
+            network_id: ObjectId,
+        }
+
         let Some(node) = self
             .base
+            .collection()
+            .clone_with_type::<NetworkIdProjection>()
             .find_one(active_key_admission_filter(node_id, public_key, epoch, now))
+            .projection(doc! { "_id": 0, "network_id": 1 })
             .await?
         else {
             return Ok(false);
@@ -835,15 +846,14 @@ impl OverlayNodeDao {
             .collect())
     }
 
-    /// B4 — Sweep all live nodes in `network_id` whose `key_expires_at <= now` and
-    /// atomically mark them `reauth_required = true` while retiring the expired key.
-    pub async fn expire_keys_due(
+    /// B4 — Read-only query listing live nodes in `network_id` whose
+    /// `key_expires_at <= now` and are not yet marked `reauth_required`.
+    pub async fn list_keys_expired_due(
         &self,
         network_id: ObjectId,
         now: DateTime,
     ) -> DaoResult<Vec<OverlayNode>> {
-        let due = self
-            .base
+        self.base
             .find_many(
                 doc! {
                     "network_id": network_id,
@@ -853,7 +863,17 @@ impl OverlayNodeDao {
                 },
                 None,
             )
-            .await?;
+            .await
+    }
+
+    /// B4 — Sweep all live nodes in `network_id` whose `key_expires_at <= now` and
+    /// atomically mark them `reauth_required = true` while retiring the expired key.
+    pub async fn expire_keys_due(
+        &self,
+        network_id: ObjectId,
+        now: DateTime,
+    ) -> DaoResult<Vec<OverlayNode>> {
+        let due = self.list_keys_expired_due(network_id, now).await?;
         let mut expired_nodes = Vec::new();
         for node in due {
             let Some(node_id) = node.id else { continue };
@@ -1054,20 +1074,29 @@ impl OverlayNodeDao {
         agent_id: ObjectId,
         warm_relay: Option<&str>,
     ) -> DaoResult<u64> {
-        let filter = doc! {
+        let mut filter = doc! {
             "node_ref.kind": "agent",
             "node_ref.id": agent_id,
             "deleted_at": bson::Bson::Null,
         };
+        // Only write when the stored warm_relay_endpoint actually differs so
+        // steady-state heartbeats with unchanged/absent warm relays do not
+        // churn MongoDB writes and `updated_at` on every beat.
         let update = match warm_relay {
-            Some(ep) => doc! { "$set": {
-                "warm_relay_endpoint": ep,
-                "updated_at": DateTime::now(),
-            } },
-            None => doc! {
-                "$set": { "updated_at": DateTime::now() },
-                "$unset": { "warm_relay_endpoint": "" },
-            },
+            Some(ep) => {
+                filter.insert("warm_relay_endpoint", doc! { "$ne": ep });
+                doc! { "$set": {
+                    "warm_relay_endpoint": ep,
+                    "updated_at": DateTime::now(),
+                } }
+            }
+            None => {
+                filter.insert("warm_relay_endpoint", doc! { "$ne": bson::Bson::Null });
+                doc! {
+                    "$set": { "updated_at": DateTime::now() },
+                    "$unset": { "warm_relay_endpoint": "" },
+                }
+            }
         };
         self.base.update_many(filter, update).await
     }
@@ -1103,21 +1132,26 @@ impl OverlayNodeDao {
     /// Phase B (overlay v3) — store a freshly-measured capability vector
     /// with its receipt stamp (the freshness gate's input). Explicit `$set`
     /// on both fields — a hand-built doc silently drops absent keys.
+    /// Returns the atomic pre-image (`ReturnDocument::Before`) so callers can
+    /// suppress unchanged redundant fan-outs while still renewing freshness.
     pub async fn update_netcheck_caps(
         &self,
         node_id: ObjectId,
         caps: meshharbor_remote_control::signaling::CapVectorWire,
-    ) -> DaoResult<bool> {
-        self.base
-            .update_by_id(
-                node_id,
+    ) -> DaoResult<Option<OverlayNode>> {
+        Ok(self
+            .base
+            .collection()
+            .find_one_and_update(
+                doc! { "_id": node_id },
                 doc! { "$set": {
                     "caps": bson::to_bson(&caps).unwrap_or(bson::Bson::Null),
                     "caps_measured_at": DateTime::now(),
                     "updated_at": DateTime::now(),
                 } },
             )
-            .await
+            .return_document(ReturnDocument::Before)
+            .await?)
     }
 
     pub async fn mark_status(&self, node_id: ObjectId, status: AgentStatus) -> DaoResult<bool> {

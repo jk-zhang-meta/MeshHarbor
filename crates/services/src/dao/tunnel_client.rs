@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
+use std::collections::HashMap;
+
 use bson::{DateTime, doc, oid::ObjectId};
 use meshharbor_remote_control::models::{AgentStatus, OsKind, TunnelClient};
 use mongodb::Database;
 
 use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+
+/// Lightweight projected slice of a live tunnel client row for batched
+/// business-zone resolution during netmap fan-out.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct TunnelClientZoneFacts {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    pub tenant_id: ObjectId,
+    pub machine_id: String,
+    #[serde(default)]
+    pub token_gen: u32,
+}
 
 pub struct TunnelClientDao {
     pub base: BaseDao<TunnelClient>,
@@ -183,6 +197,88 @@ impl TunnelClientDao {
         client_id: ObjectId,
     ) -> DaoResult<TunnelClient> {
         self.base.find_by_id_in_tenant(tenant_id, client_id).await
+    }
+
+    /// Lightweight projected lookup for `owner_user_id` used by hot overlay
+    /// ACL/source resolution.
+    pub async fn find_owner_user_id(&self, id: ObjectId) -> DaoResult<ObjectId> {
+        #[derive(serde::Deserialize)]
+        struct OwnerProjection {
+            owner_user_id: ObjectId,
+        }
+
+        self.base
+            .collection()
+            .clone_with_type::<OwnerProjection>()
+            .find_one(doc! { "_id": id })
+            .projection(doc! { "_id": 0, "owner_user_id": 1 })
+            .await?
+            .map(|row| row.owner_user_id)
+            .ok_or(super::base::DaoError::NotFound)
+    }
+
+    /// Batched projected lookup for `owner_user_id` across a set of tunnel clients.
+    pub async fn find_owner_user_ids(
+        &self,
+        ids: &[ObjectId],
+    ) -> DaoResult<HashMap<ObjectId, ObjectId>> {
+        #[derive(serde::Deserialize)]
+        struct OwnerRow {
+            #[serde(rename = "_id")]
+            id: ObjectId,
+            owner_user_id: ObjectId,
+        }
+
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut cursor = self
+            .base
+            .collection()
+            .clone_with_type::<OwnerRow>()
+            .find(doc! { "_id": { "$in": ids } })
+            .projection(doc! { "_id": 1, "owner_user_id": 1 })
+            .await?;
+        use futures::TryStreamExt;
+        let mut out = HashMap::with_capacity(ids.len());
+        while let Some(row) = cursor.try_next().await? {
+            out.insert(row.id, row.owner_user_id);
+        }
+        Ok(out)
+    }
+
+    /// Batched projected lookup of live (`deleted_at: null`) tunnel-client
+    /// identity facts for business-zone resolution during a single netmap fan-out.
+    pub async fn find_live_zone_facts_in_tenant(
+        &self,
+        tenant_id: ObjectId,
+        ids: &[ObjectId],
+    ) -> DaoResult<HashMap<ObjectId, TunnelClientZoneFacts>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut cursor = self
+            .base
+            .collection()
+            .clone_with_type::<TunnelClientZoneFacts>()
+            .find(doc! {
+                "_id": { "$in": ids },
+                "tenant_id": tenant_id,
+                "deleted_at": null,
+            })
+            .projection(doc! {
+                "_id": 1,
+                "tenant_id": 1,
+                "machine_id": 1,
+                "token_gen": 1,
+            })
+            .await?;
+        use futures::TryStreamExt;
+        let mut out = HashMap::with_capacity(ids.len());
+        while let Some(row) = cursor.try_next().await? {
+            out.insert(row.id, row);
+        }
+        Ok(out)
     }
 
     /// The filter every ADMIN-driven setter below writes through: this row,

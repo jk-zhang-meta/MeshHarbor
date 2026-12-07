@@ -2562,6 +2562,100 @@ pub(crate) async fn node_zone(state: &NetworkState, node: &OverlayNode) -> Optio
     None
 }
 
+/// Request-scoped batched [`node_zone`] for active business-isolation shaping
+/// (`mode != Off`). Reads only live projected identity facts for nodes that
+/// have a live connection on this pod in at most one `$in` query per device
+/// kind (never populates a global cache).
+pub(crate) async fn node_zones_batch(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    nodes: &[OverlayNode],
+) -> std::collections::HashMap<ObjectId, Option<BusinessZone>> {
+    use meshharbor_core::business_authority::DeviceKind;
+    use std::collections::HashMap;
+
+    let mut live_agent_ids: Vec<ObjectId> = Vec::new();
+    let mut live_client_ids: Vec<ObjectId> = Vec::new();
+    let mut live_conns: HashMap<ObjectId, String> = HashMap::new();
+
+    for node in nodes {
+        match &node.node_ref {
+            NodeRef::Agent { agent_id } => {
+                if !live_conns.contains_key(agent_id)
+                    && let Some(conn) = state.org_relay.live_conn(*agent_id)
+                {
+                    live_conns.insert(*agent_id, conn);
+                    live_agent_ids.push(*agent_id);
+                }
+            }
+            NodeRef::TunnelClient { tunnel_client_id } => {
+                if !live_conns.contains_key(tunnel_client_id)
+                    && let Some(conn) = state.org_relay.live_conn(*tunnel_client_id)
+                {
+                    live_conns.insert(*tunnel_client_id, conn);
+                    live_client_ids.push(*tunnel_client_id);
+                }
+            }
+        }
+    }
+
+    let agents = if live_agent_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .fleet
+            .agents
+            .find_live_zone_facts_in_tenant(tenant_id, &live_agent_ids)
+            .await
+            .unwrap_or_default()
+    };
+    let clients = if live_client_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .tunnel_clients
+            .find_live_zone_facts_in_tenant(tenant_id, &live_client_ids)
+            .await
+            .unwrap_or_default()
+    };
+
+    let mut out = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(node_id) = node.id else { continue };
+        let observed = match &node.node_ref {
+            NodeRef::Agent { agent_id } => agents.get(agent_id).and_then(|facts| {
+                let conn = live_conns.get(agent_id)?;
+                let device = AuthenticatedDevice::from_live_parts(
+                    DeviceKind::Agent,
+                    facts.tenant_id,
+                    facts.id,
+                    &facts.machine_id,
+                    facts.token_gen,
+                )
+                .ok()?;
+                meshharbor_core::business_authority::connection_zone(&state.core, &device, conn)
+            }),
+            NodeRef::TunnelClient { tunnel_client_id } => {
+                clients.get(tunnel_client_id).and_then(|facts| {
+                    let conn = live_conns.get(tunnel_client_id)?;
+                    let device = AuthenticatedDevice::from_live_parts(
+                        DeviceKind::TunnelClient,
+                        facts.tenant_id,
+                        facts.id,
+                        &facts.machine_id,
+                        facts.token_gen,
+                    )
+                    .ok()?;
+                    meshharbor_core::business_authority::connection_zone(&state.core, &device, conn)
+                })
+            }
+        };
+        let resolved = observed.and_then(|z| addresses_agree(state, node, z).then_some(z));
+        out.insert(node_id, resolved);
+    }
+    out
+}
+
 /// [`node_zone`] for a session party, known by its tenant and reference.
 pub(crate) async fn party_zone(
     state: &NetworkState,
@@ -3869,6 +3963,30 @@ const BOUND_UPGRADE_COOLDOWN: Duration = Duration::from_secs(60);
 /// `meshharbor-api` and MongoDB at >150% CPU (~1,600 `overlay_nodes` reads/s).
 const BOUND_UPGRADE_RECHECK_MIN: Duration = Duration::from_secs(10);
 
+fn bound_upgrade_recheck_min_from(environment: &str, override_ms: Option<u64>) -> Duration {
+    if let Some(ms) = override_ms {
+        return Duration::from_millis(ms);
+    }
+    if environment.eq_ignore_ascii_case("production") {
+        BOUND_UPGRADE_RECHECK_MIN
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Independent of `MESHHARBOR_HOT_CACHE_MS` so disabling hot caches in
+/// production never removes the 10-second protection against repeated
+/// bound-session upgrade planning (~1,600 reads/s).
+fn bound_upgrade_recheck_min(environment: &str) -> Duration {
+    static OVERRIDE_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let override_ms = *OVERRIDE_MS.get_or_init(|| {
+        std::env::var("MESHHARBOR_BOUND_UPGRADE_RECHECK_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    bound_upgrade_recheck_min_from(environment, override_ms)
+}
+
 /// SOTA Upgrade 2B — continuously re-optimize bound single-hop `OrgRelay`
 /// sessions via bilateral make-before-break `PathTrial` when a newly measured
 /// authorized single-hop or multi-hop path beats the bound session's RTT by at
@@ -3882,11 +4000,7 @@ async fn reoptimize_bound_sessions(state: &NetworkState, reporter: &OverlayNode)
         return;
     }
     let now = Instant::now();
-    let min_recheck = if crate::hot_cache_ttl(state).is_zero() {
-        Duration::ZERO
-    } else {
-        BOUND_UPGRADE_RECHECK_MIN
-    };
+    let min_recheck = bound_upgrade_recheck_min(&state.settings.app.environment);
     if state.org_relay.bound_upgrade_cooldown.len() > 1024 {
         state
             .org_relay
@@ -8037,6 +8151,31 @@ mod discovery_traversal_tests {
                 |_, _| true,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn bound_upgrade_recheck_is_independent_of_hot_cache_ttl() {
+        assert_eq!(
+            bound_upgrade_recheck_min_from("production", None),
+            BOUND_UPGRADE_RECHECK_MIN
+        );
+        assert_eq!(
+            bound_upgrade_recheck_min_from("PRODUCTION", None),
+            BOUND_UPGRADE_RECHECK_MIN
+        );
+        assert_eq!(
+            bound_upgrade_recheck_min_from("development", None),
+            Duration::ZERO
+        );
+        assert_eq!(bound_upgrade_recheck_min_from("test", None), Duration::ZERO);
+        assert_eq!(
+            bound_upgrade_recheck_min_from("production", Some(2500)),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            bound_upgrade_recheck_min_from("production", Some(0)),
+            Duration::ZERO
         );
     }
 }

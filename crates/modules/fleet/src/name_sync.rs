@@ -10,7 +10,7 @@ use axum::{
 use bson::oid::ObjectId;
 use meshharbor_core::ApiError;
 use meshharbor_remote_control::{
-    models::{Agent, RpcCap},
+    models::{Agent, DeviceNameState, RpcCap},
     signaling::ServerMsg,
 };
 use serde::{Deserialize, Serialize};
@@ -27,12 +27,13 @@ pub struct NameSyncView {
     pub error: Option<String>,
 }
 
-pub fn view(a: &Agent) -> NameSyncView {
-    let revision = a.name_sync.as_ref().map_or(0, |s| s.revision);
-    let report = a.name_sync.as_ref();
-    let alias = a.capabilities.has_rpc(RpcCap::OrganizationNameAlias);
-    let capable = a.capabilities.has_rpc(RpcCap::DeviceNameSync) && !alias;
-    let state = if alias {
+pub fn state_from_parts(report: Option<&DeviceNameState>, rpc_caps: &[String]) -> &'static str {
+    let revision = report.map_or(0, |s| s.revision);
+    let alias = rpc_caps
+        .iter()
+        .any(|v| v == RpcCap::OrganizationNameAlias.wire());
+    let capable = rpc_caps.iter().any(|v| v == RpcCap::DeviceNameSync.wire()) && !alias;
+    if alias {
         "unsupported"
     } else if report.is_none() {
         "unverified"
@@ -44,7 +45,14 @@ pub fn view(a: &Agent) -> NameSyncView {
         "failed"
     } else {
         "pending"
-    };
+    }
+}
+
+pub fn view(a: &Agent) -> NameSyncView {
+    let revision = a.name_sync.as_ref().map_or(0, |s| s.revision);
+    let report = a.name_sync.as_ref();
+    let alias = a.capabilities.has_rpc(RpcCap::OrganizationNameAlias);
+    let state = state_from_parts(report, &a.capabilities.rpc);
     NameSyncView {
         revision: revision.to_string(),
         acked_revision: report.and_then(|s| s.acked_revision).map(|r| r.to_string()),
@@ -57,6 +65,23 @@ pub fn view(a: &Agent) -> NameSyncView {
         },
         error: report.and_then(|s| s.error.clone()),
     }
+}
+
+/// True when a steady-state heartbeat can safely skip `name_sync::reconcile`
+/// because this connection already observed `RenamePropagation::Propagated` for
+/// the exact `(name, revision)` returned by `touch_heartbeat`, AND the device's
+/// sync state is neither `pending` nor `unverified`.
+pub fn can_skip_heartbeat_reconcile(
+    last_reconciled: Option<&(String, i64)>,
+    current_name: &str,
+    report: Option<&DeviceNameState>,
+    rpc_caps: &[String],
+) -> bool {
+    if matches!(state_from_parts(report, rpc_caps), "pending" | "unverified") {
+        return false;
+    }
+    let rev = report.map_or(0, |s| s.revision);
+    matches!(last_reconciled, Some((name, r)) if name == current_name && *r == rev)
 }
 
 pub fn valid_name(name: &str) -> Result<String, ApiError> {
@@ -185,15 +210,37 @@ pub async fn after_change(state: &FleetState, a: &Agent) {
 }
 
 pub async fn reconcile(state: &FleetState, tenant: ObjectId, agent: ObjectId) {
-    if let Ok(a) = state.agents.find_live_in_tenant(tenant, agent).await {
-        // DNS projection can fail after canonical storage and even after the
-        // device ACK. The hook revision gate skips already completed writes.
-        if let Err(error) = state.hooks.agent_renamed(tenant, agent, &a.name).await {
+    let _ = reconcile_for_heartbeat(state, tenant, agent).await;
+}
+
+/// Reconcile DNS label projection and pending device-name intent, returning
+/// `Some((name, revision))` ONLY when DNS propagation succeeded
+/// (`RenamePropagation::Propagated`) and the device no longer needs push
+/// retries (`state` is neither `"pending"` nor `"unverified"`).
+pub async fn reconcile_for_heartbeat(
+    state: &FleetState,
+    tenant: ObjectId,
+    agent: ObjectId,
+) -> Option<(String, i64)> {
+    let a = state.agents.find_live_in_tenant(tenant, agent).await.ok()?;
+    // DNS projection can fail after canonical storage and even after the
+    // device ACK. The hook revision gate skips already completed writes.
+    let propagated = match state.hooks.agent_renamed(tenant, agent, &a.name).await {
+        Ok(meshharbor_core::hooks::RenamePropagation::Propagated(_)) => true,
+        Ok(_) => false,
+        Err(error) => {
             tracing::warn!(%error, "name DNS reconciliation pending");
+            false
         }
-        if matches!(view(&a).state, "pending" | "unverified") {
-            push(state, &a).await;
-        }
+    };
+    let needs_push = matches!(view(&a).state, "pending" | "unverified");
+    if needs_push {
+        push(state, &a).await;
+    }
+    if propagated && !needs_push {
+        Some((a.name, a.name_sync.as_ref().map_or(0, |s| s.revision)))
+    } else {
+        None
     }
 }
 
@@ -230,5 +277,75 @@ pub async fn acknowledge(
         Ok(Some(a)) => broadcast(state, &a).await,
         Ok(None) => {}
         Err(error) => tracing::warn!(%error,"name ACK was not durably recorded"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps_sync() -> Vec<String> {
+        vec![RpcCap::DeviceNameSync.wire().to_string()]
+    }
+
+    #[test]
+    fn heartbeat_reconcile_skips_only_when_synced_and_unchanged() {
+        let synced = DeviceNameState {
+            revision: 3,
+            event_seq: 3,
+            acked_revision: Some(3),
+            error: None,
+        };
+        let memo = ("box-a".to_string(), 3);
+        assert!(can_skip_heartbeat_reconcile(
+            Some(&memo),
+            "box-a",
+            Some(&synced),
+            &caps_sync(),
+        ));
+        // Never skips before first successful propagation on this connection.
+        assert!(!can_skip_heartbeat_reconcile(
+            None,
+            "box-a",
+            Some(&synced),
+            &caps_sync(),
+        ));
+        // Never skips after a rename or revision bump.
+        assert!(!can_skip_heartbeat_reconcile(
+            Some(&memo),
+            "box-b",
+            Some(&synced),
+            &caps_sync(),
+        ));
+        let bumped = DeviceNameState {
+            revision: 4,
+            acked_revision: Some(4),
+            ..synced.clone()
+        };
+        assert!(!can_skip_heartbeat_reconcile(
+            Some(&memo),
+            "box-a",
+            Some(&bumped),
+            &caps_sync(),
+        ));
+        // Never skips when pending or unverified.
+        let pending = DeviceNameState {
+            revision: 3,
+            event_seq: 3,
+            acked_revision: Some(2),
+            error: None,
+        };
+        assert!(!can_skip_heartbeat_reconcile(
+            Some(&memo),
+            "box-a",
+            Some(&pending),
+            &caps_sync(),
+        ));
+        assert!(!can_skip_heartbeat_reconcile(
+            Some(&("box-a".to_string(), 0)),
+            "box-a",
+            None,
+            &caps_sync(),
+        ));
     }
 }

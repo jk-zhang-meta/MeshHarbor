@@ -842,22 +842,20 @@ pub async fn handle_agent_socket(
         if !state.settings.auth.account_approval.enabled {
             std::future::pending::<()>().await;
         }
-        // Deterministically stagger the first probe (0..=1020 ms) so a fleet
-        // reconnecting together does not synchronize its 5 s Mongo reads.
-        let initial_stagger_ms = u64::from(agent_id.bytes()[11]) * 4;
-        if initial_stagger_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(initial_stagger_ms)).await;
+        let watchdog_interval =
+            meshharbor_core::admission::admission_watchdog_interval(&state.settings.app.environment);
+        // Deterministically stagger the first probe so a fleet reconnecting
+        // together does not synchronize its periodic Mongo reads.
+        let initial_stagger =
+            meshharbor_core::admission::watchdog_stagger(agent_id, watchdog_interval);
+        if !initial_stagger.is_zero() {
+            tokio::time::sleep(initial_stagger).await;
         }
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(watchdog_interval).await;
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                crate::auth_agent::accepted_agent(
-                    &state,
-                    &agent_id.to_hex(),
-                    &tenant_id.to_hex(),
-                    None,
-                ),
+                crate::auth_agent::accepted_agent_watchdog(&state, agent_id, tenant_id),
             )
             .await;
             if meshharbor_core::admission::is_authoritative_revocation(
@@ -878,28 +876,30 @@ pub async fn handle_agent_socket(
         }
     };
     let dispatch_loop = async {
+        // Memoize the last `(name, revision)` for which DNS propagation
+        // succeeded and `name_sync` is settled, so steady-state heartbeats do
+        // not re-run 5-6 redundant Mongo reads when nothing changed.
+        // Stored behind `Arc<std::sync::Mutex<_>>` with a generation fence so
+        // an in-flight reconciliation can survive a receive-loop wait timeout
+        // and finish peer DNS propagation cleanly without memoizing stale caps.
+        let reconciled_name_sync: std::sync::Arc<std::sync::Mutex<(u64, Option<(String, i64)>)>> =
+            std::sync::Arc::new(std::sync::Mutex::new((0, None)));
+        let reconcile_in_flight =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Read loop. rc.53: wrapped in `tokio::select!` so the Hub's
         // displacement-cancel notify exits this loop within milliseconds
         // — without the cancel arm, a displaced socket would linger up
         // to one 25 s keepalive interval (auto-fail #3 in v2 plan).
         loop {
             tokio::select! {
-                // `biased` so cancel fires deterministically when both
-                // arms are ready in the same poll cycle. Without this,
-                // tokio's random arm selection could starve the cancel
-                // for several iterations in a hot read loop.
+                // `biased` so cancel fires deterministically when ready, and
+                // inbound buffered frames are consumed BEFORE liveness reaping
+                // (so a transient handler stall never reaps a live socket that
+                // already has a Ping/Heartbeat buffered in TCP).
                 biased;
                 _ = cancel.notified() => {
                     info!(%agent_id, "agent connection cancelled by Hub (replaced by newer); exiting read-loop");
                     break;
-                }
-                _ = liveness.tick() => {
-                    if last_rx.elapsed() > rx_deadline {
-                        warn!(%agent_id, elapsed_s = last_rx.elapsed().as_secs(),
-                            "agent WS receive-liveness deadline exceeded — reaping half-open socket");
-                        break;
-                    }
-                    continue;
                 }
                 maybe_msg = socket_rx.next() => {
                     let Some(msg) = maybe_msg else { break };
@@ -1124,7 +1124,6 @@ pub async fn handle_agent_socket(
                                     ..
                                 } = &parsed
                                 {
-                                    crate::name_sync::reconcile(&state,tenant_id,agent_id).await;
                                     Some((
                                         *active_sessions,
                                         sys.clone(),
@@ -1159,11 +1158,22 @@ pub async fn handle_agent_socket(
                                     // capabilities": the stored blob must be left
                                     // alone, the same rule as `permissions`' own
                                     // `None` vs `Some([])`.
-                                    if let Some(caps) = caps.as_ref()
-                                        && let Err(e) =
-                                            state.agents.update_capabilities(agent_id, caps).await
-                                    {
-                                        warn!(%agent_id, %e, "agent update_capabilities failed");
+                                    if let Some(caps) = caps.as_ref() {
+                                        invalidate_reconcile_memo(&reconciled_name_sync);
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_secs(5),
+                                            state.agents.update_capabilities(agent_id, caps),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(_)) => {}
+                                            Ok(Err(e)) => {
+                                                warn!(%agent_id, %e, "agent update_capabilities failed");
+                                            }
+                                            Err(_) => {
+                                                warn!(%agent_id, "agent update_capabilities timed out");
+                                            }
+                                        }
                                     }
                                     // FR-85 P3 — the device's owner switches remote
                                     // recording on or off while connected, and the
@@ -1306,47 +1316,115 @@ pub async fn handle_agent_socket(
                                             .await;
                                         }
                                     }
-                                    match state
-                                        .agents
-                                        .touch_heartbeat(
-                                            agent_id,
-                                            warm_relay.as_deref(),
-                                            companion_version.as_deref(),
-                                            keep_busy.as_ref(),
-                                        )
-                                        .await
+                                    // Enqueue `touch_heartbeat` + `record_device_edge` onto a
+                                    // per-agent FIFO worker that ALWAYS runs to completion
+                                    // (never cancelling `touch_heartbeat` mid-write and never
+                                    // dropping a committed keep-busy transition), while
+                                    // bounding only the receive-loop wait to 5 s.
+                                    let heartbeat_done = enqueue_agent_heartbeat_write(
+                                        state.clone(),
+                                        tenant_id,
+                                        agent_id,
+                                        warm_relay.clone(),
+                                        companion_version.clone(),
+                                        keep_busy.clone(),
+                                    );
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_secs(5),
+                                        heartbeat_done,
+                                    )
+                                    .await
                                     {
-                                        // FR-92 P7 — the row as it was BEFORE this
-                                        // beat came back with the write: an edge
-                                        // between its brief and this one is a
-                                        // history row (the device's claim). Inline,
-                                        // not spawned: edges are rare, and two
-                                        // beats' edges must land in order.
-                                        //
-                                        // ⚠️ `tenant_id` / `agent_id` are the
-                                        // authenticated socket's, never the frame's.
-                                        Ok(Some(before)) => {
-                                            crate::keep_busy::record_device_edge(
-                                                &state,
-                                                tenant_id,
-                                                agent_id,
-                                                &before,
-                                                keep_busy.as_ref(),
-                                            )
-                                            .await;
+                                        Ok(Ok(Ok(Some(before)))) => {
+                                            let (skip_reconcile, start_gen) = {
+                                                let state_guard = reconciled_name_sync
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                let skip = crate::name_sync::can_skip_heartbeat_reconcile(
+                                                    state_guard.1.as_ref(),
+                                                    &before.name,
+                                                    before.name_sync.as_ref(),
+                                                    &before.rpc_caps,
+                                                );
+                                                (skip, state_guard.0)
+                                            };
+                                            if !skip_reconcile
+                                                && reconcile_in_flight
+                                                    .compare_exchange(
+                                                        false,
+                                                        true,
+                                                        std::sync::atomic::Ordering::AcqRel,
+                                                        std::sync::atomic::Ordering::Acquire,
+                                                    )
+                                                    .is_ok()
+                                            {
+                                                // Detach the actual reconcile task so a 5 s
+                                                // receive-loop wait never cancels rename
+                                                // propagation mid-refan; hold the memo mutex
+                                                // across generation check + store so an
+                                                // intervening invalidation can never race it.
+                                                let st = state.clone();
+                                                let memo_slot = reconciled_name_sync.clone();
+                                                let in_flight = reconcile_in_flight.clone();
+                                                let (done_tx, done_rx) =
+                                                    tokio::sync::oneshot::channel();
+                                                tokio::spawn(async move {
+                                                    let memo =
+                                                        crate::name_sync::reconcile_for_heartbeat(
+                                                            &st, tenant_id, agent_id,
+                                                        )
+                                                        .await;
+                                                    store_reconcile_memo_if_current(
+                                                        &memo_slot,
+                                                        start_gen,
+                                                        memo,
+                                                    );
+                                                    in_flight.store(
+                                                        false,
+                                                        std::sync::atomic::Ordering::Release,
+                                                    );
+                                                    let _ = done_tx.send(());
+                                                });
+                                                if tokio::time::timeout(
+                                                    std::time::Duration::from_secs(5),
+                                                    done_rx,
+                                                )
+                                                .await
+                                                .is_err()
+                                                {
+                                                    warn!(%agent_id, "heartbeat name_sync reconcile slow; continuing propagation in background");
+                                                }
+                                            }
                                         }
-                                        Ok(None) => {
+                                        Ok(Ok(Ok(None))) => {
                                             debug!(%agent_id, "heartbeat for a device row that is gone");
                                         }
-                                        Err(e) => {
+                                        Ok(Ok(Err(e))) => {
+                                            invalidate_reconcile_memo(&reconciled_name_sync);
                                             warn!(%agent_id, %e, "agent touch_heartbeat failed");
+                                        }
+                                        Ok(Err(_)) => {
+                                            invalidate_reconcile_memo(&reconciled_name_sync);
+                                            warn!(%agent_id, "agent heartbeat worker dropped result");
+                                        }
+                                        Err(_) => {
+                                            invalidate_reconcile_memo(&reconciled_name_sync);
+                                            warn!(%agent_id, "agent touch_heartbeat slow; continuing in ordered background worker");
                                         }
                                     }
                                     // C4 stage 2 (PR-B) — the warm leg mirrored onto
                                     // the overlay-node row is `network`'s write
                                     // (FR-69 P5c): its lifecycle does it.
                                     for (_, lc) in &lifecycles {
-                                        lc.heartbeat(&actx, warm_relay.as_deref()).await;
+                                        if tokio::time::timeout(
+                                            std::time::Duration::from_secs(3),
+                                            lc.heartbeat(&actx, warm_relay.as_deref()),
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            warn!(%agent_id, "agent lifecycle heartbeat timed out");
+                                        }
                                     }
                                     if state.settings.stats.enabled {
                                         let unix = std::time::SystemTime::now()
@@ -1362,33 +1440,17 @@ pub async fn handle_agent_socket(
                                             .map(|s| s.links.iter().map(mesh_link_doc).collect())
                                             .unwrap_or_default();
                                         let sys_doc = sys.map(|s| machine_sys_doc(&s, srflx_count));
-                                        if let Err(e) = state
-                                            .stats
-                                            .upsert_machine_sample(
+                                        enqueue_agent_stats_sample(
+                                            state.stats.clone(),
+                                            PendingStatsSample {
                                                 tenant_id,
                                                 agent_id,
                                                 unix,
                                                 active_sessions,
                                                 sys_doc,
-                                            )
-                                            .await
-                                        {
-                                            debug!(%agent_id, %e, "machine sample persist failed");
-                                        }
-                                        // Wave 2 — this agent's view of the
-                                        // mesh, replaced whole (one row per
-                                        // agent). Kept OUT of the minute
-                                        // buckets: it's current-state, not a
-                                        // time series, and the graph reads
-                                        // the newest snapshot per agent.
-                                        if !mesh_links.is_empty()
-                                            && let Err(e) = state
-                                                .stats
-                                                .upsert_mesh_snapshot(tenant_id, agent_id, &mesh_links)
-                                                .await
-                                        {
-                                            debug!(%agent_id, %e, "mesh snapshot persist failed");
-                                        }
+                                                mesh_links,
+                                            },
+                                        );
                                     }
                                     // Phase A-1 — refresh the presence claim, gated
                                     // on STILL holding the hub slot (an admin-kicked
@@ -1397,10 +1459,21 @@ pub async fn handle_agent_socket(
                                     if state.rc_hub.is_agent_online(agent_id)
                                         && let (Some(redis), Some(token)) =
                                             (&state.redis_pubsub, &presence_token)
-                                        && let Err(e) =
-                                            redis.agent_presence_set(&agent_hex, token).await
                                     {
-                                        debug!(%agent_id, %e, "agent presence refresh failed");
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_secs(2),
+                                            redis.agent_presence_set(&agent_hex, token),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(e)) => {
+                                                debug!(%agent_id, %e, "agent presence refresh failed");
+                                            }
+                                            Err(_) => {
+                                                debug!(%agent_id, "agent presence refresh timed out");
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1415,6 +1488,14 @@ pub async fn handle_agent_socket(
                         Ok(Message::Close(_)) | Err(_) => break,
                         _ => {}
                     }
+                }
+                _ = liveness.tick() => {
+                    if last_rx.elapsed() > rx_deadline {
+                        warn!(%agent_id, elapsed_s = last_rx.elapsed().as_secs(),
+                            "agent WS receive-liveness deadline exceeded — reaping half-open socket");
+                        break;
+                    }
+                    continue;
                 }
             }
         }
@@ -3096,7 +3177,7 @@ mod tests {
         // 5. Neither available returns None, and lookup_display_location returns empty default.
         assert_eq!(display_location_ip(None, None, None, now_ms), None);
         let empty_geo = meshharbor_core::user_analytics::GeoIp::open(None);
-        let loc = lookup_display_location(
+    let loc = lookup_display_location(
             &empty_geo,
             Some("192.0.2.10"),
             Some(fresh_seen_ms),
@@ -3108,4 +3189,289 @@ mod tests {
             meshharbor_core::user_analytics::GeoIpLocation::default()
         );
     }
+
+    #[tokio::test]
+    async fn agent_stats_slot_coalesces_and_serializes_newest_sample_last() {
+        let agent_id = ObjectId::new();
+        let tenant_id = ObjectId::new();
+        let slot = stats_slot_for_agent(agent_id);
+        let mk = |unix: i64| PendingStatsSample {
+            tenant_id,
+            agent_id,
+            unix,
+            active_sessions: 0,
+            sys_doc: None,
+            mesh_links: Vec::new(),
+        };
+        // Hold run_lock to simulate an in-flight write while two newer samples arrive.
+        let guard = slot.run_lock.lock().await;
+        slot.stage(mk(100));
+        slot.stage(mk(200));
+        // Latest-wins coalescing replaces 100 with 200 before the next write starts.
+        assert_eq!(slot.take_pending().map(|s| s.unix), Some(200));
+        assert!(slot.take_pending().is_none());
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_write_slot_preserves_strict_fifo_order() {
+        let agent_id = ObjectId::new();
+        let slot = heartbeat_slot_for_agent(agent_id);
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        slot.push(PendingHeartbeatWrite {
+            tenant_id: ObjectId::new(),
+            agent_id,
+            warm_relay: Some("first".to_string()),
+            companion_version: None,
+            keep_busy: None,
+            done_tx: tx1,
+        });
+        slot.push(PendingHeartbeatWrite {
+            tenant_id: ObjectId::new(),
+            agent_id,
+            warm_relay: Some("second".to_string()),
+            companion_version: None,
+            keep_busy: None,
+            done_tx: tx2,
+        });
+        assert_eq!(
+            slot.pop().and_then(|e| e.warm_relay),
+            Some("first".to_string())
+        );
+        assert_eq!(
+            slot.pop().and_then(|e| e.warm_relay),
+            Some("second".to_string())
+        );
+        assert!(slot.pop().is_none());
+    }
+
+    #[test]
+    fn reconcile_memo_invalidation_blocks_stale_store_under_mutex() {
+        let slot = std::sync::Mutex::new((0_u64, None));
+        let start_gen = slot.lock().unwrap().0;
+        invalidate_reconcile_memo(&slot);
+        store_reconcile_memo_if_current(&slot, start_gen, Some(("box-a".to_string(), 1)));
+        assert_eq!(slot.lock().unwrap().1, None);
+        let current_gen = slot.lock().unwrap().0;
+        store_reconcile_memo_if_current(&slot, current_gen, Some(("box-a".to_string(), 1)));
+        assert_eq!(slot.lock().unwrap().1, Some(("box-a".to_string(), 1)));
+    }
+}
+
+fn invalidate_reconcile_memo(slot: &std::sync::Mutex<(u64, Option<(String, i64)>)>) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = guard.0.wrapping_add(1);
+    guard.1 = None;
+}
+
+fn store_reconcile_memo_if_current(
+    slot: &std::sync::Mutex<(u64, Option<(String, i64)>)>,
+    start_gen: u64,
+    memo: Option<(String, i64)>,
+) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 == start_gen {
+        guard.1 = memo;
+    }
+}
+
+struct PendingStatsSample {
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    unix: i64,
+    active_sessions: u8,
+    sys_doc: Option<bson::Document>,
+    mesh_links: Vec<bson::Document>,
+}
+
+struct AgentStatsSlot {
+    pending: std::sync::Mutex<Option<PendingStatsSample>>,
+    run_lock: tokio::sync::Mutex<()>,
+}
+
+impl AgentStatsSlot {
+    fn stage(&self, sample: PendingStatsSample) {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample);
+    }
+
+    fn take_pending(&self) -> Option<PendingStatsSample> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+fn stats_slot_for_agent(agent_id: ObjectId) -> std::sync::Arc<AgentStatsSlot> {
+    static SLOTS: std::sync::LazyLock<
+        dashmap::DashMap<ObjectId, std::sync::Weak<AgentStatsSlot>>,
+    > = std::sync::LazyLock::new(dashmap::DashMap::new);
+    if SLOTS.len() > 512 {
+        SLOTS.retain(|_, w| w.strong_count() > 0);
+    }
+    let mut entry = SLOTS.entry(agent_id).or_default();
+    if let Some(existing) = entry.value().upgrade() {
+        return existing;
+    }
+    let fresh = std::sync::Arc::new(AgentStatsSlot {
+        pending: std::sync::Mutex::new(None),
+        run_lock: tokio::sync::Mutex::new(()),
+    });
+    *entry.value_mut() = std::sync::Arc::downgrade(&fresh);
+    fresh
+}
+
+/// Coalesce and serialize per-agent stats/mesh-snapshot persistence off the WS
+/// receive loop. Keyed by `agent_id` (not connection) and retaining both
+/// `run_lock` and the global 32-slot semaphore permit until each MongoDB write
+/// actually completes or errors (never cancelling an in-flight write early),
+/// so neither buffered heartbeats nor rapid reconnects can ever let an older
+/// snapshot overwrite a newer one.
+fn enqueue_agent_stats_sample(
+    stats: std::sync::Arc<meshharbor_services::dao::stats::StatsDao>,
+    sample: PendingStatsSample,
+) {
+    static STATS_WRITE_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(32)));
+
+    let agent_id = sample.agent_id;
+    let slot = stats_slot_for_agent(agent_id);
+    slot.stage(sample);
+    tokio::spawn(async move {
+        let _run_guard = slot.run_lock.lock().await;
+        while let Some(sample) = slot.take_pending() {
+            let Ok(_permit) = STATS_WRITE_SLOTS.clone().try_acquire_owned() else {
+                debug!(%agent_id, "dropping optional heartbeat stats sample under DB write backpressure");
+                break;
+            };
+            if let Err(e) = stats
+                .upsert_machine_sample(
+                    sample.tenant_id,
+                    sample.agent_id,
+                    sample.unix,
+                    sample.active_sessions,
+                    sample.sys_doc,
+                )
+                .await
+            {
+                debug!(%agent_id, %e, "machine sample persist failed");
+            }
+            if !sample.mesh_links.is_empty()
+                && let Err(e) = stats
+                    .upsert_mesh_snapshot(sample.tenant_id, sample.agent_id, &sample.mesh_links)
+                    .await
+            {
+                debug!(%agent_id, %e, "mesh snapshot persist failed");
+            }
+        }
+    });
+}
+
+type HeartbeatWriteResult =
+    Result<Option<meshharbor_services::dao::agent::HeartbeatBefore>, String>;
+
+struct PendingHeartbeatWrite {
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    warm_relay: Option<String>,
+    companion_version: Option<String>,
+    keep_busy: Option<meshharbor_remote_control::models::KeepBusyBrief>,
+    done_tx: tokio::sync::oneshot::Sender<HeartbeatWriteResult>,
+}
+
+struct AgentHeartbeatSlot {
+    queue: std::sync::Mutex<std::collections::VecDeque<PendingHeartbeatWrite>>,
+    run_lock: tokio::sync::Mutex<()>,
+}
+
+impl AgentHeartbeatSlot {
+    fn push(&self, item: PendingHeartbeatWrite) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(item);
+    }
+
+    fn pop(&self) -> Option<PendingHeartbeatWrite> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+}
+
+fn heartbeat_slot_for_agent(agent_id: ObjectId) -> std::sync::Arc<AgentHeartbeatSlot> {
+    static SLOTS: std::sync::LazyLock<
+        dashmap::DashMap<ObjectId, std::sync::Weak<AgentHeartbeatSlot>>,
+    > = std::sync::LazyLock::new(dashmap::DashMap::new);
+    if SLOTS.len() > 512 {
+        SLOTS.retain(|_, w| w.strong_count() > 0);
+    }
+    let mut entry = SLOTS.entry(agent_id).or_default();
+    if let Some(existing) = entry.value().upgrade() {
+        return existing;
+    }
+    let fresh = std::sync::Arc::new(AgentHeartbeatSlot {
+        queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        run_lock: tokio::sync::Mutex::new(()),
+    });
+    *entry.value_mut() = std::sync::Arc::downgrade(&fresh);
+    fresh
+}
+
+/// Persist `touch_heartbeat` and any resulting keep-busy transition edge
+/// sequentially in strict per-agent FIFO order without cancelling the Mongo
+/// write or dropping committed transitions when the receive loop stops waiting.
+fn enqueue_agent_heartbeat_write(
+    state: FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    warm_relay: Option<String>,
+    companion_version: Option<String>,
+    keep_busy: Option<meshharbor_remote_control::models::KeepBusyBrief>,
+) -> tokio::sync::oneshot::Receiver<HeartbeatWriteResult> {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let slot = heartbeat_slot_for_agent(agent_id);
+    slot.push(PendingHeartbeatWrite {
+        tenant_id,
+        agent_id,
+        warm_relay,
+        companion_version,
+        keep_busy,
+        done_tx,
+    });
+    tokio::spawn(async move {
+        let _run_guard = slot.run_lock.lock().await;
+        while let Some(item) = slot.pop() {
+            let res = state
+                .agents
+                .touch_heartbeat(
+                    item.agent_id,
+                    item.warm_relay.as_deref(),
+                    item.companion_version.as_deref(),
+                    item.keep_busy.as_ref(),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(Some(ref before)) = res {
+                let needs_edge = crate::keep_busy::device_edge(
+                    before.keep_busy.as_ref(),
+                    item.keep_busy.as_ref(),
+                )
+                .is_some()
+                    || (before.keep_busy.is_none()
+                        && item.keep_busy.as_ref().is_some_and(|n| !n.on));
+                if needs_edge {
+                    crate::keep_busy::record_device_edge(
+                        &state,
+                        item.tenant_id,
+                        item.agent_id,
+                        before,
+                        item.keep_busy.as_ref(),
+                    )
+                    .await;
+                }
+            }
+            let _ = item.done_tx.send(res);
+        }
+    });
+    done_rx
 }

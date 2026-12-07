@@ -2,9 +2,133 @@
 //! Optional deployment-wide account admission. Tenant roles cannot approve users.
 use crate::{ApiError, Core};
 use bson::oid::ObjectId;
+use dashmap::DashMap;
 use meshharbor_config::AccountApprovalSettings;
 use meshharbor_db::models::{AccountApprovalState, User};
 use meshharbor_services::auth::Claims;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy)]
+struct CachedUserAdmission {
+    state: AccountApprovalState,
+    deleted: bool,
+    revision: u32,
+}
+
+static USER_ADMISSION_HOT_CACHE: LazyLock<DashMap<ObjectId, (Instant, u64, CachedUserAdmission)>> =
+    LazyLock::new(DashMap::new);
+static USER_ADMISSION_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+
+const MAX_USER_ADMISSION_CACHE_ENTRIES: usize = 4096;
+
+fn hot_cache_ttl_from(environment: &str, override_ms: Option<u64>) -> Duration {
+    let ms = override_ms.unwrap_or_else(|| {
+        if environment.eq_ignore_ascii_case("production") {
+            3_000
+        } else {
+            0
+        }
+    });
+    Duration::from_millis(ms)
+}
+
+pub fn hot_cache_ttl(environment: &str) -> Duration {
+    static OVERRIDE_MS: OnceLock<Option<u64>> = OnceLock::new();
+    let override_ms = *OVERRIDE_MS.get_or_init(|| {
+        std::env::var("MESHHARBOR_HOT_CACHE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    hot_cache_ttl_from(environment, override_ms)
+}
+
+fn admission_watchdog_interval_from(environment: &str, override_secs: Option<u64>) -> Duration {
+    let secs = override_secs
+        .unwrap_or_else(|| {
+            if environment.eq_ignore_ascii_case("production") {
+                15
+            } else {
+                5
+            }
+        })
+        .max(1);
+    Duration::from_secs(secs)
+}
+
+/// Cadence for periodic live-socket admission watchdogs.
+///
+/// Defaults to 15 s in `production` (spreading periodic revocation reads and
+/// avoiding idle Mongo storms on multi-dozen-node fleets) and 5 s in
+/// non-production/test environments so existing watchdog tests keep their 5 s
+/// cadence. Override via `MESHHARBOR_ADMISSION_WATCHDOG_SECS` (minimum 1 s).
+pub fn admission_watchdog_interval(environment: &str) -> Duration {
+    static OVERRIDE_SECS: OnceLock<Option<u64>> = OnceLock::new();
+    let override_secs = *OVERRIDE_SECS.get_or_init(|| {
+        std::env::var("MESHHARBOR_ADMISSION_WATCHDOG_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    admission_watchdog_interval_from(environment, override_secs)
+}
+
+/// Deterministic initial probe stagger for live-socket watchdogs.
+///
+/// When `interval` is > 5 s (production), spreads probes evenly across the
+/// entire interval so a fleet reconnecting together never synchronizes its
+/// Mongo reads. At <= 5 s (tests/dev), keeps the historic 0..=1020 ms stagger
+/// so tight test timeouts remain unaffected.
+pub fn watchdog_stagger(agent_id: ObjectId, interval: Duration) -> Duration {
+    let bucket = u64::from(agent_id.bytes()[11]);
+    let interval_ms = interval.as_millis() as u64;
+    let ms = if interval_ms > 5_000 {
+        (bucket * interval_ms) / 256
+    } else {
+        bucket * 4
+    };
+    Duration::from_millis(ms)
+}
+
+/// Evict one user's cached admission facts after an account approval review
+/// (and advance the invalidation generation so an in-flight read started
+/// before the review cannot backfill stale facts).
+pub fn invalidate_user_admission(user_id: ObjectId) {
+    USER_ADMISSION_CACHE_GEN.fetch_add(1, Ordering::Release);
+    USER_ADMISSION_HOT_CACHE.remove(&user_id);
+}
+
+fn lookup_user_admission_if_current(id: ObjectId, ttl: Duration) -> Option<CachedUserAdmission> {
+    if ttl.is_zero() {
+        return None;
+    }
+    let current_gen = USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire);
+    USER_ADMISSION_HOT_CACHE
+        .get(&id)
+        .filter(|e| e.value().0.elapsed() < ttl && e.value().1 == current_gen)
+        .map(|e| e.value().2)
+}
+
+fn store_user_admission_if_current(
+    id: ObjectId,
+    captured_gen: u64,
+    ttl: Duration,
+    entry: CachedUserAdmission,
+) -> bool {
+    if ttl.is_zero() || USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire) != captured_gen {
+        return false;
+    }
+    if USER_ADMISSION_HOT_CACHE.len() > MAX_USER_ADMISSION_CACHE_ENTRIES {
+        let current_gen = USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire);
+        USER_ADMISSION_HOT_CACHE.retain(|_, (at, g, _)| at.elapsed() < ttl && *g == current_gen);
+    }
+    USER_ADMISSION_HOT_CACHE.insert(id, (Instant::now(), captured_gen, entry));
+    if USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire) != captured_gen {
+        USER_ADMISSION_HOT_CACHE.remove(&id);
+        return false;
+    }
+    true
+}
 
 pub fn owner_id(policy: &AccountApprovalSettings) -> Result<Option<ObjectId>, ApiError> {
     if !policy.enabled {
@@ -55,27 +179,45 @@ pub fn verdict(
     Ok(())
 }
 
-pub fn require_user(core: &Core, user: &User, revision: Option<u32>) -> Result<(), ApiError> {
-    let id = user
-        .id
-        .ok_or_else(|| ApiError::Unauthorized("Account missing identity".into()))?;
+pub fn require_user_facts(
+    core: &Core,
+    id: ObjectId,
+    state: AccountApprovalState,
+    deleted: bool,
+    current_revision: u32,
+    revision: Option<u32>,
+) -> Result<(), ApiError> {
     verdict(
         &core.settings.auth.account_approval,
         id,
-        user.account_approval.state,
-        user.deleted_at.is_some(),
-        user.account_approval.revision,
+        state,
+        deleted,
+        current_revision,
         revision,
     )?;
-    if user.deleted_at.is_some() {
+    if deleted {
         return Err(ApiError::Unauthorized("Account unavailable".into()));
     }
-    if revision.is_some_and(|v| v != user.account_approval.revision) {
+    if revision.is_some_and(|v| v != current_revision) {
         return Err(ApiError::Unauthorized(
             "Account session revoked; sign in again".into(),
         ));
     }
     Ok(())
+}
+
+pub fn require_user(core: &Core, user: &User, revision: Option<u32>) -> Result<(), ApiError> {
+    let id = user
+        .id
+        .ok_or_else(|| ApiError::Unauthorized("Account missing identity".into()))?;
+    require_user_facts(
+        core,
+        id,
+        user.account_approval.state,
+        user.deleted_at.is_some(),
+        user.account_approval.revision,
+        revision,
+    )
 }
 
 pub fn has_verified_account_email(user: &User) -> bool {
@@ -198,6 +340,8 @@ pub async fn authorize_claims(core: &Core, claims: &Claims) -> Result<(), ApiErr
 
 /// Live account gate for delegated credentials. No tenant-wide assumption:
 /// devices are governed by their current owner, enrollment by its issuer.
+/// Always performs a fresh projected Mongo read (zero cache) so initial
+/// HTTP/WS upgrades remain strictly fail-closed with 0 ms staleness.
 pub async fn authorize_user_id(
     core: &Core,
     id: ObjectId,
@@ -206,13 +350,63 @@ pub async fn authorize_user_id(
     if !core.settings.auth.account_approval.enabled {
         return Ok(());
     }
-    let user = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        core.users.base.find_by_id(id),
+    let facts = tokio::time::timeout(
+        Duration::from_secs(3),
+        core.users.find_admission_facts(id),
     )
     .await
     .map_err(|_| ApiError::ServiceUnavailable("Account admission lookup timed out".into()))??;
-    require_user(core, &user, revision)
+    require_user_facts(
+        core,
+        facts.id,
+        facts.account_approval.state,
+        facts.deleted_at.is_some(),
+        facts.account_approval.revision,
+        revision,
+    )
+}
+
+/// Periodic live-socket watchdog variant of [`authorize_user_id`].
+///
+/// Shares a short-TTL (`3 s` in `production`, `0 ms` in tests/non-prod)
+/// projected cache across all sockets owned by the same user so a 25+ device
+/// fleet owned by one user collapses N identical `users` reads down to 1 every
+/// 3 s while preserving same-pod instant invalidation via
+/// [`invalidate_user_admission`] and <= 3 s cross-pod freshness. Never caches
+/// errors or `NotFound`.
+pub async fn authorize_user_id_watchdog(
+    core: &Core,
+    id: ObjectId,
+    revision: Option<u32>,
+) -> Result<(), ApiError> {
+    if !core.settings.auth.account_approval.enabled {
+        return Ok(());
+    }
+    let ttl = hot_cache_ttl(&core.settings.app.environment);
+    if let Some(hit) = lookup_user_admission_if_current(id, ttl) {
+        return require_user_facts(core, id, hit.state, hit.deleted, hit.revision, revision);
+    }
+    let captured_gen = USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire);
+    let facts = tokio::time::timeout(
+        Duration::from_secs(3),
+        core.users.find_admission_facts(id),
+    )
+    .await
+    .map_err(|_| ApiError::ServiceUnavailable("Account admission lookup timed out".into()))??;
+    let entry = CachedUserAdmission {
+        state: facts.account_approval.state,
+        deleted: facts.deleted_at.is_some(),
+        revision: facts.account_approval.revision,
+    };
+    store_user_admission_if_current(id, captured_gen, ttl, entry);
+    require_user_facts(
+        core,
+        facts.id,
+        entry.state,
+        entry.deleted,
+        entry.revision,
+        revision,
+    )
 }
 
 /// Classify a periodic live-socket admission probe outcome.
@@ -357,5 +551,82 @@ mod tests {
         .await;
         assert!(elapsed.is_err());
         assert!(!is_authoritative_revocation(&valid_policy, &elapsed));
+    }
+
+    #[test]
+    fn watchdog_interval_and_hot_cache_ttl_defaults_and_overrides() {
+        assert_eq!(hot_cache_ttl_from("production", None), Duration::from_secs(3));
+        assert_eq!(hot_cache_ttl_from("PRODUCTION", None), Duration::from_secs(3));
+        assert_eq!(hot_cache_ttl_from("development", None), Duration::ZERO);
+        assert_eq!(hot_cache_ttl_from("test", None), Duration::ZERO);
+        assert_eq!(hot_cache_ttl_from("production", Some(0)), Duration::ZERO);
+        assert_eq!(
+            hot_cache_ttl_from("test", Some(2500)),
+            Duration::from_millis(2500)
+        );
+
+        assert_eq!(
+            admission_watchdog_interval_from("production", None),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            admission_watchdog_interval_from("development", None),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            admission_watchdog_interval_from("production", Some(0)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            admission_watchdog_interval_from("test", Some(12)),
+            Duration::from_secs(12)
+        );
+    }
+
+    #[test]
+    fn watchdog_stagger_spreads_across_prod_interval_and_keeps_test_bound() {
+        let mut bytes = [0u8; 12];
+        bytes[11] = 255;
+        let max_id = ObjectId::from_bytes(bytes);
+        assert_eq!(
+            watchdog_stagger(max_id, Duration::from_secs(5)),
+            Duration::from_millis(1020)
+        );
+        let prod_stagger = watchdog_stagger(max_id, Duration::from_secs(15));
+        assert!(prod_stagger >= Duration::from_secs(14));
+        assert!(prod_stagger < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn invalidate_user_admission_removes_entry_and_blocks_stale_fill() {
+        let id = ObjectId::new();
+        let captured_gen = USER_ADMISSION_CACHE_GEN.load(Ordering::Acquire);
+        let entry = CachedUserAdmission {
+            state: AccountApprovalState::Approved,
+            deleted: false,
+            revision: 1,
+        };
+        assert!(store_user_admission_if_current(
+            id,
+            captured_gen,
+            Duration::from_secs(3),
+            entry,
+        ));
+        assert!(USER_ADMISSION_HOT_CACHE.contains_key(&id));
+        invalidate_user_admission(id);
+        assert!(!USER_ADMISSION_HOT_CACHE.contains_key(&id));
+        // A read that started before invalidation must NOT backfill stale facts.
+        assert!(!store_user_admission_if_current(
+            id,
+            captured_gen,
+            Duration::from_secs(3),
+            entry,
+        ));
+        assert!(!USER_ADMISSION_HOT_CACHE.contains_key(&id));
+        // Even if a racing fill inserts a stale generation between invalidation
+        // and its post-insert cleanup, readers MUST reject the stale generation.
+        USER_ADMISSION_HOT_CACHE.insert(id, (Instant::now(), captured_gen, entry));
+        assert!(lookup_user_admission_if_current(id, Duration::from_secs(3)).is_none());
+        USER_ADMISSION_HOT_CACHE.remove(&id);
     }
 }

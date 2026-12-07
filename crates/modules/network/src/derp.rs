@@ -45,7 +45,7 @@
 //! replica — fine for the handful of corp pairs this tier serves.
 use crate::NetworkState;
 use crate::derp_acl::DerpAclCache;
-use crate::overlay::{NodeIdentity, current_node};
+use crate::overlay::{NodeIdentity, current_node_fresh};
 use axum::{
     extract::{
         Query, State, WebSocketUpgrade,
@@ -479,7 +479,7 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
     // Refusals log at INFO: the client marks its mux "up" after merely
     // SENDING the registration frame, so a silent server-side refusal is a
     // both-ends-look-healthy dark window (the split-brain class).
-    let node = match current_node(&state, NodeIdentity::Agent(agent_id)).await {
+    let node = match current_node_fresh(&state, NodeIdentity::Agent(agent_id)).await {
         Some(n) => n,
         None => {
             info!(%agent_id, "derp: registration REFUSED — no overlay node for agent; closing");
@@ -576,14 +576,17 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
     }
     let key_epoch = node.key_epoch;
     let admission_watchdog = async {
-        // Deterministically stagger the first probe (0..=1020 ms) so peers
-        // re-registering together do not synchronize their 5 s Mongo reads.
-        let initial_stagger_ms = u64::from(agent_id.bytes()[11]) * 4;
-        if initial_stagger_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(initial_stagger_ms)).await;
+        let watchdog_interval =
+            meshharbor_core::admission::admission_watchdog_interval(&state.settings.app.environment);
+        // Deterministically stagger the first probe so peers re-registering
+        // together do not synchronize their periodic Mongo reads.
+        let initial_stagger =
+            meshharbor_core::admission::watchdog_stagger(agent_id, watchdog_interval);
+        if !initial_stagger.is_zero() {
+            tokio::time::sleep(initial_stagger).await;
         }
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(watchdog_interval).await;
             if zone_refused() {
                 info!(
                     %agent_id, %network_id, node = %node_hex,
@@ -616,7 +619,15 @@ async fn handle_derp_socket(state: NetworkState, socket: WebSocket, agent_id: Ob
                 return;
             }
             if state.settings.auth.account_approval.enabled {
-                let result = admission_check().await;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    meshharbor_mod_fleet::auth_agent::accepted_agent_watchdog(
+                        &state.fleet,
+                        agent_id,
+                        node.tenant_id,
+                    ),
+                )
+                .await;
                 if meshharbor_core::admission::is_authoritative_revocation(
                     &state.settings.auth.account_approval,
                     &result,

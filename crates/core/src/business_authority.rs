@@ -97,6 +97,18 @@ impl AuthenticatedDevice {
         )
     }
 
+    /// Construct from already-verified live (`deleted_at == null`) projected
+    /// DAO fields without decoding full `Agent` / `TunnelClient` documents.
+    pub fn from_live_parts(
+        kind: DeviceKind,
+        tenant_id: ObjectId,
+        device_id: ObjectId,
+        machine_id: &str,
+        token_generation: u32,
+    ) -> Result<Self, ApiError> {
+        Self::new(kind, tenant_id, Some(device_id), machine_id, token_generation)
+    }
+
     fn new(
         kind: DeviceKind,
         tenant_id: ObjectId,

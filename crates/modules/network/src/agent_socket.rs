@@ -341,13 +341,19 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
 
     /// The device's warm-relay choice mirrored onto its overlay node.
     async fn heartbeat(&self, ctx: &AgentCtx, warm_relay: Option<&str>) {
-        if let Err(e) = self
+        match self
             .state
             .overlay_nodes
             .set_warm_relay_for_agent(ctx.agent_id, warm_relay)
             .await
         {
-            tracing::warn!(agent = %ctx.agent_id, %e, "overlay-node warm-relay mirror failed");
+            Ok(0) => {}
+            Ok(_) => {
+                crate::overlay::invalidate_current_node_for_agent(ctx.agent_id);
+            }
+            Err(e) => {
+                tracing::warn!(agent = %ctx.agent_id, %e, "overlay-node warm-relay mirror failed");
+            }
         }
     }
 

@@ -212,6 +212,7 @@ pub async fn review(
             "Account missing, deleted, or review revision changed".into(),
         ));
     }
+    meshharbor_core::admission::invalidate_user_admission(id);
     // User JWTs are invalidated by the new revision on their next admission check.
     // Existing direct data-plane sessions require explicit network revocation work.
     tracing::info!(reviewer = %owner, user_id = %id, state = ?body.state, "Account admission reviewed");

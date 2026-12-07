@@ -576,6 +576,7 @@ pub async fn renumber(
         .overlay_networks
         .apply_renumber(network_id, &block.cidr, plan.next_host)
         .await?;
+    crate::overlay::invalidate_tenant_overlay_caches(tid);
     info!(
         tenant = %tid, old = %network.cidr, new = %block.cidr, nodes = plan.moves.len(),
         "overlay renumber applied"

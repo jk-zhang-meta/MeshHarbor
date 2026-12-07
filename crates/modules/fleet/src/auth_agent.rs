@@ -318,6 +318,39 @@ pub async fn accepted_agent(
     Ok((agent_id, tenant_id, agent))
 }
 
+/// Lightweight projected twin of [`accepted_agent`] for periodic live-socket
+/// admission watchdogs that discard the `Agent` struct. Reads only the 6
+/// revocation/owner fields (~140 B vs ~5 KB) and uses the shared 3 s
+/// production owner-admission cache in
+/// [`meshharbor_core::admission::authorize_user_id_watchdog`].
+pub async fn accepted_agent_watchdog(
+    fleet: &FleetState,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+) -> Result<(), ApiError> {
+    let facts = fleet
+        .agents
+        .find_admission_facts_in_tenant(tenant_id, agent_id)
+        .await
+        .map_err(|e| match e {
+            meshharbor_services::dao::base::DaoError::NotFound => {
+                tracing::info!(%agent_id, %tenant_id, "refusing agent-authed request: row gone");
+                ApiError::Unauthorized("no such device".to_string())
+            }
+            other => ApiError::Internal(format!("agent lookup: {other}")),
+        })?;
+
+    if let Some(reason) = refusal_reason_parts(facts.deleted_at.is_some(), facts.status) {
+        tracing::info!(%agent_id, %tenant_id, reason, "refusing agent-authed request");
+        return Err(ApiError::Unauthorized(reason.to_string()));
+    }
+
+    meshharbor_core::admission::authorize_user_id_watchdog(&fleet.core, facts.owner_user_id, None)
+        .await?;
+
+    Ok(())
+}
+
 impl<S> FromRequestParts<S> for AuthAgentService
 where
     FleetState: FromRef<S>,

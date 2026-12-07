@@ -445,6 +445,7 @@ pub async fn set_overlay_key_ttl(
         .overlay_nodes
         .set_key_ttl(node_id, payload.key_ttl_secs)
         .await?;
+    crate::overlay::invalidate_current_node_by_id(node_id);
     let now = DateTime::now();
     if !updated.is_key_authorized_at(now) {
         if let Ok(revoked) = state

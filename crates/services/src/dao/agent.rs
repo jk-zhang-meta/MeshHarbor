@@ -17,7 +17,9 @@ pub struct AgentDao {
 
 /// FR-92 P7 — the slice of the agent row a heartbeat read BEFORE it wrote
 /// ([`AgentDao::touch_heartbeat`]): what the device last said about keep
-/// busy, and the name to denormalise into a history row.
+/// busy, the name to denormalise into a history row, and the projected
+/// name-sync state + RPC words so idle heartbeats can skip redundant
+/// `name_sync::reconcile` MongoDB round trips.
 #[derive(Debug, Clone)]
 pub struct HeartbeatBefore {
     /// The previous stored brief; `None` = the device had not said (unknown,
@@ -25,6 +27,37 @@ pub struct HeartbeatBefore {
     pub keep_busy: Option<meshharbor_remote_control::models::KeepBusyBrief>,
     pub name: String,
     pub display_name: Option<String>,
+    pub name_sync: Option<meshharbor_remote_control::models::DeviceNameState>,
+    pub rpc_caps: Vec<String>,
+}
+
+/// Lightweight projected slice of an agent row for admission revocation probes
+/// (~140 B vs ~5 KB full `Agent`). Carries every field checked by
+/// `auth_agent::refusal_reason_parts`, `generation_refusal`, and
+/// `admission::authorize_user_id_watchdog`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AgentAdmissionFacts {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    pub tenant_id: ObjectId,
+    pub owner_user_id: ObjectId,
+    #[serde(default)]
+    pub deleted_at: Option<DateTime>,
+    pub status: AgentStatus,
+    #[serde(default)]
+    pub token_gen: u32,
+}
+
+/// Lightweight projected slice of a live agent row for batched business-zone
+/// resolution during netmap fan-out (~120 B vs ~5 KB full `Agent`).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AgentZoneFacts {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    pub tenant_id: ObjectId,
+    pub machine_id: String,
+    #[serde(default)]
+    pub token_gen: u32,
 }
 
 impl HeartbeatBefore {
@@ -399,6 +432,114 @@ impl AgentDao {
         self.base.find_by_id_in_tenant(tenant_id, agent_id).await
     }
 
+    /// Projected twin of [`Self::find_any_in_tenant`] for periodic admission
+    /// watchdogs that only need revocation/owner facts (~140 B instead of
+    /// decoding the full ~5 KB `Agent` document). Returns tombstones too so
+    /// deleted rows still map to `refusal_reason` rather than `NotFound`.
+    pub async fn find_admission_facts_in_tenant(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> DaoResult<AgentAdmissionFacts> {
+        self.base
+            .collection()
+            .clone_with_type::<AgentAdmissionFacts>()
+            .find_one(doc! { "_id": agent_id, "tenant_id": tenant_id })
+            .projection(doc! {
+                "_id": 1,
+                "tenant_id": 1,
+                "owner_user_id": 1,
+                "deleted_at": 1,
+                "status": 1,
+                "token_gen": 1,
+            })
+            .await?
+            .ok_or(super::base::DaoError::NotFound)
+    }
+
+    /// Lightweight projected lookup for `owner_user_id` used by hot overlay
+    /// ACL/source resolution instead of decoding the full ~5 KB `Agent`.
+    pub async fn find_owner_user_id(&self, id: ObjectId) -> DaoResult<ObjectId> {
+        #[derive(serde::Deserialize)]
+        struct OwnerProjection {
+            owner_user_id: ObjectId,
+        }
+
+        self.base
+            .collection()
+            .clone_with_type::<OwnerProjection>()
+            .find_one(doc! { "_id": id })
+            .projection(doc! { "_id": 0, "owner_user_id": 1 })
+            .await?
+            .map(|row| row.owner_user_id)
+            .ok_or(super::base::DaoError::NotFound)
+    }
+
+    /// Batched projected lookup for `owner_user_id` across a set of agents
+    /// (one `$in` query instead of N per-recipient reads during netmap fan-out).
+    pub async fn find_owner_user_ids(
+        &self,
+        ids: &[ObjectId],
+    ) -> DaoResult<HashMap<ObjectId, ObjectId>> {
+        #[derive(serde::Deserialize)]
+        struct OwnerRow {
+            #[serde(rename = "_id")]
+            id: ObjectId,
+            owner_user_id: ObjectId,
+        }
+
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut cursor = self
+            .base
+            .collection()
+            .clone_with_type::<OwnerRow>()
+            .find(doc! { "_id": { "$in": ids } })
+            .projection(doc! { "_id": 1, "owner_user_id": 1 })
+            .await?;
+        use futures::TryStreamExt;
+        let mut out = HashMap::with_capacity(ids.len());
+        while let Some(row) = cursor.try_next().await? {
+            out.insert(row.id, row.owner_user_id);
+        }
+        Ok(out)
+    }
+
+    /// Batched projected lookup of live (`deleted_at: null`) agent identity
+    /// facts for business-zone resolution during a single netmap fan-out.
+    pub async fn find_live_zone_facts_in_tenant(
+        &self,
+        tenant_id: ObjectId,
+        ids: &[ObjectId],
+    ) -> DaoResult<HashMap<ObjectId, AgentZoneFacts>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut cursor = self
+            .base
+            .collection()
+            .clone_with_type::<AgentZoneFacts>()
+            .find(doc! {
+                "_id": { "$in": ids },
+                "tenant_id": tenant_id,
+                "deleted_at": null,
+            })
+            .projection(doc! {
+                "_id": 1,
+                "tenant_id": 1,
+                "machine_id": 1,
+                "token_gen": 1,
+            })
+            .await?;
+        use futures::TryStreamExt;
+        let mut out = HashMap::with_capacity(ids.len());
+        while let Some(row) = cursor.try_next().await? {
+            out.insert(row.id, row);
+        }
+        Ok(out)
+    }
+
     /// The filter every ADMIN-driven setter below writes through: this row,
     /// in this tenant, and LIVE (#1821). The routes look the device up live
     /// first; this closes the window between that read and the write, and
@@ -629,7 +770,13 @@ impl AgentDao {
             .collection()
             .clone_with_type::<Document>()
             .find_one_and_update(doc! { "_id": agent_id }, update)
-            .projection(doc! { "keep_busy": 1, "name": 1, "display_name": 1 })
+            .projection(doc! {
+                "keep_busy": 1,
+                "name": 1,
+                "display_name": 1,
+                "name_sync": 1,
+                "capabilities.rpc": 1,
+            })
             .return_document(mongodb::options::ReturnDocument::Before)
             .await?;
         Ok(before.map(|d| HeartbeatBefore {
@@ -641,6 +788,20 @@ impl AgentDao {
                 .and_then(|b| bson::from_document(b.clone()).ok()),
             name: d.get_str("name").unwrap_or_default().to_string(),
             display_name: d.get_str("display_name").ok().map(str::to_string),
+            name_sync: d
+                .get_document("name_sync")
+                .ok()
+                .and_then(|b| bson::from_document(b.clone()).ok()),
+            rpc_caps: d
+                .get_document("capabilities")
+                .ok()
+                .and_then(|c| c.get_array("rpc").ok())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }))
     }
 
