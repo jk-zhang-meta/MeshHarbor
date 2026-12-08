@@ -160,7 +160,10 @@ pub(crate) fn filter_component_releases(
 ///
 /// Stable sort ⇒ everything else keeps GitHub's relative order.
 fn order_assets_daemon_first(assets: &mut [AgentReleaseAsset]) {
-    assets.sort_by_key(|a| a.name.to_lowercase().starts_with("meshharbor-desktop-"));
+    assets.sort_by_key(|a| {
+        let lower = a.name.to_lowercase();
+        lower.starts_with("meshharbor-desktop-") || lower.starts_with("meshharbor-desktop_")
+    });
 }
 
 // ─── installer download proxy ─────────────────────────────────────────────────
@@ -429,6 +432,24 @@ mod tests {
                 "meshharbor-agent-0.4.16-aarch64-unknown-linux-gnu.deb",
                 "meshharbor-agent-0.4.16-x86_64-unknown-linux-gnu.deb",
             ]
+        );
+
+        // cargo-deb underscore spelling (`meshharbor-desktop_0.5.6_amd64.deb` vs
+        // `meshharbor_0.5.6_amd64.deb`) must sort daemon first too.
+        let mut deb_assets = vec![
+            asset("meshharbor-agent_0.5.6_arm64.deb"),
+            asset("meshharbor-desktop_0.5.6_amd64.deb"),
+            asset("meshharbor_0.5.6_amd64.deb"),
+        ];
+        order_assets_daemon_first(&mut deb_assets);
+        let picked_amd64 = deb_assets
+            .iter()
+            .find(|x| x.name.ends_with("_amd64.deb"))
+            .unwrap();
+        assert_eq!(picked_amd64.name, "meshharbor_0.5.6_amd64.deb");
+        assert_eq!(
+            deb_assets.last().unwrap().name,
+            "meshharbor-desktop_0.5.6_amd64.deb"
         );
     }
 

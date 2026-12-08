@@ -206,9 +206,9 @@ else
         echo "error: --keep-config applies to --uninstall only" >&2
         exit 1
     fi
+    [ -n "$ROLE" ] || ROLE=daemon
     case "$ROLE" in
         daemon|tunnel) ;;
-        "") echo "error: --role daemon|tunnel is required" >&2; usage ;;
         *) echo "error: unknown role '$ROLE' (expected daemon|tunnel)" >&2; exit 1 ;;
     esac
     if [ "$RELAY_SERVER" = 1 ] && { [ "$ROLE" != daemon ] || [ "$SYSTEM" != 1 ]; }; then
@@ -373,10 +373,35 @@ asset_field_for() {
     # Objects are comma-separated; split them onto lines first so one
     # grep can anchor name + field within a single asset object.
     tr '{' '\n' < "$json_file" \
-        | grep '"name":"[^"]*'"$name_pattern"'"' \
+        | grep -E '"name":"[^"]*'"$name_pattern"'"' \
         | grep -o '"'"$field"'":"[^"]*"' \
         | head -n 1 \
         | sed 's/^"'"$field"'":"//; s/"$//'
+}
+
+# Positive daemon-asset match mirroring updater::is_daemon_asset so cargo-deb
+# `_amd64.deb` / `_arm64.deb` lookups never pick `meshharbor-desktop_*`.
+daemon_asset_field_for() {
+    json_file="$1"; name_pattern="$2"; field="$3"
+    tr '{' '\n' < "$json_file" \
+        | grep -E '"name":"(meshharbor[-_][0-9]|meshharbor-agent|meshharbord)[^"]*'"$name_pattern"'"' \
+        | grep -o '"'"$field"'":"[^"]*"' \
+        | head -n 1 \
+        | sed 's/^"'"$field"'":"//; s/"$//'
+}
+
+# Install a local .deb and pull missing distro shared libraries (e.g. libxcb-shm0)
+# via apt-get. Fresh WSL/cloud images often have empty apt lists, so refresh
+# indexes before `apt-get -f install` so apt resolves deps instead of removing
+# the package.
+install_deb_with_deps() {
+    pkg_file="$1"
+    if sudo dpkg -i "$pkg_file"; then
+        return 0
+    fi
+    say "installing missing package dependencies via apt-get"
+    sudo apt-get update -qq || true
+    sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get -f install -y
 }
 
 download() {
@@ -544,8 +569,8 @@ install_daemon_linux() {
     # SUSE / Arch it downloads and then fails — so those hosts take the
     # self-contained tarball.
     case "$(uname -m)" in
-        x86_64|amd64)   arch=x86_64 ;;
-        aarch64|arm64)  arch=aarch64 ;;
+        x86_64|amd64)   arch=x86_64;  deb_arch=amd64 ;;
+        aarch64|arm64)  arch=aarch64; deb_arch=arm64 ;;
         *) echo "error: unsupported Linux architecture $(uname -m)" >&2; exit 1 ;;
     esac
     if command -v dpkg >/dev/null 2>&1 || command -v apt-get >/dev/null 2>&1; then
@@ -555,17 +580,21 @@ install_daemon_linux() {
     fi
     say "host: linux/$arch, installing the .$fmt"
 
-    pattern="${arch}-unknown-linux-gnu\\.${fmt}"
-    url="$(asset_field_for "$releases" "$pattern" browser_download_url)"
-    digest="$(asset_field_for "$releases" "$pattern" digest)"
+    if [ "$fmt" = deb ]; then
+        pattern="(${arch}-unknown-linux-gnu|_${deb_arch})\\.deb"
+    else
+        pattern="${arch}-unknown-linux-gnu\\.tar\\.gz"
+    fi
+    url="$(daemon_asset_field_for "$releases" "$pattern" browser_download_url)"
+    digest="$(daemon_asset_field_for "$releases" "$pattern" digest)"
     if [ -z "$url" ] && [ "$fmt" = deb ]; then
         # A Debian host whose .deb is missing still installs via the tarball
         # rather than treating an absent artifact as a dead end.
         say "no .deb for ${arch} in this release — falling back to the tarball"
         fmt=tar.gz
         pattern="${arch}-unknown-linux-gnu\\.tar\\.gz"
-        url="$(asset_field_for "$releases" "$pattern" browser_download_url)"
-        digest="$(asset_field_for "$releases" "$pattern" digest)"
+        url="$(daemon_asset_field_for "$releases" "$pattern" browser_download_url)"
+        digest="$(daemon_asset_field_for "$releases" "$pattern" digest)"
     fi
     [ -n "$url" ] || { echo "error: no linux/${arch} .${fmt} asset in the latest agent release" >&2; exit 1; }
     deb="$STAGE/meshharbord.${fmt}"
@@ -599,7 +628,7 @@ install_daemon_linux() {
             sudo dpkg -i "$deb" # no package-manager download/fallback in local mode
             LOCAL_PACKAGE_STATE=command-succeeded
         else
-            sudo dpkg -i "$deb" || sudo apt-get -f install -y
+            install_deb_with_deps "$deb"
         fi
     else
         say "installing the meshharbord daemon (tarball — sudo required)"
@@ -619,6 +648,15 @@ install_daemon_linux() {
         sudo tar --no-same-owner --no-overwrite-dir -xzf "$deb" --strip-components=1 -C /
         sudo test -x /usr/bin/meshharbord || { echo "error: tarball did not install /usr/bin/meshharbord" >&2; exit 1; }
         repair_tarball_owners
+    fi
+
+    if ! /usr/bin/meshharbord --version >/dev/null 2>&1; then
+        daemon_err="$(/usr/bin/meshharbord --version 2>&1 || true)"
+        echo "error: /usr/bin/meshharbord cannot run after install${daemon_err:+: $daemon_err}" >&2
+        if command -v ldd >/dev/null 2>&1 && [ -x /usr/bin/meshharbord ]; then
+            ldd /usr/bin/meshharbord 2>/dev/null | grep 'not found' >&2 || true
+        fi
+        exit 1
     fi
 
     [ "$LOCAL_MODE" != 1 ] || check_local_cli_after_package
@@ -1106,7 +1144,7 @@ desktop_install() {
         *.deb)
             # `apt-get -f install` pulls webkit2gtk / GTK / appindicator when
             # dpkg reports them missing, which on a fresh desktop it usually will.
-            sudo dpkg -i "$1" || sudo apt-get -f install -y
+            install_deb_with_deps "$1"
             ;;
         *.rpm)
             # The package is ours and its sha256 is checked by the caller;
@@ -1166,7 +1204,11 @@ install_desktop_linux() {
         return 0
     fi
 
-    desktop_pattern="meshharbor-desktop-.*${arch}-unknown-linux-gnu\\.${desktop_ext}"
+    if [ "$desktop_ext" = deb ]; then
+        desktop_pattern="meshharbor-desktop[-_][^\"/]*(${arch}-unknown-linux-gnu|_${deb_arch})\\.deb"
+    else
+        desktop_pattern="meshharbor-desktop[-_][^\"/]*${arch}-unknown-linux-gnu\\.${desktop_ext}"
+    fi
     desktop_url="$(asset_field_for "$releases" "$desktop_pattern" browser_download_url)"
     if [ -z "$desktop_url" ]; then
         say "no meshharbor-desktop .${desktop_ext} for ${arch} in this release — skipping the companion"

@@ -1094,9 +1094,11 @@ fn host_has_debian_tooling() -> bool {
 // finds its own `.deb` through it. Deletable once no such release is a candidate.
 // Locked by `pick_linux_asset_takes_the_renamed_daemon_deb`. docs/fr/FR-46
 fn is_daemon_asset(lower_name: &str) -> bool {
-    // MeshHarbor: `meshharbor-<version>-…`, never `meshharbor-desktop-…`.
+    // MeshHarbor: `meshharbor-<version>-…` or cargo-deb `meshharbor_<version>_…`,
+    // never `meshharbor-desktop-…` / `meshharbor-desktop_…`.
     let meshharbor = lower_name
         .strip_prefix("meshharbor-")
+        .or_else(|| lower_name.strip_prefix("meshharbor_"))
         .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
     meshharbor
         || lower_name.starts_with("meshharbor-agent")
@@ -7682,12 +7684,34 @@ mod tests {
         // cargo-deb's own spelling, as old releases carry it, still counts.
         // RETIRED-NAME-ANCHOR(4): same published-asset surface as above. docs/fr/FR-21
         assert!(is_daemon_asset("meshharbord_0.4.15-1_amd64.deb"));
+        assert!(is_daemon_asset("meshharbor_0.5.6_amd64.deb"));
+        assert!(is_daemon_asset("meshharbor-agent_0.5.6_arm64.deb"));
         assert!(is_daemon_asset(
             "meshharbor-agent-0.4.15-x86_64-unknown-linux-gnu.tar.gz"
         ));
         assert!(!is_daemon_asset(
             "meshharbor-desktop-0.4.15-x86_64-unknown-linux-gnu.deb"
         ));
+        assert!(!is_daemon_asset("meshharbor-desktop_0.5.6_amd64.deb"));
+
+        let release_0_5_6 = vec![
+            mk("meshharbor-0.5.6-x86_64-unknown-linux-gnu.tar.gz"),
+            mk("meshharbor-agent_0.5.6_arm64.deb"),
+            mk("meshharbor-desktop_0.5.6_amd64.deb"),
+            mk("meshharbor_0.5.6_amd64.deb"),
+        ];
+        assert_eq!(
+            pick_linux_asset(&release_0_5_6, x86, true)
+                .expect("must pick cargo-deb amd64 package over tarball")
+                .name,
+            "meshharbor_0.5.6_amd64.deb"
+        );
+        assert_eq!(
+            pick_linux_asset(&release_0_5_6, &["aarch64", "arm64"], true)
+                .expect("must pick cargo-deb arm64 package")
+                .name,
+            "meshharbor-agent_0.5.6_arm64.deb"
+        );
     }
 
     /// FR-46 (#1051): the daemon's published asset is named `meshharbord-…` from

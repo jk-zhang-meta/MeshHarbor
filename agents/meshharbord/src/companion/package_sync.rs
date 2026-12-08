@@ -105,12 +105,19 @@ pub(crate) fn pick_asset<'a>(
     arch_tokens: &[&str],
     db: PkgDb,
 ) -> Option<&'a GithubAsset> {
-    let suffix = format!("-unknown-linux-gnu.{}", db.ext());
+    let gnu_suffix = format!("-unknown-linux-gnu.{}", db.ext());
+    let deb_suffix = format!(".{}", db.ext());
     assets.iter().find(|a| {
         let name = a.name.to_ascii_lowercase();
-        name.starts_with("meshharbor-desktop-")
-            && name.ends_with(&suffix)
-            && arch_tokens.iter().any(|t| name.contains(t))
+        let is_companion =
+            name.starts_with("meshharbor-desktop-") || name.starts_with("meshharbor-desktop_");
+        let ext_ok = name.ends_with(&gnu_suffix)
+            || (matches!(db, PkgDb::Dpkg)
+                && name.ends_with(&deb_suffix)
+                && arch_tokens
+                    .iter()
+                    .any(|t| name.ends_with(&format!("_{t}.deb"))));
+        is_companion && ext_ok && arch_tokens.iter().any(|t| name.contains(t))
     })
 }
 
@@ -604,6 +611,17 @@ mod tests {
             name(pick_asset(&assets, &arm, PkgDb::Dpkg)).as_deref(),
             Some("meshharbor-desktop-0.4.147-aarch64-unknown-linux-gnu.deb")
         );
+        // cargo-deb underscore naming (`meshharbor-desktop_0.5.6_amd64.deb`).
+        let deb_assets = [
+            asset("meshharbor_0.5.6_amd64.deb"),
+            asset("meshharbor-desktop_0.5.6_amd64.deb.asc"),
+            asset("meshharbor-desktop_0.5.6_amd64.deb"),
+        ];
+        assert_eq!(
+            name(pick_asset(&deb_assets, &x86, PkgDb::Dpkg)).as_deref(),
+            Some("meshharbor-desktop_0.5.6_amd64.deb")
+        );
+        assert_eq!(name(pick_asset(&deb_assets, &arm, PkgDb::Dpkg)), None);
         // Never the daemon's own package, never a sidecar, never another arch.
         for db in [PkgDb::Dpkg, PkgDb::Rpm] {
             for tokens in [&x86[..], &arm[..]] {
