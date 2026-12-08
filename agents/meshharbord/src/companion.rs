@@ -1321,6 +1321,17 @@ async fn refresh_inner(respawn: RespawnContext) -> Result<()> {
     if dest.exists() && recorded.as_deref() == Some(own_version) {
         return Ok(());
     }
+    // MSI-bundled desktop EXE: already at our version even before any sidecar
+    // marker exists (or after an MSI upgrade left an older marker on disk).
+    // Stamp the marker and skip the redundant download + tray restart.
+    if dest.exists() && embedded_pe_product_version(&dest).as_deref() == Some(own_version) {
+        let _ = std::fs::write(&marker, own_version);
+        tracing::info!(
+            version = own_version,
+            "desktop companion already matches daemon version (MSI-bundled)"
+        );
+        return Ok(());
+    }
     tracing::info!(
         own = own_version,
         recorded = recorded.as_deref().unwrap_or("<none>"),
@@ -1885,6 +1896,157 @@ mod swap_tests {
             }
         ));
         assert!(!m.calls.contains(&"respawn"));
+    }
+}
+
+/// Read `StringFileInfo\...\ProductVersion` out of a Windows PE's `.rsrc`
+/// section (`VS_VERSION_INFO` block) without linking `version.dll`.
+/// Returns `None` on non-PE files or missing/malformed version resources.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn embedded_pe_product_version(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?) as u64;
+    file.seek(SeekFrom::Start(pe_off)).ok()?;
+    let mut coff = [0u8; 24];
+    file.read_exact(&mut coff).ok()?;
+    if &coff[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sections = u16::from_le_bytes(coff[6..8].try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(coff[20..22].try_into().ok()?) as u64;
+    if num_sections == 0 || num_sections > 96 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(pe_off + 24 + opt_size)).ok()?;
+    let mut sec_buf = vec![0u8; num_sections * 40];
+    file.read_exact(&mut sec_buf).ok()?;
+    let (raw_size, raw_ptr) = sec_buf.chunks_exact(40).find_map(|s| {
+        if &s[0..8] == b".rsrc\0\0\0" {
+            let size = u32::from_le_bytes(s[16..20].try_into().ok()?) as usize;
+            let ptr = u32::from_le_bytes(s[20..24].try_into().ok()?) as u64;
+            Some((size, ptr))
+        } else {
+            None
+        }
+    })?;
+    if raw_size == 0 || raw_size > 16 * 1024 * 1024 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(raw_ptr)).ok()?;
+    let mut rsrc = vec![0u8; raw_size];
+    file.read_exact(&mut rsrc).ok()?;
+    parse_vs_version_product_version(&rsrc)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn parse_vs_version_product_version(rsrc: &[u8]) -> Option<String> {
+    const VS_KEY: &[u8] = b"V\0S\0_\0V\0E\0R\0S\0I\0O\0N\0_\0I\0N\0F\0O\0\0\0";
+    const FIXED_SIG: [u8; 4] = 0xFEEF_04BDu32.to_le_bytes();
+    const PV_KEY: &[u8] = b"P\0r\0o\0d\0u\0c\0t\0V\0e\0r\0s\0i\0o\0n\0\0\0";
+
+    let mut search_from = 0usize;
+    while let Some(rel) = rsrc[search_from..]
+        .windows(VS_KEY.len())
+        .position(|w| w == VS_KEY)
+    {
+        let key_pos = search_from + rel;
+        search_from = key_pos + 2;
+        if key_pos < 6 {
+            continue;
+        }
+        let block_start = key_pos - 6;
+        let block_len = u16::from_le_bytes([rsrc[block_start], rsrc[block_start + 1]]) as usize;
+        if block_len < 64 || block_start + block_len > rsrc.len() {
+            continue;
+        }
+        let block = &rsrc[block_start..block_start + block_len];
+        let sig_window = block.len().min(64);
+        if !block[..sig_window]
+            .windows(4)
+            .any(|w| w == FIXED_SIG.as_slice())
+        {
+            continue;
+        }
+        if let Some(pv_pos) = block.windows(PV_KEY.len()).position(|w| w == PV_KEY) {
+            if pv_pos < 6 {
+                continue;
+            }
+            let val_wchars = u16::from_le_bytes([block[pv_pos - 4], block[pv_pos - 3]]) as usize;
+            let val_type = u16::from_le_bytes([block[pv_pos - 2], block[pv_pos - 1]]);
+            if val_type != 1 || val_wchars == 0 || val_wchars > 128 {
+                continue;
+            }
+            let mut val_off = (pv_pos + PV_KEY.len() + 3) & !3;
+            if val_off + val_wchars * 2 > block.len() {
+                continue;
+            }
+            let mut units = Vec::with_capacity(val_wchars);
+            for _ in 0..val_wchars {
+                let u = u16::from_le_bytes([block[val_off], block[val_off + 1]]);
+                val_off += 2;
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            if let Ok(s) = String::from_utf16(&units) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod pe_version_tests {
+    use super::parse_vs_version_product_version;
+
+    #[test]
+    fn extracts_utf16_product_version_from_vs_version_info() {
+        let mut block = Vec::new();
+        block.extend_from_slice(&[0, 0, 52, 0, 0, 0]);
+        for u in "VS_VERSION_INFO\0".encode_utf16() {
+            block.extend_from_slice(&u.to_le_bytes());
+        }
+        while block.len() % 4 != 0 {
+            block.push(0);
+        }
+        block.extend_from_slice(&0xFEEF_04BDu32.to_le_bytes());
+        block.resize(block.len() + 48, 0);
+        let value_units: Vec<u16> = "0.5.6\0".encode_utf16().collect();
+        let entry_start = block.len();
+        block.extend_from_slice(&[0, 0]);
+        block.extend_from_slice(&(value_units.len() as u16).to_le_bytes());
+        block.extend_from_slice(&1u16.to_le_bytes());
+        for u in "ProductVersion\0".encode_utf16() {
+            block.extend_from_slice(&u.to_le_bytes());
+        }
+        while block.len() % 4 != 0 {
+            block.push(0);
+        }
+        for u in &value_units {
+            block.extend_from_slice(&u.to_le_bytes());
+        }
+        let entry_len = (block.len() - entry_start) as u16;
+        block[entry_start..entry_start + 2].copy_from_slice(&entry_len.to_le_bytes());
+        let total_len = block.len() as u16;
+        block[0..2].copy_from_slice(&total_len.to_le_bytes());
+
+        assert_eq!(
+            parse_vs_version_product_version(&block).as_deref(),
+            Some("0.5.6")
+        );
+        assert_eq!(parse_vs_version_product_version(b"not a resource"), None);
     }
 }
 

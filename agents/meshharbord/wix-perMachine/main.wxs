@@ -180,6 +180,21 @@
                             Action='set'
                             System='yes' />
                     </Component>
+                    <!-- Desktop companion (meshharbor-desktop.exe): bundled directly in the
+                         MSI so fresh perMachine installs have the tray/UI on disk immediately
+                         beside meshharbord.exe without needing install.ps1 or prior enrollment.
+                         Also cleans companion.rs sidecar markers on uninstall. -->
+                    <Component Id='DesktopExe' Guid='A7B3C5D1-8E2F-49A0-B6C4-1D8E7F3A2B95' Win64='yes'>
+                        <File
+                            Id='meshharbor_desktop_exe'
+                            Name='meshharbor-desktop.exe'
+                            DiskId='1'
+                            KeyPath='yes'
+                            Source='target\release\meshharbor-desktop.exe' />
+                        <RemoveFile Id='RemoveDesktopVersion' Name='meshharbor-desktop.exe.version' On='uninstall' />
+                        <RemoveFile Id='RemoveDesktopOld' Name='meshharbor-desktop.exe.old' On='uninstall' />
+                        <RemoveFile Id='RemoveDesktopNew' Name='meshharbor-desktop.exe.new' On='uninstall' />
+                    </Component>
                     <Component Id='LicenseTxt' Guid='7F506C34-8B4E-503D-9F6E-AF3D4F607B15' Win64='yes'>
                         <File
                             Id='license_txt'
@@ -217,7 +232,8 @@
                          carried 1.12 MiB of dead weight). Import tables:
                          meshharbord.exe needs msvcp140 + vcruntime140 +
                          vcruntime140_1, mh.exe needs vcruntime140,
-                         meshharbor-desktop.exe needs no CRT, and msvcp140.dll
+                         meshharbor-desktop.exe needs vcruntime140 +
+                         vcruntime140_1, and msvcp140.dll
                          itself pulls only the two vcruntime DLLs. The dropped
                          six (concrt140, vccorlib140, msvcp140_1, msvcp140_2,
                          msvcp140_atomic_wait, msvcp140_codecvt_ids) are
@@ -313,6 +329,7 @@
             <ComponentRef Id='AgentExe' />
             <!-- P4b: tunnel CLI + system-PATH append. -->
             <ComponentRef Id='TunnelExe' />
+            <ComponentRef Id='DesktopExe' />
             <ComponentRef Id='LicenseTxt' />
             <ComponentRef Id='ReadmeTxt' />
             <ComponentRef Id='WintunDll' />

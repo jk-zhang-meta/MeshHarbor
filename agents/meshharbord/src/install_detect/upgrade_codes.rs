@@ -46,4 +46,21 @@ mod tests {
         let wix = include_str!("../../wix-perMachine/main.wxs");
         assert_eq!(extract_upgrade_code(wix), PERMACHINE_UPGRADE_CODE);
     }
+
+    #[test]
+    fn both_windows_msis_bundle_desktop_companion() {
+        for (label, wix) in [
+            ("perUser", include_str!("../../wix/main.wxs")),
+            ("perMachine", include_str!("../../wix-perMachine/main.wxs")),
+        ] {
+            assert!(
+                wix.contains("Name='meshharbor-desktop.exe'"),
+                "{label} MSI must bundle meshharbor-desktop.exe so fresh installs can launch"
+            );
+            assert!(
+                wix.contains("<ComponentRef Id='DesktopExe' />"),
+                "{label} MSI Complete feature must reference DesktopExe"
+            );
+        }
+    }
 }

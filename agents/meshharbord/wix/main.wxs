@@ -184,6 +184,28 @@
                                 Action='set'
                                 System='no' />
                         </Component>
+                        <!-- Desktop companion (meshharbor-desktop.exe): bundled directly in the
+                             MSI so fresh Windows installs can launch the Start Menu shortcut
+                             immediately without requiring prior enrollment or install.ps1 to
+                             fetch it first. Also cleans companion.rs sidecar markers on
+                             uninstall. HKCU KeyPath like siblings (ICE38, user-profile dir). -->
+                        <Component Id='DesktopExe' Guid='9A4E2F10-6C8B-4D3E-A71F-3E5B9D2C8A14'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\MeshHarbor\Agent'
+                                Name='installed_desktop'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
+                            <File
+                                Id='meshharbor_desktop_exe'
+                                Name='meshharbor-desktop.exe'
+                                DiskId='1'
+                                Source='target\release\meshharbor-desktop.exe' />
+                            <RemoveFile Id='RemoveDesktopVersion' Name='meshharbor-desktop.exe.version' On='uninstall' />
+                            <RemoveFile Id='RemoveDesktopOld' Name='meshharbor-desktop.exe.old' On='uninstall' />
+                            <RemoveFile Id='RemoveDesktopNew' Name='meshharbor-desktop.exe.new' On='uninstall' />
+                        </Component>
                         <Component Id='LicenseTxt' Guid='4B1D2E80-6F3C-4B2A-9E1D-7A2B3C4D5E6F'>
                             <RegistryValue
                                 Root='HKCU'
@@ -238,10 +260,10 @@
                              rc.363 and carried 1.12 MiB of dead weight). The
                              import tables say msvcp140 + vcruntime140 +
                              vcruntime140_1 and nothing else: meshharbord.exe
-                             imports all three, mh.exe imports
-                             vcruntime140, meshharbor-desktop.exe imports no CRT
-                             at all, and msvcp140.dll itself pulls only the two
-                             vcruntime DLLs. concrt140, vccorlib140,
+                             imports all three, mh.exe imports vcruntime140,
+                             meshharbor-desktop.exe imports vcruntime140 +
+                             vcruntime140_1, and msvcp140.dll itself pulls only
+                             the two vcruntime DLLs. concrt140, vccorlib140,
                              msvcp140_1, msvcp140_2, msvcp140_atomic_wait and
                              msvcp140_codecvt_ids are satellite DLLs that a
                              consuming binary imports DIRECTLY when it uses the
@@ -293,8 +315,9 @@
                              opened a console window of log lines, and closing
                              it ended the daemon. The daemon itself runs from
                              the logon task (RegisterAutostart), windowless.
-                             The app lives beside the daemon (the daemon fetches
-                             it from the release; install.ps1 places it). -->
+                             The app ships in this MSI right beside the daemon
+                             (DesktopExe component) so fresh installs launch
+                             immediately on first click. -->
                         <Shortcut
                             Id='AgentShortcut'
                             Name='MeshHarbor'
@@ -327,6 +350,7 @@
             <ComponentRef Id='AgentExe' />
             <!-- P4b: tunnel CLI + user-PATH append. -->
             <ComponentRef Id='TunnelExe' />
+            <ComponentRef Id='DesktopExe' />
             <ComponentRef Id='LicenseTxt' />
             <ComponentRef Id='ReadmeTxt' />
             <ComponentRef Id='WintunDll' />
