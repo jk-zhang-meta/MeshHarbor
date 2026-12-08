@@ -178,6 +178,8 @@ fn main() {
             commands::cmd_check_update,
             commands::cmd_apply_update,
             commands::cmd_service_install,
+            commands::cmd_service_start,
+            commands::cmd_retire_stale_primary,
             commands::cmd_service_uninstall,
             commands::cmd_service_status,
             // FR-84 D3 — Apply now.

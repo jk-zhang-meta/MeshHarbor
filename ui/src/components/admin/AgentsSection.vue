@@ -186,6 +186,19 @@
                 aria-hidden="true"
               />
               <span class="font-weight-medium">{{ deviceLabel(item) }}</span>
+              <v-btn
+                v-if="deviceCopyName(item)"
+                :icon="copiedAgentId === `name:${item.id}` ? 'mdi-check' : 'mdi-content-copy'"
+                size="x-small"
+                variant="text"
+                density="compact"
+                :color="copiedAgentId === `name:${item.id}` ? 'success' : undefined"
+                class="ml-1 device-loc-copy"
+                data-testid="device-copy-name-btn"
+                @click.stop="copyAgentId(deviceCopyName(item), `name:${item.id}`)"
+                :aria-label="$t('mh.dev.copyNameFor', { name: deviceCopyName(item) })"
+                :title="copiedAgentId === `name:${item.id}` ? $t('mh.dev.copied') : $t('mh.dev.copyNameTip', { name: deviceCopyName(item) })"
+              />
               <DeviceNameSyncStatus v-if="item.kind === 'agent' && item.name_sync" :sync="item.name_sync" class="ml-2" />
               <!-- FR-51 — the vanishing must never be a surprise: this device
                    removes itself (reaped after silence; immediately on a clean
@@ -254,16 +267,6 @@
               >
                 {{ gpuDetectedHint(item) }}
               </v-chip>
-              <v-btn
-                :icon="copiedAgentId === item.id ? 'mdi-check' : 'mdi-content-copy'"
-                size="x-small"
-                variant="text"
-                :color="copiedAgentId === item.id ? 'success' : undefined"
-                class="ml-1"
-                @click="copyAgentId(item.id)"
-                :aria-label="$t('mh.dev.copyIdFor', { name: deviceLabel(item) })"
-                :title="copiedAgentId === item.id ? $t('mh.dev.copied') : $t('mh.dev.copyId')"
-              />
             </div>
             <div class="text-caption text-medium-emphasis d-flex align-center flex-nowrap">
               <!-- The machine-reported title collapses away by default once a
@@ -273,6 +276,17 @@
               <span class="agent-id-preview mh-mono" :title="$t('mh.dev.deviceIdTitle', { id: item.id })">
                 id: {{ shortId(item.id) }}
               </span>
+              <v-btn
+                :icon="copiedAgentId === item.id ? 'mdi-check' : 'mdi-content-copy'"
+                size="x-small"
+                variant="text"
+                density="compact"
+                :color="copiedAgentId === item.id ? 'success' : undefined"
+                class="ml-1 device-loc-copy"
+                @click="copyAgentId(item.id)"
+                :aria-label="$t('mh.dev.copyIdFor', { name: deviceLabel(item) })"
+                :title="copiedAgentId === item.id ? $t('mh.dev.copied') : $t('mh.dev.copyId')"
+              />
               <span class="mx-1">·</span>
               <span class="mh-mono" :title="`${$t('mh.dev.machineId')}: ${item.machine_id}`">{{ shortId(item.machine_id) }}</span>
               <span v-if="item.version" class="mh-mono"> · v{{ item.version }}</span>
@@ -669,6 +683,19 @@
                   <div class="flex-grow-1 device-card__head">
                     <div class="font-weight-medium text-break">
                       {{ deviceLabel(item) }}
+                      <v-btn
+                        v-if="!xs && deviceCopyName(item)"
+                        :icon="copiedAgentId === `name:${item.id}` ? 'mdi-check' : 'mdi-content-copy'"
+                        size="x-small"
+                        variant="text"
+                        density="compact"
+                        :color="copiedAgentId === `name:${item.id}` ? 'success' : undefined"
+                        class="ml-1 device-loc-copy"
+                        data-testid="device-copy-name-btn"
+                        @click.stop="copyAgentId(deviceCopyName(item), `name:${item.id}`)"
+                        :aria-label="$t('mh.dev.copyNameFor', { name: deviceCopyName(item) })"
+                        :title="copiedAgentId === `name:${item.id}` ? $t('mh.dev.copied') : $t('mh.dev.copyNameTip', { name: deviceCopyName(item) })"
+                      />
                       <v-icon
                         v-if="xs && !isCardOpen(item)"
                         size="x-small"
@@ -1728,6 +1755,10 @@ function reconcileNameRows() {
 onUnmounted(() => {
   window.removeEventListener('ws:reconnected', reconcileNameRows)
   document.removeEventListener('visibilitychange', reconcileNameRows)
+  if (copiedAgentIdTimer !== null) {
+    clearTimeout(copiedAgentIdTimer)
+    copiedAgentIdTimer = null
+  }
 })
 
 watch(gridKind, () => {
@@ -2708,10 +2739,30 @@ function closeEnrollDialog() {
  * the tooltip (the full id is rendered in the row's `title`
  * attribute, so a long-hover surfaces it natively).
  */
-async function copyAgentId(id: string) {
+function deviceCopyName(item: DeviceRow): string {
+  return (item.name || '').trim() || (item.display_name || '').trim()
+}
+
+async function copyAgentId(value: string, key = value) {
+  if (!value) return
   try {
-    await navigator.clipboard.writeText(id)
-    copiedAgentId.value = id
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+    } else if (typeof document !== 'undefined' && document.body && typeof document.execCommand === 'function') {
+      const ta = document.createElement('textarea')
+      ta.value = value
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      ta.remove()
+      if (!ok) throw new Error('execCommand copy failed')
+    } else {
+      return
+    }
+    copiedAgentId.value = key
     if (copiedAgentIdTimer !== null) {
       clearTimeout(copiedAgentIdTimer)
     }

@@ -730,9 +730,11 @@ async fn handle_overlay_join(
             // drop the guard immediately and refuse `KeyUnauthorized`.
             match await_with_join_budget(
                 join_deadline,
-                state
-                    .overlay_nodes
-                    .find_same_machine_rejected_key_node(network_id, &machine_id, &wg_public_key),
+                state.overlay_nodes.find_same_machine_rejected_key_node(
+                    network_id,
+                    &machine_id,
+                    &wg_public_key,
+                ),
             )
             .await
             {
@@ -785,9 +787,11 @@ async fn handle_overlay_join(
     }
 
     // Temporary devices: the node carries its invitation's mark FROM ITS
-    // INSERT, so no netmap ever ships it unmarked. Fails CLOSED.
+    // INSERT, so no netmap ever ships it unmarked. Fails CLOSED regardless of
+    // `native_device_invite_enabled`: disabling new invitations must never
+    // drop isolation for already-enrolled temporary devices.
     let temporary_mark = match &node_ref {
-        NodeRef::Agent { agent_id } if state.settings.auth.native_device_invite_enabled => {
+        NodeRef::Agent { agent_id } => {
             match await_with_join_budget(
                 join_deadline,
                 meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, *agent_id),
@@ -1128,7 +1132,9 @@ async fn handle_overlay_join(
     )
     .await
     {
-        Ok(Ok(Some(network))) if join_access_revision.is_none_or(|r| network.auth_revision == r) => {
+        Ok(Ok(Some(network)))
+            if join_access_revision.is_none_or(|r| network.auth_revision == r) =>
+        {
             network
         }
         Err(()) => {
@@ -1291,20 +1297,28 @@ async fn handle_overlay_join(
         Some((all, joiner_zone, lines, shaped))
     })
     .await;
-    let (all, joiner_zone, lines, ShapedNetmap { acl, self_src: joiner_src, peers }) =
-        match pre_shaping {
-            Ok(Some(v)) => v,
-            Ok(None) => return,
-            Err(()) => {
-                drop(tenant_join_guard.take());
-                refuse(
-                    OverlayJoinRefusal::StoreUnavailable,
-                    "overlay join timed out during shaping; retry".into(),
-                )
-                .await;
-                return;
-            }
-        };
+    let (
+        all,
+        joiner_zone,
+        lines,
+        ShapedNetmap {
+            acl,
+            self_src: joiner_src,
+            peers,
+        },
+    ) = match pre_shaping {
+        Ok(Some(v)) => v,
+        Ok(None) => return,
+        Err(()) => {
+            drop(tenant_join_guard.take());
+            refuse(
+                OverlayJoinRefusal::StoreUnavailable,
+                "overlay join timed out during shaping; retry".into(),
+            )
+            .await;
+            return;
+        }
+    };
     // GEO-05 — a device that roamed into the other zone ends here, on its
     // rejoin: its sessions that no longer fit are revoked at once rather
     // than at expiry. Under `warn` only once its zone is known, so a late
@@ -1314,31 +1328,6 @@ async fn handle_overlay_join(
         NodeRef::TunnelClient { tunnel_client_id } => *tunnel_client_id,
     };
     crate::org_relay::recheck_zones(state, identity_id, "zone_changed").await;
-
-    // FR-40 — stamp what this device PRESENTED, as verified above, onto its
-    // agent row: the server's own record of the device's current overlay
-    // public key, and the half of a rotation the control plane can vouch for
-    // (a `rc:agent.key_rotated` report is a claim; this join is the proof).
-    // Stamped on every join, not only after a rotation, so the dashboard can
-    // always show the key. Best-effort, off the netmap path.
-    if let NodeIdentity::Agent(agent_id) = ident {
-        let identity = meshharbor_remote_control::models::OverlayIdentity {
-            public_key: self_node.wg_public_key.clone(),
-            key_epoch: self_node.key_epoch,
-            joined_at: bson::DateTime::now(),
-        };
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = st
-                .fleet
-                .agents
-                .record_overlay_identity(tenant_id, agent_id, &identity)
-                .await
-            {
-                warn!(%tenant_id, %agent_id, %e, "overlay.join: overlay_identity write failed");
-            }
-        });
-    }
 
     if let Some(id) = self_node.id {
         state.admission_nodes.insert(id, self_node.clone());
@@ -1481,11 +1470,14 @@ async fn handle_overlay_join(
     let mut peer_deltas: Vec<(&OverlayNode, ServerMsg)> = Vec::with_capacity(all.len());
     for peer in all.iter().filter(|n| n.id != self_node.id) {
         let peer_id = peer.id.unwrap_or_default();
-        let peer_src = peer_sources.get(&peer_id).cloned().unwrap_or(OverlaySource {
-            node_id: peer_id,
-            owner_user_id: None,
-            role_ids: Vec::new(),
-        });
+        let peer_src = peer_sources
+            .get(&peer_id)
+            .cloned()
+            .unwrap_or(OverlaySource {
+                node_id: peer_id,
+                owner_user_id: None,
+                role_ids: Vec::new(),
+            });
         // The shaped peer here is the JOINER, whose identity we already have.
         let joiner_ingress = peer_identity_required(&acl, peer, &self_node).then_some(&joiner_src);
         // U2 — this recipient's edge is `peer → self_node` (the joiner).
@@ -1554,7 +1546,7 @@ async fn handle_overlay_join(
 
     // Full netmap → joiner, then deltas → peers, under `tenant_join_guard` so
     // no later join can overtake this revision's publication.
-    let mut needs_retry = !send_to_node_checked(
+    let self_sent = send_to_node_checked(
         state,
         &self_node,
         ServerMsg::OverlayNetmap {
@@ -1599,6 +1591,13 @@ async fn handle_overlay_join(
         true,
     )
     .await;
+    // FR-40 + live invite readiness — record BOTH the current-connection netmap
+    // delivery receipt (`netmap_delivered_connection_id`) and `overlay_identity`
+    // ONLY once the joiner's full netmap was actually sent.
+    if self_sent {
+        stamp_join_netmap_delivered(state, tenant_id, &self_node, Some(connection_id)).await;
+    }
+    let mut needs_retry = !self_sent;
 
     for (peer, delta) in peer_deltas {
         if !send_to_node_checked(state, peer, delta, true).await {
@@ -1989,6 +1988,14 @@ async fn try_complete_join_netmap(
     {
         return false;
     }
+    let delivered_conn = access.map(|(c, _)| c.to_string()).or_else(|| {
+        if let NodeRef::Agent { agent_id } = self_node.node_ref {
+            state.org_relay.live_conn(agent_id)
+        } else {
+            None
+        }
+    });
+    stamp_join_netmap_delivered(state, tenant_id, &self_node, delivered_conn.as_deref()).await;
     let mut all_peers_delivered = true;
     for (peer, delta) in peer_deltas {
         if !send_to_node_checked(state, peer, delta, true).await {
@@ -2011,6 +2018,54 @@ async fn try_complete_join_netmap(
         maybe_sync_serving_relay_backbone(state, &self_node, Some(&lines.network_zones)).await;
     }
     true
+}
+
+async fn stamp_join_netmap_delivered(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    self_node: &OverlayNode,
+    connection_id: Option<&str>,
+) {
+    if let (Some(node_id), Some(conn)) = (self_node.id, connection_id)
+        && !conn.is_empty()
+    {
+        let origin = state.pod.origin();
+        let _ = state
+            .core
+            .db
+            .collection::<bson::Document>("overlay_nodes")
+            .update_one(
+                bson::doc! {
+                    "_id": node_id,
+                    "deleted_at": bson::Bson::Null,
+                    "access_connection_id": conn,
+                    "access_connection_origin": &origin,
+                },
+                bson::doc! { "$set": {
+                    "netmap_delivered_connection_id": conn,
+                    "netmap_delivered_origin": &origin,
+                } },
+            )
+            .await;
+    }
+    if let NodeRef::Agent { agent_id } = self_node.node_ref {
+        let identity = meshharbor_remote_control::models::OverlayIdentity {
+            public_key: self_node.wg_public_key.clone(),
+            key_epoch: self_node.key_epoch,
+            joined_at: bson::DateTime::now(),
+        };
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = st
+                .fleet
+                .agents
+                .record_overlay_identity(tenant_id, agent_id, &identity)
+                .await
+            {
+                warn!(%tenant_id, %agent_id, %e, "overlay.join: overlay_identity write failed");
+            }
+        });
+    }
 }
 
 async fn maybe_sync_serving_relay_backbone(
@@ -2090,9 +2145,7 @@ fn netcheck_fanout_unchanged(
     caps: meshharbor_remote_control::signaling::CapVectorWire,
 ) -> bool {
     previous.is_some_and(|p| {
-        p.caps == Some(caps)
-            && fresh_caps(p).is_some()
-            && matches!(p.status, AgentStatus::Online)
+        p.caps == Some(caps) && fresh_caps(p).is_some() && matches!(p.status, AgentStatus::Online)
     })
 }
 
@@ -3952,7 +4005,7 @@ async fn personal_owner(
 }
 
 /// Reserve the authority generation BEFORE reading any capability inputs.
-async fn reserve_access_revision(
+pub(crate) async fn reserve_access_revision(
     state: &NetworkState,
     tenant_id: ObjectId,
 ) -> anyhow::Result<Option<u64>> {
@@ -3984,17 +4037,37 @@ async fn store_access_projection(
         return Ok(None);
     };
     let owner = personal_owner(state, agent_id).await?;
-    let grant = if state.settings.auth.native_device_invite_enabled {
-        meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-            .await
-            .map_err(|e| anyhow::anyhow!("temporary-device lookup: {e:?}"))?
-    } else {
-        None
+    // Always enforce existing temporary grants regardless of the issuance flag.
+    let grant = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("temporary-device lookup: {e:?}"))?;
+    let mark = match grant.as_ref().map(temporary_mark_of) {
+        Some(m) => Some(m),
+        None => match node.temporary.clone() {
+            Some(existing) => {
+                // If an interrupted staged `make_temporary` conversion or a
+                // `make_permanent` promotion already ended/deleted the invite
+                // row, clear the stale mark so the ordinary device is not left
+                // restricted. Fail closed on DB errors or live in-flight
+                // `STATE_REDEEMED` stages.
+                match meshharbor_mod_fleet::device_invite::invite_row_state(
+                    &state.fleet,
+                    existing.invite_id,
+                )
+                .await
+                {
+                    Ok(None) => None,
+                    Ok(Some((ref st, _, _)))
+                        if st == meshharbor_mod_fleet::device_invite::STATE_ENDED =>
+                    {
+                        None
+                    }
+                    _ => Some(existing),
+                }
+            }
+            None => None,
+        },
     };
-    let mark = grant
-        .as_ref()
-        .map(temporary_mark_of)
-        .or(node.temporary.clone());
     access_projection_pause(state, agent_id).await;
     anyhow::ensure!(
         state
@@ -4017,16 +4090,34 @@ async fn store_access_projection(
         set.insert("access_process_instance", instance);
         set.insert("supports_invite_deadlines", supports_deadlines);
         update.insert("$unset",bson::doc! {"access_applied_connection_id":"","access_applied_origin":"",
-            "access_applied_auth_revision":"","access_applied_epoch":"","access_sent_auth_revision":"","access_sent_epoch":""});
+            "access_applied_auth_revision":"","access_applied_epoch":"","access_sent_auth_revision":"","access_sent_epoch":"","netmap_delivered_connection_id":"","netmap_delivered_origin":""});
     }
     update.insert("$set", set);
     let id = node
         .id
         .ok_or_else(|| anyhow::anyhow!("overlay node missing id"))?;
-    let committed=state.overlay_nodes.base.collection().update_one(bson::doc! {
-        "_id":id,"tenant_id":tenant_id,"deleted_at":null,
-        "$or":[{"access_projection_revision":{"$exists":false}},{"access_projection_revision":{"$lt":revision as i64}}]
-    },update).await?;
+    // Fence against a concurrent staged `make_temporary` mark that landed
+    // AFTER we read `node.temporary == None` (even if our join reserved a
+    // higher revision): when writing `temporary = None`, require the node to
+    // still hold the same `temporary` state we read.
+    let mut filter = bson::doc! {
+        "_id": id,
+        "tenant_id": tenant_id,
+        "deleted_at": null,
+        "$or": [
+            { "access_projection_revision": { "$exists": false } },
+            { "access_projection_revision": { "$lt": revision as i64 } },
+        ],
+    };
+    if mark.is_none() {
+        filter.insert("temporary", bson::to_bson(&node.temporary)?);
+    }
+    let committed = state
+        .overlay_nodes
+        .base
+        .collection()
+        .update_one(filter, update)
+        .await?;
     anyhow::ensure!(
         committed.matched_count == 1,
         "stale access projection writer rejected"
@@ -4417,9 +4508,9 @@ pub async fn refan_tenant_authority_local(state: &NetworkState, tenant_id: Objec
             .current_auth_revision(tenant_id)
             .await
         {
-            Ok(ctx_rev) => Some(
-                build_fan_batch_context(state, iso, tenant_id, ctx_rev, &nodes).await,
-            ),
+            Ok(ctx_rev) => {
+                Some(build_fan_batch_context(state, iso, tenant_id, ctx_rev, &nodes).await)
+            }
             Err(_) => None,
         };
         for n in &nodes {
@@ -4578,7 +4669,41 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
         .unwrap_or("policy_sync");
     if reason == "agent_access_changed" {
         if let Err(error) = refresh_access_projection(state, tid, auth_revision).await {
-            warn!(%tid, %error, "capability policy sync failed on receiving pod; no apply acknowledgement");
+            warn!(%tid, %error, "capability policy sync failed on receiving pod; scheduling persistent catch-up retry");
+            // Keep one deduplicated background catch-up loop per tenant until
+            // this receiving pod succeeds against the latest authority revision
+            // (so peers on this pod never retain stale policy even across
+            // prolonged transient outages).
+            static RECEIVER_RETRY_INFLIGHT: std::sync::LazyLock<
+                dashmap::DashSet<(String, ObjectId)>,
+            > = std::sync::LazyLock::new(dashmap::DashSet::new);
+            let retry_key = (state.pod.origin(), tid);
+            if RECEIVER_RETRY_INFLIGHT.insert(retry_key.clone()) {
+                let retry_state = state.clone();
+                tokio::spawn(async move {
+                    let mut delay_secs: u64 = 1;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                        let Ok(cur_rev) = retry_state
+                            .overlay_networks
+                            .current_auth_revision(tid)
+                            .await
+                        else {
+                            delay_secs = (delay_secs * 2).min(30);
+                            continue;
+                        };
+                        match refresh_access_projection(&retry_state, tid, cur_rev).await {
+                            Ok(_) => {
+                                RECEIVER_RETRY_INFLIGHT.remove(&retry_key);
+                                break;
+                            }
+                            Err(_) => {
+                                delay_secs = (delay_secs * 2).min(30);
+                            }
+                        }
+                    }
+                });
+            }
             return;
         }
         if let Some(aid) = ctrl
@@ -5348,9 +5473,9 @@ pub fn invalidate_current_node_by_id(node_id: ObjectId) {
 
 pub fn invalidate_current_node_for_agent(agent_id: ObjectId) {
     CURRENT_NODE_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    CURRENT_NODE_HOT_CACHE.retain(|_, (_, _, n)| {
-        !matches!(n.node_ref, NodeRef::Agent { agent_id: id } if id == agent_id)
-    });
+    CURRENT_NODE_HOT_CACHE.retain(
+        |_, (_, _, n)| !matches!(n.node_ref, NodeRef::Agent { agent_id: id } if id == agent_id),
+    );
 }
 
 pub fn invalidate_agent_freshness(agent_id: ObjectId) {

@@ -366,11 +366,14 @@ describe('RC/RDP Phase C — RdpFallbackCard & rdpFallback rules', () => {
         on: (k: string, fn: (v: unknown) => void) => {
           ;(listeners[k] ||= []).push(fn)
         },
-        get: () => ({
-          available: true,
-          orgs: [{ label: 'primary', primary: true }],
-          peers: [],
-        }),
+        get: (k?: string) =>
+          k === 'status'
+            ? { enrolled: true, personal_enrolled: true }
+            : {
+                available: true,
+                orgs: [{ label: 'primary', primary: true }],
+                peers: [],
+              },
         currentView: () => 'devices',
         Mesh: {
           create: () => ({
@@ -566,7 +569,10 @@ describe('RC/RDP Phase C — RdpFallbackCard & rdpFallback rules', () => {
         hide: (el: HTMLElement | null) => el && (el.hidden = true),
         fmtRelative: () => 'just now',
         on: () => undefined,
-        get: () => ({ available: true, orgs: [{ label: 'primary', primary: true }], peers: [] }),
+        get: (k?: string) =>
+          k === 'status'
+            ? { enrolled: true, personal_enrolled: true }
+            : { available: true, orgs: [{ label: 'primary', primary: true }], peers: [] },
         currentView: () => 'devices',
         Mesh: { create: () => ({ render: () => undefined }) },
       }

@@ -169,8 +169,9 @@ impl TestApp {
             .expect("the org's plan is set");
     }
 
-    /// Seed a full tenant with admin + member users, and 3 rooms.
-    pub async fn seed_tenant(&self, slug: &str) -> SeededTenant {
+    /// Seed a tenant with admin + member users (no chat rooms). Use this for
+    /// 0.5.0+ fleet/network/invite tests that do not mount the retired rooms module.
+    pub async fn seed_tenant_users(&self, slug: &str) -> SeededTenant {
         let tenant_name = format!("{} Corp", slug);
 
         // Register admin (creates tenant)
@@ -250,6 +251,21 @@ impl TestApp {
                 .expect("Failed to add member to tenant");
         }
 
+        SeededTenant {
+            tenant_id,
+            tenant_slug: slug.to_string(),
+            admin,
+            member,
+            rooms: Vec::new(),
+        }
+    }
+
+    /// Seed a full tenant with admin + member users, and 3 rooms.
+    pub async fn seed_tenant(&self, slug: &str) -> SeededTenant {
+        let mut seeded = self.seed_tenant_users(slug).await;
+        let tenant_id = seeded.tenant_id.clone();
+        let admin = &seeded.admin;
+
         // Create rooms
         let room_names = ["general", "engineering", "random"];
         let mut rooms = Vec::new();
@@ -291,12 +307,7 @@ impl TestApp {
             });
         }
 
-        SeededTenant {
-            tenant_id,
-            tenant_slug: slug.to_string(),
-            admin,
-            member,
-            rooms,
-        }
+        seeded.rooms = rooms;
+        seeded
     }
 }

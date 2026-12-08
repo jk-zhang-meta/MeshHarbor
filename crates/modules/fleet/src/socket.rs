@@ -377,6 +377,7 @@ pub async fn handle_agent_socket(
         info!(%agent_id, refused = refused_claims.len(), "rc session claims refused at the hello");
     }
     state.rc_hub.set_agent_ssh_support(agent_id, supports_ssh);
+    state.local_agent_conns.insert(agent_id, conn_id.clone());
     // FR-94 — equality-matched: `exec` is its prefix (see the word's doc).
     state
         .rc_hub
@@ -842,8 +843,9 @@ pub async fn handle_agent_socket(
         if !state.settings.auth.account_approval.enabled {
             std::future::pending::<()>().await;
         }
-        let watchdog_interval =
-            meshharbor_core::admission::admission_watchdog_interval(&state.settings.app.environment);
+        let watchdog_interval = meshharbor_core::admission::admission_watchdog_interval(
+            &state.settings.app.environment,
+        );
         // Deterministically stagger the first probe so a fleet reconnecting
         // together does not synchronize its periodic Mongo reads.
         let initial_stagger =
@@ -884,8 +886,7 @@ pub async fn handle_agent_socket(
         // and finish peer DNS propagation cleanly without memoizing stale caps.
         let reconciled_name_sync: std::sync::Arc<std::sync::Mutex<(u64, Option<(String, i64)>)>> =
             std::sync::Arc::new(std::sync::Mutex::new((0, None)));
-        let reconcile_in_flight =
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reconcile_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Read loop. rc.53: wrapped in `tokio::select!` so the Hub's
         // displacement-cancel notify exits this loop within milliseconds
         // — without the cancel arm, a displaced socket would linger up
@@ -1543,6 +1544,9 @@ pub async fn handle_agent_socket(
             .rc_hub
             .unregister_agent(agent_id, Some(&registered_tx))
     });
+    state
+        .local_agent_conns
+        .remove_if(&agent_id, |_, v| v == &conn_id);
     pump.abort();
     // FR-69 P5c — the holders learn whether this removal was ours: `network`
     // runs the overlay leave only then (rc.307 B — a displaced connection's
@@ -3177,7 +3181,7 @@ mod tests {
         // 5. Neither available returns None, and lookup_display_location returns empty default.
         assert_eq!(display_location_ip(None, None, None, now_ms), None);
         let empty_geo = meshharbor_core::user_analytics::GeoIp::open(None);
-    let loc = lookup_display_location(
+        let loc = lookup_display_location(
             &empty_geo,
             Some("192.0.2.10"),
             Some(fresh_seen_ms),
@@ -3296,14 +3300,16 @@ impl AgentStatsSlot {
     }
 
     fn take_pending(&self) -> Option<PendingStatsSample> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
 fn stats_slot_for_agent(agent_id: ObjectId) -> std::sync::Arc<AgentStatsSlot> {
-    static SLOTS: std::sync::LazyLock<
-        dashmap::DashMap<ObjectId, std::sync::Weak<AgentStatsSlot>>,
-    > = std::sync::LazyLock::new(dashmap::DashMap::new);
+    static SLOTS: std::sync::LazyLock<dashmap::DashMap<ObjectId, std::sync::Weak<AgentStatsSlot>>> =
+        std::sync::LazyLock::new(dashmap::DashMap::new);
     if SLOTS.len() > 512 {
         SLOTS.retain(|_, w| w.strong_count() > 0);
     }

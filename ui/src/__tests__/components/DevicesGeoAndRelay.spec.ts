@@ -716,6 +716,19 @@ describe('Logical Network Zones, Per-Device Zone Assignment & Admin-Only Relay R
     expect(relayChips).toHaveLength(1)
     expect(relayChips[0]!.text()).toBe('Relay · active')
 
+    const copyNameBtns = wrapper.findAll('[data-testid="device-copy-name-btn"]')
+    expect(copyNameBtns.length).toBeGreaterThanOrEqual(2)
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    await copyNameBtns[0]!.trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('siat45')
+    expect(copyNameBtns[0]!.find('.mdi-check').exists()).toBe(true)
+    expect(copyNameBtns[1]!.find('.mdi-check').exists()).toBe(false)
+
     // Flip caller to non-ADMINISTRATOR (DEFAULT_ADMIN) -> Relay badge disappears immediately while zone chips stay
     tenantStore.myPermissions = DEFAULT_ADMIN
     await flushPromises()

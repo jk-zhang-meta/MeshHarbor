@@ -124,6 +124,16 @@ function findButtons(root, out = []) {
   return out;
 }
 
+function collectText(root) {
+  if (!root) return '';
+  let s = String(root.textContent || '');
+  for (const c of root.children || []) {
+    if (typeof c === 'string') s += ' ' + c;
+    else s += ' ' + collectText(c);
+  }
+  return s;
+}
+
 function createHarness(invokeHandler, initialHash) {
   const byId = new Map();
   const docEvents = {};
@@ -143,12 +153,14 @@ function createHarness(invokeHandler, initialHash) {
   // Seed core IDs touched by app/onboarding/overview/devices/gpu.
   for (const id of [
     'brand-version', 'conn-dot', 'conn-label',
-    'login-card', 'join-card', 'join-code', 'btn-join', 'join-pending',
-    'held-invitations', 'refresh-invitations', 'onboard-reenroll-note',
+    'login-card', 'join-card', 'join-code', 'join-device-name', 'join-feedback',
+    'btn-join', 'join-pending', 'join-preview', 'join-progress',
+    'held-card', 'held-invitations', 'refresh-invitations', 'onboard-reenroll-note',
     'enroll-form', 'server', 'device-name', 'token', 'btn-enroll', 'enroll-result',
     'btn-login', 'login-pending',
     'ov-not-enrolled', 'ov-invited-only', 'ov-btn-signin-own', 'ov-attention',
-    'ov-attention-msg', 'ov-attention-path', 'ov-attention-reenroll',
+    'ov-attention-msg', 'ov-attention-path', 'ov-attention-reenroll', 'ov-attention-retire',
+    'ov-invites-card', 'ov-invites-list', 'ov-invites-chip', 'ov-invites-manage',
     'ov-enrolled-chip', 'ov-server', 'ov-app-version', 'ov-service', 'ov-name',
     'ov-link', 'ov-daemon-version', 'ov-ip', 'ov-counts-label', 'ov-counts',
     'ov-dns-label', 'ov-dns', 'ov-open-web-actions', 'ov-btn-open-web',
@@ -246,6 +258,7 @@ function createHarness(invokeHandler, initialHash) {
     Promise,
     Error,
     RegExp,
+    URLSearchParams,
     parseInt,
     isFinite,
     navigator: {},
@@ -389,15 +402,26 @@ async function flush() {
   assert.equal(h.byId.get('join-card').hidden, false, 'Join card must stay usable with active invitations');
   assert.equal(h.byId.get('join-code').disabled, false);
 
-  // Leave button rendered per held invitation and calls cmd_leave with inviteId.
+  // Leave button reveals safe two-step inline confirmation before calling cmd_leave.
   const heldBtns = findButtons(h.byId.get('held-invitations'));
   const leaveBtn = heldBtns.find((b) => b.textContent === 'Leave invitation');
   assert.ok(leaveBtn, 'held invitation card must render a Leave invitation button');
   leaveBtn.click();
   await flush();
+  assert.equal(
+    calls.some((c) => c.cmd === 'cmd_leave'),
+    false,
+    'first click on Leave invitation must ask for confirmation instead of revoking immediately',
+  );
+  const confirmBtn = findButtons(h.byId.get('held-invitations')).find(
+    (b) => b.textContent === 'Confirm leave',
+  );
+  assert.ok(confirmBtn, 'clicking Leave invitation must reveal Confirm leave button');
+  confirmBtn.click();
+  await flush();
   assert.ok(
     calls.some((c) => c.cmd === 'cmd_leave' && c.payload && c.payload.inviteId === '633333333333333333333333'),
-    'Leave button must invoke cmd_leave with the invitation id',
+    'Confirm leave button must invoke cmd_leave with the invitation id',
   );
 
   // 3. Direct navigation to #/devices and #/gpu while invited-only must gate and NEVER poll.
@@ -453,7 +477,11 @@ async function flush() {
   assert.equal(h.byId.get('ov-enrolled-chip').textContent, 'Enrolled');
   assert.equal(h.byId.get('ov-invited-only').hidden, true);
   assert.equal(h.byId.get('ov-btn-open-web').hidden, false);
-  assert.equal(h.byId.get('ov-counts').textContent, '1 of 1 devices online', 'Overview counts must exclude peers from temporary orgs');
+  assert.equal(
+    h.byId.get('ov-counts').textContent,
+    '2 of 2 devices online',
+    'Overview counts must include this device (matching Devices view) and exclude peers from temporary orgs',
+  );
 
   // GPU view unlocked once personally enrolled and polled exactly once (no double fetch).
   assert.equal(h.byId.get('gpu-invited-gate').hidden, true);
@@ -772,7 +800,7 @@ async function flush() {
     const heldContainer = hInv.byId.get('held-invitations');
     assert.equal(heldContainer.children.length, 1, 'concurrent refreshInvitations() must render each grant strictly ONCE (no duplicate cards)');
     assert.ok(
-      heldContainer.children[0].children[0].textContent.includes('FreshInviter'),
+      collectText(heldContainer.children[0]).includes('FreshInviter'),
       'stale earlier cmd_invitations response must not overwrite the latest render',
     );
   }
@@ -847,5 +875,223 @@ async function flush() {
     );
   }
 
-  console.log('invite-isolation.cjs: all invited-only and temporary-org isolation checks passed');
+  // 9. Unenrolled desktop MUST show neutral "Not signed in" instead of "Server unreachable" / "Service offline".
+  {
+    const hUnenrolled = createHarness(async (cmd) => {
+      switch (cmd) {
+        case 'cmd_launch_intent': return null;
+        case 'cmd_status': return {
+          enrolled: false,
+          personal_enrolled: false,
+          has_invitations: false,
+          service_running: false,
+          service_kind: 'notInstalled',
+          config_split: false,
+        };
+        case 'cmd_device_view': return { available: false, status: null, peers: [] };
+        case 'cmd_invitations': return { own_account: false, grants: [] };
+        case 'cmd_default_device_name': return 'fresh-mac';
+        case 'cmd_permissions': return { applicable: false };
+        case 'cmd_system_grant_state': return { offered: false, signed_in: false };
+        case 'cmd_update_status': return { stage: 'idle', current: '0.5.7' };
+        case 'cmd_encoder_caps': return { available: false };
+        default: return null;
+      }
+    }, '#/overview');
+    hUnenrolled.fireDomReady();
+    await flush();
+    assert.equal(hUnenrolled.byId.get('conn-label').textContent, 'Not signed in');
+    assert.equal(hUnenrolled.byId.get('ov-link').textContent, 'Not signed in');
+    assert.equal(hUnenrolled.byId.get('ov-enrolled-chip').textContent, 'Not signed in');
+    assert.equal(hUnenrolled.byId.get('ov-invites-card').hidden, true);
+  }
+
+  // 10. Primary offline + secondary invite online shows truthful partial status and 1-click stale-primary recovery.
+  {
+    const retireCalls = [];
+    const hPartial = createHarness(async (cmd) => {
+      retireCalls.push(cmd);
+      switch (cmd) {
+        case 'cmd_launch_intent': return null;
+        case 'cmd_status': return {
+          enrolled: true,
+          personal_enrolled: true,
+          has_invitations: true,
+          agent_id: '611111111111111111111111',
+          tenant_id: '622222222222222222222222',
+          server_url: 'https://mesh.example',
+          device_name: 'macbook',
+          service_running: true,
+          service_kind: 'userAutostart',
+          config_split: false,
+          attention: '/tmp/needs-attention.txt',
+          attention_reason: 'auth_rejected',
+          attention_message: 're-enrollment required',
+        };
+        case 'cmd_device_view': return {
+          available: true,
+          status: {
+            node_id: '611111111111111111111111',
+            name: 'macbook',
+            connected: false,
+            personal_enrolled: true,
+            orgs: [
+              { label: 'primary', server_url: 'https://mesh.example', primary: true, enabled: true, connected: false, temporary: false },
+              { label: 'org-2', server_url: 'https://mesh.example', primary: false, enabled: true, connected: true, temporary: true },
+            ],
+          },
+          peers: [],
+        };
+        case 'cmd_invitations': return {
+          own_account: true,
+          grants: [[
+            '644444444444444444444444',
+            {
+              invite_id: '655555555555555555555555',
+              inviter: 'Admin',
+              org: 'Lab',
+              access_until_ms: Date.now() + 7200_000,
+              features: { ssh: true },
+              features_revision: 1,
+              revocation_pending: false,
+            },
+          ]],
+        };
+        case 'cmd_retire_stale_primary': return {
+          enrolled: true,
+          personal_enrolled: false,
+          has_invitations: true,
+          service_running: true,
+        };
+        case 'cmd_default_device_name': return 'macbook';
+        case 'cmd_permissions': return { applicable: false };
+        case 'cmd_system_grant_state': return { offered: false, signed_in: false };
+        case 'cmd_update_status': return { stage: 'idle', current: '0.5.7' };
+        case 'cmd_encoder_caps': return { available: false };
+        default: return null;
+      }
+    }, '#/overview');
+    hPartial.fireDomReady();
+    await flush();
+    assert.equal(hPartial.byId.get('conn-label').textContent, 'Invite active · primary offline');
+    assert.equal(hPartial.byId.get('ov-link').textContent, 'primary offline · invite connected');
+    assert.equal(hPartial.byId.get('ov-invites-card').hidden, false);
+    assert.equal(hPartial.byId.get('ov-attention-retire').hidden, false);
+    hPartial.byId.get('ov-attention-retire').click();
+    await flush();
+    assert.ok(retireCalls.includes('cmd_retire_stale_primary'), 'retire button must invoke cmd_retire_stale_primary');
+  }
+
+  // 11. Smart invite code extraction (leading zeros preserved + ambiguous code rejected) +
+  //     staged progress with service-start recovery (without needing a new code).
+  {
+    const joinCalls = [];
+    let currentDv = { available: false, status: null, peers: [] };
+    const hJoin = createHarness(async (cmd, payload) => {
+      joinCalls.push({ cmd, payload });
+      switch (cmd) {
+        case 'cmd_launch_intent': return null;
+        case 'cmd_status': return {
+          enrolled: false,
+          personal_enrolled: false,
+          has_invitations: false,
+          service_running: false,
+          service_kind: 'notInstalled',
+          config_split: false,
+        };
+        case 'cmd_device_view': return currentDv;
+        case 'cmd_invitations': return { own_account: false, grants: [] };
+        case 'cmd_default_device_name': return 'friend-mac';
+        case 'cmd_permissions': return { applicable: false };
+        case 'cmd_system_grant_state': return { offered: false, signed_in: false };
+        case 'cmd_update_status': return { stage: 'idle', current: '0.5.7' };
+        case 'cmd_encoder_caps': return { available: false };
+        case 'cmd_join_preview': return {
+          inviter: 'Alice',
+          org: 'Research Lab',
+          access_until_ms: Date.now() + 7200_000,
+          remaining_secs: 7200,
+          features_supported: true,
+          server: 'https://mesh.example',
+          gpu_server: true,
+          allow_role_count: 2,
+          server_now_ms: Date.now(),
+        };
+        case 'cmd_join': return {
+          enrolled: true,
+          personal_enrolled: false,
+          has_invitations: true,
+          service_running: false,
+          saved: true,
+          service_started: false,
+          service_error: 'launchctl bootstrap failed',
+          restart_triggered: false,
+          attached: false,
+          invite_id: '666666666666666666666666',
+          inviter: 'Alice',
+          org: 'Research Lab',
+          access_until_ms: Date.now() + 7200_000,
+        };
+        case 'cmd_service_start':
+          currentDv = {
+            available: true,
+            status: {
+              node_id: '677777777777777777777777',
+              name: 'friend-mac',
+              connected: true,
+              overlay_ip: '100.64.0.88',
+              personal_enrolled: false,
+              orgs: [{ label: 'primary', server_url: 'https://mesh.example', primary: true, enabled: true, connected: true, temporary: true }],
+            },
+            peers: [],
+          };
+          return null;
+        default: return null;
+      }
+    }, '#/onboarding');
+    hJoin.fireDomReady();
+    await flush();
+
+    // Ambiguous pasted text with two 8-digit numbers must fail before calling backend.
+    const codeInput = hJoin.byId.get('join-code');
+    codeInput.value = 'Code 1234-5678 or backup 8765-4321';
+    hJoin.byId.get('btn-join').click();
+    await flush();
+    assert.equal(joinCalls.filter((c) => c.cmd === 'cmd_join_preview').length, 0);
+    assert.ok(hJoin.byId.get('join-feedback').textContent.includes('Multiple 8-digit'));
+
+    // Pasting full message with leading zeros extracts exact '0012-3456'.
+    codeInput.value = 'Join MeshHarbor with code 0012 3456 (expires in 2h)';
+    hJoin.byId.get('btn-join').click();
+    await flush();
+    const previewCall = joinCalls.find((c) => c.cmd === 'cmd_join_preview');
+    assert.ok(previewCall && previewCall.payload.code === '0012-3456', 'leading zeros must be preserved on paste');
+    assert.equal(hJoin.byId.get('join-pending').hidden, false);
+
+    // Click 'Remote support' preset and accept.
+    const supportBtn = findButtons(hJoin.byId.get('join-pending')).find((b) => b.textContent === 'Remote support');
+    assert.ok(supportBtn, 'Remote support preset button must render');
+    supportBtn.click();
+    const acceptBtn = findButtons(hJoin.byId.get('join-pending')).find((b) => b.textContent === 'Accept & connect');
+    assert.ok(acceptBtn, 'Accept & connect button must render');
+    acceptBtn.click();
+    await flush();
+
+    const joinCall = joinCalls.find((c) => c.cmd === 'cmd_join');
+    assert.ok(joinCall, 'cmd_join must be called');
+    assert.equal(joinCall.payload.code, '0012-3456');
+    assert.equal(joinCall.payload.server, 'https://mesh.example');
+    assert.equal(joinCall.payload.features, 'desktop_view,desktop_control,clipboard,files');
+
+    // Progress card surfaces service startup failure without asking for a new code.
+    const prog = hJoin.byId.get('join-progress');
+    assert.equal(prog.hidden, false);
+    const fixBtn = findButtons(prog).find((b) => b.textContent === 'Install & start service');
+    assert.ok(fixBtn, 'service error must render 1-click Install & start service recovery button');
+    fixBtn.click();
+    await flush();
+    assert.ok(joinCalls.some((c) => c.cmd === 'cmd_service_start'), 'recovery button must invoke cmd_service_start');
+  }
+
+  console.log('invite-isolation.cjs: all invited-only, status, join progress and isolation checks passed');
 })();

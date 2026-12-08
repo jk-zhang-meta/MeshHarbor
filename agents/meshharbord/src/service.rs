@@ -282,6 +282,61 @@ pub fn uninstall() -> Result<()> {
     }
 }
 
+/// Ensure the background service is registered AND started now.
+/// Unlike [`start`], which assumes the service hook is already registered,
+/// this installs the per-user auto-start hook if missing/unloaded and then
+/// starts it — preventing fresh sign-ins or invitations from stranding an
+/// enrolled device with no running daemon.
+///
+/// Respects system-service installs: never registers a competing per-user
+/// task/unit on top of a root Linux systemd unit or Windows SCM service.
+pub fn ensure_started() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if crate::appdirs::running_as_root() {
+        linux::start_system()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    match crate::win_service::status() {
+        Ok(crate::win_service::InstalledStatus::Running)
+        | Ok(crate::win_service::InstalledStatus::StartPending) => return Ok(()),
+        Ok(crate::win_service::InstalledStatus::Stopped)
+        | Ok(crate::win_service::InstalledStatus::StopPending)
+        | Ok(crate::win_service::InstalledStatus::Other(_)) => {
+            bail!(
+                "the MeshHarbor Windows system service is installed but not running; start it \
+                 from Services (or run `meshharbord service start --as-service` as Administrator)"
+            );
+        }
+        Ok(crate::win_service::InstalledStatus::NotInstalled) => {}
+        Err(e) => {
+            bail!(
+                "could not query the Windows service manager ({e:#}); refusing to register a \
+                 competing per-user task"
+            );
+        }
+    }
+
+    match start() {
+        Ok(()) => Ok(()),
+        Err(start_err) => {
+            install().with_context(|| {
+                format!(
+                    "starting background service failed ({start_err:#}); auto-install also failed"
+                )
+            })?;
+            // `install()` enables and starts on Linux/macOS; call `start()` as
+            // well (idempotent) so Windows Scheduled Tasks and already-loaded
+            // macOS LaunchAgents are guaranteed kicked immediately.
+            start().with_context(|| {
+                format!(
+                    "background service was installed after `{start_err:#}`, but failed to start"
+                )
+            })
+        }
+    }
+}
+
 /// FR-84 D3 — start the registered auto-start hook NOW: `schtasks /Run` the
 /// task, `systemctl --user start` the unit, `launchctl kickstart` the agent.
 ///
@@ -1288,8 +1343,18 @@ mod linux {
 
     /// FR-84 D3 — start the per-user unit now (the resolved name, so a host
     /// still on the legacy unit starts that one). systemd spawns the daemon.
+    /// If no unit file is installed yet, register the user unit automatically.
     pub fn start() -> Result<()> {
-        systemctl(&["--user", "start", resolved_unit()])
+        let unit = resolved_unit();
+        match systemctl(&["--user", "start", unit]) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if !unit_file_present_for(UNIT) && !unit_file_present_for(LEGACY_UNIT) {
+                    return install();
+                }
+                Err(err)
+            }
+        }
     }
 
     /// FR-97 P4d — stop the per-user unit now: systemd sends SIGTERM, which
@@ -1758,20 +1823,63 @@ mod macos {
         if !plist.exists() {
             write_plist(&plist)?;
         }
-        let output = Command::new("launchctl")
-            .args(["load", "-w", plist.to_string_lossy().as_ref()])
+        // SAFETY: `getuid` takes no arguments and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let domain = format!("gui/{uid}");
+        let target = format!("{domain}/{PLIST}");
+        let plist_str = plist.to_string_lossy();
+
+        // Modern macOS (Ventura/Sonoma/Sequoia): prefer `launchctl bootstrap`
+        // into the user's GUI domain; fall back to `launchctl load -w` on
+        // older launchd setups.
+        let boot = Command::new("launchctl")
+            .args(["bootstrap", &domain, plist_str.as_ref()])
             .output()
-            .context("running launchctl load")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // launchctl returns non-zero when the plist is already
-            // loaded — treat that as success.
-            if stderr.contains("already loaded") || stderr.contains("service already loaded") {
-                return Ok(());
+            .context("running launchctl bootstrap")?;
+        if !boot.status.success() {
+            let boot_err = String::from_utf8_lossy(&boot.stderr);
+            let already = boot_err.contains("already loaded")
+                || boot_err.contains("already bootstrapped")
+                || boot_err.contains("Service already loaded");
+            if !already {
+                let load = Command::new("launchctl")
+                    .args(["load", "-w", plist_str.as_ref()])
+                    .output()
+                    .context("running launchctl load")?;
+                if !load.status.success() {
+                    let load_err = String::from_utf8_lossy(&load.stderr);
+                    let load_already = load_err.contains("already loaded")
+                        || load_err.contains("service already loaded");
+                    if !load_already {
+                        let hint = if boot_err.contains("Background")
+                            || boot_err.contains("Operation not permitted")
+                            || boot_err.contains("Input/output error")
+                            || load_err.contains("Operation not permitted")
+                        {
+                            " Check macOS System Settings → General → Login Items & Extensions \
+                             to allow MeshHarbor in the background."
+                        } else {
+                            ""
+                        };
+                        bail!(
+                            "could not load LaunchAgent {PLIST} (bootstrap: {}; load: {}).{hint}",
+                            boot_err.trim(),
+                            load_err.trim()
+                        );
+                    }
+                }
             }
+        }
+        let _ = Command::new("launchctl").args(["enable", &target]).output();
+        let kick = Command::new("launchctl")
+            .args(["kickstart", &target])
+            .output()
+            .context("running launchctl kickstart")?;
+        if !kick.status.success() {
+            let stderr = String::from_utf8_lossy(&kick.stderr);
             bail!(
-                "launchctl load failed ({}): {}",
-                output.status,
+                "LaunchAgent {PLIST} loaded but failed to start ({}): {}",
+                kick.status,
                 stderr.trim()
             );
         }
@@ -1791,8 +1899,9 @@ mod macos {
 
     /// FR-84 D3 — `launchctl kickstart gui/<uid>/fans.itachi.meshharbor.agent`: start
     /// the loaded LaunchAgent now (no `-k`: a running one is left alone).
-    /// launchd spawns the daemon. Fails when the agent is not bootstrapped —
-    /// `service install` is the remedy, and the error says so.
+    /// When the LaunchAgent is not yet bootstrapped (e.g. `.app` drag-installed
+    /// or first launch before `service install`), automatically bootstraps and
+    /// starts it instead of failing silently.
     pub fn start() -> Result<()> {
         // SAFETY: `getuid` takes no arguments and cannot fail.
         let uid = unsafe { libc::getuid() };
@@ -1801,16 +1910,31 @@ mod macos {
             .args(["kickstart", &target])
             .output()
             .context("running launchctl kickstart")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "launchctl kickstart {target} failed ({}): {} (is the LaunchAgent loaded? \
-                 `meshharbord service install` loads it)",
-                output.status,
-                stderr.trim()
-            );
+        if output.status.success() {
+            return Ok(());
         }
-        Ok(())
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let not_loaded = stderr.contains("Could not find service")
+            || stderr.contains("not found")
+            || stderr.contains("No such process")
+            || output.status.code() == Some(113)
+            || output.status.code() == Some(3);
+        if not_loaded {
+            return install();
+        }
+        let hint = if stderr.contains("Background")
+            || stderr.contains("Operation not permitted")
+            || stderr.contains("service is disabled")
+        {
+            " Check macOS System Settings → General → Login Items & Extensions to allow MeshHarbor."
+        } else {
+            ""
+        };
+        bail!(
+            "launchctl kickstart {target} failed ({}): {}.{hint}",
+            output.status,
+            stderr.trim()
+        );
     }
 
     pub fn status() -> Result<AutostartStatus> {

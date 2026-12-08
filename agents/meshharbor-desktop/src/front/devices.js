@@ -180,6 +180,94 @@
     return e;
   }
 
+  function deviceCopyName(row) {
+    const r = row || {};
+    const technical = typeof r.name === 'string' ? r.name.trim() : '';
+    if (technical && !(r.legacy && r.is_self && technical === 'this device')) return technical;
+    const display = typeof r.display_name === 'string' ? r.display_name.trim() : '';
+    return display;
+  }
+
+  function setSvgHidden(svg, isHidden) {
+    if (!svg) return;
+    if (isHidden) {
+      svg.setAttribute('hidden', '');
+      if (svg.style) svg.style.display = 'none';
+    } else {
+      svg.removeAttribute('hidden');
+      if (svg.style) svg.style.display = '';
+    }
+  }
+
+  function makeCopySvg(isCheck) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', 'dv-copy-icon');
+    if (isCheck) {
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', 'M3.5 8.5 6.5 11.5 12.5 4.5');
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke-width', '1.8');
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(path);
+    } else {
+      const rect = document.createElementNS(ns, 'rect');
+      rect.setAttribute('x', '5.5');
+      rect.setAttribute('y', '5.5');
+      rect.setAttribute('width', '8');
+      rect.setAttribute('height', '8');
+      rect.setAttribute('rx', '1.5');
+      rect.setAttribute('fill', 'none');
+      rect.setAttribute('stroke', 'currentColor');
+      rect.setAttribute('stroke-width', '1.4');
+      const back = document.createElementNS(ns, 'path');
+      back.setAttribute('d', 'M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5');
+      back.setAttribute('fill', 'none');
+      back.setAttribute('stroke', 'currentColor');
+      back.setAttribute('stroke-width', '1.4');
+      back.setAttribute('stroke-linecap', 'round');
+      svg.append(rect, back);
+    }
+    return svg;
+  }
+
+  function fallbackCopyText(text) {
+    if (typeof document === 'undefined' || !document.body || typeof document.execCommand !== 'function') {
+      return false;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = Boolean(document.execCommand('copy'));
+    } catch (_) {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
+  function copyText(text) {
+    if (!text) return Promise.resolve(false);
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(text).then(
+        () => true,
+        () => fallbackCopyText(text),
+      );
+    }
+    return Promise.resolve(fallbackCopyText(text));
+  }
+
   function sarStem(s) {
     return String(s || '')
       .replace(/特别行政区$/u, '')
@@ -689,12 +777,55 @@
         const line = el('div', 'dv-name-line');
         const dot = el('span', 'dot dot-off');
         const title = el('span', 'dv-name-title');
+        const copyBtn = el('button', 'dv-copy-btn');
+        copyBtn.type = 'button';
+        copyBtn.hidden = true;
+        const copyIcon = makeCopySvg(false);
+        const checkIcon = makeCopySvg(true);
+        setSvgHidden(checkIcon, true);
+        copyBtn.append(copyIcon, checkIcon);
         const chips = el('span', 'dv-chips');
-        line.append(dot, title, chips);
+        line.append(dot, title, copyBtn, chips);
         const sub = el('div', 'muted small dv-sub');
         sub.hidden = true;
         td.append(line, sub);
-        return { dot, title, chips, sub, chipKey: null };
+        const stCell = {
+          dot,
+          title,
+          copyBtn,
+          copyIcon,
+          checkIcon,
+          chips,
+          sub,
+          chipKey: null,
+          copyName: '',
+          copied: false,
+          copyTimer: null,
+        };
+        copyBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const value = stCell.copyName;
+          if (!value) return;
+          copyText(value).then((ok) => {
+            if (!ok || stCell.copyName !== value) return;
+            stCell.copied = true;
+            copyBtn.classList.add('is-copied');
+            setSvgHidden(copyIcon, true);
+            setSvgHidden(checkIcon, false);
+            copyBtn.title = t('dv.copied', null, 'Copied');
+            clearTimeout(stCell.copyTimer);
+            stCell.copyTimer = setTimeout(() => {
+              stCell.copied = false;
+              copyBtn.classList.remove('is-copied');
+              setSvgHidden(copyIcon, false);
+              setSvgHidden(checkIcon, true);
+              copyBtn.title = stCell.copyName
+                ? t('dv.copyNameTip', { name: stCell.copyName }, 'Copy name for SSH (' + stCell.copyName + ')')
+                : '';
+            }, 1600);
+          });
+        });
+        return stCell;
       },
       update(s, row, ctx) {
         // The dot is THIS node's live view when it has the peer; otherwise
@@ -722,6 +853,24 @@
         setClass(s.dot, cls);
         if (s.dot.title !== tip) s.dot.title = tip;
         setText(s.title, row.display_name || row.name || shortId(row.id));
+        const copyName = deviceCopyName(row);
+        if (copyName !== s.copyName) {
+          s.copyName = copyName;
+          if (s.copied) {
+            clearTimeout(s.copyTimer);
+            s.copied = false;
+            s.copyBtn.classList.remove('is-copied');
+            setSvgHidden(s.copyIcon, false);
+            setSvgHidden(s.checkIcon, true);
+          }
+        }
+        s.copyBtn.hidden = !copyName;
+        if (copyName) {
+          const copyTip = t('dv.copyNameTip', { name: copyName }, 'Copy name for SSH (' + copyName + ')');
+          if (s.copyBtn.getAttribute('aria-label') !== copyTip) s.copyBtn.setAttribute('aria-label', copyTip);
+          const wantedTitle = s.copied ? t('dv.copied', null, 'Copied') : copyTip;
+          if (s.copyBtn.title !== wantedTitle) s.copyBtn.title = wantedTitle;
+        }
         // The machine's own name, muted, when an admin label replaces it.
         const showSub = !!(row.display_name && row.name && row.display_name !== row.name);
         setText(s.sub, showSub ? row.name : '');
@@ -1869,6 +2018,7 @@
 
   window.MeshHarborDevices = {
     dedupeLocationParts,
+    deviceCopyName,
     formatDeviceLocation,
     formatDeviceZone,
     viewerNoteFor,

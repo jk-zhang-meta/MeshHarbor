@@ -1376,69 +1376,126 @@ pub async fn run(
                     &cfg.agent_id,
                     ctx.is_primary,
                 );
-                if should_reap_expired_temporary_on_auth_rejected(
+                let history_expired = auth_failures >= 3
+                    && temporary_marker.is_none()
+                    && meshharbor_node_core::device_invite::is_known_expired_invite_agent(
+                        remote_cfg.config_path(),
+                        &cfg.agent_id,
+                        now_ms,
+                    );
+                let local_expired_candidate = should_reap_expired_temporary_on_auth_rejected(
                     auth_failures,
                     temporary_marker.as_ref(),
                     now_ms,
-                ) {
-                    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                ) || history_expired;
+                // Authoritatively verify with the server before retiring: a
+                // renewed or promoted enrollment must NEVER be deleted based on
+                // stale local evidence or a transient socket-level 401.
+                let confirmed_reaped = if local_expired_candidate {
+                    match meshharbor_node_core::device_invite::probe_self_auth(
+                        &cfg.server_url,
+                        &cfg.agent_token,
+                    )
+                    .await
                     {
-                        let org_key = cfg.org_runtime_key();
-                        crate::overlay_cache::delete_cache(remote_cfg.config_path(), &org_key);
-                        crate::overlay::drop_runtime_slot(&org_key);
-                    }
-                    if !ctx.is_primary {
-                        match meshharbor_node_core::device_invite::end_enrollment_locally(
-                            remote_cfg.config_path(),
-                            &cfg.agent_id,
-                        ) {
-                            Ok(done) => info!(
-                                org = %ctx.label,
-                                ?done,
-                                "temporary device: expired offline enrollment rejected (401); removed locally"
-                            ),
-                            Err(e) => warn!(
-                                org = %ctx.label,
-                                error = %e,
-                                "temporary device: could not remove expired offline enrollment"
-                            ),
+                        meshharbor_node_core::device_invite::SelfAuthProbe::Rejected401 => true,
+                        meshharbor_node_core::device_invite::SelfAuthProbe::Temporary(live) => {
+                            let _ = meshharbor_node_core::device_invite::write_marker_for(
+                                remote_cfg.config_path(),
+                                &cfg.agent_id,
+                                ctx.is_primary,
+                                Some(&live),
+                            );
+                            false
                         }
-                        close_side(&mut side, "loop_ended").await;
-                        return Err(InvitationEnded {
-                            label: ctx.label.clone(),
+                        meshharbor_node_core::device_invite::SelfAuthProbe::Permanent => {
+                            meshharbor_node_core::device_invite::mark_history_promoted(
+                                remote_cfg.config_path(),
+                                &cfg.agent_id,
+                            );
+                            let _ = meshharbor_node_core::device_invite::write_marker_for(
+                                remote_cfg.config_path(),
+                                &cfg.agent_id,
+                                ctx.is_primary,
+                                None,
+                            );
+                            false
                         }
-                        .into());
+                        meshharbor_node_core::device_invite::SelfAuthProbe::Indeterminate => false,
                     }
+                } else {
+                    false
+                };
+                if confirmed_reaped {
+                    // Atomically compare the exact `(agent_id, agent_token)` under
+                    // the cross-process config lock BEFORE removing or dropping
+                    // runtime slots, so a concurrent re-enroll or token rotation
+                    // is never clobbered.
                     use meshharbor_node_core::device_invite::LocalEnd;
-                    let done = meshharbor_node_core::device_invite::end_enrollment_locally(
+                    match meshharbor_node_core::device_invite::end_enrollment_locally_matching_token(
                         remote_cfg.config_path(),
                         &cfg.agent_id,
-                    );
-                    notify::clear_attention();
-                    crate::purge_exit_routes();
-                    match done {
-                        Ok(LocalEnd::Promoted { label }) => {
-                            info!(
-                                %label,
-                                "temporary device: expired offline enrollment rejected (401); restarting with next enrollment as primary"
-                            );
-                            std::process::exit(75);
-                        }
-                        Ok(done) => info!(
-                            ?done,
-                            "temporary device: expired offline enrollment rejected (401); signed out cleanly"
-                        ),
-                        Err(e) => {
+                        &cfg.agent_token,
+                    ) {
+                        Ok(LocalEnd::NotFound) => {
                             warn!(
-                                error = %e,
-                                "temporary device: could not set expired offline enrollment aside"
+                                org = %ctx.label,
+                                "temporary device: on-disk credential changed before local retirement; preserving config"
                             );
-                            let _ = meshharbor_node_core::device_invite::end_locally(
-                                remote_cfg.config_path(),
+                        }
+                        Ok(done) => {
+                            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                            {
+                                let org_key = cfg.org_runtime_key();
+                                crate::overlay_cache::delete_cache(
+                                    remote_cfg.config_path(),
+                                    &org_key,
+                                );
+                                crate::overlay::drop_runtime_slot(&org_key);
+                            }
+                            if !ctx.is_primary {
+                                info!(
+                                    org = %ctx.label,
+                                    ?done,
+                                    "temporary device: expired offline enrollment rejected (401); removed locally"
+                                );
+                                close_side(&mut side, "loop_ended").await;
+                                return Err(InvitationEnded {
+                                    label: ctx.label.clone(),
+                                }
+                                .into());
+                            }
+                            match done {
+                                LocalEnd::Promoted { label } => {
+                                    notify::clear_attention();
+                                    crate::purge_exit_routes();
+                                    info!(
+                                        %label,
+                                        "temporary device: expired offline enrollment rejected (401); restarting with next enrollment as primary"
+                                    );
+                                    std::process::exit(75);
+                                }
+                                other => {
+                                    notify::clear_attention();
+                                    crate::purge_exit_routes();
+                                    info!(
+                                        ?other,
+                                        "temporary device: expired offline enrollment rejected (401); signed out cleanly"
+                                    );
+                                    std::process::exit(0);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            // Never clobber the entire multi-org config on a
+                            // write error; preserve config and fall through.
+                            warn!(
+                                org = %ctx.label,
+                                error = %e,
+                                "temporary device: could not retire expired enrollment; preserving config"
                             );
                         }
                     }
-                    std::process::exit(0);
                 }
                 // Raise the attention sentinel after the third
                 // consecutive 401 — by then a transient server-side
@@ -8532,6 +8589,7 @@ async fn temporary_watch(
                     debug!(error = %e, "temporary watch: could not record the answer");
                 }
                 if info.is_none() {
+                    device_invite::mark_history_promoted(&config_path, &agent_id);
                     let history = device_invite::read_history(&config_path);
                     match device_invite::link(&server_url, &current, &history).await {
                         Ok(n) if n > 0 => info!(
@@ -10112,11 +10170,29 @@ mod tests {
                 revocation_pending: false,
             }],
         };
-        assert!(!should_reap_expired_temporary_on_auth_rejected(3, None, 20_000));
-        assert!(!should_reap_expired_temporary_on_auth_rejected(2, Some(&marker), 20_000));
-        assert!(!should_reap_expired_temporary_on_auth_rejected(3, Some(&marker), 9_999));
-        assert!(should_reap_expired_temporary_on_auth_rejected(3, Some(&marker), 10_000));
-        assert!(should_reap_expired_temporary_on_auth_rejected(4, Some(&marker), 20_000));
+        assert!(!should_reap_expired_temporary_on_auth_rejected(
+            3, None, 20_000
+        ));
+        assert!(!should_reap_expired_temporary_on_auth_rejected(
+            2,
+            Some(&marker),
+            20_000
+        ));
+        assert!(!should_reap_expired_temporary_on_auth_rejected(
+            3,
+            Some(&marker),
+            9_999
+        ));
+        assert!(should_reap_expired_temporary_on_auth_rejected(
+            3,
+            Some(&marker),
+            10_000
+        ));
+        assert!(should_reap_expired_temporary_on_auth_rejected(
+            4,
+            Some(&marker),
+            20_000
+        ));
     }
 
     #[test]

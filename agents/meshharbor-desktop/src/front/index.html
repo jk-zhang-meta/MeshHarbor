@@ -184,6 +184,24 @@
             <button type="button" class="primary" id="ov-attention-reenroll" hidden data-i18n="ov.attention.reenroll">
               Re-enroll this device…
             </button>
+            <button type="button" id="ov-attention-retire" hidden data-i18n="ov.attention.retireStale">
+              Clear expired primary (keep active invites)
+            </button>
+          </div>
+          <p class="small" id="ov-attention-action-msg" hidden style="margin: 6px 0 0"></p>
+        </div>
+
+        <div class="card" id="ov-invites-card" hidden>
+          <div class="card-title-row">
+            <h3 data-i18n="ov.invites.title">Temporary access granted</h3>
+            <span id="ov-invites-chip" class="chip chip-warn">0</span>
+          </div>
+          <p class="muted small" style="margin: 0 0 8px" data-i18n="ov.invites.sub">
+            External invitations currently active on this device. Only the people you accepted can reach this machine within the features you allowed.
+          </p>
+          <div id="ov-invites-list" class="inv-summary-list"></div>
+          <div class="actions" style="margin-top: 8px">
+            <button type="button" id="ov-btn-manage-invites" data-i18n="ov.invites.manage">Manage permissions / Leave…</button>
           </div>
         </div>
 
@@ -1259,26 +1277,39 @@
         <!-- Invitations: someone invited this machine for a while. No
              account needed: only the person who invited it can reach it. -->
         <div class="card form-narrow" id="join-card">
-          <h3 style="margin-top:0" data-i18n="ob.join.title">Join with an invite code</h3>
+          <div class="card-title-row">
+            <h3 style="margin-top:0" data-i18n="ob.join.title">Join with an invite code</h3>
+            <span class="chip chip-muted" data-i18n="ob.join.badge">8-digit code</span>
+          </div>
           <p class="muted small" data-i18n="ob.join.body">
-            Someone gave you an 8-digit code. You see who it is from and for how
-            long before you accept. Only they can reach this machine, it cannot
-            reach theirs, and their access ends by itself when the time is up.
-            This machine keeps its own sign-in and any other invitations.
+            Enter or paste the 8-digit code someone shared with you. You review who invited this device, for how long, and choose exact permissions before accepting. Access ends automatically when time is up.
           </p>
           <label for="join-code" data-i18n="ob.join.codeLabel">Invite code</label>
-          <input type="text" id="join-code" inputmode="numeric" autocomplete="off"
-                 maxlength="9" placeholder="1234-5678" />
+          <input type="text" id="join-code" class="inv-code-input mono" inputmode="numeric" autocomplete="off"
+                 maxlength="64" placeholder="1234-5678" />
+          <p class="muted small" id="join-code-hint" style="margin: 4px 0 8px" data-i18n="ob.join.codeHint">
+            Supports pasting a code, full invite message, or mh join command.
+          </p>
+          <label for="join-device-name" data-i18n="ob.join.deviceNameLabel">Device name shown to inviter</label>
+          <input type="text" id="join-device-name" autocomplete="off" spellcheck="false"
+                 placeholder="Defaults to this machine's hostname"
+                 data-i18n-placeholder="ob.form.deviceNamePlaceholder" />
           <div class="actions">
-            <button type="button" id="btn-join" class="primary" data-i18n="ob.join.btn">Join</button>
+            <button type="button" id="btn-join" class="primary" data-i18n="ob.join.checkBtn">Review invitation</button>
           </div>
-          <div id="join-pending" class="banner" hidden></div>
+          <div id="join-feedback" class="banner" hidden role="status"></div>
+          <div id="join-pending" class="inv-preview-box" hidden></div>
+          <div id="join-progress" class="inv-progress-box" hidden role="status"></div>
         </div>
 
-        <div class="card form-narrow">
-          <h3 style="margin-top:0" data-i18n="ob.held.title">Invitations this device holds</h3>
-          <p class="muted small" data-i18n="ob.held.body">You choose the exposed features. Saving briefly interrupts existing MeshHarbor-managed connections and foreground commands across ALL organizations on this device; their authorization settings stay unchanged. It does not undo completed commands or deliberately detached tasks. Cleanup must be confirmed before pending revocation is cleared.</p>
-          <button type="button" id="refresh-invitations" data-i18n="ob.held.refresh">Refresh invitations</button>
+        <div class="card form-narrow" id="held-card">
+          <div class="card-title-row">
+            <h3 style="margin-top:0" data-i18n="ob.held.title">Active invitations on this device</h3>
+            <button type="button" class="sm" id="refresh-invitations" data-i18n="common.refresh">Refresh</button>
+          </div>
+          <p class="muted small" data-i18n="ob.held.body">
+            Every external invitation currently active on this computer. You can inspect live connection status, adjust allowed permissions, or leave at any time.
+          </p>
           <div id="held-invitations"></div>
         </div>
 

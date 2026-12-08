@@ -688,9 +688,15 @@ pub async fn cmd_invite_features(
 #[derive(Debug, Serialize)]
 pub struct JoinPreview {
     pub from: String,
+    pub inviter: String,
+    pub org: String,
+    pub server: String,
     pub remaining: String,
     pub access_until_ms: i64,
     pub features_supported: bool,
+    pub gpu_server: bool,
+    pub allow_role_count: usize,
+    pub server_now_ms: Option<i64>,
 }
 
 /// Look at an invite code before accepting it: who, from which organization,
@@ -719,35 +725,68 @@ pub async fn cmd_join_preview(code: String) -> Result<JoinPreview, String> {
         .unwrap_or(0);
     Ok(JoinPreview {
         from,
+        inviter: p.inviter,
+        org: p.org,
+        server,
         remaining: device_invite::remaining_words(p.access_until_ms, now),
         access_until_ms: p.access_until_ms,
         features_supported: p.features_supported,
+        gpu_server: p.gpu_server,
+        allow_role_count: p.allow_role_count,
+        server_now_ms: p.server_now_ms,
     })
 }
 
-/// Run one daemon CLI verb (`join` / `leave`) with no window and answer its
-/// last useful line on failure.
-fn run_daemon_verb(args: &[&str]) -> Result<String, String> {
+/// Run one daemon CLI verb and return `(success, stdout, stderr)` verbatim so
+/// callers that parse structured JSON markers never lose earlier stderr lines.
+fn run_daemon_verb_raw(args: &[&str]) -> Result<(bool, String, String), String> {
     let exe = agent_exe_path()?;
     let out = no_window_command(&exe)
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("Starting {} ({}): {e}", args[0], exe.display()))?;
-    let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
-    if out.status.success() {
-        return Ok(text(&out.stdout));
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    Ok((out.status.success(), stdout, stderr))
+}
+
+/// Run one daemon CLI verb (`join` / `leave`) with no window and answer its
+/// last useful line on failure.
+fn run_daemon_verb(args: &[&str]) -> Result<String, String> {
+    let (ok, stdout, err) = run_daemon_verb_raw(args)?;
+    if ok {
+        return Ok(stdout);
     }
-    let err = text(&out.stderr);
     let line = err
         .lines()
         .rev()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| !l.is_empty() && !l.starts_with("MESHHARBOR_JOIN_"))
         .unwrap_or("failed")
         .trim_start_matches("Error: ")
         .to_string();
     Err(line)
+}
+
+/// Structured result of [`cmd_join`]: flattens [`StatusReport`] for backward
+/// compatibility while telling the UI honestly whether the invitation was saved
+/// locally, whether the background service actually started, and any startup
+/// error that needs user/one-click recovery.
+#[derive(Debug, Serialize)]
+pub struct JoinOutcome {
+    #[serde(flatten)]
+    pub status: StatusReport,
+    pub saved: bool,
+    pub service_started: bool,
+    pub service_error: Option<String>,
+    pub restart_triggered: bool,
+    pub attached: bool,
+    pub invite_id: Option<String>,
+    pub joined_agent_id: Option<String>,
+    pub inviter: Option<String>,
+    pub org: Option<String>,
+    pub access_until_ms: Option<i64>,
 }
 
 /// Accept an invitation (after [`cmd_join_preview`] showed it and the person
@@ -760,29 +799,64 @@ pub async fn cmd_join(
     code: String,
     device_name: String,
     features: String,
-) -> Result<StatusReport, String> {
+    server: Option<String>,
+) -> Result<JoinOutcome, String> {
     let parsed_features = meshharbor_node_core::device_invite::parse_features(&features)
         .map_err(|e| e.to_string())?;
     let features_str = meshharbor_node_core::device_invite::feature_names(&parsed_features);
     let code = meshharbor_node_core::device_invite::normalize_code(&code)
         .ok_or_else(|| "An invite code is 8 digits, like 1234-5678.".to_string())?;
     let name = device_name.trim().to_string();
+    let server_trimmed = server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     if let Ok(mut client) = localapi::connect().await {
         let features_val = serde_json::to_value(&parsed_features).map_err(|e| e.to_string())?;
         let name_opt = (!name.is_empty()).then_some(name.as_str());
         match client
-            .join_invite(&code, name_opt, Some(features_val), None)
+            .join_invite(
+                &code,
+                name_opt,
+                Some(features_val),
+                server_trimmed.as_deref(),
+            )
             .await
         {
             Ok(res) => {
+                let mut service_started = true;
+                let mut service_error: Option<String> = None;
+                let mut restart_triggered = res.restart_triggered;
+                if res.restart_needed {
+                    match reload_running_daemon("applying new invitation enrollment").await {
+                        Ok(_) => restart_triggered = true,
+                        Err(err) => {
+                            service_started = false;
+                            service_error = Some(err);
+                        }
+                    }
+                }
                 let mut report = cmd_status().await;
                 report.enrolled = true;
                 report.has_invitations = true;
                 if report.agent_id.is_none() && !res.agent_id.is_empty() {
-                    report.agent_id = Some(res.agent_id);
+                    report.agent_id = Some(res.agent_id.clone());
                 }
-                return Ok(report);
+                return Ok(JoinOutcome {
+                    status: report,
+                    saved: true,
+                    service_started,
+                    service_error,
+                    restart_triggered,
+                    attached: res.attached,
+                    invite_id: (!res.invite_id.is_empty()).then_some(res.invite_id),
+                    joined_agent_id: (!res.agent_id.is_empty()).then_some(res.agent_id),
+                    inviter: (!res.inviter.is_empty()).then_some(res.inviter),
+                    org: (!res.org.is_empty()).then_some(res.org),
+                    access_until_ms: Some(res.access_until_ms),
+                });
             }
             Err(e) if is_unknown_variant_error(&e) => {
                 tracing::debug!(
@@ -794,7 +868,7 @@ pub async fn cmd_join(
         }
     }
 
-    tokio::task::spawn_blocking(move || {
+    let cli_res = tokio::task::spawn_blocking(move || {
         let mut args = vec![
             "join",
             code.as_str(),
@@ -805,11 +879,91 @@ pub async fn cmd_join(
         if !name.is_empty() {
             args.extend(["--name", name.as_str()]);
         }
-        run_daemon_verb(&args)
+        if let Some(ref srv) = server_trimmed {
+            args.extend(["--server", srv.as_str()]);
+        }
+        run_daemon_verb_raw(&args)
     })
     .await
     .map_err(|e| e.to_string())??;
-    Ok(cmd_status().await)
+
+    let (ok, _stdout, stderr) = cli_res;
+    let extract_marker = |prefix: &str| -> Option<serde_json::Value> {
+        stderr
+            .lines()
+            .rev()
+            .find_map(|l| l.trim().strip_prefix(prefix))
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    };
+    let s_field = |v: &serde_json::Value, k: &str| -> Option<String> {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    if ok {
+        let status = cmd_status().await;
+        if let Some(m) = extract_marker("MESHHARBOR_JOIN_OK_JSON:") {
+            return Ok(JoinOutcome {
+                status,
+                saved: true,
+                service_started: true,
+                service_error: None,
+                restart_triggered: false,
+                attached: m.get("attached").and_then(|x| x.as_bool()).unwrap_or(false),
+                invite_id: s_field(&m, "invite_id"),
+                joined_agent_id: s_field(&m, "agent_id"),
+                inviter: s_field(&m, "inviter"),
+                org: s_field(&m, "org"),
+                access_until_ms: m.get("access_until_ms").and_then(|x| x.as_i64()),
+            });
+        }
+        return Ok(JoinOutcome {
+            status,
+            saved: true,
+            service_started: true,
+            service_error: None,
+            restart_triggered: false,
+            attached: false,
+            invite_id: None,
+            joined_agent_id: None,
+            inviter: None,
+            org: None,
+            access_until_ms: None,
+        });
+    }
+
+    if let Some(m) = extract_marker("MESHHARBOR_JOIN_SAVED_JSON:") {
+        // The invite code was redeemed and persisted locally; ONLY service
+        // startup failed. Return structured metadata so the UI never asks the
+        // user to retry the spent code and binds its tracker to the exact invite.
+        let status = cmd_status().await;
+        return Ok(JoinOutcome {
+            status,
+            saved: true,
+            service_started: false,
+            service_error: s_field(&m, "service_error")
+                .or_else(|| Some("Background service could not be started automatically.".into())),
+            restart_triggered: false,
+            attached: m.get("attached").and_then(|x| x.as_bool()).unwrap_or(false),
+            invite_id: s_field(&m, "invite_id"),
+            joined_agent_id: s_field(&m, "agent_id"),
+            inviter: s_field(&m, "inviter"),
+            org: s_field(&m, "org"),
+            access_until_ms: m.get("access_until_ms").and_then(|x| x.as_i64()),
+        });
+    }
+
+    let err_line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("MESHHARBOR_JOIN_"))
+        .unwrap_or("failed")
+        .trim_start_matches("Error: ")
+        .to_string();
+    Err(err_line)
 }
 
 /// Bounded settle after LocalAPI `LeaveInvite`:
@@ -3748,13 +3902,199 @@ pub fn cmd_service_install(as_service: bool) -> Result<(), String> {
     if as_service {
         cmd.arg("--as-service");
     }
-    let status = cmd
-        .status()
+    let out = cmd
+        .output()
         .map_err(|e| format!("Spawning service install: {e}"))?;
-    if !status.success() {
-        return Err(format!("service install exited {:?}", status.code()));
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            return Err(stderr);
+        }
+        return Err(format!("service install exited {:?}", out.status.code()));
     }
     Ok(())
+}
+
+/// Start the authoritative background service (respecting system-service
+/// installs vs per-user installs, auto-installing per-user hooks when absent)
+/// and surface any OS-level failure verbatim for UI recovery.
+#[tauri::command]
+pub async fn cmd_service_start() -> Result<StatusReport, String> {
+    tokio::task::spawn_blocking(|| {
+        let is_system = probe_service_state().0 == "scmService";
+        if is_system {
+            run_daemon_verb(&["service", "start", "--as-service"])?;
+            return Ok::<(), String>(());
+        }
+        if let Err(start_err) = run_daemon_verb(&["service", "start"]) {
+            run_daemon_verb(&["service", "install"])
+                .map_err(|install_err| format!("{start_err} (auto-install: {install_err})"))?;
+            run_daemon_verb(&["service", "start"]).map_err(|second_err| {
+                format!("service installed, but start still failed: {second_err}")
+            })?;
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(cmd_status().await)
+}
+
+/// Safely retire an authoritatively confirmed dead (`401` + `auth_rejected`)
+/// TEMPORARY primary enrollment when the machine already holds a live enabled
+/// secondary enrollment, promoting that enrollment to primary and reloading the
+/// daemon. Refuses to retire personal primaries or promote dead/disabled orgs.
+#[tauri::command]
+pub async fn cmd_retire_stale_primary() -> Result<StatusReport, String> {
+    let status = cmd_status().await;
+    if status.attention_reason.as_deref() != Some("auth_rejected") {
+        return Err(
+            "Only an auth-rejected temporary primary enrollment can be retired automatically."
+                .into(),
+        );
+    }
+    let (path, primary_aid, primary_server, primary_token, candidate_orgs) =
+        tokio::task::spawn_blocking(
+            || -> Result<
+                (
+                    std::path::PathBuf,
+                    String,
+                    String,
+                    String,
+                    Vec<(String, String, String, String)>,
+                ),
+                String,
+            > {
+                let is_scm = probe_service_state().0 == "scmService";
+                let path = active_config_path(is_scm)?;
+                let cfg = config::load(&path).map_err(|e| format!("reading config: {e}"))?;
+                let markers = meshharbor_node_core::device_invite::read_markers(&path);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let primary_is_temporary = markers.contains_key(&cfg.agent_id)
+                    || markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY)
+                    || meshharbor_node_core::device_invite::is_known_expired_invite_agent(
+                        &path,
+                        &cfg.agent_id,
+                        now_ms,
+                    );
+                if !primary_is_temporary {
+                    return Err(
+                        "Refusing to retire a personal primary enrollment automatically; re-enroll it instead."
+                            .into(),
+                    );
+                }
+                let candidates: Vec<(String, String, String, String)> = cfg
+                    .orgs
+                    .iter()
+                    .filter(|o| {
+                        o.enabled
+                            && !markers
+                                .get(&o.agent_id)
+                                .is_some_and(|m| m.is_expired_at(now_ms))
+                    })
+                    .map(|o| {
+                        (
+                            o.label.clone(),
+                            o.agent_id.clone(),
+                            o.server_url.clone(),
+                            o.agent_token.clone(),
+                        )
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    return Err("No active enabled secondary enrollment exists to promote.".into());
+                }
+                Ok((path, cfg.agent_id, cfg.server_url, cfg.agent_token, candidates))
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())??;
+
+    // Authoritatively confirm the primary credential is rejected (401) before
+    // mutating config.toml so a stale sentinel or transient outage can never
+    // delete a live enrollment.
+    match meshharbor_node_core::device_invite::probe_self_auth(&primary_server, &primary_token)
+        .await
+    {
+        meshharbor_node_core::device_invite::SelfAuthProbe::Rejected401 => {}
+        meshharbor_node_core::device_invite::SelfAuthProbe::Permanent => {
+            meshharbor_node_core::device_invite::mark_history_promoted(&path, &primary_aid);
+            return Err(
+                "Primary enrollment is active and permanent; refusing to retire it.".into(),
+            );
+        }
+        meshharbor_node_core::device_invite::SelfAuthProbe::Temporary(_) => {
+            return Err("Primary temporary enrollment is still active on the server.".into());
+        }
+        meshharbor_node_core::device_invite::SelfAuthProbe::Indeterminate => {
+            return Err(
+                "Could not verify primary enrollment status with the server; try again once reachable."
+                    .into(),
+            );
+        }
+    }
+
+    // Authoritatively verify at least one candidate replacement secondary is
+    // live on its server (never promote a dead/401 secondary!).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut verified_replacement: Option<(String, String, String)> = None;
+    for (label, sec_aid, sec_server, sec_token) in &candidate_orgs {
+        match meshharbor_node_core::device_invite::probe_self_auth(sec_server, sec_token).await {
+            meshharbor_node_core::device_invite::SelfAuthProbe::Permanent => {
+                verified_replacement = Some((label.clone(), sec_aid.clone(), sec_token.clone()));
+                break;
+            }
+            meshharbor_node_core::device_invite::SelfAuthProbe::Temporary(info)
+                if !info.is_expired_at(now_ms) =>
+            {
+                verified_replacement = Some((label.clone(), sec_aid.clone(), sec_token.clone()));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some((replacement_label, replacement_aid, replacement_token)) = verified_replacement else {
+        return Err(
+            "No verified live secondary enrollment could be reached to promote; refusing to retire primary."
+                .into(),
+        );
+    };
+
+    let path_for_write = path.clone();
+    let aid_for_write = primary_aid.clone();
+    let tok_for_write = primary_token.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        meshharbor_node_core::device_invite::retire_primary_and_promote_matching(
+            &path_for_write,
+            &aid_for_write,
+            &tok_for_write,
+            &replacement_label,
+            &replacement_aid,
+            &replacement_token,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        meshharbor_node_core::notify::clear_attention();
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if localapi::connect().await.is_ok() {
+        reload_running_daemon("retired stale auth-rejected primary enrollment")
+            .await
+            .map_err(|e| {
+                format!(
+                    "Cleared expired primary credential, but restarting the background service failed: {e}"
+                )
+            })?;
+    }
+    Ok(cmd_status().await)
 }
 
 /// Symmetric uninstall.

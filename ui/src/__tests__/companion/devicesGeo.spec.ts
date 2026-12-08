@@ -130,11 +130,14 @@ describe('Desktop companion Devices view — Public IP, Location & Logical Zone 
       hide: (el: HTMLElement | null) => el && (el.hidden = true),
       fmtRelative: () => 'just now',
       on: () => undefined,
-      get: () => ({
-        available: true,
-        status: { connected: true, orgs: [{ label: 'primary', primary: true, enabled: true }] },
-        peers: [],
-      }),
+      get: (k?: string) =>
+        k === 'status'
+          ? { enrolled: true, personal_enrolled: true }
+          : {
+              available: true,
+              status: { connected: true, orgs: [{ label: 'primary', primary: true, enabled: true }] },
+              peers: [],
+            },
       currentView: () => 'devices',
       Mesh: {
         create: () => ({ render: () => undefined }),

@@ -1100,7 +1100,7 @@ impl LocalApiState for DaemonState {
             tenant_id: self.tenant_id.clone(),
             // The overlay IP the runtime last assigned us — a stable identity,
             // so it's kept even across a brief disconnect.
-            overlay_ip: overlay.self_ip,
+            overlay_ip: overlay.self_ip.clone(),
             overlay_ip6: overlay.self_ip6,
             overlay_socks5_port: overlay.overlay_socks5_port.or_else(|| {
                 (!primary_org_key.is_empty())
@@ -1234,6 +1234,18 @@ impl LocalApiState for DaemonState {
                                             &o.agent_id,
                                             o.primary,
                                         ),
+                                        overlay_ip: if o.primary {
+                                            overlay.self_ip.clone()
+                                        } else {
+                                            self.org_views
+                                                .as_ref()
+                                                .and_then(|v| v.lock().ok())
+                                                .and_then(|v| {
+                                                    v.iter().find(|(l, _)| l == &o.label).and_then(
+                                                        |(_, rx)| rx.borrow().self_ip.clone(),
+                                                    )
+                                                })
+                                        },
                                     }
                                 })
                                 .collect()
@@ -1759,34 +1771,40 @@ impl LocalApiState for DaemonState {
         let key = key.to_string();
         let value = value.map(str::to_string);
         let saved = tokio::task::spawn_blocking(move || {
-            let mut cfg =
-                crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-            // FR-84 D4 — `files_dir` names a folder this daemon will WRITE
-            // remote-supplied files into, as the identity it runs under. The
-            // surface's `apply` checks the shape; placement (a SYSTEM/root
-            // writer stays inside the active user's profile — the pipe admits
-            // interactive non-admins) and creatable-and-writable need THIS
-            // process's identity and its disk, so they run here, before
-            // anything is persisted: a refused value is never saved to be
-            // silently ignored at use time, and the reason goes back verbatim.
-            if key == "files_dir"
-                && let Some(v) = value.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
-                crate::files::validate_files_dir_setting(v)?;
-            }
-            crate::config_surface::apply(&mut cfg, &key, value.as_deref())?;
-            crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
-            // FR-84 D4 — `files_dir` is LIVE: every transfer reads the
-            // process-global this re-seeds, so the next drop already uses
-            // the new folder. The status answer is recomputed HERE, on the
-            // blocking thread, so the read right after the set shows it.
-            crate::files::set_files_dir(cfg.files_dir.clone());
-            if key == "files_dir" {
-                crate::files::refresh_effective_files_dir();
-            }
-            let entry = crate::config_surface::entry_for(&cfg, &key)
-                .ok_or_else(|| format!("unknown config key {key:?}"))?;
-            Ok((entry, cfg))
+            meshharbor_node_core::device_invite::with_config_lock(&path, || {
+                let mut cfg = crate::config::load(&path)
+                    .map_err(|e| anyhow::anyhow!("loading config: {e:#}"))?;
+                // FR-84 D4 — `files_dir` names a folder this daemon will WRITE
+                // remote-supplied files into, as the identity it runs under. The
+                // surface's `apply` checks the shape; placement (a SYSTEM/root
+                // writer stays inside the active user's profile — the pipe admits
+                // interactive non-admins) and creatable-and-writable need THIS
+                // process's identity and its disk, so they run here, before
+                // anything is persisted: a refused value is never saved to be
+                // silently ignored at use time, and the reason goes back verbatim.
+                if key == "files_dir"
+                    && let Some(v) = value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    crate::files::validate_files_dir_setting(v)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                crate::config_surface::apply(&mut cfg, &key, value.as_deref())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                crate::config::save(&path, &cfg)
+                    .map_err(|e| anyhow::anyhow!("saving config: {e:#}"))?;
+                // FR-84 D4 — `files_dir` is LIVE: every transfer reads the
+                // process-global this re-seeds, so the next drop already uses
+                // the new folder. The status answer is recomputed HERE, on the
+                // blocking thread, so the read right after the set shows it.
+                crate::files::set_files_dir(cfg.files_dir.clone());
+                if key == "files_dir" {
+                    crate::files::refresh_effective_files_dir();
+                }
+                let entry = crate::config_surface::entry_for(&cfg, &key)
+                    .ok_or_else(|| anyhow::anyhow!("unknown config key {key:?}"))?;
+                Ok((entry, cfg))
+            })
+            .map_err(|e| format!("{e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config set task join: {e}")));
@@ -1891,17 +1909,21 @@ impl LocalApiState for DaemonState {
             // so it must not run on a reactor thread. `spawn_blocking` also
             // keeps the (already blocking) config load/save with it.
             let saved = tokio::task::spawn_blocking(move || {
-                let mut cfg =
-                    crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-                let (cred, origin) = crate::external_access::set_password(
-                    cfg.external_access_setup.as_deref(),
-                    &password,
-                )
-                .map_err(|e| e.to_string())?;
-                cfg.external_access_setup = Some(cred.setup);
-                cfg.external_access_verifier = Some(cred.verifier);
-                crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
-                Ok((origin, external_password_state(&cfg)))
+                meshharbor_node_core::device_invite::with_config_lock(&path, || {
+                    let mut cfg = crate::config::load(&path)
+                        .map_err(|e| anyhow::anyhow!("loading config: {e:#}"))?;
+                    let (cred, origin) = crate::external_access::set_password(
+                        cfg.external_access_setup.as_deref(),
+                        &password,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    cfg.external_access_setup = Some(cred.setup);
+                    cfg.external_access_verifier = Some(cred.verifier);
+                    crate::config::save(&path, &cfg)
+                        .map_err(|e| anyhow::anyhow!("saving config: {e:#}"))?;
+                    Ok((origin, external_password_state(&cfg)))
+                })
+                .map_err(|e| format!("{e:#}"))
             })
             .await
             .unwrap_or_else(|e| Err(format!("external password task join: {e}")));
@@ -1939,16 +1961,21 @@ impl LocalApiState for DaemonState {
         let _guard = lock.lock().await;
         let path = path.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            let mut cfg =
-                crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-            let had = cfg.external_access_setup.is_some() || cfg.external_access_verifier.is_some();
-            cfg.external_access_setup = None;
-            cfg.external_access_verifier = None;
-            // Saved even when nothing was stored: a half-written pair also
-            // reaches here, and an unconditional write is how a clear stays
-            // idempotent rather than depending on what it found.
-            crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
-            Ok((had, external_password_state(&cfg)))
+            meshharbor_node_core::device_invite::with_config_lock(&path, || {
+                let mut cfg = crate::config::load(&path)
+                    .map_err(|e| anyhow::anyhow!("loading config: {e:#}"))?;
+                let had =
+                    cfg.external_access_setup.is_some() || cfg.external_access_verifier.is_some();
+                cfg.external_access_setup = None;
+                cfg.external_access_verifier = None;
+                // Saved even when nothing was stored: a half-written pair also
+                // reaches here, and an unconditional write is how a clear stays
+                // idempotent rather than depending on what it found.
+                crate::config::save(&path, &cfg)
+                    .map_err(|e| anyhow::anyhow!("saving config: {e:#}"))?;
+                Ok((had, external_password_state(&cfg)))
+            })
+            .map_err(|e| format!("{e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("external password task join: {e}")));
@@ -2746,19 +2773,26 @@ impl LocalApiState for DaemonState {
                 if outcome.needs_restart
                     && let Some(restart) = self.restart.as_ref()
                 {
-                    match restart
-                        .arm_from_within("invitation changed this machine's enrollments")
-                        .await
-                    {
-                        Ok(_) => restart_triggered = true,
-                        Err(reason) => {
-                            tracing::warn!(
-                                %reason,
-                                "join_invite: restart after enrollment change was refused"
-                            );
+                    if restart.supervision().restart_by() == "supervisor" {
+                        match restart
+                            .arm_from_within("invitation changed this machine's enrollments")
+                            .await
+                        {
+                            Ok(_) => restart_triggered = true,
+                            Err(reason) => {
+                                tracing::warn!(
+                                    %reason,
+                                    "join_invite: restart after enrollment change was refused"
+                                );
+                            }
                         }
+                    } else {
+                        tracing::info!(
+                            "join_invite: deferring caller-driven restart (Windows Scheduled Task)"
+                        );
                     }
                 }
+                let restart_needed = outcome.needs_restart && !restart_triggered;
                 Response::JoinInviteResult(tunnel_core::localapi::JoinInviteResult {
                     agent_id: outcome.agent_id,
                     invite_id: outcome.invite_id,
@@ -2767,6 +2801,7 @@ impl LocalApiState for DaemonState {
                     access_until_ms: outcome.access_until_ms,
                     attached: outcome.attached,
                     restart_triggered,
+                    restart_needed,
                 })
             }
             Err(e) => Response::Error {
@@ -3353,19 +3388,78 @@ pub async fn join_invite_at_config(
     }
 
     // Only attach to an existing TEMPORARY enrollment in this org (never a personal enrollment).
-    let markers = device_invite::read_markers(config_path);
+    let mut markers = device_invite::read_markers(config_path);
+    let mut confirmed_dead_primary: Option<(String, String)> = None;
+    let mut confirmed_dead_attach: Option<(String, String, bool)> = None;
+    // Before deciding whether to attach or append as a secondary org, check if
+    // the primary enrollment looks like a stale/expired temporary invite.
+    // NEVER delete it on local metadata alone (which can be stale after a
+    // renewal or promotion): probe the server authoritatively first, and defer
+    // actual retirement until AFTER the new invitation has been redeemed and
+    // enrolled cleanly.
+    if let Some(cfg) = existing.as_ref() {
+        let now_ms = unix_now_ms() as i64;
+        let primary_marker = markers
+            .get(&cfg.agent_id)
+            .or_else(|| markers.get(device_invite::PRIMARY_KEY));
+        let looks_expired_temp = primary_marker.is_some_and(|m| m.is_expired_at(now_ms))
+            || (primary_marker.is_none()
+                && device_invite::is_known_expired_invite_agent(
+                    config_path,
+                    &cfg.agent_id,
+                    now_ms,
+                ));
+        if looks_expired_temp {
+            match device_invite::probe_self_auth(&cfg.server_url, &cfg.agent_token).await {
+                device_invite::SelfAuthProbe::Rejected401 => {
+                    tracing::warn!(
+                        agent_id = %cfg.agent_id,
+                        "join: server confirmed stale temporary primary is rejected (401); will retire after new invite succeeds"
+                    );
+                    confirmed_dead_primary = Some((cfg.agent_id.clone(), cfg.agent_token.clone()));
+                }
+                device_invite::SelfAuthProbe::Temporary(live_info) => {
+                    // Renewed on the server while offline — refresh marker and keep primary!
+                    let _ = device_invite::write_marker_for(
+                        config_path,
+                        &cfg.agent_id,
+                        true,
+                        Some(&live_info),
+                    );
+                    markers = device_invite::read_markers(config_path);
+                }
+                device_invite::SelfAuthProbe::Permanent => {
+                    // Promoted to ordinary device — never treat as expired temporary!
+                    device_invite::mark_history_promoted(config_path, &cfg.agent_id);
+                    let _ = device_invite::write_marker_for(config_path, &cfg.agent_id, true, None);
+                    markers = device_invite::read_markers(config_path);
+                }
+                device_invite::SelfAuthProbe::Indeterminate => {
+                    tracing::debug!(
+                        agent_id = %cfg.agent_id,
+                        "join: could not verify primary status; preserving existing primary enrollment"
+                    );
+                }
+            }
+        }
+    }
+    let mut cleared_stale_local = false;
     let mut here = existing.as_ref().and_then(|cfg| {
         config_enrollments(cfg)
             .into_iter()
             .find(|(_, s, t, aid, _, primary)| {
+                if confirmed_dead_primary
+                    .as_ref()
+                    .is_some_and(|(dead_aid, _)| dead_aid == aid)
+                {
+                    return false;
+                }
                 device_invite::base(s) == device_invite::base(&server)
                     && *t == pv.tenant_id
                     && (markers.contains_key(aid)
                         || (*primary && markers.contains_key(device_invite::PRIMARY_KEY)))
             })
     });
-
-    let mut cleared_stale_local = false;
     let redeemed = if let Some((_, _, _, ref here_aid, ref here_tok, here_primary)) = here {
         match device_invite::redeem_checked_with_plaintext(
             &server,
@@ -3378,32 +3472,31 @@ pub async fn join_invite_at_config(
         .await
         {
             Ok(r) => r,
-            Err((Some(401), _)) => {
-                tracing::warn!(
-                    agent_id = %here_aid,
-                    tenant_id = %pv.tenant_id,
-                    "join: stale/expired temporary enrollment rejected attach_token (401); clearing and enrolling fresh"
-                );
-                {
-                    let _guard = match write_lock {
-                        Some(l) => Some(l.lock().await),
-                        None => None,
-                    };
-                    let _ = device_invite::end_enrollment_locally(config_path, here_aid);
-                    let _ =
-                        device_invite::write_marker_for(config_path, here_aid, here_primary, None);
+            Err((Some(401), attach_err)) => {
+                // Verify the existing enrollment actually ended on the server
+                // (not merely a renewable expired JWT) before retiring it.
+                match device_invite::probe_self_auth(&server, here_tok).await {
+                    device_invite::SelfAuthProbe::Rejected401 => {
+                        tracing::warn!(
+                            agent_id = %here_aid,
+                            tenant_id = %pv.tenant_id,
+                            "join: confirmed dead temporary enrollment rejected attach_token (401); retrying fresh before atomic replacement"
+                        );
+                        confirmed_dead_attach =
+                            Some((here_aid.clone(), here_tok.clone(), here_primary));
+                        here = None;
+                        device_invite::redeem_with_plaintext(
+                            &server,
+                            code,
+                            &name,
+                            None,
+                            selected,
+                            allow_plaintext,
+                        )
+                        .await?
+                    }
+                    _ => return Err(attach_err),
                 }
-                cleared_stale_local = true;
-                here = None;
-                device_invite::redeem_with_plaintext(
-                    &server,
-                    code,
-                    &name,
-                    None,
-                    selected,
-                    allow_plaintext,
-                )
-                .await?
             }
             Err((_, e)) => return Err(e),
         }
@@ -3441,42 +3534,131 @@ pub async fn join_invite_at_config(
     let mut fresh_primary = false;
     let mut needs_restart = false;
     let (agent_id, spawned_secondary) = {
-        // Hold `write_lock` across config save, temporary marker update, and
-        // history append; drop it before the network call `link_history_for_config`.
+        // Hold `write_lock` AND the cross-process config file lock across
+        // in-memory dead-enrollment retirement + replacement save + temporary
+        // marker + history append so retirement and replacement land in ONE
+        // atomic `config::save` (a failed save never loses the prior config).
         let _guard = match write_lock {
             Some(l) => Some(l.lock().await),
             None => None,
         };
-        let (agent_id, primary, spawned_secondary) = if let Some(fresh) = fresh_enrollment {
-            let enrolled_aid = fresh.agent_id.clone();
-            let current = crate::config::read_if_present(&config_path.to_path_buf());
-            let had_existing = current.is_some();
-            let (mut cfg, _outcome) =
-                crate::enrollment::apply_enrollment(current, fresh, None, false)?;
-            if !had_existing {
-                device_invite::apply_fresh_features(&mut cfg, &selected);
-                cfg.overlay_enabled = true;
-                crate::config::save(&config_path.to_path_buf(), &cfg)
-                    .context("saving fresh invitation enrollment")?;
-                fresh_primary = true;
-                needs_restart = true;
-                (cfg.agent_id.clone(), true, None)
-            } else {
-                let Some(pos) = cfg.orgs.iter().position(|o| o.agent_id == enrolled_aid) else {
-                    anyhow::bail!("the new invitation enrollment is not in the config");
+        let (agent_id, primary, spawned_secondary, retired_markers) =
+            device_invite::with_config_lock(config_path, || -> anyhow::Result<_> {
+                let mut current = crate::config::read_if_present(&config_path.to_path_buf());
+                let mut retired: Vec<(String, bool)> = Vec::new();
+                // Helper: remove a confirmed-dead enrollment IN MEMORY only if
+                // its exact `(agent_id, agent_token)` still matches `current`.
+                let mut retire_in_memory =
+                    |dead_aid: &str, dead_tok: &str, expect_primary: bool| {
+                        let Some(ref mut cur) = current else {
+                            return;
+                        };
+                        if expect_primary && cur.agent_id == dead_aid && cur.agent_token == dead_tok
+                        {
+                            if cur.orgs.is_empty() {
+                                current = None;
+                            } else {
+                                let cur_markers = device_invite::read_markers(config_path);
+                                let now_ms = unix_now_ms() as i64;
+                                let is_live_enabled = |o: &crate::config::OrgEntry| {
+                                    o.enabled
+                                        && !cur_markers
+                                            .get(&o.agent_id)
+                                            .is_some_and(|m| m.is_expired_at(now_ms))
+                                };
+                                let next = cur
+                                    .orgs
+                                    .iter()
+                                    .find(|o| {
+                                        is_live_enabled(o) && !cur_markers.contains_key(&o.agent_id)
+                                    })
+                                    .or_else(|| cur.orgs.iter().find(|o| is_live_enabled(o)))
+                                    .or_else(|| cur.orgs.iter().find(|o| o.enabled))
+                                    .or_else(|| cur.orgs.first())
+                                    .map(|o| o.label.clone());
+                                if let Some(next_label) = next {
+                                    let demoted =
+                                        format!("ended-{}", &dead_aid[..dead_aid.len().min(8)]);
+                                    if crate::config::promote_keeping_mesh(
+                                        cur,
+                                        &next_label,
+                                        Some(&demoted),
+                                    )
+                                    .is_ok()
+                                    {
+                                        cur.orgs.retain(|o| o.agent_id != dead_aid);
+                                    } else {
+                                        return;
+                                    }
+                                }
+                            }
+                            retired.push((dead_aid.to_string(), true));
+                        } else if !expect_primary
+                            && cur
+                                .orgs
+                                .iter()
+                                .any(|o| o.agent_id == dead_aid && o.agent_token == dead_tok)
+                        {
+                            cur.orgs
+                                .retain(|o| !(o.agent_id == dead_aid && o.agent_token == dead_tok));
+                            retired.push((dead_aid.to_string(), false));
+                        }
+                    };
+
+                if let Some((ref dead_aid, ref dead_tok)) = confirmed_dead_primary {
+                    retire_in_memory(dead_aid, dead_tok, true);
+                }
+                if let Some((ref dead_aid, ref dead_tok, dead_primary)) = confirmed_dead_attach {
+                    retire_in_memory(dead_aid, dead_tok, dead_primary);
+                }
+
+                let (agent_id, primary, spawned_secondary) = if let Some(fresh) = fresh_enrollment {
+                    let enrolled_aid = fresh.agent_id.clone();
+                    let had_existing = current.is_some();
+                    let (mut cfg, _outcome) =
+                        crate::enrollment::apply_enrollment(current, fresh, None, false)?;
+                    if !had_existing {
+                        device_invite::apply_fresh_features(&mut cfg, &selected);
+                        cfg.overlay_enabled = true;
+                        crate::config::save(&config_path.to_path_buf(), &cfg)
+                            .context("saving fresh invitation enrollment")?;
+                        crate::notify::clear_attention();
+                        fresh_primary = true;
+                        needs_restart = true;
+                        (cfg.agent_id.clone(), true, None)
+                    } else {
+                        let Some(pos) = cfg.orgs.iter().position(|o| o.agent_id == enrolled_aid)
+                        else {
+                            anyhow::bail!("the new invitation enrollment is not in the config");
+                        };
+                        cfg.orgs[pos].overlay_mode = crate::config::OrgOverlayMode::Netstack;
+                        let _ = crate::org_join::heal_netstack_ports(&mut cfg);
+                        let entry = cfg.orgs[pos].clone();
+                        crate::config::save(&config_path.to_path_buf(), &cfg)
+                            .context("saving updated multi-org invitation config")?;
+                        (enrolled_aid, false, Some(entry))
+                    }
+                } else {
+                    if !retired.is_empty()
+                        && let Some(ref cfg) = current
+                    {
+                        crate::config::save(&config_path.to_path_buf(), cfg)
+                            .context("saving config after retiring dead enrollment")?;
+                    }
+                    let (_, _, _, aid, _, primary) =
+                        here.clone().expect("attached to an enrollment we sent");
+                    (aid, primary, None)
                 };
-                cfg.orgs[pos].overlay_mode = crate::config::OrgOverlayMode::Netstack;
-                let _ = crate::org_join::heal_netstack_ports(&mut cfg);
-                let entry = cfg.orgs[pos].clone();
-                crate::config::save(&config_path.to_path_buf(), &cfg)
-                    .context("saving updated multi-org invitation config")?;
-                (enrolled_aid, false, Some(entry))
+                Ok((agent_id, primary, spawned_secondary, retired))
+            })?;
+
+        for (dead_aid, dead_primary) in retired_markers {
+            let _ = device_invite::write_marker_for(config_path, &dead_aid, dead_primary, None);
+            if dead_primary {
+                crate::notify::clear_attention();
             }
-        } else {
-            let (_, _, _, aid, _, primary) =
-                here.clone().expect("attached to an enrollment we sent");
-            (aid, primary, None)
-        };
+            cleared_stale_local = true;
+        }
 
         let now_ms = unix_now_ms() as i64;
         let mut info = device_invite::marker_for(config_path, &agent_id, primary).unwrap_or(
@@ -3512,10 +3694,12 @@ pub async fn join_invite_at_config(
                     proof: redeemed.device_proof.clone(),
                     server_url: server.clone(),
                     tenant_id: redeemed.tenant_id.clone(),
+                    agent_id: agent_id.clone(),
                     org: redeemed.org.clone(),
                     inviter: redeemed.inviter.clone(),
                     access_until_ms: redeemed.access_until_ms,
                     accepted_at_ms: now_ms,
+                    promoted_permanent: false,
                 },
             )
         {

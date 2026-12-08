@@ -56,6 +56,10 @@
       // needs an operator to sort the broken-binary state out first).
       const reenroll = $('ov-attention-reenroll');
       if (reenroll) reenroll.hidden = s.attention_reason === 'rollback_failed';
+      const retire = $('ov-attention-retire');
+      if (retire) {
+        retire.hidden = !(s.attention_reason === 'auth_rejected' && s.has_invitations);
+      }
     } else {
       hide($('ov-attention'));
     }
@@ -69,8 +73,8 @@
         chip.textContent = t('ov.device.enrolled', null, 'Enrolled');
         chip.className = 'chip chip-ok';
       } else {
-        chip.textContent = t('ov.device.notEnrolled', null, 'Not enrolled');
-        chip.className = 'chip chip-warn';
+        chip.textContent = t('ov.device.notEnrolled', null, 'Not signed in');
+        chip.className = 'chip chip-muted';
       }
     }
 
@@ -88,26 +92,134 @@
       setText('ov-name', s.device_name || '—');
     }
     paintCounts(get('deviceView'));
+    void refreshOverviewInvites();
+  }
+
+  let ovInvSeq = 0;
+  let lastOverviewGrants = [];
+
+  function fmtRemainingShort(untilMs) {
+    const secs = Math.max(0, Math.floor((untilMs - Date.now()) / 1000));
+    if (secs <= 0) return t('ob.time.expired', null, 'Expired');
+    const d = Math.floor(secs / 86400);
+    const h = Math.floor((secs % 86400) / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    if (d >= 1) return t('ob.time.dh', { d, h }, d + 'd ' + h + 'h');
+    if (h >= 1) return t('ob.time.hm', { h, m }, h + 'h ' + m + 'm');
+    return t('ob.time.m', { m: Math.max(m, 1) }, Math.max(m, 1) + 'm');
+  }
+
+  function paintOverviewInvites() {
+    const card = $('ov-invites-card');
+    const list = $('ov-invites-list');
+    const chip = $('ov-invites-chip');
+    if (!card || !list) return;
+    if (!lastOverviewGrants.length) {
+      hide(card);
+      return;
+    }
+    show(card);
+    if (chip) {
+      chip.textContent = t(
+        'ov.invites.countChip',
+        { n: lastOverviewGrants.length },
+        lastOverviewGrants.length + ' active',
+      );
+    }
+    const dv = get('deviceView');
+    const st = dv && dv.available ? dv.status : null;
+    const orgs = (st && Array.isArray(st.orgs)) ? st.orgs : [];
+    list.replaceChildren();
+    for (const [, g] of lastOverviewGrants) {
+      const row = document.createElement('div');
+      row.className = 'inv-summary-row';
+      const left = document.createElement('div');
+      left.className = 'inv-summary-main';
+      const who = document.createElement('strong');
+      who.textContent = g.inviter && g.org
+        ? g.inviter + ' (' + g.org + ')'
+        : g.inviter || g.org || t('ob.held.fallbackTitle', null, 'Invitation');
+      const meta = document.createElement('span');
+      meta.className = 'muted small';
+      const rem = fmtRemainingShort(g.access_until_ms);
+      meta.textContent = t('ov.invites.leftMeta', { left: rem }, rem + ' left');
+      left.append(who, meta);
+
+      const pill = document.createElement('span');
+      const tempConnected = Boolean(
+        st && (st.connected || orgs.some((o) => o && o.temporary && o.connected)),
+      );
+      const expiringSoon = g.access_until_ms - Date.now() < 3600_000 && g.access_until_ms > Date.now();
+      if (!dv || !dv.available) {
+        pill.className = 'chip chip-err';
+        pill.textContent = t('ob.held.stateServiceOff', null, 'Service offline');
+      } else if (g.revocation_pending) {
+        pill.className = 'chip chip-warn';
+        pill.textContent = t('ob.held.stateRevoking', null, 'Cleanup pending');
+      } else if (tempConnected) {
+        pill.className = expiringSoon ? 'chip chip-warn' : 'chip chip-ok';
+        pill.textContent = expiringSoon
+          ? t('ob.held.stateExpiring', null, 'Expiring soon')
+          : t('ob.held.stateOnline', null, 'Online');
+      } else {
+        pill.className = 'chip chip-warn';
+        pill.textContent = t('ob.held.stateConnecting', null, 'Connecting…');
+      }
+      row.append(left, pill);
+      list.appendChild(row);
+    }
+  }
+
+  async function refreshOverviewInvites() {
+    const card = $('ov-invites-card');
+    if (!card) return;
+    if (currentView && currentView() !== 'overview') return;
+    const s = get('status');
+    if (s && !s.has_invitations && !invitedOnlyNow(s)) {
+      lastOverviewGrants = [];
+      hide(card);
+      return;
+    }
+    const seq = ++ovInvSeq;
+    try {
+      const held = await invoke('cmd_invitations');
+      if (seq !== ovInvSeq) return;
+      lastOverviewGrants = held && Array.isArray(held.grants) ? held.grants : [];
+      paintOverviewInvites();
+    } catch (_) {
+      if (seq !== ovInvSeq) return;
+    }
   }
 
   function paintDeviceView(dv) {
     if (!dv) return;
     if (!dv.available) {
-      setText('ov-link', t('ov.device.linkOffline', null, 'service offline'));
+      const s = get('status');
+      setText(
+        'ov-link',
+        s && !s.enrolled
+          ? t('ov.device.linkNotSignedIn', null, 'Not signed in')
+          : t('ov.device.linkOffline', null, 'service offline'),
+      );
       setText('ov-daemon-version', '—');
       setText('ov-ip', '—');
       paintDns(null);
       paintCounts(dv);
+      paintOverviewInvites();
       return;
     }
     const st = dv.status || {};
     setText('ov-name', st.name || '—');
     setText('ov-daemon-version', st.version || '—');
+    const tempOrgOnline =
+      Array.isArray(st.orgs) && st.orgs.some((o) => o && o.temporary && o.connected);
     setText(
       'ov-link',
       st.connected
         ? t('ov.device.linkConnected', null, 'connected')
-        : t('ov.device.linkDisconnected', null, 'disconnected'),
+        : tempOrgOnline
+          ? t('ov.device.linkInviteOnlyOnline', null, 'primary offline · invite connected')
+          : t('ov.device.linkDisconnected', null, 'disconnected'),
     );
     setText(
       'ov-ip',
@@ -120,6 +232,7 @@
     paintExit(st.exit_node);
     paintDns(st.dns);
     paintCounts(dv);
+    paintOverviewInvites();
     if (!get('status') && invitedOnlyNow()) {
       const openWebActions = $('ov-open-web-actions');
       const openWebBtn = $('ov-btn-open-web');
@@ -174,11 +287,16 @@
         .map((o) => o.label),
     );
     const peers = ((dv && dv.peers) || []).filter((p) => !p.org || !tempOrgs.has(p.org));
-    const online = peers.filter((p) => p.online).length;
+    // Include this device (`self`) once so Overview matches the Devices page
+    // total (which includes self) instead of showing 1 fewer device.
+    const hasSelf = Boolean(dv && dv.available && dv.status);
+    const selfOnline = Boolean(hasSelf && dv.status.connected);
+    const total = peers.length + (hasSelf ? 1 : 0);
+    const online = peers.filter((p) => p.online).length + (selfOnline ? 1 : 0);
     let text = t(
       'ov.device.counts',
-      { online, total: peers.length },
-      online + ' of ' + peers.length + ' devices online',
+      { online, total },
+      online + ' of ' + total + ' devices online',
     );
     if (routesActive !== null) {
       text += t(
@@ -187,7 +305,7 @@
         ' · ' + routesActive + ' routes active',
       );
     }
-    setText('ov-counts', peers.length ? text : '—');
+    setText('ov-counts', total ? text : '—');
   }
 
   // P5 exit-node status: only rendered when this node is configured as an
@@ -1136,12 +1254,15 @@
     document.addEventListener('meshharbor:lang', () => {
       paintStatus(get('status'));
       paintDeviceView(get('deviceView'));
+      paintOverviewInvites();
       paintEncoderCaps(encLast);
       paintFilesDir();
       if (grantHintActive) grantMsg(grantHintText(), false);
     });
     document.addEventListener('meshharbor:view', (ev) => {
-      if (ev.detail !== 'overview' || lastDaemonKey === null) return;
+      if (ev.detail !== 'overview') return;
+      void refreshOverviewInvites();
+      if (lastDaemonKey === null) return;
       // A change made on the Settings page shows up on the way back, and a
       // matrix still waiting for the first probe resumes its poll.
       void refreshFilesDir();
@@ -1194,6 +1315,38 @@
     const signInOwnBtn = $('ov-btn-signin-own');
     if (signInOwnBtn) signInOwnBtn.addEventListener('click', () => navigate('onboarding'));
     $('ov-attention-reenroll').addEventListener('click', () => navigate('onboarding'));
+    const retireBtn = $('ov-attention-retire');
+    if (retireBtn) {
+      retireBtn.addEventListener('click', async () => {
+        const msg = $('ov-attention-action-msg');
+        retireBtn.disabled = true;
+        if (msg) {
+          msg.hidden = false;
+          msg.textContent = t('ov.attention.retiring', null, 'Clearing expired primary configuration…');
+        }
+        try {
+          await invoke('cmd_retire_stale_primary');
+          if (msg) {
+            msg.textContent = t(
+              'ov.attention.retiredOk',
+              null,
+              'Expired primary removed. Your active invitation is now the primary connection.',
+            );
+          }
+          if (window.MeshHarbor.refreshStatus) void window.MeshHarbor.refreshStatus();
+          if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
+        } catch (e) {
+          if (msg) {
+            msg.textContent = t('ov.attention.retireFailed', { err: e }, 'Could not clear expired primary: ' + e);
+          }
+          retireBtn.disabled = false;
+        }
+      });
+    }
+    const manageInvBtn = $('ov-btn-manage-invites');
+    if (manageInvBtn) {
+      manageInvBtn.addEventListener('click', () => navigate('onboarding', 'focus=held'));
+    }
 
     // S7 — the embedded MeshHarbor web window (WebView2 on Windows).
     $('ov-btn-open-web').addEventListener('click', async () => {

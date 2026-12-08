@@ -104,4 +104,17 @@ describe('personal devices and authoritative sharing record counts', () => {
     const zoneBadge = w.get('[data-testid="owned-device-zone-badge"]')
     expect(zoneBadge.text()).toBe('CN 区')
   })
+  it('copies the technical machine_name for SSH from the device name copy button', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const w = await open()
+    const btn = w.get('[data-testid="owned-device-copy-name-btn"]')
+    await btn.trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('registry-name-not-hostname')
+    expect(btn.find('.mdi-check').exists()).toBe(true)
+  })
 })

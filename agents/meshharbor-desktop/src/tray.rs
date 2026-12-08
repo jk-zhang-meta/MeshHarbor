@@ -297,10 +297,17 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             crate::companion_hello::notify_bye_and_exit(app);
         }
         LOGIN_ITEM_ID => start_login(app),
-        JOIN_ITEM_ID => show_window(app, "/onboarding"),
-        "invite-features" => show_window(app, "/onboarding"),
+        JOIN_ITEM_ID => show_window(app, "/onboarding?focus=join"),
+        "invite-features" => show_window(app, "/onboarding?focus=held"),
         id if id.starts_with(INVITE_ITEM_PREFIX) => {
-            start_leave(app, id[INVITE_ITEM_PREFIX.len()..].to_string())
+            let invite_id = &id[INVITE_ITEM_PREFIX.len()..];
+            // Open the invitation card with an explicit confirmation prompt
+            // instead of silently revoking on a single accidental tray click.
+            if invite_id.bytes().all(|b| b.is_ascii_hexdigit()) && !invite_id.is_empty() {
+                show_window(app, &format!("/onboarding?leave={invite_id}"));
+            } else {
+                show_window(app, "/onboarding?focus=held");
+            }
         }
         id if id.starts_with(DEVICE_ITEM_PREFIX) => show_window(app, "/devices"),
         _ => {}
@@ -1709,37 +1716,6 @@ async fn offer_move<R: Runtime>(app: &AppHandle<R>, name: String) {
                 Some((e, std::time::Instant::now()));
         }
     }
-}
-
-/// `Leave · <who>` in the Invitations menu: the daemon's `leave --invite`
-/// (an empty id: a server older than several per device — the only one).
-fn start_leave<R: Runtime>(app: &AppHandle<R>, invite_id: String) {
-    {
-        let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
-        if ui.busy {
-            return;
-        }
-        ui.busy = true;
-        ui.error = None;
-    }
-    let _ = app;
-    tauri::async_runtime::spawn(async move {
-        let outcome =
-            crate::commands::cmd_leave((!invite_id.is_empty()).then_some(invite_id)).await;
-        let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
-        ui.busy = false;
-        ui.code = None;
-        match outcome {
-            Ok(()) => tracing::info!("tray: left an invitation"),
-            Err(e) => {
-                tracing::warn!(error = %e, "tray: leave did not complete");
-                ui.error = Some((e, std::time::Instant::now()));
-            }
-        }
-        drop(ui);
-        ACCOUNT_WATCH_WAKE.notify_one();
-        GPU_WATCH_WAKE.notify_one();
-    });
 }
 
 /// One poll's view of the account, for the account rows.

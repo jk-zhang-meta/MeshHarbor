@@ -1455,10 +1455,8 @@ async fn handle_forward_request(
     // temporary device originating a flow would match every policy granted
     // to the inviter; it originates none. As a TARGET it takes flows from
     // the inviter (or a member of one of the invitation's roles) only.
-    // Fails CLOSED on an unreadable store.
-    if state.settings.auth.native_device_invite_enabled
-        && let Some(why) = temporary_flow_refusal(state, s, orig).await
-    {
+    // Fails CLOSED on an unreadable store, independently of the issuance flag.
+    if let Some(why) = temporary_flow_refusal(state, s, orig).await {
         audit_tcp_reject(
             state,
             s,

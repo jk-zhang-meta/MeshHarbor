@@ -156,6 +156,22 @@ pub struct DeviceInviteRow {
     /// upon enrollment/attachment and appears in authorized GPU fleet views.
     #[serde(default)]
     pub gpu_server: bool,
+    /// Target `agent_id` of an uncommitted staged `make_temporary` conversion
+    /// (kept separate from `agent_id` so the reaper never mistakes an abandoned
+    /// stage for a removable device, while still knowing which ordinary device's
+    /// overlay projection to repair).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_agent_id: Option<ObjectId>,
+    /// Set when an overlay projection/authority refresh still needs to be
+    /// synced across pods (retried by `reap_once` until `agent_access_changed`
+    /// succeeds).
+    #[serde(default)]
+    pub projection_sync_pending: bool,
+    /// Monotonic generation incremented on every transition that sets
+    /// `projection_sync_pending = true`, so an older refresh completing late
+    /// can never clear a newer transition's pending retry.
+    #[serde(default)]
+    pub projection_sync_gen: i64,
 }
 
 /// An organization the invited machine belongs to by its own enrollment.
@@ -405,17 +421,75 @@ fn parse_tid(raw: &str) -> Result<ObjectId, ApiError> {
     ObjectId::parse_str(raw).map_err(|_| ApiError::BadRequest("Invalid tenant_id".into()))
 }
 
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+struct InviteAgentDiag {
+    status: &'static str,
+    last_seen_ms: Option<i64>,
+    ever_connected: bool,
+    overlay_joined: bool,
+}
+
+fn derive_connection_phase(
+    r: &DeviceInviteRow,
+    diag: Option<&InviteAgentDiag>,
+    now_ms: i64,
+) -> &'static str {
+    if r.state == STATE_ENDED {
+        return "ended";
+    }
+    if r.state == STATE_OPEN {
+        if r.access_until.timestamp_millis() <= now_ms {
+            return "ended";
+        }
+        return "waiting_accept";
+    }
+    if r.state == STATE_REDEEMED {
+        return "redeeming";
+    }
+    // STATE_ENROLLED
+    match diag {
+        Some(d) => match d.status {
+            "online" if d.overlay_joined => "online",
+            "online" => "control_only",
+            "stale" => "stale",
+            "removed" => "offline",
+            _ if !d.ever_connected => "registered_never_connected",
+            _ => "offline",
+        },
+        None => "registered_never_connected",
+    }
+}
+
 fn row_view(r: &DeviceInviteRow) -> Value {
+    row_view_with_diag(r, None, DateTime::now().timestamp_millis())
+}
+
+fn row_view_with_diag(r: &DeviceInviteRow, diag: Option<&InviteAgentDiag>, now_ms: i64) -> Value {
+    let connection_phase = derive_connection_phase(r, diag, now_ms);
+    let can_make_permanent =
+        r.state == STATE_ENROLLED && r.agent_id.is_some() && r.features.is_none();
     json!({
         "id": r.id.to_hex(),
         "features": r.features,
         "features_revision": r.features_revision,
         "revocation_pending": r.revocation_pending || r.activation_pending,
         "activation_pending": r.activation_pending,
+        "removal_pending": r.removal_pending,
         "inviter_user_id": r.inviter_user_id.to_hex(),
         "label": r.label,
         "allow_role_ids": r.allow_role_ids.iter().map(|x| x.to_hex()).collect::<Vec<_>>(),
         "state": r.state,
+        "connection_phase": connection_phase,
+        "agent_status": diag.map(|d| d.status),
+        "agent_last_seen_ms": diag.and_then(|d| d.last_seen_ms),
+        "agent_ever_connected": diag.map(|d| d.ever_connected).unwrap_or(false),
+        "overlay_joined": diag.map(|d| d.overlay_joined).unwrap_or(false),
+        "can_make_permanent": can_make_permanent,
         "access_until_ms": r.access_until.timestamp_millis(),
         "created_at_ms": r.created_at.timestamp_millis(),
         "agent_id": r.agent_id.map(|a| a.to_hex()),
@@ -538,6 +612,9 @@ pub async fn create(
             hosts: Vec::new(),
             removal_pending: false,
             gpu_server: body.gpu_server,
+            staged_agent_id: None,
+            projection_sync_pending: false,
+            projection_sync_gen: 0,
         };
         if c.insert_one(&row).await.is_ok() {
             tracing::info!(invite = %row.id, tenant = %tid, inviter = %auth.user_id,
@@ -555,11 +632,13 @@ pub async fn create(
 }
 
 /// `GET /api/tenant/{tenant_id}/device-invite` — the org's invitations
-/// (codes are never shown again).
+/// (codes are never shown again), enriched with live agent connection evidence.
+/// Optional `?id=<hex>` fetches a single invitation for live create-dialog polling.
 pub async fn list(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     enabled(&state)?;
     let tid = parse_tid(&tenant_id)?;
@@ -572,10 +651,18 @@ pub async fn list(
     )
     .await?;
     use futures::TryStreamExt;
+    let mut filter = doc! { "tenant_id": tid };
+    if let Some(raw_id) = query.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let iid = ObjectId::parse_str(raw_id)
+            .map_err(|_| ApiError::BadRequest("Invalid invitation id".into()))?;
+        filter.insert("_id", iid);
+    }
+    let now = DateTime::now();
+    let now_ms = now.timestamp_millis();
     let rows: Vec<DeviceInviteRow> = storage(
         storage(
             coll!(state)
-                .find(doc! { "tenant_id": tid })
+                .find(filter)
                 .sort(doc! { "created_at": -1 })
                 .limit(500)
                 .await,
@@ -583,9 +670,189 @@ pub async fn list(
         .try_collect()
         .await,
     )?;
-    Ok(Json(
-        json!({ "items": rows.iter().map(row_view).collect::<Vec<_>>() }),
-    ))
+
+    // Batch-load live agent documents for all enrolled rows in ONE Mongo query
+    // + ONE Redis presence MGET (200 ms budget) so the UI distinguishes
+    // "registered but never connected" from "online" and "offline".
+    let agent_ids: Vec<ObjectId> = rows
+        .iter()
+        .filter(|r| r.state == STATE_ENROLLED)
+        .filter_map(|r| r.agent_id)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut diags: HashMap<ObjectId, InviteAgentDiag> = HashMap::new();
+    if !agent_ids.is_empty() {
+        let agents: Vec<meshharbor_remote_control::models::Agent> = storage(
+            storage(
+                state
+                    .agents
+                    .base
+                    .collection()
+                    .find(doc! {
+                        "tenant_id": tid,
+                        "_id": { "$in": &agent_ids },
+                    })
+                    .await,
+            )?
+            .try_collect()
+            .await,
+        )?;
+        // Fetch live socket owner records: local `local_agent_conns` ALWAYS
+        // takes precedence for agents connected to this pod (works both with
+        // and without Redis, and immediately reflects same-pod reconnects
+        // before Redis presence catches up); fall back to Redis directory for
+        // agents owned by other pods.
+        let mut live_owners: HashMap<ObjectId, (String, String)> = HashMap::new();
+        let pod_origin = state.core.pod.origin();
+        let mut remote_agent_ids: Vec<ObjectId> = Vec::new();
+        for aid in &agent_ids {
+            if let Some(conn) = state.local_agent_conns.get(aid) {
+                live_owners.insert(*aid, (pod_origin.clone(), conn.value().clone()));
+            } else {
+                remote_agent_ids.push(*aid);
+            }
+        }
+        if !remote_agent_ids.is_empty()
+            && let Some(redis) = &state.redis_pubsub
+        {
+            let hexes: Vec<String> = remote_agent_ids.iter().map(|i| i.to_hex()).collect();
+            if let Ok(Ok(vals)) = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                redis.agent_presence_get_many(&hexes),
+            )
+            .await
+            {
+                for (aid, tok_opt) in remote_agent_ids.iter().zip(vals) {
+                    if let Some(tok) = tok_opt
+                        && let Some(owner) =
+                            meshharbor_core::cluster::directory::OwnerRecord::parse(&tok)
+                    {
+                        live_owners.insert(
+                            *aid,
+                            (format!("{}/{}", owner.pod_id, owner.epoch), owner.extra),
+                        );
+                    }
+                }
+            }
+        }
+        // Query live overlay nodes for current-connection netmap delivery
+        // receipts bound to the current socket owner (`access_connection_id` +
+        // `access_connection_origin`).
+        let mut netmap_delivered_agents: std::collections::HashSet<ObjectId> =
+            std::collections::HashSet::new();
+        if let Ok(cursor) = state
+            .core
+            .db
+            .collection::<bson::Document>("overlay_nodes")
+            .find(doc! {
+                "tenant_id": tid,
+                "node_ref.kind": "agent",
+                "node_ref.id": { "$in": &agent_ids },
+                "deleted_at": bson::Bson::Null,
+                "status": "online",
+            })
+            .await
+            && let Ok(nodes) = cursor.try_collect::<Vec<bson::Document>>().await
+        {
+            for nd in nodes {
+                let conn = nd.get_str("access_connection_id").ok().unwrap_or("");
+                let origin = nd.get_str("access_connection_origin").ok().unwrap_or("");
+                let delivered = nd
+                    .get_str("netmap_delivered_connection_id")
+                    .ok()
+                    .unwrap_or("");
+                let delivered_origin = nd.get_str("netmap_delivered_origin").ok().unwrap_or("");
+                if !conn.is_empty()
+                    && conn == delivered
+                    && !origin.is_empty()
+                    && origin == delivered_origin
+                    && let Ok(nr) = nd.get_document("node_ref")
+                    && let Ok(aid) = nr.get_object_id("id")
+                {
+                    let owner_ok = match live_owners.get(&aid) {
+                        Some((owner_origin, owner_conn)) => {
+                            owner_origin == origin && owner_conn == conn
+                        }
+                        None => false,
+                    };
+                    if owner_ok {
+                        netmap_delivered_agents.insert(aid);
+                    }
+                }
+            }
+        }
+        let redis_online = crate::agent::agent_presence_batch(&state, &agents).await;
+        for a in &agents {
+            let Some(aid) = a.id else { continue };
+            if a.deleted_at.is_some() {
+                diags.insert(
+                    aid,
+                    InviteAgentDiag {
+                        status: "removed",
+                        last_seen_ms: Some(a.last_seen_at.timestamp_millis()),
+                        ever_connected: a.last_seen_at > a.created_at
+                            || a.overlay_identity.is_some(),
+                        overlay_joined: false,
+                    },
+                );
+                continue;
+            }
+            let (presence, _) =
+                crate::agent::derive_agent_presence(&state, a, redis_online.contains(&aid));
+            let status = match presence {
+                crate::agent::AgentPresence::Online => "online",
+                crate::agent::AgentPresence::Stale => "stale",
+                crate::agent::AgentPresence::Offline => "offline",
+            };
+            let overlay_joined = matches!(presence, crate::agent::AgentPresence::Online)
+                && netmap_delivered_agents.contains(&aid);
+            let ever_connected = !matches!(presence, crate::agent::AgentPresence::Offline)
+                || overlay_joined
+                || a.last_seen_at > a.created_at
+                || !a.capabilities.rpc.is_empty()
+                || !a.capabilities.hw_encoders.is_empty();
+            diags.insert(
+                aid,
+                InviteAgentDiag {
+                    status,
+                    last_seen_ms: if ever_connected {
+                        Some(a.last_seen_at.timestamp_millis())
+                    } else {
+                        None
+                    },
+                    ever_connected,
+                    overlay_joined,
+                },
+            );
+        }
+    }
+
+    let active_count = storage(
+        coll!(state)
+            .count_documents(doc! {
+                "tenant_id": tid,
+                "$or": [
+                    { "state": STATE_ENROLLED },
+                    { "state": STATE_REDEEMED },
+                    { "state": STATE_OPEN, "access_until": { "$gt": now } },
+                ],
+            })
+            .await,
+    )?;
+
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let diag = r.agent_id.and_then(|aid| diags.get(&aid));
+            row_view_with_diag(r, diag, now_ms)
+        })
+        .collect();
+    Ok(Json(json!({
+        "items": items,
+        "active_count": active_count,
+        "server_now_ms": now_ms,
+    })))
 }
 
 /// `DELETE /api/tenant/{tenant_id}/device-invite/{id}` — revoke: the code
@@ -595,7 +862,8 @@ pub async fn revoke(
     auth: AuthUser,
     Path((tenant_id, invite_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    enabled(&state)?;
+    // Revocation stays available even if new invitation issuance is disabled,
+    // so admins can always terminate existing temporary access immediately.
     let tid = parse_tid(&tenant_id)?;
     let iid =
         ObjectId::parse_str(&invite_id).map_err(|_| ApiError::BadRequest("Invalid id".into()))?;
@@ -652,43 +920,136 @@ pub async fn end_invite_by(
         return Ok(false);
     }
     let mut end_filter = doc! { "_id": row.id, "state": { "$ne": STATE_ENDED } };
+    let now = DateTime::now();
     if reason == REASON_EXPIRED {
         end_filter.insert("revocation_pending", doc! { "$ne": true });
         end_filter.insert("activation_pending", doc! { "$ne": true });
+        // Re-check deadline atomically so a concurrent `renew` cannot be clobbered.
+        end_filter.insert("access_until", doc! { "$lte": now });
     }
-    let now = DateTime::now();
-    let r = storage(
+    // Atomically read the true row (including any `agent_id` bound concurrently
+    // since `row` was loaded) while flipping state to `ended`. Set
+    // `removal_pending` ONLY when `agent_id` is non-null so unbound invites
+    // never occupy reaper retry slots.
+    let previous = storage(
         coll!(state)
-            .update_one(
+            .find_one_and_update(
                 end_filter,
-                doc! { "$set": {
+                vec![doc! { "$set": {
                     "state": STATE_ENDED,
                     "ended_at": now,
                     "end_reason": reason,
                     "ended_by": by,
-                    "removal_pending": row.agent_id.is_some(),
-                } },
+                    "removal_pending": { "$ne": [ { "$ifNull": ["$agent_id", bson::Bson::Null] }, bson::Bson::Null ] },
+                    "projection_sync_pending": {
+                        "$cond": {
+                            "if": {
+                                "$and": [
+                                    { "$eq": [ { "$ifNull": ["$agent_id", bson::Bson::Null] }, bson::Bson::Null ] },
+                                    { "$ne": [ { "$ifNull": ["$staged_agent_id", bson::Bson::Null] }, bson::Bson::Null ] },
+                                ]
+                            },
+                            "then": true,
+                            "else": { "$ifNull": ["$projection_sync_pending", false] },
+                        }
+                    },
+                    "projection_sync_gen": {
+                        "$cond": {
+                            "if": {
+                                "$and": [
+                                    { "$eq": [ { "$ifNull": ["$agent_id", bson::Bson::Null] }, bson::Bson::Null ] },
+                                    { "$ne": [ { "$ifNull": ["$staged_agent_id", bson::Bson::Null] }, bson::Bson::Null ] },
+                                ]
+                            },
+                            "then": { "$add": [ { "$ifNull": ["$projection_sync_gen", 0_i64] }, 1_i64 ] },
+                            "else": { "$ifNull": ["$projection_sync_gen", 0_i64] },
+                        }
+                    },
+                } }],
             )
             .await,
     )?;
-    if r.modified_count != 1 {
-        return Ok(false); // ended meanwhile, by someone else
-    }
-    match row.agent_id {
-        Some(aid) => settle_device(state, row.tenant_id, aid, reason).await,
+    let Some(prev_row) = previous else {
+        return Ok(false); // ended or renewed meanwhile
+    };
+    match prev_row.agent_id {
+        Some(aid) => settle_device(state, prev_row.tenant_id, aid, reason).await,
         None => Ok(false),
     }
 }
 
+/// Roll back a newly created UNCOMMITTED (`state == redeemed`, `agent_id == null`)
+/// `converted: true` row by atomically ending it with `projection_sync_pending: true`
+/// and bumping `projection_sync_gen` BEFORE clearing the overlay mark. That way,
+/// even if the process crashes or the mark clear fails, `reap_once` still has a
+/// durable repair record targeting `staged_agent_id` — WITHOUT ever deleting or
+/// touching the existing ordinary device or an already-committed row.
+/// Returns `Ok(Some(new_sync_gen))` ONLY when the staged row was rolled back here.
+pub async fn rollback_converted_invite(
+    state: &FleetState,
+    invite_id: ObjectId,
+) -> Result<Option<i64>, ApiError> {
+    let now = DateTime::now();
+    let updated = storage(
+        coll!(state)
+            .find_one_and_update(
+                doc! {
+                    "_id": invite_id,
+                    "converted": true,
+                    "state": STATE_REDEEMED,
+                    "agent_id": bson::Bson::Null,
+                },
+                doc! {
+                    "$set": {
+                        "state": STATE_ENDED,
+                        "ended_at": now,
+                        "end_reason": REASON_REMOVED,
+                        "removal_pending": false,
+                        "projection_sync_pending": true,
+                    },
+                    "$inc": { "projection_sync_gen": 1_i64 },
+                },
+            )
+            .return_document(mongodb::options::ReturnDocument::After)
+            .await,
+    )?;
+    Ok(updated.map(|r| r.projection_sync_gen))
+}
+
+/// Inspect the current lifecycle state of an invite row by `_id`:
+/// `Ok(Some((state, converted, agent_id)))`, or `Ok(None)` when absent.
+pub async fn invite_row_state(
+    state: &FleetState,
+    invite_id: ObjectId,
+) -> Result<Option<(String, bool, Option<ObjectId>)>, ApiError> {
+    let row = storage(coll!(state).find_one(doc! { "_id": invite_id }).await)?;
+    Ok(row.map(|r| (r.state, r.converted, r.agent_id)))
+}
+
 /// After a grant ended: the device goes if no live grant is left, else the
 /// organization's netmaps are fanned again so the ended inviter's devices
-/// lose it. Clears `removal_pending` only once that happened.
+/// lose it. Clears `removal_pending` ONLY on the exact rows that were already
+/// pending before this settlement started so a newer concurrent grant ending
+/// can never lose its retry flag.
 pub async fn settle_device(
     state: &FleetState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
     reason: &str,
 ) -> Result<bool, ApiError> {
+    use futures::TryStreamExt;
+    let pending_ids: Vec<ObjectId> = storage(
+        storage(
+            coll!(state)
+                .find(doc! { "agent_id": agent_id, "removal_pending": true })
+                .await,
+        )?
+        .try_collect::<Vec<DeviceInviteRow>>()
+        .await,
+    )?
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
     let live = storage(
         coll!(state)
             .count_documents(doc! { "agent_id": agent_id, "state": STATE_ENROLLED })
@@ -701,20 +1062,34 @@ pub async fn settle_device(
             .agent_access_changed(tenant_id, agent_id)
             .await
             .map_err(|e| ApiError::ServiceUnavailable(format!("netmaps not refreshed: {e}")))?;
-    } else if let Ok(agent) = state.agents.base.find_by_id(agent_id).await
-        && agent.deleted_at.is_none()
-    {
-        crate::removal::remove_agent_device(state, &agent, reason).await?;
-        removed = true;
+    } else {
+        match state.agents.base.find_by_id(agent_id).await {
+            Ok(agent) if agent.deleted_at.is_none() => {
+                crate::removal::remove_agent_device(state, &agent, reason).await?;
+                removed = true;
+            }
+            Ok(_) | Err(meshharbor_services::dao::base::DaoError::NotFound) => {}
+            Err(e) => {
+                // Transient DB error: fail closed and keep `removal_pending = true`
+                // so the reaper retries cleanly.
+                return Err(e.into());
+            }
+        }
     }
-    storage(
-        coll!(state)
-            .update_many(
-                doc! { "agent_id": agent_id, "removal_pending": true },
-                doc! { "$set": { "removal_pending": false } },
-            )
-            .await,
-    )?;
+    if !pending_ids.is_empty() {
+        storage(
+            coll!(state)
+                .update_many(
+                    doc! {
+                        "_id": { "$in": &pending_ids },
+                        "agent_id": agent_id,
+                        "removal_pending": true,
+                    },
+                    doc! { "$set": { "removal_pending": false } },
+                )
+                .await,
+        )?;
+    }
     Ok(removed)
 }
 
@@ -831,6 +1206,9 @@ pub async fn preview(
             "inviter": inviter_display(&state, row.inviter_user_id).await,
             "access_until_ms": row.access_until.timestamp_millis(),
             "features_supported": true,
+            "gpu_server": row.gpu_server,
+            "allow_role_count": row.allow_role_ids.len(),
+            "server_now_ms": now.timestamp_millis(),
         }),
     ))
 }
@@ -1004,8 +1382,9 @@ pub async fn redeem(
         )
         .map_err(|_| ApiError::ServiceUnavailable("Could not mint an enrollment token".into()))?;
     // Fail closed: an enrollment that cannot be recognised as temporary would
-    // produce an ordinary, fully visible device.
-    storage(
+    // produce an ordinary, fully visible device. Require matched/modified == 1
+    // so a concurrently revoked/expired row cannot hand out an unbound JWT.
+    let jti_upd = storage(
         coll!(state)
             .update_one(
                 doc! { "_id": row.id, "state": STATE_REDEEMED },
@@ -1013,6 +1392,11 @@ pub async fn redeem(
             )
             .await,
     )?;
+    if jti_upd.matched_count != 1 {
+        return Err(ApiError::Conflict(
+            "This invitation ended before redemption could complete".into(),
+        ));
+    }
     if let Err(e) = state
         .enroll_tokens
         .record_issued(&jti, row.tenant_id, row.inviter_user_id, DateTime::now())
@@ -1057,29 +1441,47 @@ async fn inviter_display(state: &FleetState, uid: ObjectId) -> String {
 // ─── enrollment binding and lookups ─────────────────────────────────────────
 
 /// The invitation whose redemption minted the token with this `jti`, if any.
-/// `Err` = the store could not answer; the enrollment must then refuse.
+///
+/// Matches by `token_jti` independently of lifecycle state so a revoked,
+/// reaped, or expired invite credential is ALWAYS recognized as an invite
+/// credential and rejected — never allowed to fall through to ordinary
+/// organization-wide enrollment.
+///
+/// `Ok(None)` = `jti` was NOT minted by any device invitation.
+/// `Err` = either the store is unreadable (fail closed) or the invitation
+/// associated with this `jti` is no longer live/redeemed.
 pub async fn redeemed_for_jti(
     state: &FleetState,
     jti: &str,
 ) -> Result<Option<DeviceInviteRow>, ApiError> {
-    storage(
-        coll!(state)
-            .find_one(doc! { "token_jti": jti, "state": STATE_REDEEMED })
-            .await,
-    )
+    let Some(row) = storage(coll!(state).find_one(doc! { "token_jti": jti }).await)? else {
+        return Ok(None);
+    };
+    let now = DateTime::now();
+    if row.state != STATE_REDEEMED || row.access_until <= now {
+        return Err(ApiError::Unauthorized(
+            "This invitation has expired or was revoked".into(),
+        ));
+    }
+    Ok(Some(row))
 }
 
 /// Bind the freshly enrolled device to its invitation (`redeemed →
-/// enrolled`). `Ok(false)` = the invitation was revoked meanwhile.
+/// enrolled`). `Ok(false)` = the invitation was revoked or expired meanwhile.
 pub async fn bind(
     state: &FleetState,
     invite_id: ObjectId,
     agent_id: ObjectId,
 ) -> Result<bool, ApiError> {
+    let now = DateTime::now();
     let r = storage(
         coll!(state)
             .update_one(
-                doc! { "_id": invite_id, "state": STATE_REDEEMED },
+                doc! {
+                    "_id": invite_id,
+                    "state": STATE_REDEEMED,
+                    "access_until": { "$gt": now },
+                },
                 doc! { "$set": { "state": STATE_ENROLLED, "agent_id": agent_id } },
             )
             .await,
@@ -1647,7 +2049,7 @@ pub async fn service_features_pending(
     Path(invite_id): Path<String>,
     Query(query): Query<FeatureRevision>,
 ) -> Result<Json<Value>, ApiError> {
-    enabled(&state)?;
+    // Existing host capability cleanup must still complete if new issuance is off.
     let id = ObjectId::parse_str(&invite_id)
         .map_err(|_| ApiError::NotFound("No pending host capability change".into()))?;
     let found = storage(
@@ -1686,7 +2088,7 @@ pub async fn self_features(
     Path(invite_id): Path<String>,
     Json(body): Json<SelectFeatures>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    enabled(&state)?;
+    // Hosts must always be able to narrow/update permissions on an existing grant.
     if !body.features.valid() || body.expected_revision == u32::MAX {
         return Err(ApiError::BadRequest(
             "Invalid feature selection or revision".into(),
@@ -1758,7 +2160,7 @@ pub async fn self_features_ack(
     Path(invite_id): Path<String>,
     Json(body): Json<AcknowledgeFeatures>,
 ) -> Result<Json<Value>, ApiError> {
-    enabled(&state)?;
+    // Hosts must always be able to acknowledge cleanup on an existing grant.
     if !body.closed {
         return Err(ApiError::BadRequest(
             "Existing sessions must be confirmed closed".into(),
@@ -1868,9 +2270,14 @@ pub async fn end_keeping_device(
     state: &FleetState,
     agent_id: ObjectId,
     by: ObjectId,
-) -> Result<u64, ApiError> {
+) -> Result<Vec<(ObjectId, i64)>, ApiError> {
+    use futures::TryStreamExt;
     // An inviter/admin cannot erase a host-selected ceiling by converting
     // the enrollment. The host can leave and personally sign in instead.
+    // Fence the transition: only end grants whose `features` is absent/null,
+    // collect their exact `(_id, projection_sync_gen)` pairs so the overlay
+    // unmark and retry-clear are conditional on ONLY the rows ended here,
+    // and refuse if any enrolled grant still remains.
     if storage(
         coll!(state)
             .find_one(doc! {
@@ -1883,21 +2290,64 @@ pub async fn end_keeping_device(
     {
         return Err(ApiError::Forbidden("A host-selected device must leave its invitation and sign in personally before becoming permanent".into()));
     }
-    let now = DateTime::now();
-    let r = storage(
-        coll!(state)
-            .update_many(
-                doc! { "agent_id": agent_id, "state": STATE_ENROLLED },
-                doc! { "$set": {
-                    "state": STATE_ENDED,
-                    "ended_at": now,
-                    "end_reason": REASON_MADE_PERMANENT,
-                    "ended_by": by,
-                } },
-            )
-            .await,
+    let candidates: Vec<DeviceInviteRow> = storage(
+        storage(
+            coll!(state)
+                .find(doc! {
+                    "agent_id": agent_id,
+                    "state": STATE_ENROLLED,
+                    "features": bson::Bson::Null,
+                })
+                .await,
+        )?
+        .try_collect()
+        .await,
     )?;
-    Ok(r.modified_count)
+    let mut ended = Vec::new();
+    let now = DateTime::now();
+    for row in candidates {
+        let updated = storage(
+            coll!(state)
+                .find_one_and_update(
+                    doc! {
+                        "_id": row.id,
+                        "agent_id": agent_id,
+                        "state": STATE_ENROLLED,
+                        "features": bson::Bson::Null,
+                    },
+                    doc! {
+                        "$set": {
+                            "state": STATE_ENDED,
+                            "ended_at": now,
+                            "end_reason": REASON_MADE_PERMANENT,
+                            "ended_by": by,
+                            "projection_sync_pending": true,
+                        },
+                        "$inc": { "projection_sync_gen": 1_i64 },
+                    },
+                )
+                .return_document(mongodb::options::ReturnDocument::After)
+                .await,
+        )?;
+        if let Some(after) = updated {
+            ended.push((after.id, after.projection_sync_gen));
+        }
+    }
+    // Post-check: if a host concurrently committed a feature selection or
+    // attached another host-scoped invite between pre-check and update, fail
+    // closed so the caller NEVER removes the overlay temporary mark.
+    if storage(
+        coll!(state)
+            .count_documents(doc! { "agent_id": agent_id, "state": STATE_ENROLLED })
+            .await,
+    )? > 0
+    {
+        return Err(ApiError::Forbidden(
+            "A host-selected invitation is still active on this device; cannot promote to permanent"
+                .into(),
+        ));
+    }
+    Ok(ended)
 }
 
 /// The device left by itself (`self/unenroll`, already removed): end every
@@ -2021,6 +2471,10 @@ pub async fn create_bound(
         ));
     }
     let now = DateTime::now();
+    // Stage the conversion as `redeemed` with `agent_id: None` so an
+    // interrupted request or failed overlay mark can NEVER leave an expirable
+    // `enrolled` grant whose reaper settlement would remove the ordinary
+    // device. Call `commit_converted_invite` only after overlay marking lands.
     let row = DeviceInviteRow {
         id: ObjectId::new(),
         tenant_id,
@@ -2033,12 +2487,12 @@ pub async fn create_bound(
         activation_pending: false,
         // Not a code anyone can type: a hash of nothing anyone holds.
         code_hash: hash_secret("device-invite-converted", &uuid::Uuid::new_v4().to_string()),
-        state: STATE_ENROLLED.into(),
+        state: STATE_REDEEMED.into(),
         access_until: DateTime::from_millis(now.timestamp_millis() + duration_secs * 1000),
         created_at: now,
         redeemed_at: Some(now),
         token_jti: None,
-        agent_id: Some(agent_id),
+        agent_id: None,
         device_name: Some(agent.name.clone()),
         device_os: Some(format!("{:?}", agent.os).to_lowercase()),
         ended_at: None,
@@ -2051,11 +2505,125 @@ pub async fn create_bound(
         hosts: Vec::new(),
         removal_pending: false,
         gpu_server: agent.gpu_server,
+        staged_agent_id: Some(agent_id),
+        projection_sync_pending: false,
+        projection_sync_gen: 0,
     };
     storage(coll!(state).insert_one(&row).await)?;
-    tracing::info!(invite = %row.id, tenant = %tenant_id, agent = %agent_id, by = %by,
-        "device-invite: existing device made temporary");
     Ok(row)
+}
+
+/// Build the [`TemporaryGrant`] projection for a staged converted invite before
+/// committing it to `enrolled` so the overlay node can be marked FIRST.
+pub fn grant_for_staged_conversion(
+    row: &DeviceInviteRow,
+    agent: &meshharbor_remote_control::models::Agent,
+) -> TemporaryGrant {
+    let mut g = TemporaryGrant::of(std::slice::from_ref(row))
+        .expect("single staged conversion row produces a TemporaryGrant");
+    g.ssh_port = Some(2222);
+    g.rdp_port = if agent.capabilities.rdp_available == Some(true) {
+        agent.capabilities.rdp_port.filter(|port| *port != 0)
+    } else {
+        None
+    };
+    g
+}
+
+/// Commit a staged `converted: true` row (`redeemed` -> `enrolled`, binding
+/// `agent_id`) ONLY after its overlay mark has been written. Returns
+/// `Ok(Some(sync_gen))` on commit so the caller can clear `projection_sync_pending`
+/// ONLY for its own generation.
+pub async fn commit_converted_invite(
+    state: &FleetState,
+    invite_id: ObjectId,
+    agent_id: ObjectId,
+) -> Result<Option<i64>, ApiError> {
+    if grant_for_agent(state, agent_id).await?.is_some() {
+        return Ok(None);
+    }
+    let updated = storage(
+        coll!(state)
+            .find_one_and_update(
+                doc! {
+                    "_id": invite_id,
+                    "converted": true,
+                    "state": STATE_REDEEMED,
+                    "agent_id": bson::Bson::Null,
+                },
+                doc! {
+                    "$set": {
+                        "state": STATE_ENROLLED,
+                        "agent_id": agent_id,
+                        "projection_sync_pending": true,
+                    },
+                    "$inc": { "projection_sync_gen": 1_i64 },
+                },
+            )
+            .return_document(mongodb::options::ReturnDocument::After)
+            .await,
+    )?;
+    if let Some(after) = updated {
+        tracing::info!(invite = %invite_id, agent = %agent_id,
+            "device-invite: existing device made temporary");
+        return Ok(Some(after.projection_sync_gen));
+    }
+    Ok(None)
+}
+
+/// Read `projection_sync_gen` for an invite row.
+pub async fn invite_row_sync_gen(
+    state: &FleetState,
+    invite_id: ObjectId,
+) -> Result<Option<i64>, ApiError> {
+    let row = storage(coll!(state).find_one(doc! { "_id": invite_id }).await)?;
+    Ok(row.map(|r| r.projection_sync_gen))
+}
+
+/// Mark an invite row as requiring overlay projection repair/retry (bumping
+/// `projection_sync_gen`) — used as a safety net if a late staged mark write
+/// happened after the reaper already ended the staged row and cleared the
+/// earlier repair flag.
+pub async fn mark_projection_sync_pending(
+    state: &FleetState,
+    invite_id: ObjectId,
+) -> Result<(), ApiError> {
+    storage(
+        coll!(state)
+            .update_one(
+                doc! { "_id": invite_id },
+                doc! {
+                    "$set": { "projection_sync_pending": true },
+                    "$inc": { "projection_sync_gen": 1_i64 },
+                },
+            )
+            .await,
+    )?;
+    Ok(())
+}
+
+/// Clear `projection_sync_pending` ONLY for the exact `(invite_id, sync_gen)`
+/// transitions that completed `refresh_access_authority`, so an older refresh
+/// finishing late can never erase a newer transition's pending retry.
+pub async fn clear_projection_sync_pending(
+    state: &FleetState,
+    entries: &[(ObjectId, i64)],
+) -> Result<(), ApiError> {
+    for &(invite_id, expected_gen) in entries {
+        storage(
+            coll!(state)
+                .update_one(
+                    doc! {
+                        "_id": invite_id,
+                        "projection_sync_pending": true,
+                        "projection_sync_gen": expected_gen,
+                    },
+                    doc! { "$set": { "projection_sync_pending": false } },
+                )
+                .await,
+        )?;
+    }
+    Ok(())
 }
 
 /// `GET /api/agent/self/temporary` — the device's own view: is it temporary,
@@ -2066,9 +2634,10 @@ pub async fn self_view(
     State(state): State<FleetState>,
     agent: crate::auth_agent::AuthAgent,
 ) -> Result<Json<Value>, ApiError> {
-    if !state.settings.auth.native_device_invite_enabled {
-        return Ok(Json(json!({ "temporary": false })));
-    }
+    // Do NOT short-circuit to `{ "temporary": false }` when
+    // `native_device_invite_enabled` is false: disabling new invitation
+    // issuance must never tell an already-temporary device that it became
+    // permanent (which would erase its local `temporary.json` marker).
     use futures::TryStreamExt;
     // Expired pending rows are cleanup authority only, never access grants.
     let rows: Vec<DeviceInviteRow> = storage(
@@ -2126,7 +2695,8 @@ pub async fn self_leave(
     agent: crate::auth_agent::AuthAgent,
     Path(invite_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    enabled(&state)?;
+    // An invited host must always be able to leave an existing invitation even
+    // if new invitation issuance is disabled on the server.
     let iid =
         ObjectId::parse_str(&invite_id).map_err(|_| ApiError::BadRequest("Invalid id".into()))?;
     let Some(row) = storage(
@@ -2346,56 +2916,203 @@ pub async fn host_end(
 pub async fn reap_once(state: &FleetState) -> anyhow::Result<usize> {
     use futures::TryStreamExt;
     let now = DateTime::now();
-    let due: Vec<DeviceInviteRow> = coll!(state)
+    let mut ended = 0;
+
+    // 1. Expired invitations (oldest deadline first) — kept separate from the
+    //    orphaned-agent sweep so long-lived enrolled rows can never starve expiry.
+    let expired_rows: Vec<DeviceInviteRow> = coll!(state)
         .find(doc! {
             "state": { "$ne": STATE_ENDED },
-            "$or": [
-                { "access_until": { "$lte": now } },
-                { "state": STATE_ENROLLED },
-            ],
+            "access_until": { "$lte": now },
+            "revocation_pending": { "$ne": true },
+            "activation_pending": { "$ne": true },
         })
+        .sort(doc! { "access_until": 1 })
         .limit(500)
         .await?
         .try_collect()
         .await?;
-    let mut ended = 0;
-    for row in due {
-        let expired = row.access_until <= now;
-        // Keep the host's cleanup credential until its recorded close/ack
-        // finishes. Authorization already fails closed at the expired deadline.
-        if expired && (row.revocation_pending || row.activation_pending) {
-            continue;
-        }
-
-        let reason = if expired {
-            REASON_EXPIRED
-        } else {
-            // Enrolled and still in time: end it only if its device is gone.
-            let Some(aid) = row.agent_id else { continue };
-            match state.agents.base.find_by_id(aid).await {
-                Ok(a) if a.deleted_at.is_none() => continue,
-                Ok(_) | Err(meshharbor_services::dao::base::DaoError::NotFound) => REASON_REMOVED,
-                Err(_) => continue,
-            }
-        };
-        match end_invite(state, &row, reason).await {
+    for row in expired_rows {
+        match end_invite(state, &row, REASON_EXPIRED).await {
             Ok(removed) => {
                 ended += 1;
                 tracing::info!(invite = %row.id, tenant = %row.tenant_id, agent = ?row.agent_id,
-                    reason, device_removed = removed, "device-invite: ended");
+                    reason = REASON_EXPIRED, device_removed = removed, "device-invite: ended");
             }
             Err(e) => {
                 tracing::warn!(invite = %row.id, error = ?e, "device-invite: could not end; retrying next cycle");
             }
         }
     }
-    // Ends whose device was not settled (a failed removal or re-fan).
-    let pending: Vec<DeviceInviteRow> = coll!(state)
-        .find(doc! { "state": STATE_ENDED, "removal_pending": true })
+
+    // 2. Live enrolled rows whose device was removed externally. Carry the
+    //    `_id` cursor across cycles so a large stable prefix of live rows can
+    //    never starve later orphans.
+    static ORPHAN_SWEEP_CURSOR: std::sync::Mutex<Option<ObjectId>> = std::sync::Mutex::new(None);
+    let mut last_id: Option<ObjectId> = *ORPHAN_SWEEP_CURSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut wrapped = false;
+    for _page in 0..10 {
+        let mut filter = doc! {
+            "state": STATE_ENROLLED,
+            "access_until": { "$gt": now },
+        };
+        if let Some(after) = last_id {
+            filter.insert("_id", doc! { "$gt": after });
+        }
+        let active_enrolled: Vec<DeviceInviteRow> = coll!(state)
+            .find(filter)
+            .sort(doc! { "_id": 1 })
+            .limit(500)
+            .await?
+            .try_collect()
+            .await?;
+        let page_len = active_enrolled.len();
+        if let Some(last) = active_enrolled.last() {
+            last_id = Some(last.id);
+        }
+        for row in active_enrolled {
+            let Some(aid) = row.agent_id else { continue };
+            match state.agents.base.find_by_id(aid).await {
+                Ok(a) if a.deleted_at.is_none() => continue,
+                Ok(_) | Err(meshharbor_services::dao::base::DaoError::NotFound) => {}
+                Err(_) => continue,
+            }
+            match end_invite(state, &row, REASON_REMOVED).await {
+                Ok(removed) => {
+                    ended += 1;
+                    tracing::info!(invite = %row.id, tenant = %row.tenant_id, agent = ?row.agent_id,
+                        reason = REASON_REMOVED, device_removed = removed, "device-invite: ended");
+                }
+                Err(e) => {
+                    tracing::warn!(invite = %row.id, error = ?e, "device-invite: could not end; retrying next cycle");
+                }
+            }
+        }
+        if page_len < 500 {
+            last_id = None;
+            wrapped = true;
+            break;
+        }
+    }
+    *ORPHAN_SWEEP_CURSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = if wrapped { None } else { last_id };
+    // Clean up abandoned staged conversions (`converted: true, state: redeemed,
+    // agent_id: null` older than 60s from a crashed `make_temporary` request)
+    // and mark `projection_sync_pending: true` so the repair loop below clears
+    // any leftover overlay mark and fans out across pods.
+    let stale_stage_cutoff = DateTime::from_millis(now.timestamp_millis() - 60_000);
+    let _ = coll!(state)
+        .update_many(
+            doc! {
+                "converted": true,
+                "state": STATE_REDEEMED,
+                "agent_id": bson::Bson::Null,
+                "created_at": { "$lte": stale_stage_cutoff },
+            },
+            doc! {
+                "$set": {
+                    "state": STATE_ENDED,
+                    "ended_at": now,
+                    "end_reason": REASON_REMOVED,
+                    "removal_pending": false,
+                    "projection_sync_pending": true,
+                },
+                "$inc": { "projection_sync_gen": 1_i64 },
+            },
+        )
+        .await;
+    // Retry any pending overlay projection & cross-pod authority refreshes
+    // (abandoned conversions, conversions/promotions whose Redis publication
+    // failed transiently) with a fair cursor across cycles.
+    static PROJECTION_SYNC_CURSOR: std::sync::Mutex<Option<ObjectId>> = std::sync::Mutex::new(None);
+    let sync_cursor = *PROJECTION_SYNC_CURSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut sync_filter = doc! { "projection_sync_pending": true };
+    if let Some(after) = sync_cursor {
+        sync_filter.insert("_id", doc! { "$gt": after });
+    }
+    let sync_rows: Vec<DeviceInviteRow> = coll!(state)
+        .find(sync_filter)
+        .sort(doc! { "_id": 1 })
         .limit(100)
         .await?
         .try_collect()
         .await?;
+    let next_sync_cursor = if sync_rows.len() < 100 {
+        None
+    } else {
+        sync_rows.last().map(|r| r.id)
+    };
+    *PROJECTION_SYNC_CURSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = next_sync_cursor;
+    for row in sync_rows {
+        let Some(target_aid) = row.agent_id.or(row.staged_agent_id) else {
+            let _ =
+                clear_projection_sync_pending(state, &[(row.id, row.projection_sync_gen)]).await;
+            continue;
+        };
+        match state
+            .hooks
+            .agent_access_changed(row.tenant_id, target_aid)
+            .await
+        {
+            Ok(()) => {
+                let _ = clear_projection_sync_pending(state, &[(row.id, row.projection_sync_gen)])
+                    .await;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    invite = %row.id,
+                    agent = %target_aid,
+                    error = ?e,
+                    "device-invite: projection sync still pending; retrying next cycle"
+                );
+            }
+        }
+    }
+    // Repair any stray unbound rows that carry `removal_pending: true` so they
+    // can never starve bound rows out of the 100-row retry cap below.
+    let _ = coll!(state)
+        .update_many(
+            doc! { "state": STATE_ENDED, "removal_pending": true, "agent_id": bson::Bson::Null },
+            doc! { "$set": { "removal_pending": false } },
+        )
+        .await;
+    // Ends whose device was not settled (a failed removal or re-fan). Carry a
+    // fair cursor across cycles so a stable batch of failing rows can never
+    // starve later rows indefinitely.
+    static REMOVAL_RETRY_CURSOR: std::sync::Mutex<Option<ObjectId>> = std::sync::Mutex::new(None);
+    let retry_cursor = *REMOVAL_RETRY_CURSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut pending_filter = doc! {
+        "state": STATE_ENDED,
+        "removal_pending": true,
+        "agent_id": { "$ne": bson::Bson::Null },
+    };
+    if let Some(after) = retry_cursor {
+        pending_filter.insert("_id", doc! { "$gt": after });
+    }
+    let pending: Vec<DeviceInviteRow> = coll!(state)
+        .find(pending_filter)
+        .sort(doc! { "_id": 1 })
+        .limit(100)
+        .await?
+        .try_collect()
+        .await?;
+    let next_retry_cursor = if pending.len() < 100 {
+        None
+    } else {
+        pending.last().map(|r| r.id)
+    };
+    *REMOVAL_RETRY_CURSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = next_retry_cursor;
     for row in pending {
         let Some(aid) = row.agent_id else { continue };
         let reason = row
@@ -2488,6 +3205,9 @@ mod tests {
             hosts: Vec::new(),
             removal_pending: false,
             gpu_server: false,
+            staged_agent_id: None,
+            projection_sync_pending: false,
+            projection_sync_gen: 0,
         }
     }
 

@@ -3699,6 +3699,7 @@ mod tests {
             overlay_mode: overlay_mode.into(),
             token_expires_at: None,
             temporary: false,
+            overlay_ip: None,
         }
     }
 

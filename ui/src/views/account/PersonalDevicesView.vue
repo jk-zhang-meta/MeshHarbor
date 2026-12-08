@@ -65,6 +65,19 @@
             <td>
               <div class="d-flex align-center flex-wrap ga-1">
                 <span>{{ device.name }}</span>
+                <v-btn
+                  v-if="deviceCopyName(device)"
+                  :icon="copiedKey === `name:${device.id}` ? 'mdi-check' : 'mdi-content-copy'"
+                  size="x-small"
+                  variant="text"
+                  density="compact"
+                  :color="copiedKey === `name:${device.id}` ? 'success' : undefined"
+                  class="device-loc-copy"
+                  data-testid="owned-device-copy-name-btn"
+                  :aria-label="$t('mh.dev.copyNameFor', { name: deviceCopyName(device) })"
+                  :title="copiedKey === `name:${device.id}` ? $t('mh.dev.copied') : $t('mh.dev.copyNameTip', { name: deviceCopyName(device) })"
+                  @click="copyValue(deviceCopyName(device), `name:${device.id}`)"
+                />
                 <v-chip
                   v-if="rowZone(device).hasZone"
                   size="x-small"
@@ -111,15 +124,15 @@
                   <span>{{ rowLocation(device).publicIp || '—' }}</span>
                   <v-btn
                     v-if="rowLocation(device).publicIp"
-                    :icon="copiedIp === rowLocation(device).publicIp ? 'mdi-check' : 'mdi-content-copy'"
+                    :icon="copiedKey === `ip:${device.id}` ? 'mdi-check' : 'mdi-content-copy'"
                     size="x-small"
                     variant="text"
                     density="compact"
-                    :color="copiedIp === rowLocation(device).publicIp ? 'success' : undefined"
+                    :color="copiedKey === `ip:${device.id}` ? 'success' : undefined"
                     class="ml-1 device-loc-copy"
                     :aria-label="$t('mh.dev.copyIpFor', { name: device.name })"
-                    :title="$t('mh.dev.copyIp')"
-                    @click="copyPublicIp(rowLocation(device).publicIp)"
+                    :title="copiedKey === `ip:${device.id}` ? $t('mh.dev.copied') : $t('mh.dev.copyIp')"
+                    @click="copyValue(rowLocation(device).publicIp, `ip:${device.id}`)"
                   />
                 </div>
               </div>
@@ -253,16 +266,37 @@ const owned = ref<OwnedPage | null>(null)
 const summary = ref<Summary | null>(null)
 const loading = ref(false)
 const error = ref('')
-const copiedIp = ref('')
+const copiedKey = ref('')
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
 const rowLocation = (d: OwnedDevice) => formatDeviceLocation(d)
 const rowZone = (d: OwnedDevice) => formatDeviceZone(d)
-async function copyPublicIp(ip: string) {
-  if (!ip) return
+function deviceCopyName(d: OwnedDevice): string {
+  return (d.machine_name || '').trim() || (d.name || '').trim()
+}
+async function copyValue(value: string, key: string) {
+  if (!value) return
   try {
-    await navigator.clipboard?.writeText(ip)
-    copiedIp.value = ip
-    setTimeout(() => {
-      if (copiedIp.value === ip) copiedIp.value = ''
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+    } else if (typeof document !== 'undefined' && document.body && typeof document.execCommand === 'function') {
+      const ta = document.createElement('textarea')
+      ta.value = value
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      ta.remove()
+      if (!ok) return
+    } else {
+      return
+    }
+    copiedKey.value = key
+    if (copiedTimer !== null) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = ''
+      copiedTimer = null
     }, 1500)
   } catch {
     /* ignore */
@@ -348,6 +382,7 @@ onBeforeUnmount(() => {
   alive = false
   ++generation
   clearInterval(refresh)
+  if (copiedTimer !== null) clearTimeout(copiedTimer)
   document.removeEventListener('visibilitychange', visibleRefresh)
 })
 </script>

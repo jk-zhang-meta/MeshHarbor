@@ -83,7 +83,7 @@ async fn self_view(app: &TestApp, agent_token: &str) -> Value {
 #[tokio::test]
 async fn an_invite_code_enrolls_one_temporary_device_once() {
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-happy").await;
+    let s = app.seed_tenant_users("tinv-happy").await;
 
     // A plain member may not invite devices.
     assert_eq!(create(&app, &s, &s.member.access_token, 3600).await.0, 403);
@@ -154,7 +154,7 @@ async fn an_invite_code_enrolls_one_temporary_device_once() {
 #[tokio::test]
 async fn an_invite_never_binds_a_machine_the_org_already_has() {
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-known").await;
+    let s = app.seed_tenant_users("tinv-known").await;
     // An ordinary device of the org.
     let ordinary: Value = app
         .auth_post(
@@ -214,7 +214,7 @@ async fn an_invite_never_binds_a_machine_the_org_already_has() {
 #[tokio::test]
 async fn renewal_extends_and_revocation_removes_the_device() {
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-renew").await;
+    let s = app.seed_tenant_users("tinv-renew").await;
     let (_, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
     let id = inv["id"].as_str().unwrap().to_string();
     let until0 = inv["access_until_ms"].as_i64().unwrap();
@@ -296,7 +296,7 @@ async fn renewal_extends_and_revocation_removes_the_device() {
 #[tokio::test]
 async fn the_reaper_ends_access_on_time_and_history_stays() {
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-reap").await;
+    let s = app.seed_tenant_users("tinv-reap").await;
     let (_, inv) = create(&app, &s, &s.admin.access_token, 600).await;
     let id = bson::oid::ObjectId::parse_str(inv["id"].as_str().unwrap()).unwrap();
     let (_, r) = redeem(&app, inv["code"].as_str().unwrap(), "pc").await;
@@ -345,7 +345,7 @@ async fn the_reaper_ends_access_on_time_and_history_stays() {
 #[tokio::test]
 async fn an_enrolled_device_can_be_made_temporary_and_the_feature_is_off_by_default() {
     let off = TestApp::spawn().await;
-    let so = off.seed_tenant("tinv-off").await;
+    let so = off.seed_tenant_users("tinv-off").await;
     let st = off
         .auth_get(
             &format!("/api/tenant/{}/device-invite", so.tenant_id),
@@ -359,7 +359,7 @@ async fn an_enrolled_device_can_be_made_temporary_and_the_feature_is_off_by_defa
     assert_eq!(st, 503);
 
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-convert").await;
+    let s = app.seed_tenant_users("tinv-convert").await;
     let ordinary: Value = app
         .auth_post(
             &format!("/api/tenant/{}/agent/enroll-token", s.tenant_id),
@@ -478,7 +478,7 @@ async fn host_list(app: &TestApp, s: &SeededTenant) -> Vec<Value> {
 #[tokio::test]
 async fn two_invitations_from_one_org_share_one_enrollment_and_end_one_by_one() {
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-multi").await;
+    let s = app.seed_tenant_users("tinv-multi").await;
     let (_, inv1) = create(&app, &s, &s.admin.access_token, 3600).await;
     let (_, inv2) = create(&app, &s, &s.admin.access_token, 7200).await;
     let (id1, id2) = (
@@ -585,7 +585,7 @@ async fn two_invitations_from_one_org_share_one_enrollment_and_end_one_by_one() 
 #[tokio::test]
 async fn an_ordinary_device_cannot_attach_and_the_code_stays_unspent() {
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-noattach").await;
+    let s = app.seed_tenant_users("tinv-noattach").await;
     let e = ordinary_device(&app, &s, "tinv-noattach-1").await;
     let (_, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
     let code = inv["code"].as_str().unwrap();
@@ -611,9 +611,9 @@ async fn an_ordinary_device_cannot_attach_and_the_code_stays_unspent() {
 #[tokio::test]
 async fn the_owner_sees_and_ends_what_its_device_accepted_by_proof_only() {
     let app = enabled_app().await;
-    let owner = app.seed_tenant("tinv-owner").await;
-    let inviter = app.seed_tenant("tinv-inviter").await;
-    let other = app.seed_tenant("tinv-other").await;
+    let owner = app.seed_tenant_users("tinv-owner").await;
+    let inviter = app.seed_tenant_users("tinv-inviter").await;
+    let other = app.seed_tenant_users("tinv-other").await;
     // The machine is its owner's device, and takes an invitation from elsewhere.
     let own = ordinary_device(&app, &owner, "tinv-shared-machine").await;
     let own_token = own["agent_token"].as_str().unwrap().to_string();
@@ -709,7 +709,7 @@ async fn the_owner_sees_and_ends_what_its_device_accepted_by_proof_only() {
 async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
     use bson::{doc, oid::ObjectId};
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-rc").await;
+    let s = app.seed_tenant_users("tinv-rc").await;
     let e = ordinary_device(&app, &s, "tinv-rc-1").await;
     let aid = e["agent_id"].as_str().unwrap().to_string();
     let r = app
@@ -873,7 +873,7 @@ async fn only_the_inviter_and_its_roles_may_control_a_temporary_device() {
 #[tokio::test]
 async fn host_selected_features_are_saved_and_only_host_can_change_them() {
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-features").await;
+    let s = app.seed_tenant_users("tinv-features").await;
     let (_, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
     let selected = json!({ "desktop_view": true, "desktop_control": false, "clipboard": false,
         "files": true, "ssh": true, "exec": false, "rdp": false, "network": false });
@@ -1051,7 +1051,7 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
             .as_u16(),
         404
     );
-    let other_org = app.seed_tenant("tinv-linked-service").await;
+    let other_org = app.seed_tenant_users("tinv-linked-service").await;
     let other_tid = bson::oid::ObjectId::parse_str(&other_org.tenant_id).unwrap();
     let other_owner = bson::oid::ObjectId::parse_str(&other_org.admin.id).unwrap();
     let other_aid = bson::oid::ObjectId::new();
@@ -1411,7 +1411,7 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
 #[tokio::test]
 async fn organization_token_cannot_impersonate_an_invited_host_and_expiry_stays_closed() {
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-no-impersonation").await;
+    let s = app.seed_tenant_users("tinv-no-impersonation").await;
     let (_, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
     let (_, redeemed) = redeem(&app, inv["code"].as_str().unwrap(), "held-host").await;
     let (status, enrolled) = enroll(
@@ -1480,7 +1480,7 @@ async fn proof_family_transitive_closure_freezes_all_four_identities_and_rotates
     use bson::{doc, oid::ObjectId};
     use meshharbor_mod_fleet::device_invite as invites;
     let app = enabled_app().await;
-    let seed = app.seed_tenant("tinv-component").await;
+    let seed = app.seed_tenant_users("tinv-component").await;
     let (_, invitation) = create(&app, &seed, &seed.admin.access_token, 3600).await;
     let (_, redemption) = redeem(&app, invitation["code"].as_str().unwrap(), "component").await;
     let (_, enrollment) = enroll(
@@ -1677,7 +1677,7 @@ async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activat
     use meshharbor_remote_control::models::{DeviceAccessFeatures, NodeRef};
     use meshharbor_services::dao::overlay_node::NewOverlayNode;
     let app = enabled_app().await;
-    let seed = app.seed_tenant("tinv-refresh-faults").await;
+    let seed = app.seed_tenant_users("tinv-refresh-faults").await;
     let (_, inv) = create(&app, &seed, &seed.admin.access_token, 3600).await;
     let (_, redeemed) = redeem(&app, inv["code"].as_str().unwrap(), "refresh-host").await;
     let (_, enrolled) = enroll(
@@ -1987,7 +1987,7 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
         s.redis.url = std::env::var("MESHHARBOR__REDIS__URL").expect("isolated Redis URL required");
     })
     .await;
-    let seed = app.seed_tenant("tinv-apply-barrier").await;
+    let seed = app.seed_tenant_users("tinv-apply-barrier").await;
     let (_, inv) = create(&app, &seed, &seed.admin.access_token, 3600).await;
     let (_, redeemed) = redeem(&app, inv["code"].as_str().unwrap(), "barrier-host").await;
     let (_, enrolled) = enroll(
@@ -2288,7 +2288,7 @@ async fn receiver_failure_and_old_connection_ack_cannot_complete_activation() {
 async fn live_websocket_presence_token_uses_the_exact_overlay_connection_identity() {
     use bson::oid::ObjectId;
     let app = enabled_app().await;
-    let seed = app.seed_tenant("access-conn-binding").await;
+    let seed = app.seed_tenant_users("access-conn-binding").await;
     let (id, token) = crate::agent_presence_tests::enroll(&app, &seed, "access-conn-binding").await;
     let aid = ObjectId::parse_str(&id).unwrap();
     let mut ws = crate::agent_presence_tests::connect_agent(&app, &token).await;
@@ -2336,7 +2336,7 @@ async fn reinvite_after_leave_revoke_and_expiry_with_same_machine_id_succeeds() 
     use meshharbor_services::dao::base::DaoError;
 
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-reinvite").await;
+    let s = app.seed_tenant_users("tinv-reinvite").await;
     let machine = "reinvite-same-machine";
 
     // 1. Invite → enroll → self leave → hard-deleted → re-invite with same machine_id succeeds.
@@ -2445,7 +2445,7 @@ async fn stale_soft_deleted_temporary_tombstone_self_heals_while_converted_and_p
     use meshharbor_services::dao::base::DaoError;
 
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-tombstone").await;
+    let s = app.seed_tenant_users("tinv-tombstone").await;
     let tid = ObjectId::parse_str(&s.tenant_id).unwrap();
 
     // 1. Pre-upgrade soft-deleted pure former-temporary tombstone self-heals on re-invite.
@@ -2600,7 +2600,7 @@ async fn two_different_inviters_in_same_org_attach_cleanly() {
     use meshharbor_services::dao::base::DaoError;
 
     let app = enabled_app().await;
-    let s = app.seed_tenant("tinv-two-inviters").await;
+    let s = app.seed_tenant_users("tinv-two-inviters").await;
     let tid = ObjectId::parse_str(&s.tenant_id).unwrap();
     let admin_oid = ObjectId::parse_str(&s.admin.id).unwrap();
     let member_oid = ObjectId::parse_str(&s.member.id).unwrap();
@@ -2729,7 +2729,7 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
         }
     })
     .await;
-    let s = app.seed_tenant("tinv-stale-all-modes").await;
+    let s = app.seed_tenant_users("tinv-stale-all-modes").await;
     let tid = ObjectId::parse_str(&s.tenant_id).unwrap();
     let admin_oid = ObjectId::parse_str(&s.admin.id).unwrap();
     let member_oid = ObjectId::parse_str(&s.member.id).unwrap();
@@ -2986,4 +2986,378 @@ async fn stale_former_temporary_tombstone_purges_for_personal_login_and_permanen
         app.state.fleet().agents.base.find_by_id(live_aid).await,
         Err(DaoError::NotFound)
     ));
+}
+
+#[tokio::test]
+async fn list_enriches_connection_phase_single_id_filter_and_can_make_permanent() {
+    let app = enabled_app().await;
+    let s = app.seed_tenant_users("tinv-live-diag").await;
+
+    // 1. Fresh invite -> waiting_accept, active_count == 1
+    let (st, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
+    assert_eq!(st, 201);
+    let inv_id = inv["id"].as_str().unwrap().to_string();
+
+    // Preview returns enriched optional metadata (server_now_ms, gpu_server, allow_role_count).
+    let prev: Value = app
+        .client
+        .post(app.url("/api/native/device-invite/preview"))
+        .json(&json!({ "code": inv["code"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(prev["server_now_ms"].as_i64().is_some());
+    assert_eq!(prev["gpu_server"], false);
+    assert_eq!(prev["allow_role_count"], 0);
+
+    let full: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device-invite", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full["active_count"].as_u64(), Some(1));
+    assert!(full["server_now_ms"].as_i64().is_some());
+    assert_eq!(full["items"][0]["connection_phase"], "waiting_accept");
+
+    // 2. Redeem with host-selected features and enroll -> registered_never_connected, can_make_permanent == false
+    let selected = json!({
+        "desktop_view": true, "desktop_control": false, "clipboard": false,
+        "files": false, "ssh": false, "exec": false, "rdp": false, "network": false
+    });
+    let red: Value = app
+        .client
+        .post(app.url("/api/native/device-invite/redeem"))
+        .json(&json!({ "code": inv["code"], "device_name": "diag-box", "device_os": "macos", "features": selected }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (est, enr) = enroll(&app, red["enrollment_token"].as_str().unwrap(), "diag-box").await;
+    assert_eq!(est, 200, "{enr}");
+
+    // Single-row ?id= polling returns ONLY the requested invite with registered_never_connected.
+    let polled: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device-invite?id={inv_id}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = polled["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], inv_id);
+    assert_eq!(items[0]["connection_phase"], "registered_never_connected");
+    assert_eq!(items[0]["agent_ever_connected"], false);
+    assert_eq!(items[0]["can_make_permanent"], false);
+
+    // 3. Converted ordinary device -> can_make_permanent == true, and ?id= filters cleanly.
+    let ord = ordinary_device(&app, &s, "conv-diag-box").await;
+    let ord_id = ord["agent_id"].as_str().unwrap();
+    let conv_st = app
+        .auth_post(
+            &format!("/api/tenant/{}/agent/{ord_id}/temporary", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .json(&json!({ "duration_secs": 3600 }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(conv_st, 200);
+    let rows = list(&app, &s).await;
+    let conv_row = rows
+        .iter()
+        .find(|r| r["agent_id"].as_str() == Some(ord_id))
+        .expect("converted invite row");
+    assert_eq!(conv_row["can_make_permanent"], true);
+}
+
+#[tokio::test]
+async fn rollback_converted_invite_preserves_existing_ordinary_device() {
+    use bson::oid::ObjectId;
+    let app = enabled_app().await;
+    let s = app.seed_tenant_users("tinv-rollback-safe").await;
+    let ord = ordinary_device(&app, &s, "must-survive-rollback").await;
+    let aid = ObjectId::parse_str(ord["agent_id"].as_str().unwrap()).unwrap();
+    let tid = ObjectId::parse_str(&s.tenant_id).unwrap();
+    let admin = ObjectId::parse_str(&s.admin.id).unwrap();
+
+    // Create a converted invite row via the service API, then roll it back as
+    // `make_temporary` does when the subsequent overlay mark fails.
+    let agent = app.state.fleet().agents.base.find_by_id(aid).await.unwrap();
+    let row = meshharbor_mod_fleet::device_invite::create_bound(
+        app.state.fleet(),
+        tid,
+        admin,
+        &agent,
+        3600,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    meshharbor_mod_fleet::device_invite::rollback_converted_invite(app.state.fleet(), row.id)
+        .await
+        .unwrap();
+
+    // The existing ordinary device MUST still exist and NOT be deleted or soft-deleted!
+    let agent = app
+        .state
+        .fleet()
+        .agents
+        .base
+        .find_by_id(aid)
+        .await
+        .expect("ordinary device must survive failed temporary conversion rollback");
+    assert!(agent.deleted_at.is_none());
+    assert!(
+        meshharbor_mod_fleet::device_invite::grant_for_agent(app.state.fleet(), aid)
+            .await
+            .unwrap()
+            .is_none(),
+        "rolled-back invite must no longer grant temporary status"
+    );
+}
+
+#[tokio::test]
+async fn expired_redeemed_invite_refused_by_bind_and_renew_beats_expiry_cas() {
+    use bson::{DateTime, doc, oid::ObjectId};
+    let app = enabled_app().await;
+    let s = app.seed_tenant_users("tinv-cas-edge").await;
+
+    // 1. Redeem an invite, force its access_until into the past before enroll -> bind refuses!
+    let (_, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let inv_oid = ObjectId::parse_str(inv["id"].as_str().unwrap()).unwrap();
+    let (rst, red) = redeem(&app, inv["code"].as_str().unwrap(), "late-enroller").await;
+    assert_eq!(rst, 200);
+    app.db
+        .collection::<bson::Document>(meshharbor_mod_fleet::device_invite::COLLECTION)
+        .update_one(
+            doc! { "_id": inv_oid },
+            doc! { "$set": { "access_until": DateTime::from_millis(1) } },
+        )
+        .await
+        .unwrap();
+    let (est, _) = enroll(
+        &app,
+        red["enrollment_token"].as_str().unwrap(),
+        "late-enroller",
+    )
+    .await;
+    assert_ne!(
+        est, 200,
+        "expired redeemed invite must not complete enrollment"
+    );
+
+    // 2. Concurrent renew vs REASON_EXPIRED CAS: end_invite_by with REASON_EXPIRED
+    //    must NOT end an invite whose access_until is now in the future!
+    let (_, inv2) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let inv2_oid = ObjectId::parse_str(inv2["id"].as_str().unwrap()).unwrap();
+    let (rst2, red2) = redeem(&app, inv2["code"].as_str().unwrap(), "renewed-host").await;
+    assert_eq!(rst2, 200);
+    let (est2, enr2) = enroll(
+        &app,
+        red2["enrollment_token"].as_str().unwrap(),
+        "renewed-host",
+    )
+    .await;
+    assert_eq!(est2, 200);
+    let aid2 = ObjectId::parse_str(enr2["agent_id"].as_str().unwrap()).unwrap();
+
+    // Simulate reaper trying REASON_EXPIRED against a freshly renewed (future) row.
+    let row2 = app
+        .db
+        .collection::<meshharbor_mod_fleet::device_invite::DeviceInviteRow>(
+            meshharbor_mod_fleet::device_invite::COLLECTION,
+        )
+        .find_one(doc! { "_id": inv2_oid })
+        .await
+        .unwrap()
+        .expect("invite row2 exists");
+    let ended = meshharbor_mod_fleet::device_invite::end_invite_by(
+        app.state.fleet(),
+        &row2,
+        "temporary_expired",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !ended,
+        "REASON_EXPIRED must CAS-skip an invite whose access_until is in the future"
+    );
+    assert!(
+        meshharbor_mod_fleet::device_invite::grant_for_agent(app.state.fleet(), aid2)
+            .await
+            .unwrap()
+            .is_some(),
+        "renewed device must remain active"
+    );
+}
+
+#[tokio::test]
+async fn disabling_invite_feature_still_serves_existing_hosts_and_blocks_permanent_enroll() {
+    use bson::oid::ObjectId;
+    // Start with invites enabled, redeem one code and enroll one device.
+    let app = enabled_app().await;
+    let s = app.seed_tenant_users("tinv-disable-safe").await;
+
+    let (_, inv1) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let (_, red1) = redeem(&app, inv1["code"].as_str().unwrap(), "existing-guest").await;
+    let (est1, enr1) = enroll(
+        &app,
+        red1["enrollment_token"].as_str().unwrap(),
+        "existing-guest",
+    )
+    .await;
+    assert_eq!(est1, 200);
+    let tok1 = enr1["agent_token"].as_str().unwrap().to_string();
+
+    let (_, inv2) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let (_, red2) = redeem(&app, inv2["code"].as_str().unwrap(), "midflight-guest").await;
+    let midflight_token = red2["enrollment_token"].as_str().unwrap().to_string();
+
+    // Spawn a second server instance on the SAME DB with native_device_invite_enabled = false.
+    let db_name = app.db.name().to_string();
+    let app_off = TestApp::spawn_with_settings(move |cfg| {
+        cfg.auth.native_device_invite_enabled = false;
+        cfg.database.name = db_name.clone();
+        if let Ok(url) = std::env::var("MESHHARBOR__REDIS__URL") {
+            cfg.redis.url = url;
+        }
+    })
+    .await;
+
+    // 1. Admin list/create still returns 503 when feature is off.
+    let list_st = app_off
+        .auth_get(
+            &format!("/api/tenant/{}/device-invite", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(list_st, 503);
+
+    // 2. Existing temporary host STILL sees temporary:true on self_view and CAN leave!
+    let sv = self_view(&app_off, &tok1).await;
+    assert_eq!(
+        sv["temporary"], true,
+        "disabling new invites must not strip temporary status: {sv}"
+    );
+
+    // 3. Mid-flight redeemed invite token enrolling after feature toggle MUST bind as temporary (never permanent!).
+    let (est2, enr2) = enroll(&app_off, &midflight_token, "midflight-guest").await;
+    assert_eq!(est2, 200, "{enr2}");
+    let aid2 = ObjectId::parse_str(enr2["agent_id"].as_str().unwrap()).unwrap();
+    assert!(
+        meshharbor_mod_fleet::device_invite::grant_for_agent(app_off.state.fleet(), aid2)
+            .await
+            .unwrap()
+            .is_some(),
+        "redeemed invite enrolling after feature disable must remain temporary, never permanent"
+    );
+
+    // 4. Existing temporary host can still leave even while new invites are disabled,
+    //    AND admin can still revoke existing invites when issuance is disabled.
+    let inv1_id = inv1["id"].as_str().unwrap();
+    let aid1 = ObjectId::parse_str(enr1["agent_id"].as_str().unwrap()).unwrap();
+    let leave_st = app_off
+        .client
+        .post(app_off.url(&format!("/api/agent/self/temporary/{inv1_id}/leave")))
+        .bearer_auth(&tok1)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(leave_st, 200);
+    assert!(
+        meshharbor_mod_fleet::device_invite::grant_for_agent(app_off.state.fleet(), aid1)
+            .await
+            .unwrap()
+            .is_none(),
+        "leaving invitation on flag-off server must end the grant"
+    );
+    let inv2_id = inv2["id"].as_str().unwrap();
+    let revoke_st = app_off
+        .auth_delete(
+            &format!("/api/tenant/{}/device-invite/{inv2_id}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(
+        revoke_st, 200,
+        "admin must still be able to revoke existing invites when issuance is disabled"
+    );
+    assert!(
+        meshharbor_mod_fleet::device_invite::grant_for_agent(app_off.state.fleet(), aid2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn revoked_redeemed_invite_jwt_cannot_fall_through_to_ordinary_enrollment() {
+    let app = enabled_app().await;
+    let s = app.seed_tenant_users("tinv-revoked-jwt").await;
+
+    let (_, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let inv_id = inv["id"].as_str().unwrap();
+    let (rst, red) = redeem(&app, inv["code"].as_str().unwrap(), "revoked-enroller").await;
+    assert_eq!(rst, 200);
+    let jwt = red["enrollment_token"].as_str().unwrap();
+
+    // Admin revokes the invite BEFORE the agent posts /api/agent/enroll.
+    let rev_st = app
+        .auth_delete(
+            &format!("/api/tenant/{}/device-invite/{inv_id}", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(rev_st, 200);
+
+    // Presenting the still-signed JWT MUST be rejected (401), NEVER producing an ordinary device!
+    let (est, body) = enroll(&app, jwt, "revoked-enroller").await;
+    assert_eq!(
+        est, 401,
+        "revoked invite JWT must be rejected, never enrolled as ordinary: {body}"
+    );
+    let tid = bson::oid::ObjectId::parse_str(&s.tenant_id).unwrap();
+    assert!(
+        app.state
+            .fleet()
+            .agents
+            .find_by_tenant_and_machine(tid, "revoked-enroller")
+            .await
+            .unwrap()
+            .is_none(),
+        "no ordinary agent row may be created from a revoked invite JWT"
+    );
 }

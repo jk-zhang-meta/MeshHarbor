@@ -40,7 +40,7 @@
 
     <agents-section v-if="activeTab === 'fleet' || !showTemporaryTab" :tenant-id="tenantId" />
     <div v-else class="devices-temp-tab">
-      <temporary-devices-section :tenant-id="tenantId" />
+      <temporary-devices-section :tenant-id="tenantId" @updated="onTemporaryUpdated" />
     </div>
   </v-container>
 </template>
@@ -94,6 +94,11 @@ function selectTab(next: unknown) {
   void router.replace({ query })
 }
 
+function onTemporaryUpdated(count: number) {
+  tempAvailable.value = true
+  activeTempCount.value = count
+}
+
 let probeSeq = 0
 async function probeTemporaryCount(tid: string) {
   const seq = ++probeSeq
@@ -103,16 +108,23 @@ async function probeTemporaryCount(tid: string) {
     return
   }
   try {
-    const r = await api.get<{ items: Array<{ state: string }> }>(`/tenant/${tid}/device-invite`)
+    const r = await api.get<{ items: Array<{ state: string }>; active_count?: number }>(
+      `/tenant/${tid}/device-invite`,
+    )
     if (seq !== probeSeq) return
     tempAvailable.value = true
-    activeTempCount.value = Array.isArray(r.items)
-      ? r.items.filter((item) => item.state !== 'ended').length
-      : 0
+    activeTempCount.value =
+      typeof r.active_count === 'number'
+        ? r.active_count
+        : Array.isArray(r.items)
+          ? r.items.filter((item) => item.state !== 'ended').length
+          : 0
   } catch (e) {
     if (seq !== probeSeq) return
     const status = e instanceof ApiError ? e.status : 0
-    if (status === 503 || status === 403 || status === 404) {
+    const msg = e instanceof ApiError ? e.message.toLowerCase() : ''
+    const disabled503 = status === 503 && (msg.includes('disabled') || msg.includes('not enabled'))
+    if (status === 403 || status === 404 || disabled503) {
       tempAvailable.value = false
     }
     activeTempCount.value = 0

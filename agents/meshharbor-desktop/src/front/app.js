@@ -108,14 +108,21 @@ window.MeshHarbor = (function () {
   function currentView() {
     const h = window.location.hash;
     if (LEGACY[h]) return LEGACY[h];
-    const m = /^#\/([a-z]+)$/.exec(h);
+    const m = /^#\/([a-z]+)(?:\?.*)?$/.exec(h);
     if (m && VIEWS.includes(m[1])) return m[1];
     return 'overview';
   }
 
-  function navigate(view) {
+  function currentQuery() {
+    const h = window.location.hash || '';
+    const qIdx = h.indexOf('?');
+    return new URLSearchParams(qIdx >= 0 ? h.slice(qIdx + 1) : '');
+  }
+
+  function navigate(view, query) {
     if (!VIEWS.includes(view)) view = 'overview';
-    const target = '#/' + view;
+    const qs = query ? '?' + query : '';
+    const target = '#/' + view + qs;
     if (window.location.hash === target) applyRoute();
     else window.location.hash = target;
   }
@@ -139,7 +146,16 @@ window.MeshHarbor = (function () {
     const dot = $('conn-dot');
     const label = $('conn-label');
     if (!dot || !label) return;
+    const s = state.status;
     const dv = state.deviceView;
+    // Before the device has ever signed in or accepted an invitation, showing
+    // "Service offline" or "Server unreachable" misleads the user into thinking
+    // the app or network is broken. Show a calm neutral "Not signed in" state.
+    if (s && !s.enrolled && (!dv || !dv.available || !(dv.status && dv.status.connected))) {
+      dot.className = 'dot dot-off';
+      label.textContent = t('conn.notSignedIn', null, 'Not signed in');
+      return;
+    }
     if (dv === null) {
       dot.className = 'dot dot-warn';
       label.textContent = t('conn.connecting', null, 'Connecting…');
@@ -150,11 +166,24 @@ window.MeshHarbor = (function () {
       label.textContent = t('conn.serviceOffline', null, 'Service offline');
       return;
     }
-    const connected = !!(dv.status && dv.status.connected);
-    dot.className = 'dot ' + (connected ? 'dot-on' : 'dot-warn');
-    label.textContent = connected
-      ? t('conn.connected', null, 'Connected')
-      : t('conn.serverUnreachable', null, 'Server unreachable');
+    const st = dv.status || {};
+    const connected = Boolean(st.connected);
+    const anyOrgConnected = Array.isArray(st.orgs) && st.orgs.some((o) => o && o.connected);
+    const tempOrgConnected =
+      Array.isArray(st.orgs) && st.orgs.some((o) => o && o.temporary && o.connected);
+    if (connected) {
+      dot.className = 'dot dot-on';
+      label.textContent = t('conn.connected', null, 'Connected');
+    } else if (tempOrgConnected) {
+      dot.className = 'dot dot-warn';
+      label.textContent = t('conn.inviteConnectedPrimaryOff', null, 'Invite active · primary offline');
+    } else if (anyOrgConnected) {
+      dot.className = 'dot dot-warn';
+      label.textContent = t('conn.partialConnected', null, 'Partially connected');
+    } else {
+      dot.className = 'dot dot-warn';
+      label.textContent = t('conn.serverUnreachable', null, 'Server unreachable');
+    }
   }
 
   function isInvitedOnly(s, dv) {
@@ -248,6 +277,7 @@ window.MeshHarbor = (function () {
     isInvitedOnly,
     navigate,
     currentView,
+    currentQuery,
     refreshStatus: pollStatus,
     // FR-84 D6 — the Welcome's "waiting for an address" loop asks for a fresh
     // device view instead of waiting out the 2 s poll.

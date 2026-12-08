@@ -148,6 +148,11 @@ pub struct FleetState {
     /// sweep so it can compare-DEL each key (an unconditional DEL could erase
     /// a claim an agent already re-made on the surviving pod mid-roll).
     pub agent_presence_tokens: Arc<DashMap<ObjectId, String>>,
+    /// Exact current local WebSocket `conn_id` per registered agent on this pod
+    /// (populated regardless of whether Redis is configured, updated right
+    /// beside `rc_hub.register_agent_resuming`, and removed conditionally on
+    /// teardown so same-pod reconnects are immediately visible).
+    pub local_agent_conns: Arc<DashMap<ObjectId, String>>,
     /// P4 — per-tenant `device:presence` batching + member-list cache.
     pub presence_fanout: Arc<presence::PresenceFanout>,
     /// PR-1 rehome — owner-side per-agent nudge pacing (cooldown trio).
@@ -321,6 +326,7 @@ impl Module for FleetState {
             rc_resume_reconcile: Arc::new(tokio::sync::Mutex::new(())),
             rc_hub,
             agent_presence_tokens: Arc::new(DashMap::new()),
+            local_agent_conns: Arc::new(DashMap::new()),
             presence_fanout: Arc::new(presence::PresenceFanout::default()),
             agent_nudge_cooldowns: Arc::new(DashMap::new()),
             agent_nudge_throttle: Arc::new(DashMap::new()),
@@ -331,12 +337,10 @@ impl Module for FleetState {
         };
 
         // Temporary devices end on time: every 30 s the reaper ends each
-        // invitation whose access period is over and removes its device. A
-        // task of its own because the host does not run declared module jobs
-        // yet (FR-69). The first round is a full period out, so a short-lived
-        // test server never races a test driving `reap_once` itself. The
-        // ending is a compare-and-set, so a second pod's round is a no-op.
-        if settings.auth.native_device_invite_enabled {
+        // invitation whose access period is over and removes its device. Runs
+        // unconditionally (even when new invitation issuance is disabled) so
+        // previously enrolled temporary devices still expire and settle.
+        {
             let st = state.clone();
             tokio::spawn(async move {
                 loop {

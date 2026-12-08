@@ -589,6 +589,10 @@ pub struct OrgStatus {
     /// `temporary.json`), so Desktop and CLI hide inviter org peers/GPUs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temporary: bool,
+    /// This enrollment's current overlay IP when joined on its mesh (primary
+    /// or secondary netstack). Absent when overlay is off or not yet joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_ip: Option<String>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -1796,6 +1800,10 @@ pub struct JoinInviteResult {
     /// True when the daemon armed a restart so the updated enrollment takes effect.
     #[serde(default)]
     pub restart_triggered: bool,
+    /// True when a daemon restart is still required by the caller (e.g. Windows
+    /// Scheduled Task caller-driven restart or daemon restart refusal).
+    #[serde(default)]
+    pub restart_needed: bool,
 }
 
 /// Snapshot of the daemon's self-update lifecycle, shared across
@@ -7707,6 +7715,7 @@ mod tests {
             overlay_mode: String::new(),
             token_expires_at: None,
             temporary: false,
+            overlay_ip: None,
         };
         assert_eq!(
             serde_json::to_string(&row).unwrap(),

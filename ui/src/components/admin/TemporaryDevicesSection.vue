@@ -8,9 +8,18 @@
 <template>
   <v-card v-if="available" class="mt-4" data-testid="temp-devices">
     <v-card-title class="d-flex align-center flex-wrap ga-2">
-      <v-icon icon="mdi-timer-sand" color="primary" class="mr-2" />
-      {{ t('tempDevices.title') }}
+      <v-icon icon="mdi-timer-sand" color="primary" class="mr-1" />
+      <span>{{ t('tempDevices.title') }}</span>
       <v-spacer />
+      <v-btn
+        icon="mdi-refresh"
+        size="small"
+        variant="text"
+        :loading="loadingList"
+        :aria-label="t('tempDevices.refresh')"
+        :title="t('tempDevices.refresh')"
+        @click="refresh"
+      />
       <v-btn size="small" variant="tonal" prepend-icon="mdi-swap-horizontal" @click="openConvert">
         {{ t('tempDevices.convert') }}
       </v-btn>
@@ -19,11 +28,21 @@
       </v-btn>
     </v-card-title>
     <v-card-text>
-      <p class="text-body-2 text-medium-emphasis mb-3">{{ t('tempDevices.intro') }}</p>
-      <p class="text-body-2 text-medium-emphasis mb-3">{{ t('deviceFeatures.hostDecides') }}</p>
+      <p class="text-body-2 text-medium-emphasis mb-2">{{ t('tempDevices.intro') }}</p>
+      <p class="text-caption text-medium-emphasis mb-3">{{ t('deviceFeatures.hostDecides') }}</p>
       <v-btn-toggle v-model="filter" density="compact" mandatory class="mb-3" color="primary" variant="outlined">
-        <v-btn value="active" size="small">{{ t('tempDevices.filter.active') }}</v-btn>
-        <v-btn value="all" size="small">{{ t('tempDevices.filter.all') }}</v-btn>
+        <v-btn value="active" size="small" data-testid="temp-filter-active">
+          {{ t('tempDevices.filter.active') }}
+          <v-chip v-if="activeRowsCount > 0" size="x-small" variant="tonal" color="primary" class="ml-1">
+            {{ activeRowsCount }}
+          </v-chip>
+        </v-btn>
+        <v-btn value="all" size="small" data-testid="temp-filter-all">
+          {{ t('tempDevices.filter.all') }}
+          <v-chip v-if="rows.length > 0" size="x-small" variant="tonal" class="ml-1">
+            {{ rows.length }}
+          </v-chip>
+        </v-btn>
       </v-btn-toggle>
       <v-table v-if="shown.length" density="compact" class="table-stack-xs">
         <thead>
@@ -39,15 +58,48 @@
         <tbody>
           <tr v-for="r in shown" :key="r.id" :data-testid="`temp-row-${r.id}`">
             <td>
-              <span class="font-weight-medium">{{ r.device_name || r.label || t('tempDevices.notJoined') }}</span>
-              <v-chip v-if="r.converted" size="x-small" variant="outlined" class="ml-1">{{ t('tempDevices.converted') }}</v-chip>
-              <v-chip v-if="r.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ t('tempDevices.gpuServerBadge') }}</v-chip>
+              <div class="d-flex align-center flex-wrap ga-1">
+                <span class="font-weight-medium">{{ r.device_name || r.label || t('tempDevices.notJoined') }}</span>
+                <v-btn
+                  v-if="r.device_name"
+                  :icon="copiedKey === `name:${r.id}` ? 'mdi-check' : 'mdi-content-copy'"
+                  size="x-small"
+                  variant="text"
+                  density="compact"
+                  :color="copiedKey === `name:${r.id}` ? 'success' : undefined"
+                  data-testid="temp-copy-name-btn"
+                  :aria-label="t('mh.dev.copyNameFor', { name: r.device_name })"
+                  :title="copiedKey === `name:${r.id}` ? t('tempDevices.copied') : t('mh.dev.copyNameTip', { name: r.device_name })"
+                  @click="copyText(r.device_name, `name:${r.id}`)"
+                />
+                <v-chip v-if="r.converted" size="x-small" variant="outlined">{{ t('tempDevices.converted') }}</v-chip>
+                <v-chip v-if="r.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card">{{ t('tempDevices.gpuServerBadge') }}</v-chip>
+              </div>
               <div v-if="r.label && r.device_name" class="text-caption text-medium-emphasis">{{ r.label }}</div>
               <div v-if="r.device_os" class="text-caption text-medium-emphasis">{{ r.device_os }}</div>
             </td>
             <td :data-label="t('tempDevices.col.state')">
-              <v-chip size="x-small" :color="stateColor(r)" variant="tonal">{{ stateText(r) }}</v-chip>
-              <div v-if="r.state === 'ended'" class="text-caption text-medium-emphasis">
+              <div class="d-flex align-center flex-wrap ga-1">
+                <v-chip size="x-small" :color="stateColor(r)" variant="tonal" :data-testid="`temp-state-${r.id}`">
+                  {{ stateText(r) }}
+                </v-chip>
+                <v-chip
+                  v-if="isExpiringSoon(r)"
+                  size="x-small"
+                  color="warning"
+                  variant="tonal"
+                  :data-testid="`temp-expiring-${r.id}`"
+                >
+                  {{ t('tempDevices.expiringSoon') }}
+                </v-chip>
+                <v-chip v-if="r.removal_pending" size="x-small" color="warning" variant="outlined">
+                  {{ t('tempDevices.removalPending') }}
+                </v-chip>
+              </div>
+              <div v-if="phaseHint(r)" class="text-caption text-medium-emphasis mt-1">
+                {{ phaseHint(r) }}
+              </div>
+              <div v-if="r.state === 'ended'" class="text-caption text-medium-emphasis mt-1">
                 {{ reasonText(r) }} · {{ fmt(r.ended_at_ms) }}
               </div>
             </td>
@@ -58,7 +110,9 @@
                 {{ t('tempDevices.left', { left: remaining(r.access_until_ms) }) }}
               </div>
             </td>
-            <td :data-label="t('deviceFeatures.title')"><DeviceFeatureSummary :features="r.features" :revocation-pending="r.revocation_pending" /></td>
+            <td :data-label="t('deviceFeatures.title')">
+              <DeviceFeatureSummary :features="r.features" :revocation-pending="r.revocation_pending" />
+            </td>
             <td :data-label="t('tempDevices.col.history')" class="text-caption">
               <div>{{ t('tempDevices.created', { when: fmt(r.created_at_ms) }) }}</div>
               <div v-if="r.redeemed_at_ms">{{ t('tempDevices.joined', { when: fmt(r.redeemed_at_ms) }) }}</div>
@@ -68,11 +122,45 @@
             </td>
             <td class="text-right text-no-wrap">
               <template v-if="r.state !== 'ended'">
-                <v-btn size="x-small" variant="text" @click="openRenew(r)">{{ t('tempDevices.renew') }}</v-btn>
-                <v-btn v-if="r.state === 'enrolled' && r.agent_id" size="x-small" variant="text" @click="makePermanent(r)">
+                <v-btn size="x-small" variant="text" :disabled="rowBusyId === r.id" @click="openRenew(r)">
+                  {{ t('tempDevices.renew') }}
+                </v-btn>
+                <v-btn
+                  v-if="r.state === 'enrolled' && r.agent_id && r.can_make_permanent !== false"
+                  size="x-small"
+                  variant="text"
+                  :loading="rowBusyId === r.id"
+                  :disabled="rowBusyId === r.id"
+                  :data-testid="`temp-permanent-${r.id}`"
+                  @click="askMakePermanent(r)"
+                >
                   {{ t('tempDevices.permanent') }}
                 </v-btn>
-                <v-btn size="x-small" variant="text" color="error" :data-testid="`temp-revoke-${r.id}`" @click="revoke(r)">
+                <v-tooltip
+                  v-else-if="r.state === 'enrolled' && r.agent_id && r.can_make_permanent === false"
+                  :text="t('tempDevices.hostScopedHint')"
+                  location="top"
+                  max-width="280"
+                >
+                  <template #activator="{ props: tipProps }">
+                    <v-icon
+                      v-bind="tipProps"
+                      icon="mdi-shield-lock-outline"
+                      size="small"
+                      class="mx-1 text-medium-emphasis"
+                      :data-testid="`temp-host-scoped-${r.id}`"
+                    />
+                  </template>
+                </v-tooltip>
+                <v-btn
+                  size="x-small"
+                  variant="text"
+                  color="error"
+                  :loading="rowBusyId === r.id"
+                  :disabled="rowBusyId === r.id"
+                  :data-testid="`temp-revoke-${r.id}`"
+                  @click="askRevoke(r)"
+                >
                   {{ t('tempDevices.revoke') }}
                 </v-btn>
               </template>
@@ -81,54 +169,183 @@
         </tbody>
       </v-table>
       <div v-else class="text-center pa-4 text-medium-emphasis">{{ t('tempDevices.empty') }}</div>
-      <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mt-3">{{ error }}</v-alert>
+      <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mt-3">
+        <div class="d-flex align-center justify-space-between ga-2">
+          <span>{{ error }}</span>
+          <v-btn size="x-small" variant="text" @click="refresh">{{ t('tempDevices.refresh') }}</v-btn>
+        </div>
+      </v-alert>
     </v-card-text>
   </v-card>
 
-  <!-- Create: the form, then the one-time code (not dismissible by a misclick). -->
-  <v-dialog v-model="createOpen" max-width="560" :persistent="!!created" :fullscreen="fullscreen">
+  <!-- Create: form with quick duration presets -> one-time code + live connection progress. -->
+  <v-dialog v-model="createOpen" max-width="580" :persistent="!!created" :fullscreen="fullscreen">
     <v-card>
-      <v-card-title>{{ created ? t('tempDevices.codeTitle') : t('tempDevices.invite') }}</v-card-title>
+      <v-card-title class="d-flex align-center ga-2">
+        <v-icon :icon="created ? 'mdi-key-variant' : 'mdi-account-plus'" color="primary" size="small" />
+        <span>{{ created ? t('tempDevices.codeTitle') : t('tempDevices.invite') }}</span>
+      </v-card-title>
       <v-card-text v-if="!created">
+        <div class="text-caption text-medium-emphasis mb-1">{{ t('tempDevices.presets.label') }}</div>
+        <div class="d-flex flex-wrap ga-2 mb-3">
+          <v-chip
+            v-for="preset in DURATION_PRESETS"
+            :key="preset.key"
+            size="small"
+            :color="isPresetSelected(form, preset) ? 'primary' : undefined"
+            :variant="isPresetSelected(form, preset) ? 'flat' : 'tonal'"
+            :data-testid="`temp-preset-${preset.key}`"
+            @click="applyPreset(form, preset)"
+          >
+            {{ t(`tempDevices.presets.${preset.key}`) }}
+          </v-chip>
+        </div>
         <duration-fields v-model:amount="form.amount" v-model:unit="form.unit" :units="units" :label="t('tempDevices.duration')" />
-        <v-text-field v-model="form.label" :label="t('tempDevices.label')" density="compact" class="mt-2" :hint="t('tempDevices.labelHint')" persistent-hint />
-        <v-select
-          v-model="form.roles"
-          :items="roleItems"
-          :label="t('tempDevices.roles')"
-          :hint="t('tempDevices.rolesHint')"
+        <div v-if="createExpiryPreview" class="text-caption text-medium-emphasis mt-1 mb-2">
+          {{ t('tempDevices.validUntilPreview', { until: createExpiryPreview }) }}
+        </div>
+        <v-text-field
+          v-model="form.label"
+          :label="t('tempDevices.label')"
+          density="compact"
+          class="mt-2"
+          :hint="t('tempDevices.labelHint')"
           persistent-hint
-          multiple
-          chips
-          density="compact"
-          class="mt-2"
         />
-        <v-checkbox
-          v-model="form.gpu_server"
-          density="compact"
-          hide-details
-          :label="t('tempDevices.gpuServerLabel')"
-          class="mt-2"
-        />
-        <p class="text-caption text-medium-emphasis mb-0">{{ t('tempDevices.gpuServerHint') }}</p>
+        <v-expansion-panels v-model="advancedOpen" variant="accordion" class="mt-3">
+          <v-expansion-panel value="adv" elevation="0" class="temp-adv-panel">
+            <v-expansion-panel-title class="text-body-2 py-2 px-3">
+              {{ t('tempDevices.advancedOptions') }}
+              <v-chip v-if="form.roles.length || form.gpu_server" size="x-small" color="primary" variant="tonal" class="ml-2">
+                {{ form.roles.length + (form.gpu_server ? 1 : 0) }}
+              </v-chip>
+            </v-expansion-panel-title>
+            <v-expansion-panel-text>
+              <v-select
+                v-model="form.roles"
+                :items="roleItems"
+                :label="t('tempDevices.roles')"
+                :hint="t('tempDevices.rolesHint')"
+                persistent-hint
+                multiple
+                chips
+                density="compact"
+              />
+              <v-checkbox
+                v-model="form.gpu_server"
+                density="compact"
+                hide-details
+                :label="t('tempDevices.gpuServerLabel')"
+                class="mt-2"
+              />
+              <p class="text-caption text-medium-emphasis mb-0">{{ t('tempDevices.gpuServerHint') }}</p>
+            </v-expansion-panel-text>
+          </v-expansion-panel>
+        </v-expansion-panels>
         <v-alert v-if="formError" type="error" variant="tonal" density="compact" class="mt-3">{{ formError }}</v-alert>
       </v-card-text>
       <v-card-text v-else>
         <div class="code-big" data-testid="temp-code">{{ created.code }}</div>
-        <p class="text-body-2 mt-3">{{ t('tempDevices.codeHow') }}</p>
-        <p class="text-body-2">{{ t('tempDevices.codeCli') }} <code>{{ created.join_command }}</code></p>
+        <div class="d-flex flex-wrap ga-2 mt-2">
+          <v-btn
+            color="primary"
+            variant="tonal"
+            size="small"
+            class="flex-grow-1"
+            data-testid="temp-copy-code"
+            :prepend-icon="copiedKey === 'code' ? 'mdi-check' : 'mdi-content-copy'"
+            @click="copyInviteCode"
+          >
+            {{ copiedKey === 'code' ? t('tempDevices.copied') : t('tempDevices.copy') }}
+          </v-btn>
+          <v-btn
+            variant="outlined"
+            size="small"
+            class="flex-grow-1"
+            data-testid="temp-copy-instructions"
+            :prepend-icon="copiedKey === 'instructions' ? 'mdi-check' : 'mdi-text-box-outline'"
+            @click="copyInviteInstructions"
+          >
+            {{ copiedKey === 'instructions' ? t('tempDevices.copied') : t('tempDevices.copyInstructions') }}
+          </v-btn>
+          <v-btn
+            variant="outlined"
+            size="small"
+            data-testid="temp-copy-cli"
+            :prepend-icon="copiedKey === 'cli' ? 'mdi-check' : 'mdi-console-line'"
+            @click="copyInviteCli"
+          >
+            {{ copiedKey === 'cli' ? t('tempDevices.copied') : t('tempDevices.copyCli') }}
+          </v-btn>
+        </div>
+        <v-alert v-if="copyError" type="warning" variant="tonal" density="compact" class="mt-2">
+          {{ copyError }}
+        </v-alert>
+        <p class="text-body-2 mt-3 mb-1">{{ t('tempDevices.codeHow') }}</p>
+        <p class="text-caption text-medium-emphasis mb-2">
+          {{ t('tempDevices.codeCli') }} <code class="temp-cli-code">{{ created.join_command }}</code>
+        </p>
         <v-alert type="info" variant="tonal" density="compact" class="mt-2">
           {{ t('tempDevices.codeOnce', { until: fmt(created.access_until_ms) }) }}
         </v-alert>
-        <v-btn block class="mt-3" variant="tonal" :prepend-icon="copied ? 'mdi-check' : 'mdi-content-copy'" @click="copyCode">
-          {{ copied ? t('tempDevices.copied') : t('tempDevices.copy') }}
-        </v-btn>
+
+        <!-- Live 3s connection progress tracker -->
+        <div class="live-tracker mt-3 pa-3" data-testid="temp-live-tracker">
+          <div class="d-flex align-center justify-space-between mb-2">
+            <span class="text-caption font-weight-medium">{{ t('tempDevices.liveTitle') }}</span>
+            <v-chip size="x-small" :color="stateColor(liveRow)" variant="tonal" data-testid="temp-live-phase">
+              {{ stateText(liveRow) }}
+            </v-chip>
+          </div>
+          <div class="live-steps">
+            <div v-for="step in liveSteps" :key="step.key" class="live-step d-flex align-center ga-2 text-body-2">
+              <v-icon
+                :icon="step.state === 'done' ? 'mdi-check-circle' : step.state === 'active' ? 'mdi-loading' : 'mdi-circle-outline'"
+                :color="step.state === 'done' ? 'success' : step.state === 'active' ? 'primary' : 'grey'"
+                size="16"
+                :class="{ 'spin-icon': step.state === 'active' }"
+              />
+              <span :class="step.state === 'pending' ? 'text-medium-emphasis' : ''">{{ step.label }}</span>
+            </div>
+          </div>
+          <v-alert
+            v-if="liveRow.connection_phase === 'online'"
+            type="success"
+            variant="tonal"
+            density="compact"
+            class="mt-2"
+            data-testid="temp-live-ready"
+          >
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+              <span>{{ t('tempDevices.liveReady', { name: liveRow.device_name || created.label || created.id }) }}</span>
+              <v-btn
+                v-if="liveRow.device_name"
+                size="x-small"
+                variant="tonal"
+                prepend-icon="mdi-content-copy"
+                @click="copyText(liveRow.device_name, 'live-name')"
+              >
+                {{ t('mh.dev.copyNameTip', { name: liveRow.device_name }) }}
+              </v-btn>
+            </div>
+          </v-alert>
+          <v-alert
+            v-else-if="liveRow.connection_phase === 'registered_never_connected'"
+            type="warning"
+            variant="tonal"
+            density="compact"
+            class="mt-2"
+            data-testid="temp-live-stuck"
+          >
+            {{ t('tempDevices.liveStuckHint') }}
+          </v-alert>
+        </div>
       </v-card-text>
       <v-card-actions>
         <v-spacer />
         <v-btn v-if="!created" variant="text" @click="createOpen = false">{{ t('common.cancel') }}</v-btn>
-        <v-btn v-if="!created" color="primary" :loading="busy" @click="create">{{ t('tempDevices.create') }}</v-btn>
-        <v-btn v-else color="primary" @click="closeCreate">{{ t('tempDevices.done') }}</v-btn>
+        <v-btn v-if="!created" color="primary" :loading="busy" data-testid="temp-create-submit" @click="create">{{ t('tempDevices.create') }}</v-btn>
+        <v-btn v-else color="primary" data-testid="temp-create-done" @click="requestCloseCreate">{{ t('tempDevices.done') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -139,7 +356,22 @@
       <v-card-title>{{ t('tempDevices.renewTitle') }}</v-card-title>
       <v-card-text>
         <p class="text-body-2 mb-2">{{ t('tempDevices.renewFrom', { until: renewing ? fmt(renewing.access_until_ms) : '' }) }}</p>
+        <div class="d-flex flex-wrap ga-2 mb-3">
+          <v-chip
+            v-for="preset in DURATION_PRESETS.slice(0, 4)"
+            :key="preset.key"
+            size="small"
+            :color="isPresetSelected(renewForm, preset) ? 'primary' : undefined"
+            :variant="isPresetSelected(renewForm, preset) ? 'flat' : 'tonal'"
+            @click="applyPreset(renewForm, preset)"
+          >
+            +{{ t(`tempDevices.presets.${preset.key}`) }}
+          </v-chip>
+        </div>
         <duration-fields v-model:amount="renewForm.amount" v-model:unit="renewForm.unit" :units="units" :label="t('tempDevices.extendBy')" />
+        <div v-if="renewExpiryPreview" class="text-caption text-medium-emphasis mt-1">
+          {{ t('tempDevices.renewPreview', { until: renewExpiryPreview }) }}
+        </div>
         <v-alert v-if="formError" type="error" variant="tonal" density="compact" class="mt-3">{{ formError }}</v-alert>
       </v-card-text>
       <v-card-actions>
@@ -187,20 +419,41 @@
       </v-card-actions>
     </v-card>
   </v-dialog>
+
+  <!-- Safe confirmation dialog (replaces window.confirm for revoke / make-permanent / close uncopied code) -->
+  <ConfirmDialog
+    v-model="confirmOpen"
+    :title="confirmTitle"
+    :message="confirmMessage"
+    :confirm-color="confirmColor"
+    @confirm="onConfirmAction"
+  />
 </template>
 
 <script setup lang="ts">
-import { computed, defineComponent, h, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { VSelect, VTextField } from 'vuetify/components'
 import { api, ApiError } from '@/api/client'
 import { useAgentStore } from '@/stores/agents'
 import { useRoleStore } from '@/stores/role'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import { useSnackbar } from '@/composables/useSnackbar'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import DeviceFeatureSummary from './DeviceFeatureSummary.vue'
 import type { DeviceAccessFeatures } from '@/utils/deviceFeatures'
 
 interface Renewal { at_ms: number; by: string; previous_until_ms: number; until_ms: number }
+type ConnectionPhase =
+  | 'waiting_accept'
+  | 'redeeming'
+  | 'registered_never_connected'
+  | 'control_only'
+  | 'online'
+  | 'stale'
+  | 'offline'
+  | 'ended'
+
 interface InviteRow {
   id: string
   inviter_user_id: string
@@ -222,14 +475,29 @@ interface InviteRow {
   features_revision?: number
   revocation_pending?: boolean
   gpu_server?: boolean
+  connection_phase?: ConnectionPhase
+  agent_status?: string | null
+  agent_last_seen_ms?: number | null
+  agent_ever_connected?: boolean
+  overlay_joined?: boolean
+  can_make_permanent?: boolean
+  removal_pending?: boolean
+}
+interface ListResponse {
+  items: InviteRow[]
+  active_count?: number
+  server_now_ms?: number
 }
 interface Created extends InviteRow { code: string; join_command: string }
 
 const props = defineProps<{ tenantId: string }>()
+const emit = defineEmits<{ updated: [activeCount: number] }>()
+
 const { t, locale } = useI18n()
 const agentStore = useAgentStore()
 const roleStore = useRoleStore()
 const { fullscreen } = useResponsiveDialog()
+const { showSuccess, showError } = useSnackbar()
 
 /** Seconds per unit. A month is 30 days and a year 365, said in the UI. */
 const UNIT_SECS: Record<string, number> = {
@@ -240,6 +508,15 @@ const UNIT_SECS: Record<string, number> = {
   month: 2_592_000,
   year: 31_536_000,
 }
+
+const DURATION_PRESETS = [
+  { key: '1h', amount: 1, unit: 'hour' },
+  { key: '4h', amount: 4, unit: 'hour' },
+  { key: '24h', amount: 24, unit: 'hour' },
+  { key: '7d', amount: 7, unit: 'day' },
+  { key: '30d', amount: 1, unit: 'month' },
+] as const
+
 const units = computed(() =>
   Object.keys(UNIT_SECS).map((u) => ({ value: u, title: t(`tempDevices.unit.${u}`) })),
 )
@@ -248,12 +525,12 @@ const units = computed(() =>
 const DurationFields = defineComponent({
   props: { amount: Number, unit: String, units: Array, label: String },
   emits: ['update:amount', 'update:unit'],
-  setup(p, { emit }) {
+  setup(p, { emit: fieldEmit }) {
     return () =>
       h('div', { class: 'd-flex ga-2' }, [
         h(VTextField, {
           modelValue: p.amount,
-          'onUpdate:modelValue': (v: string) => emit('update:amount', Number(v)),
+          'onUpdate:modelValue': (v: string) => fieldEmit('update:amount', Number(v)),
           type: 'number',
           min: 1,
           label: p.label,
@@ -262,7 +539,7 @@ const DurationFields = defineComponent({
         }),
         h(VSelect, {
           modelValue: p.unit,
-          'onUpdate:modelValue': (v: string) => emit('update:unit', v),
+          'onUpdate:modelValue': (v: string) => fieldEmit('update:unit', v),
           items: p.units as unknown[],
           density: 'compact',
         }),
@@ -271,9 +548,17 @@ const DurationFields = defineComponent({
 })
 
 const available = ref(false)
+const loadingList = ref(false)
 const rows = ref<InviteRow[]>([])
 const error = ref<string | null>(null)
 const filter = ref<'active' | 'all'>('active')
+const nowMs = ref(Date.now())
+const rowBusyId = ref<string | null>(null)
+const copiedKey = ref('')
+const copyError = ref<string | null>(null)
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
+
+const activeRowsCount = computed(() => rows.value.filter((r) => r.state !== 'ended').length)
 const shown = computed(() => (filter.value === 'all' ? rows.value : rows.value.filter((r) => r.state !== 'ended')))
 const busy = ref(false)
 const formError = ref<string | null>(null)
@@ -291,12 +576,19 @@ const deviceItems = computed(() =>
 function secs(amount: number, unit: string): number {
   return Math.round((amount || 0) * (UNIT_SECS[unit] || 0))
 }
+function isPresetSelected(target: { amount: number; unit: string }, preset: { amount: number; unit: string }): boolean {
+  return target.amount === preset.amount && target.unit === preset.unit
+}
+function applyPreset(target: { amount: number; unit: string }, preset: { amount: number; unit: string }) {
+  target.amount = preset.amount
+  target.unit = preset.unit
+}
 function fmt(ms: number | null | undefined): string {
   if (!ms) return ''
   return new Date(ms).toLocaleString(String(locale.value))
 }
 function remaining(until: number): string {
-  const s = Math.max(0, Math.floor((until - Date.now()) / 1000))
+  const s = Math.max(0, Math.floor((until - nowMs.value) / 1000))
   const d = Math.floor(s / 86_400)
   const hh = Math.floor((s % 86_400) / 3600)
   const mm = Math.floor((s % 3600) / 60)
@@ -304,12 +596,51 @@ function remaining(until: number): string {
   if (hh >= 1) return t('tempDevices.hm', { h: hh, m: mm })
   return t('tempDevices.m', { m: Math.max(mm, s > 0 ? 1 : 0) })
 }
+function isExpiringSoon(r: InviteRow): boolean {
+  if (r.state === 'ended') return false
+  const leftMs = r.access_until_ms - nowMs.value
+  return leftMs > 0 && leftMs <= 3_600_000
+}
+function effectivePhase(r: InviteRow): ConnectionPhase | null {
+  if (r.connection_phase) return r.connection_phase
+  if (r.state === 'ended' || (r.state === 'open' && r.access_until_ms <= nowMs.value)) return 'ended'
+  return null
+}
 function stateText(r: InviteRow): string {
-  if (r.state === 'open' && r.access_until_ms <= Date.now()) return t('tempDevices.state.ended')
+  const phase = effectivePhase(r)
+  if (phase) return t(`tempDevices.phase.${phase}`)
+  if (r.state === 'open' && r.access_until_ms <= nowMs.value) return t('tempDevices.state.ended')
   return t(`tempDevices.state.${r.state}`)
 }
-function stateColor(r: InviteRow): string {
-  return { open: 'info', redeemed: 'warning', enrolled: 'success', ended: undefined }[r.state] || ''
+function stateColor(r: InviteRow): string | undefined {
+  const phase = effectivePhase(r)
+  if (phase) {
+    switch (phase) {
+      case 'online':
+        return 'success'
+      case 'waiting_accept':
+      case 'control_only':
+        return 'info'
+      case 'redeeming':
+      case 'registered_never_connected':
+      case 'stale':
+        return 'warning'
+      case 'offline':
+      case 'ended':
+        return undefined
+    }
+  }
+  return { open: 'info', redeemed: 'warning', enrolled: 'success', ended: undefined }[r.state]
+}
+function phaseHint(r: InviteRow): string {
+  if (r.state === 'ended') return ''
+  const phase = r.connection_phase
+  if (phase === 'registered_never_connected') return t('tempDevices.neverConnectedHint')
+  if (phase === 'control_only') return t('tempDevices.controlOnlyHint')
+  if ((phase === 'offline' || phase === 'stale') && r.agent_last_seen_ms) {
+    return t('tempDevices.lastSeen', { when: fmt(r.agent_last_seen_ms) })
+  }
+  return ''
 }
 function reasonText(r: InviteRow): string {
   const key = (r.end_reason || '').replace(/^temporary_/, '')
@@ -319,88 +650,294 @@ function reasonText(r: InviteRow): string {
 function message(e: unknown): string {
   return e instanceof ApiError || e instanceof Error ? e.message : String(e)
 }
+function isFeatureDisabled503(e: unknown): boolean {
+  if (!(e instanceof ApiError) || e.status !== 503) return false
+  const msg = e.message.toLowerCase()
+  return msg.includes('disabled') || msg.includes('not enabled')
+}
 
-async function refresh() {
-  error.value = null
+async function copyText(text: string, key: string): Promise<boolean> {
+  if (!text) return false
+  copyError.value = null
   try {
-    const r = await api.get<{ items: InviteRow[] }>(`/tenant/${props.tenantId}/device-invite`)
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else if (typeof document !== 'undefined' && document.body && typeof document.execCommand === 'function') {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      ta.remove()
+      if (!ok) throw new Error('execCommand copy failed')
+    } else {
+      throw new Error('Clipboard API unavailable')
+    }
+    copiedKey.value = key
+    if (copiedTimer !== null) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = ''
+      copiedTimer = null
+    }, 2000)
+    showSuccess(t('tempDevices.copiedToast'))
+    return true
+  } catch {
+    copyError.value = t('tempDevices.copyFailed')
+    showError(t('tempDevices.copyFailed'))
+    return false
+  }
+}
+
+let listSeq = 0
+async function refresh() {
+  const seq = ++listSeq
+  const tid = props.tenantId
+  error.value = null
+  if (!tid) return
+  loadingList.value = true
+  try {
+    const r = await api.get<ListResponse>(`/tenant/${tid}/device-invite`)
+    if (seq !== listSeq) return
     rows.value = r.items
     available.value = true
+    const count = typeof r.active_count === 'number'
+      ? r.active_count
+      : r.items.filter((x) => x.state !== 'ended').length
+    emit('updated', count)
   } catch (e) {
-    // 503: the server does not offer temporary devices; 403: no MANAGE_AGENTS.
-    // Either way the section stays out of the way.
+    if (seq !== listSeq) return
     const status = e instanceof ApiError ? e.status : 0
-    if (status === 503 || status === 403 || status === 404) {
+    if (status === 403 || status === 404 || isFeatureDisabled503(e)) {
       available.value = false
+      emit('updated', 0)
     } else {
       available.value = true
       error.value = message(e)
     }
+  } finally {
+    if (seq === listSeq) loadingList.value = false
   }
 }
 
-// ─── create ───
+// ─── create + live 3s progress tracker ───
 const createOpen = ref(false)
 const created = ref<Created | null>(null)
-const copied = ref(false)
-const form = reactive({ amount: 1, unit: 'hour', label: '', roles: [] as string[], gpu_server: false })
+const hasCopiedCreated = ref(false)
+const advancedOpen = ref<string | undefined>(undefined)
+const form = reactive({ amount: 4, unit: 'hour', label: '', roles: [] as string[], gpu_server: false })
+
+const createExpiryPreview = computed(() => {
+  const s = secs(form.amount, form.unit)
+  if (!Number.isFinite(s) || s <= 0) return ''
+  return fmt(nowMs.value + s * 1000)
+})
+
+const liveRow = ref<InviteRow>({
+  id: '',
+  inviter_user_id: '',
+  label: '',
+  allow_role_ids: [],
+  state: 'open',
+  access_until_ms: 0,
+  created_at_ms: 0,
+  redeemed_at_ms: null,
+  agent_id: null,
+  device_name: null,
+  device_os: null,
+  ended_at_ms: null,
+  end_reason: null,
+  ended_by: null,
+  converted: false,
+  renewals: [],
+  connection_phase: 'waiting_accept',
+})
+
+const liveSteps = computed(() => {
+  const r = liveRow.value
+  const phase = r.connection_phase || (r.state === 'enrolled' ? 'online' : r.state === 'redeemed' ? 'redeeming' : 'waiting_accept')
+  const accepted = r.state === 'redeemed' || r.state === 'enrolled' || Boolean(r.redeemed_at_ms)
+  const connected = phase === 'control_only' || phase === 'online' || phase === 'stale'
+  const networkReady = phase === 'online' || Boolean(r.overlay_joined)
+  return [
+    { key: 'issued', label: t('tempDevices.liveStepIssued'), state: 'done' as const },
+    {
+      key: 'accepted',
+      label: t('tempDevices.liveStepAccepted'),
+      state: accepted ? ('done' as const) : ('active' as const),
+    },
+    {
+      key: 'online',
+      label: t('tempDevices.liveStepOnline'),
+      state: connected ? ('done' as const) : accepted ? ('active' as const) : ('pending' as const),
+    },
+    {
+      key: 'network',
+      label: t('tempDevices.liveStepNetwork'),
+      state: networkReady ? ('done' as const) : connected ? ('active' as const) : ('pending' as const),
+    },
+  ]
+})
+
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollToken = 0
+let createSeq = 0
+
+function stopLivePoll() {
+  pollToken++
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function startLivePoll(inviteId: string, tid: string) {
+  stopLivePoll()
+  const token = pollToken
+  const tick = async () => {
+    if (token !== pollToken || !createOpen.value || !created.value) return
+    try {
+      const r = await api.get<ListResponse>(`/tenant/${tid}/device-invite?id=${encodeURIComponent(inviteId)}`)
+      if (token !== pollToken) return
+      const match = r.items.find((x) => x.id === inviteId)
+      if (match) {
+        liveRow.value = match
+        if (match.connection_phase === 'online' || match.state === 'ended') {
+          void refresh()
+          void agentStore.fetchAgents(tid)
+          return
+        }
+      }
+    } catch {
+      // Transient poll failure; keep retrying while dialog is open.
+    }
+    if (token === pollToken && createOpen.value && created.value) {
+      pollTimer = setTimeout(() => void tick(), 3000)
+    }
+  }
+  pollTimer = setTimeout(() => void tick(), 3000)
+}
+
 function openCreate() {
+  createSeq++
+  stopLivePoll()
+  busy.value = false
   created.value = null
   formError.value = null
-  copied.value = false
+  copyError.value = null
+  hasCopiedCreated.value = false
+  advancedOpen.value = undefined
   form.gpu_server = false
   createOpen.value = true
   void roleStore.fetchRoles(props.tenantId)
 }
+
 async function create() {
+  const seq = ++createSeq
+  const tid = props.tenantId
   busy.value = true
   formError.value = null
   try {
-    created.value = await api.post<Created>(`/tenant/${props.tenantId}/device-invite`, {
+    const res = await api.post<Created>(`/tenant/${tid}/device-invite`, {
       duration_secs: secs(form.amount, form.unit),
       label: form.label || undefined,
       allow_role_ids: form.roles,
       gpu_server: form.gpu_server,
     })
+    if (seq !== createSeq || !createOpen.value || props.tenantId !== tid) return
+    created.value = res
+    liveRow.value = { ...res, connection_phase: res.connection_phase || 'waiting_accept' }
+    hasCopiedCreated.value = false
+    copyError.value = null
+    startLivePoll(res.id, tid)
     void refresh()
   } catch (e) {
+    if (seq !== createSeq) return
     formError.value = message(e)
   } finally {
-    busy.value = false
+    if (seq === createSeq) busy.value = false
   }
 }
-async function copyCode() {
+
+async function copyInviteCode() {
   if (!created.value) return
-  try {
-    await navigator.clipboard.writeText(created.value.code)
-    copied.value = true
-  } catch {
-    copied.value = false
+  if (await copyText(created.value.code, 'code')) {
+    hasCopiedCreated.value = true
   }
 }
+
+async function copyInviteCli() {
+  if (!created.value) return
+  if (await copyText(created.value.join_command, 'cli')) {
+    hasCopiedCreated.value = true
+  }
+}
+
+async function copyInviteInstructions() {
+  if (!created.value) return
+  const msg = t('tempDevices.instructionsTemplate', {
+    code: created.value.code,
+    until: fmt(created.value.access_until_ms),
+    cli: created.value.join_command,
+  })
+  if (await copyText(msg, 'instructions')) {
+    hasCopiedCreated.value = true
+  }
+}
+
 function closeCreate() {
+  createSeq++
+  stopLivePoll()
+  busy.value = false
   createOpen.value = false
   created.value = null
+  copyError.value = null
+}
+
+function requestCloseCreate() {
+  if (created.value && !hasCopiedCreated.value && liveRow.value.state === 'open') {
+    openConfirm(
+      t('tempDevices.closeUncopiedTitle'),
+      t('tempDevices.closeUncopiedBody'),
+      'warning',
+      () => closeCreate(),
+    )
+    return
+  }
+  closeCreate()
 }
 
 // ─── renew ───
 const renewOpen = ref(false)
 const renewing = ref<InviteRow | null>(null)
 const renewForm = reactive({ amount: 1, unit: 'day' })
+
+const renewExpiryPreview = computed(() => {
+  if (!renewing.value) return ''
+  const s = secs(renewForm.amount, renewForm.unit)
+  if (!Number.isFinite(s) || s <= 0) return ''
+  const base = Math.max(renewing.value.access_until_ms, nowMs.value)
+  return fmt(base + s * 1000)
+})
+
 function openRenew(r: InviteRow) {
   renewing.value = r
   formError.value = null
   renewOpen.value = true
 }
+
 async function renew() {
   if (!renewing.value) return
   busy.value = true
   formError.value = null
   try {
-    await api.post(`/tenant/${props.tenantId}/device-invite/${renewing.value.id}/renew`, {
+    const res = await api.post<InviteRow>(`/tenant/${props.tenantId}/device-invite/${renewing.value.id}/renew`, {
       duration_secs: secs(renewForm.amount, renewForm.unit),
     })
     renewOpen.value = false
+    showSuccess(t('tempDevices.renewedToast', { until: fmt(res?.access_until_ms || renewing.value.access_until_ms) }))
     void refresh()
   } catch (e) {
     formError.value = message(e)
@@ -409,28 +946,78 @@ async function renew() {
   }
 }
 
+// ─── ConfirmDialog state ───
+const confirmOpen = ref(false)
+const confirmTitle = ref('')
+const confirmMessage = ref('')
+const confirmColor = ref('error')
+let confirmCallback: (() => void | Promise<void>) | null = null
+
+function openConfirm(title: string, msg: string, color: string, cb: () => void | Promise<void>) {
+  confirmTitle.value = title
+  confirmMessage.value = msg
+  confirmColor.value = color
+  confirmCallback = cb
+  confirmOpen.value = true
+}
+
+function onConfirmAction() {
+  const fn = confirmCallback
+  confirmCallback = null
+  if (fn) void fn()
+}
+
 // ─── end by hand ───
-async function revoke(r: InviteRow) {
+function askRevoke(r: InviteRow) {
   const name = r.device_name || r.label || r.id
-  if (!window.confirm(t(r.agent_id ? 'tempDevices.revokeConfirmDevice' : 'tempDevices.revokeConfirm', { name }))) return
+  openConfirm(
+    t('tempDevices.revokeTitle'),
+    t(r.agent_id ? 'tempDevices.revokeConfirmDevice' : 'tempDevices.revokeConfirm', { name }),
+    'error',
+    () => doRevoke(r),
+  )
+}
+
+async function doRevoke(r: InviteRow) {
+  rowBusyId.value = r.id
   try {
     await api.delete(`/tenant/${props.tenantId}/device-invite/${r.id}`)
+    showSuccess(t('tempDevices.revokedToast'))
     void refresh()
     void agentStore.fetchAgents(props.tenantId)
   } catch (e) {
-    error.value = message(e)
+    const msg = message(e)
+    error.value = msg
+    showError(msg)
+  } finally {
+    if (rowBusyId.value === r.id) rowBusyId.value = null
   }
 }
 
 // ─── an ordinary device again (it stays enrolled) ───
-async function makePermanent(r: InviteRow) {
+function askMakePermanent(r: InviteRow) {
   const name = r.device_name || r.id
-  if (!window.confirm(t('tempDevices.permanentConfirm', { name }))) return
+  openConfirm(
+    t('tempDevices.permanentTitle'),
+    t('tempDevices.permanentConfirm', { name }),
+    'primary',
+    () => doMakePermanent(r),
+  )
+}
+
+async function doMakePermanent(r: InviteRow) {
+  rowBusyId.value = r.id
   try {
     await api.delete(`/tenant/${props.tenantId}/agent/${r.agent_id}/temporary`)
+    showSuccess(t('tempDevices.madePermanentToast', { name: r.device_name || r.id }))
     void refresh()
+    void agentStore.fetchAgents(props.tenantId)
   } catch (e) {
-    error.value = message(e)
+    const msg = message(e)
+    error.value = msg
+    showError(msg)
+  } finally {
+    if (rowBusyId.value === r.id) rowBusyId.value = null
   }
 }
 
@@ -466,21 +1053,71 @@ async function convert() {
   }
   busy.value = false
   convertForm.agents = []
-  if (ok) convertDone.value = t('tempDevices.convertedN', { n: ok })
+  if (ok) {
+    convertDone.value = t('tempDevices.convertedN', { n: ok })
+    showSuccess(convertDone.value)
+  }
   if (failed.length) formError.value = failed.join('\n')
   void refresh()
 }
 
-onMounted(refresh)
-watch(() => props.tenantId, refresh)
+let clockTimer: ReturnType<typeof setInterval> | null = null
+onMounted(() => {
+  void refresh()
+  clockTimer = setInterval(() => {
+    nowMs.value = Date.now()
+  }, 30_000)
+})
+onBeforeUnmount(() => {
+  createSeq++
+  stopLivePoll()
+  if (clockTimer !== null) clearInterval(clockTimer)
+  if (copiedTimer !== null) clearTimeout(copiedTimer)
+})
+watch(
+  () => props.tenantId,
+  () => {
+    stopLivePoll()
+    closeCreate()
+    void refresh()
+  },
+)
 </script>
 
 <style scoped>
 .code-big {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 2.4rem;
-  letter-spacing: 0.15em;
+  font-variant-numeric: tabular-nums;
+  font-size: 2.3rem;
+  font-weight: 600;
+  letter-spacing: 0.16em;
   text-align: center;
-  padding: 12px 0;
+  padding: 14px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  background: rgba(var(--v-theme-surface-variant), 0.35);
+  user-select: all;
+}
+.temp-cli-code {
+  word-break: break-all;
+}
+.temp-adv-panel {
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+}
+.live-tracker {
+  border-radius: 8px;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+}
+.live-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.spin-icon {
+  animation: temp-spin 1.1s linear infinite;
+}
+@keyframes temp-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }
 </style>

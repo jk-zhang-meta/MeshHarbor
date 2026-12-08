@@ -264,13 +264,10 @@ pub async fn enroll_agent(
 
     // Temporary devices — a token minted by an invitation's redemption
     // enrolls a NEW device only, bound to that invitation. The lookup fails
-    // CLOSED: a temporary device that enrolled as an ordinary one would be
-    // visible to, and reachable by, the whole organization.
-    let invite = if state.settings.auth.native_device_invite_enabled {
-        crate::device_invite::redeemed_for_jti(&state, &claims.jti).await?
-    } else {
-        None
-    };
+    // CLOSED regardless of `native_device_invite_enabled`: turning off new
+    // invitation issuance must never allow an already-redeemed invite token to
+    // enroll as an ordinary, organization-wide device.
+    let invite = crate::device_invite::redeemed_for_jti(&state, &claims.jti).await?;
 
     // If a row already exists for (tenant_id, machine_id), rehydrate it —
     // refresh name / os / agent_version, clear `deleted_at` if soft-deleted,

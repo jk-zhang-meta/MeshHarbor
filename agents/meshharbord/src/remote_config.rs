@@ -317,92 +317,96 @@ impl RemoteConfigServices {
         let exec_flag = self.exec_enabled.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut cfg =
-                crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-            let mut applied = Applied::default();
+            meshharbor_node_core::device_invite::with_config_lock(&path, || {
+                let mut cfg = crate::config::load(&path)
+                    .map_err(|e| anyhow::anyhow!("loading config: {e:#}"))?;
+                let mut applied = Applied::default();
 
-            if let Some(want) = desired.exec_enabled
-                && cfg.exec_enabled != want
-            {
-                cfg.exec_enabled = want;
-                applied.live.push("exec_enabled");
-            }
-            if let Some(want) = desired.ssh_enabled
-                && cfg.ssh_enabled != want
-            {
-                cfg.ssh_enabled = want;
-                applied.needs_restart.push("ssh_enabled");
-            }
-            if let Some(want) = desired.ssh_authorized_keys.as_ref()
-                && &cfg.ssh_authorized_keys != want
-            {
-                cfg.ssh_authorized_keys = want.clone();
-                applied.needs_restart.push("ssh_authorized_keys");
-            }
-            if let Some(want) = desired.ssh_account_mode.as_ref()
-                && cfg.ssh_account_mode.as_ref() != Some(want)
-            {
-                cfg.ssh_account_mode = Some(want.clone());
-                applied.needs_restart.push("ssh_account_mode");
-            }
-            if let Some(want) = desired.ssh_port
-                && cfg.ssh_port != Some(want)
-            {
-                cfg.ssh_port = Some(want);
-                applied.needs_restart.push("ssh_port");
-            }
-            // FR-77 P3 — the cell denylist. A blank push clears the key back
-            // to the built-in list; `none` denies nothing. Read once per
-            // process by the probe child, hence `needs_restart`.
-            if let Some(want) = desired.encoder_cells_deny.as_deref() {
-                let next = Some(want.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if cfg.encoder_cells_deny != next {
-                    cfg.encoder_cells_deny = next;
-                    applied.needs_restart.push("encoder_cells_deny");
+                if let Some(want) = desired.exec_enabled
+                    && cfg.exec_enabled != want
+                {
+                    cfg.exec_enabled = want;
+                    applied.live.push("exec_enabled");
                 }
-            }
-            // FR-119 P2b — the frame-rate denylist, the same shape: a blank
-            // push clears it (deny nothing). It reaches the pump through the
-            // config fallbacks, registered once per process, hence
-            // `needs_restart`.
-            if let Some(want) = desired.fps_deny.as_deref() {
-                let next = Some(want.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if cfg.fps_deny != next {
-                    cfg.fps_deny = next;
-                    applied.needs_restart.push("fps_deny");
+                if let Some(want) = desired.ssh_enabled
+                    && cfg.ssh_enabled != want
+                {
+                    cfg.ssh_enabled = want;
+                    applied.needs_restart.push("ssh_enabled");
                 }
-            }
-            // FR-139 — GPU backend denylist (`gpu_backends_deny`): only ever
-            // removes backends, so pushable under `remote_config_enabled`.
-            if let Some(want) = desired.gpu_backends_deny.as_deref() {
-                let next = Some(want.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if let Some(ref v) = next {
-                    crate::config::validate_gpu_backends_deny(v)
-                        .map_err(|e| format!("invalid gpu_backends_deny: {e}"))?;
+                if let Some(want) = desired.ssh_authorized_keys.as_ref()
+                    && &cfg.ssh_authorized_keys != want
+                {
+                    cfg.ssh_authorized_keys = want.clone();
+                    applied.needs_restart.push("ssh_authorized_keys");
                 }
-                if cfg.gpu_backends_deny != next {
-                    cfg.gpu_backends_deny = next;
-                    applied.needs_restart.push("gpu_backends_deny");
+                if let Some(want) = desired.ssh_account_mode.as_ref()
+                    && cfg.ssh_account_mode.as_ref() != Some(want)
+                {
+                    cfg.ssh_account_mode = Some(want.clone());
+                    applied.needs_restart.push("ssh_account_mode");
                 }
-            }
+                if let Some(want) = desired.ssh_port
+                    && cfg.ssh_port != Some(want)
+                {
+                    cfg.ssh_port = Some(want);
+                    applied.needs_restart.push("ssh_port");
+                }
+                // FR-77 P3 — the cell denylist. A blank push clears the key back
+                // to the built-in list; `none` denies nothing. Read once per
+                // process by the probe child, hence `needs_restart`.
+                if let Some(want) = desired.encoder_cells_deny.as_deref() {
+                    let next = Some(want.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if cfg.encoder_cells_deny != next {
+                        cfg.encoder_cells_deny = next;
+                        applied.needs_restart.push("encoder_cells_deny");
+                    }
+                }
+                // FR-119 P2b — the frame-rate denylist, the same shape: a blank
+                // push clears it (deny nothing). It reaches the pump through the
+                // config fallbacks, registered once per process, hence
+                // `needs_restart`.
+                if let Some(want) = desired.fps_deny.as_deref() {
+                    let next = Some(want.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if cfg.fps_deny != next {
+                        cfg.fps_deny = next;
+                        applied.needs_restart.push("fps_deny");
+                    }
+                }
+                // FR-139 — GPU backend denylist (`gpu_backends_deny`): only ever
+                // removes backends, so pushable under `remote_config_enabled`.
+                if let Some(want) = desired.gpu_backends_deny.as_deref() {
+                    let next = Some(want.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(ref v) = next {
+                        crate::config::validate_gpu_backends_deny(v)
+                            .map_err(|e| anyhow::anyhow!("invalid gpu_backends_deny: {e}"))?;
+                    }
+                    if cfg.gpu_backends_deny != next {
+                        cfg.gpu_backends_deny = next;
+                        applied.needs_restart.push("gpu_backends_deny");
+                    }
+                }
 
-            if applied.is_noop() {
-                return Ok(applied);
-            }
-            crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
-            // AFTER the durable write, never before: a live flag that is on
-            // while the file says off would survive a crash as a device
-            // running exec that its own config denies.
-            if applied.live.contains(&"exec_enabled") {
-                exec_flag.store(cfg.exec_allowed(), Ordering::Relaxed);
-            }
-            Ok(applied)
+                if applied.is_noop() {
+                    return Ok(applied);
+                }
+                crate::config::save(&path, &cfg)
+                    .map_err(|e| anyhow::anyhow!("saving config: {e:#}"))?;
+                // AFTER the durable write, never before: a live flag that is on
+                // while the file says off would survive a crash as a device
+                // running exec that its own config denies.
+                if applied.live.contains(&"exec_enabled") {
+                    exec_flag.store(cfg.exec_allowed(), Ordering::Relaxed);
+                }
+                Ok(applied)
+            })
+            .map_err(|e| format!("{e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config apply task join: {e}")))
@@ -415,16 +419,18 @@ impl RemoteConfigServices {
         let _guard = self.lock.lock().await;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
-            let mut cfg = match crate::config::load(&path) {
-                Ok(c) => c,
-                Err(e) => return Err(format!("loading config: {e:#}")),
-            };
-            if cfg.relay_server_enabled == Some(serve) {
-                return Ok(false);
-            }
-            cfg.relay_server_enabled = Some(serve);
-            crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
-            Ok(true)
+            meshharbor_node_core::device_invite::with_config_lock(&path, || {
+                let mut cfg = crate::config::load(&path)
+                    .map_err(|e| anyhow::anyhow!("loading config: {e:#}"))?;
+                if cfg.relay_server_enabled == Some(serve) {
+                    return Ok(false);
+                }
+                cfg.relay_server_enabled = Some(serve);
+                crate::config::save(&path, &cfg)
+                    .map_err(|e| anyhow::anyhow!("saving config: {e:#}"))?;
+                Ok(true)
+            })
+            .map_err(|e| format!("{e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("relay config save task join: {e}")))
@@ -452,41 +458,47 @@ impl RemoteConfigServices {
         let agent_id = agent_id.to_string();
 
         tokio::task::spawn_blocking(move || {
-            let mut cfg =
-                crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-            let epoch = if (!agent_id.is_empty() && cfg.agent_id == agent_id)
-                || (agent_id.is_empty() && is_primary)
-            {
-                cfg.overlay_wg_secret_key = Some(new_secret);
-                cfg.overlay_wg_key_epoch = cfg.overlay_wg_key_epoch.wrapping_add(1);
-                cfg.overlay_wg_key_epoch
-            } else {
-                let idx = if !agent_id.is_empty() {
-                    cfg.orgs
-                        .iter()
-                        .position(|o| o.agent_id == agent_id)
-                        .or_else(|| {
-                            cfg.orgs
-                                .iter()
-                                .position(|o| o.tenant_id == tenant_id && o.agent_id.is_empty())
-                        })
+            meshharbor_node_core::device_invite::with_config_lock(&path, || {
+                let mut cfg = crate::config::load(&path)
+                    .map_err(|e| anyhow::anyhow!("loading config: {e:#}"))?;
+                let epoch = if (!agent_id.is_empty() && cfg.agent_id == agent_id)
+                    || (agent_id.is_empty() && is_primary)
+                {
+                    cfg.overlay_wg_secret_key = Some(new_secret);
+                    cfg.overlay_wg_key_epoch = cfg.overlay_wg_key_epoch.wrapping_add(1);
+                    cfg.overlay_wg_key_epoch
                 } else {
-                    cfg.orgs.iter().position(|o| o.tenant_id == tenant_id)
-                }
-                .ok_or_else(|| {
-                    if agent_id.is_empty() {
-                        format!("no [[orgs]] entry for tenant {tenant_id}")
+                    let idx = if !agent_id.is_empty() {
+                        cfg.orgs
+                            .iter()
+                            .position(|o| o.agent_id == agent_id)
+                            .or_else(|| {
+                                cfg.orgs
+                                    .iter()
+                                    .position(|o| o.tenant_id == tenant_id && o.agent_id.is_empty())
+                            })
                     } else {
-                        format!("no [[orgs]] entry for agent {agent_id} (tenant {tenant_id})")
+                        cfg.orgs.iter().position(|o| o.tenant_id == tenant_id)
                     }
-                })?;
-                let org = &mut cfg.orgs[idx];
-                org.overlay_wg_secret_key = Some(new_secret);
-                org.overlay_wg_key_epoch = org.overlay_wg_key_epoch.wrapping_add(1);
-                org.overlay_wg_key_epoch
-            };
-            crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
-            Ok(epoch)
+                    .ok_or_else(|| {
+                        if agent_id.is_empty() {
+                            anyhow::anyhow!("no [[orgs]] entry for tenant {tenant_id}")
+                        } else {
+                            anyhow::anyhow!(
+                                "no [[orgs]] entry for agent {agent_id} (tenant {tenant_id})"
+                            )
+                        }
+                    })?;
+                    let org = &mut cfg.orgs[idx];
+                    org.overlay_wg_secret_key = Some(new_secret);
+                    org.overlay_wg_key_epoch = org.overlay_wg_key_epoch.wrapping_add(1);
+                    org.overlay_wg_key_epoch
+                };
+                crate::config::save(&path, &cfg)
+                    .map_err(|e| anyhow::anyhow!("saving config: {e:#}"))?;
+                Ok(epoch)
+            })
+            .map_err(|e| format!("{e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("key rotation task join: {e}")))
@@ -521,34 +533,40 @@ impl RemoteConfigServices {
         let (agent_id, renewed_from) = (agent_id.to_string(), renewed_from.to_string());
 
         tokio::task::spawn_blocking(move || {
-            let mut cfg =
-                crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
-            let (token, stored_id) = if !agent_id.is_empty() && cfg.agent_id == agent_id {
-                (&mut cfg.agent_token, &cfg.agent_id)
-            } else if !agent_id.is_empty()
-                && let Some(pos) = cfg.orgs.iter().position(|o| o.agent_id == agent_id)
-            {
-                let org = &mut cfg.orgs[pos];
-                (&mut org.agent_token, &org.agent_id)
-            } else if cfg.is_primary_identity(&server_url, &tenant_id) {
-                (&mut cfg.agent_token, &cfg.agent_id)
-            } else {
-                let org = cfg
-                    .find_org_by_identity_mut(&server_url, &tenant_id)
-                    .ok_or_else(|| format!("no enrollment for tenant {tenant_id} in the config"))?;
-                (&mut org.agent_token, &org.agent_id)
-            };
-            if *stored_id != agent_id {
-                return Err(format!(
-                    "the config now holds another device ({stored_id}) for tenant {tenant_id}"
-                ));
-            }
-            if *token != renewed_from {
-                return Ok(TokenWrite::Superseded(token.clone()));
-            }
-            *token = new_token;
-            crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
-            Ok(TokenWrite::Saved)
+            meshharbor_node_core::device_invite::with_config_lock(&path, || {
+                let mut cfg = crate::config::load(&path)
+                    .map_err(|e| anyhow::anyhow!("loading config: {e:#}"))?;
+                let (token, stored_id) = if !agent_id.is_empty() && cfg.agent_id == agent_id {
+                    (&mut cfg.agent_token, &cfg.agent_id)
+                } else if !agent_id.is_empty()
+                    && let Some(pos) = cfg.orgs.iter().position(|o| o.agent_id == agent_id)
+                {
+                    let org = &mut cfg.orgs[pos];
+                    (&mut org.agent_token, &org.agent_id)
+                } else if cfg.is_primary_identity(&server_url, &tenant_id) {
+                    (&mut cfg.agent_token, &cfg.agent_id)
+                } else {
+                    let org = cfg
+                        .find_org_by_identity_mut(&server_url, &tenant_id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("no enrollment for tenant {tenant_id} in the config")
+                        })?;
+                    (&mut org.agent_token, &org.agent_id)
+                };
+                if *stored_id != agent_id {
+                    anyhow::bail!(
+                        "the config now holds another device ({stored_id}) for tenant {tenant_id}"
+                    );
+                }
+                if *token != renewed_from {
+                    return Ok(TokenWrite::Superseded(token.clone()));
+                }
+                *token = new_token;
+                crate::config::save(&path, &cfg)
+                    .map_err(|e| anyhow::anyhow!("saving config: {e:#}"))?;
+                Ok(TokenWrite::Saved)
+            })
+            .map_err(|e| format!("{e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("token save task join: {e}")))

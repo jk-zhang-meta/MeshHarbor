@@ -43,6 +43,12 @@ pub struct Preview {
     pub access_until_ms: i64,
     #[serde(default)]
     pub features_supported: bool,
+    #[serde(default)]
+    pub gpu_server: bool,
+    #[serde(default)]
+    pub allow_role_count: usize,
+    #[serde(default)]
+    pub server_now_ms: Option<i64>,
 }
 
 /// What a redemption hands back.
@@ -351,7 +357,20 @@ async fn refusal(resp: reqwest::Response) -> anyhow::Error {
         (429, _) => {
             anyhow::anyhow!("too many wrong codes were tried; wait ten minutes and try again")
         }
-        (503, _) => anyhow::anyhow!("this server does not accept invite codes"),
+        (503, _) => {
+            let msg = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let err_field = body.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            let combined = format!("{err_field} {msg}").to_ascii_lowercase();
+            if combined.contains("disabled") || combined.contains("not enabled") {
+                anyhow::anyhow!("this server does not accept invite codes")
+            } else if !msg.is_empty() {
+                anyhow::anyhow!("the server is temporarily unavailable ({msg}); please retry")
+            } else if !err_field.is_empty() {
+                anyhow::anyhow!("the server is temporarily unavailable ({err_field}); please retry")
+            } else {
+                anyhow::anyhow!("the server is temporarily unavailable; please retry")
+            }
+        }
         _ => anyhow::anyhow!(
             "the server refused the code ({status}): {}",
             body.get("error")
@@ -578,6 +597,89 @@ impl TemporaryInfo {
             .fold(self.access_until_ms, i64::max);
         max_until > 0 && now_ms >= max_until
     }
+}
+
+/// Authoritative server probe of a local enrollment's authentication and
+/// temporary-device status (`GET /api/agent/self/temporary`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelfAuthProbe {
+    /// Server rejected the credential with HTTP 401 (reaped/revoked/deleted).
+    Rejected401,
+    /// Enrollment is live and still temporary; carries fresh deadlines/grants.
+    Temporary(TemporaryInfo),
+    /// Enrollment is live and permanent (`temporary: false`, HTTP 200).
+    Permanent,
+    /// Network failure, 5xx, or older server (404): never treat as dead.
+    Indeterminate,
+}
+
+/// Authoritatively probe whether an enrollment is still live (temporary or
+/// permanent) or unrecoverably rejected (HTTP 401 on BOTH `/self/temporary`
+/// and `/self/renew`). Never treats a renewable expired JWT, transport error,
+/// 5xx, or 404 as proof that the enrollment ended.
+pub async fn probe_self_auth(server: &str, agent_token: &str) -> SelfAuthProbe {
+    let Ok(c) = client() else {
+        return SelfAuthProbe::Indeterminate;
+    };
+    let url = format!("{}/api/agent/self/temporary", base(server));
+    let Ok(mut resp) = c.get(&url).bearer_auth(agent_token).send().await else {
+        return SelfAuthProbe::Indeterminate;
+    };
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        // Distinguish a merely-expired JWT (recoverable via `POST /api/agent/self/renew`)
+        // from an enrollment that the server actually ended/deleted/quarantined.
+        let renew_url = format!("{}/api/agent/self/renew", base(server));
+        let Ok(renew_resp) = c.post(&renew_url).bearer_auth(agent_token).send().await else {
+            return SelfAuthProbe::Indeterminate;
+        };
+        if renew_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return SelfAuthProbe::Rejected401;
+        }
+        if !renew_resp.status().is_success() {
+            // 404 (renewal switched off) or 5xx: cannot prove the enrollment ended.
+            return SelfAuthProbe::Indeterminate;
+        }
+        let Ok(body) = renew_resp.json::<serde_json::Value>().await else {
+            return SelfAuthProbe::Indeterminate;
+        };
+        let Some(fresh_token) = body.get("agent_token").and_then(|t| t.as_str()) else {
+            return SelfAuthProbe::Indeterminate;
+        };
+        let Ok(retry_resp) = c.get(&url).bearer_auth(fresh_token).send().await else {
+            return SelfAuthProbe::Indeterminate;
+        };
+        resp = retry_resp;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            // Renewal succeeded (HTTP 200), proving the enrollment is still
+            // accepted on the server; treat a conflicting follow-up 401 as
+            // indeterminate rather than authorizing retirement.
+            return SelfAuthProbe::Indeterminate;
+        }
+    }
+    if !resp.status().is_success() {
+        return SelfAuthProbe::Indeterminate;
+    }
+    let Ok(v) = resp.json::<serde_json::Value>().await else {
+        return SelfAuthProbe::Indeterminate;
+    };
+    if v.get("temporary").and_then(|t| t.as_bool()) != Some(true) {
+        return SelfAuthProbe::Permanent;
+    }
+    let s = |k: &str| v.get(k).and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let grants = v
+        .get("grants")
+        .cloned()
+        .and_then(|g| serde_json::from_value::<Vec<GrantInfo>>(g).ok())
+        .unwrap_or_default();
+    SelfAuthProbe::Temporary(TemporaryInfo {
+        access_until_ms: v
+            .get("access_until_ms")
+            .and_then(|t| t.as_i64())
+            .unwrap_or(0),
+        inviter: s("inviter"),
+        org: s("org"),
+        grants,
+    })
 }
 
 /// `GET /api/agent/self/temporary`. `Ok(None)` = an ordinary enrollment (or a
@@ -847,11 +949,18 @@ pub struct HistoryEntry {
     pub server_url: String,
     pub tenant_id: String,
     #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
     pub org: String,
     #[serde(default)]
     pub inviter: String,
     pub access_until_ms: i64,
     pub accepted_at_ms: i64,
+    /// Set once the server confirms this enrollment became permanent
+    /// (`temporary: false`), so history-based fallback can never misclassify
+    /// a promoted enrollment as an expired temporary invite.
+    #[serde(default)]
+    pub promoted_permanent: bool,
 }
 
 impl std::fmt::Debug for HistoryEntry {
@@ -874,6 +983,55 @@ pub fn read_history(config_path: &Path) -> Vec<HistoryEntry> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+/// Whether `invites.json` proves `agent_id` was created by temporary
+/// invitation(s) whose recorded deadlines have ALL already passed at `now_ms`.
+/// Requires an exact non-empty `agent_id` match so it can never misclassify a
+/// personal enrollment even when sharing the same `(server_url, tenant_id)`.
+pub fn is_known_expired_invite_agent(config_path: &Path, agent_id: &str, now_ms: i64) -> bool {
+    if agent_id.is_empty() {
+        return false;
+    }
+    let history = read_history(config_path);
+    let mut matched = false;
+    for entry in history {
+        if entry.agent_id == agent_id {
+            if entry.promoted_permanent {
+                return false;
+            }
+            matched = true;
+            if entry.access_until_ms <= 0 || now_ms < entry.access_until_ms {
+                return false;
+            }
+        }
+    }
+    matched
+}
+
+/// Record that `agent_id` was confirmed permanent (`temporary: false`) by the
+/// server so `is_known_expired_invite_agent` never treats it as expired.
+pub fn mark_history_promoted(config_path: &Path, agent_id: &str) {
+    if agent_id.is_empty() {
+        return;
+    }
+    let _g = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_history(config_path);
+    let mut changed = false;
+    for h in &mut all {
+        if h.agent_id == agent_id && !h.promoted_permanent {
+            h.promoted_permanent = true;
+            changed = true;
+        }
+    }
+    if changed && let Ok(bytes) = serde_json::to_vec_pretty(&all) {
+        let _ = write_private_sidecar_observed(
+            &history_path(config_path),
+            &bytes,
+            "invites.json",
+            |_, _| Ok(()),
+        );
+    }
 }
 
 /// Add an accepted invitation (kept for good: it is the machine's record).
@@ -944,23 +1102,128 @@ pub enum LocalEnd {
     NotFound,
 }
 
+/// Advisory cross-process file lock serializing read-modify-write mutations of
+/// `config.toml` between `meshharbord`, CLI commands, and `meshharbor-desktop`.
+pub fn with_config_lock<T>(config_path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(parent) = config_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let lock_path = {
+        let mut os = config_path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts
+        .open(&lock_path)
+        .with_context(|| format!("opening config lock {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("locking config {}", lock_path.display()))?;
+    let res = f();
+    let _ = lock_file.unlock();
+    res
+}
+
 /// End the access of the enrollment `agent_id` locally, keeping every other
 /// enrollment of the machine. A primary with others beside it hands the
 /// primary's place to one of them — an ordinary one first, so the owner's
 /// own account drives the machine.
 pub fn end_enrollment_locally(config_path: &Path, agent_id: &str) -> Result<LocalEnd> {
+    with_config_lock(config_path, || {
+        end_enrollment_locally_unlocked(config_path, agent_id, None)
+    })
+}
+
+/// Like [`end_enrollment_locally`], but acquires the cross-process config lock
+/// and verifies the exact `(agent_id, expected_token)` credential at the moment
+/// of mutation so a concurrent re-enroll or token rotation is never clobbered.
+pub fn end_enrollment_locally_matching_token(
+    config_path: &Path,
+    agent_id: &str,
+    expected_token: &str,
+) -> Result<LocalEnd> {
+    with_config_lock(config_path, || {
+        end_enrollment_locally_unlocked(config_path, agent_id, Some(expected_token))
+    })
+}
+
+/// Atomically retire a confirmed-dead primary enrollment and promote a specific
+/// verified secondary enrollment under the cross-process config lock, verifying
+/// BOTH exact credentials `(dead_aid, dead_token)` and `(promo_label, promo_aid, promo_token)`
+/// right before saving.
+pub fn retire_primary_and_promote_matching(
+    config_path: &Path,
+    dead_aid: &str,
+    dead_token: &str,
+    promo_label: &str,
+    promo_aid: &str,
+    promo_token: &str,
+) -> Result<()> {
+    with_config_lock(config_path, || {
+        let path = config_path.to_path_buf();
+        let mut cur = crate::config::load(&path).context("reading the config")?;
+        if cur.agent_id != dead_aid || cur.agent_token != dead_token {
+            bail!("Primary enrollment changed before retirement could apply.");
+        }
+        if !cur.orgs.iter().any(|o| {
+            o.label == promo_label
+                && o.agent_id == promo_aid
+                && o.agent_token == promo_token
+                && o.enabled
+        }) {
+            bail!("Verified replacement enrollment changed before promotion.");
+        }
+        let demoted = format!("ended-{}", &dead_aid[..dead_aid.len().min(8)]);
+        crate::config::promote_keeping_mesh(&mut cur, promo_label, Some(&demoted))
+            .context("promoting verified replacement")?;
+        cur.orgs.retain(|o| o.agent_id != dead_aid);
+        crate::config::save(&path, &cur).context("writing the config")?;
+        let _ = write_marker_for(config_path, dead_aid, true, None);
+        Ok(())
+    })
+}
+
+fn end_enrollment_locally_unlocked(
+    config_path: &Path,
+    agent_id: &str,
+    expected_token: Option<&str>,
+) -> Result<LocalEnd> {
     let path = config_path.to_path_buf();
     let mut cfg = crate::config::load(&path).context("reading the config")?;
     let markers = read_markers(config_path);
     let was_primary = cfg.agent_id == agent_id;
     let outcome = if was_primary {
+        if let Some(tok) = expected_token
+            && cfg.agent_token != tok
+        {
+            return Ok(LocalEnd::NotFound);
+        }
         if cfg.orgs.is_empty() {
             return Ok(LocalEnd::SignedOut(end_locally(config_path)?));
         }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let is_live_enabled = |o: &crate::config::OrgEntry| {
+            o.enabled
+                && !markers
+                    .get(&o.agent_id)
+                    .is_some_and(|m| m.is_expired_at(now_ms))
+        };
         let next = cfg
             .orgs
             .iter()
-            .find(|o| !markers.contains_key(&o.agent_id))
+            .find(|o| is_live_enabled(o) && !markers.contains_key(&o.agent_id))
+            .or_else(|| cfg.orgs.iter().find(|o| is_live_enabled(o)))
+            .or_else(|| cfg.orgs.iter().find(|o| o.enabled))
             .or_else(|| cfg.orgs.first())
             .map(|o| o.label.clone())
             .expect("orgs is not empty");
@@ -969,6 +1232,11 @@ pub fn end_enrollment_locally(config_path: &Path, agent_id: &str) -> Result<Loca
         cfg.orgs.retain(|o| o.agent_id != agent_id);
         LocalEnd::Promoted { label: next }
     } else if let Some(o) = cfg.orgs.iter().find(|o| o.agent_id == agent_id) {
+        if let Some(tok) = expected_token
+            && o.agent_token != tok
+        {
+            return Ok(LocalEnd::NotFound);
+        }
         let label = o.label.clone();
         cfg.orgs.retain(|o| o.agent_id != agent_id);
         LocalEnd::OrgRemoved { label }
@@ -1264,10 +1532,12 @@ mod tests {
                 proof: "p".repeat(64),
                 server_url: "https://h/".into(),
                 tenant_id: "t".into(),
+                agent_id: String::new(),
                 org: String::new(),
                 inviter: String::new(),
                 access_until_ms: 1,
                 accepted_at_ms: 1,
+                promoted_permanent: false,
             },
         )
         .unwrap();
@@ -1327,10 +1597,12 @@ mod tests {
                 proof: "secret_proof_material".into(),
                 server_url: "https://mh.example/".into(),
                 tenant_id: "ten_1".into(),
+                agent_id: String::new(),
                 org: "Org".into(),
                 inviter: "owner@example.com".into(),
                 access_until_ms: 9_999_999,
                 accepted_at_ms: 1_000_000,
+                promoted_permanent: false,
             },
             |tmp_path, file| {
                 let meta = std::fs::symlink_metadata(tmp_path)?;
@@ -1576,5 +1848,115 @@ mod tests {
         ])
         .await;
         assert!(leave_one(&s, "tok", &iid).await.is_err());
+    }
+
+    #[test]
+    fn is_known_expired_invite_agent_matches_only_expired_exact_agent_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let now = 2_000_000_000_000i64;
+        append_history(
+            &cfg,
+            HistoryEntry {
+                invite_id: "111111111111111111111111".into(),
+                proof: "p1".into(),
+                server_url: "https://mesh.example".into(),
+                tenant_id: "t1".into(),
+                agent_id: "aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                org: "Lab".into(),
+                inviter: "Alice".into(),
+                access_until_ms: now - 1_000,
+                accepted_at_ms: now - 100_000,
+                promoted_permanent: false,
+            },
+        )
+        .unwrap();
+        append_history(
+            &cfg,
+            HistoryEntry {
+                invite_id: "222222222222222222222222".into(),
+                proof: "p2".into(),
+                server_url: "https://mesh.example".into(),
+                tenant_id: "t2".into(),
+                agent_id: "bbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                org: "Ops".into(),
+                inviter: "Bob".into(),
+                access_until_ms: now + 60_000,
+                accepted_at_ms: now - 10_000,
+                promoted_permanent: false,
+            },
+        )
+        .unwrap();
+        // Expired exact agent_id -> true
+        assert!(is_known_expired_invite_agent(
+            &cfg,
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+            now
+        ));
+        // Promoted permanent -> NEVER treated as expired temporary
+        mark_history_promoted(&cfg, "aaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(!is_known_expired_invite_agent(
+            &cfg,
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+            now
+        ));
+        // Still active invite -> false
+        assert!(!is_known_expired_invite_agent(
+            &cfg,
+            "bbbbbbbbbbbbbbbbbbbbbbbb",
+            now
+        ));
+        // Unrelated personal agent_id -> NEVER true
+        assert!(!is_known_expired_invite_agent(
+            &cfg,
+            "cccccccccccccccccccccccc",
+            now
+        ));
+    }
+
+    #[tokio::test]
+    async fn preview_503_distinguishes_disabled_from_transient_unavailability() {
+        // Real ApiError::ServiceUnavailable wire shape puts "service_unavailable"
+        // in `error` and the human reason in `message`.
+        let s = spawn_http_script(vec![
+            (
+                503,
+                r#"{"error":"service_unavailable","message":"Temporary device invitations are disabled on this server"}"#,
+            ),
+            (
+                503,
+                r#"{"error":"service_unavailable","message":"database connection timeout"}"#,
+            ),
+        ])
+        .await;
+        let err_disabled = preview(&s, "1234-5678").await.unwrap_err().to_string();
+        assert!(
+            err_disabled.contains("does not accept invite codes"),
+            "disabled 503 should report disabled: {err_disabled}"
+        );
+        let err_transient = preview(&s, "1234-5678").await.unwrap_err().to_string();
+        assert!(
+            err_transient.contains("temporarily unavailable"),
+            "transient 503 should suggest retry: {err_transient}"
+        );
+    }
+
+    #[test]
+    fn preview_deserializes_with_and_without_enriched_fields() {
+        let old: Preview = serde_json::from_str(
+            r#"{"inviter":"A","org":"O","tenant_id":"t1","access_until_ms":1000,"remaining_secs":60}"#,
+        )
+        .unwrap();
+        assert!(!old.gpu_server);
+        assert_eq!(old.allow_role_count, 0);
+        assert_eq!(old.server_now_ms, None);
+
+        let enriched: Preview = serde_json::from_str(
+            r#"{"inviter":"A","org":"O","tenant_id":"t1","access_until_ms":1000,"remaining_secs":60,"gpu_server":true,"allow_role_count":3,"server_now_ms":940}"#,
+        )
+        .unwrap();
+        assert!(enriched.gpu_server);
+        assert_eq!(enriched.allow_role_count, 3);
+        assert_eq!(enriched.server_now_ms, Some(940));
     }
 }

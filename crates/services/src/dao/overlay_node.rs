@@ -1282,6 +1282,97 @@ impl OverlayNodeDao {
         self.base.find_by_id(node_id).await
     }
 
+    /// Atomically mark an unmarked overlay node as temporary, fenced by an
+    /// optional monotonic `access_projection_revision` so an older in-flight
+    /// projection writer can never overwrite the staged mark before conversion
+    /// commits. Returns `true` only when the node existed, was not deleted,
+    /// had no existing `temporary` mark, and passed the revision fence.
+    pub async fn set_temporary_if_unmarked(
+        &self,
+        node_id: ObjectId,
+        mark: &meshharbor_remote_control::models::TemporaryMark,
+        projection_revision: Option<u64>,
+    ) -> DaoResult<bool> {
+        let v = bson::to_bson(mark)?;
+        let mut and_clauses = vec![doc! {
+            "$or": [
+                { "temporary": bson::Bson::Null },
+                { "temporary": { "$exists": false } },
+            ],
+        }];
+        let mut set_doc = doc! { "temporary": v, "updated_at": DateTime::now() };
+        if let Some(rev) = projection_revision {
+            and_clauses.push(doc! {
+                "$or": [
+                    { "access_projection_revision": { "$exists": false } },
+                    { "access_projection_revision": { "$lt": rev as i64 } },
+                ],
+            });
+            set_doc.insert("access_projection_revision", rev as i64);
+        }
+        let res = self
+            .base
+            .collection()
+            .update_one(
+                doc! {
+                    "_id": node_id,
+                    "deleted_at": bson::Bson::Null,
+                    "$and": and_clauses,
+                },
+                doc! { "$set": set_doc },
+            )
+            .await?;
+        Ok(res.modified_count == 1)
+    }
+
+    /// Atomically clear `temporary` ONLY when it currently carries `invite_id`.
+    /// Prevents a rolling-back conversion or stale promotion from clearing a
+    /// different concurrent transition's mark.
+    pub async fn clear_temporary_if_invite(
+        &self,
+        node_id: ObjectId,
+        invite_id: ObjectId,
+    ) -> DaoResult<bool> {
+        let res = self
+            .base
+            .collection()
+            .update_one(
+                doc! {
+                    "_id": node_id,
+                    "deleted_at": bson::Bson::Null,
+                    "temporary.invite_id": invite_id,
+                },
+                doc! { "$set": { "temporary": bson::Bson::Null, "updated_at": DateTime::now() } },
+            )
+            .await?;
+        Ok(res.modified_count == 1)
+    }
+
+    /// Atomically clear `temporary` ONLY when it currently carries one of
+    /// `invite_ids`.
+    pub async fn clear_temporary_if_any_invite(
+        &self,
+        node_id: ObjectId,
+        invite_ids: &[ObjectId],
+    ) -> DaoResult<bool> {
+        if invite_ids.is_empty() {
+            return Ok(false);
+        }
+        let res = self
+            .base
+            .collection()
+            .update_one(
+                doc! {
+                    "_id": node_id,
+                    "deleted_at": bson::Bson::Null,
+                    "temporary.invite_id": { "$in": invite_ids },
+                },
+                doc! { "$set": { "temporary": bson::Bson::Null, "updated_at": DateTime::now() } },
+            )
+            .await?;
+        Ok(res.modified_count == 1)
+    }
+
     pub async fn set_approved_routes(
         &self,
         node_id: ObjectId,

@@ -1596,6 +1596,12 @@ fn now_ms() -> i64 {
 /// waits for the new process; else stop and start the service. Best-effort:
 /// no service here is not an error.
 async fn restart_service(config_path: &std::path::Path) {
+    if let Err(e) = restart_service_checked(config_path).await {
+        tracing::debug!(error = %e, "best-effort service restart did not complete");
+    }
+}
+
+async fn restart_service_checked(config_path: &std::path::Path) -> Result<()> {
     match meshharbor_cli::localclient::restart(
         "an invitation changed this machine's enrollments",
         false,
@@ -1603,7 +1609,7 @@ async fn restart_service(config_path: &std::path::Path) {
     )
     .await
     {
-        Ok(()) => return,
+        Ok(()) => return Ok(()),
         Err(e) => {
             tracing::debug!(error = %e, "supervised restart unavailable; stopping and starting")
         }
@@ -1612,10 +1618,9 @@ async fn restart_service(config_path: &std::path::Path) {
         Ok(what) => tracing::debug!(%what, "service stopped for a restart"),
         Err(e) => tracing::debug!(error = %e, "no service to stop"),
     }
-    match meshharbord::service::start() {
-        Ok(()) => println!("The MeshHarbor service is starting."),
-        Err(e) => tracing::debug!(error = %e, "service start not available here"),
-    }
+    meshharbord::service::ensure_started()?;
+    println!("The MeshHarbor service is starting.");
+    Ok(())
 }
 
 /// Every enrollment of a config: (label, server, tenant, agent id, token, primary?).
@@ -1802,12 +1807,42 @@ async fn join_cmd(
             .await
         {
             Ok(res) => {
+                if res.restart_needed
+                    && let Err(e) = restart_service_checked(config_path).await
+                {
+                    let saved_json = serde_json::json!({
+                        "saved": true,
+                        "service_started": false,
+                        "attached": res.attached,
+                        "invite_id": res.invite_id,
+                        "agent_id": res.agent_id,
+                        "inviter": res.inviter,
+                        "org": res.org,
+                        "access_until_ms": res.access_until_ms,
+                        "service_error": format!("{e:#}"),
+                    });
+                    bail!(
+                        "invitation accepted and saved locally, but restarting the background service failed: {e:#}\n\
+                         MESHHARBOR_JOIN_SAVED_JSON:{saved_json}"
+                    );
+                }
+                let ok_json = serde_json::json!({
+                    "saved": true,
+                    "service_started": true,
+                    "attached": res.attached,
+                    "invite_id": res.invite_id,
+                    "agent_id": res.agent_id,
+                    "inviter": res.inviter,
+                    "org": res.org,
+                    "access_until_ms": res.access_until_ms,
+                });
                 println!();
                 println!(
                     "Accepted. {from} can reach this device for {}.",
                     device_invite::remaining_words(res.access_until_ms, now_ms())
                 );
                 println!("`mh leave` ends it now.");
+                eprintln!("MESHHARBOR_JOIN_OK_JSON:{ok_json}");
                 return Ok(());
             }
             Err(e) if e.to_string().contains("unknown variant") => {
@@ -1827,22 +1862,62 @@ async fn join_cmd(
         false,
     )
     .await?;
+    let service_result: Result<()> = if outcome.fresh_primary {
+        meshharbord::service::ensure_started()
+    } else if outcome.needs_restart {
+        restart_service_checked(config_path).await
+    } else if tunnel_core::localapi::connect().await.is_err() {
+        // Offline CLI attach (or fresh secondary while daemon is down): ensure
+        // the background service is actually started so the device comes online.
+        meshharbord::service::ensure_started()
+    } else {
+        Ok(())
+    };
+    if let Err(e) = service_result {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "meshharbord".to_string());
+        let saved_json = serde_json::json!({
+            "saved": true,
+            "service_started": false,
+            "attached": outcome.attached,
+            "invite_id": outcome.invite_id,
+            "agent_id": outcome.agent_id,
+            "inviter": outcome.inviter,
+            "org": outcome.org,
+            "access_until_ms": outcome.access_until_ms,
+            "service_error": format!("{e:#}"),
+        });
+        bail!(
+            "invitation accepted and saved locally (invite_id={}, agent_id={}), \
+             but the MeshHarbor background service could not be started: {e:#}\n\
+             Your invitation is already saved — do not ask for a new code. \
+             Start the service with `meshharbord service install && meshharbord service start` \
+             (or run `{exe} --config {} run`).\n\
+             MESHHARBOR_JOIN_SAVED_JSON:{saved_json}",
+            outcome.invite_id,
+            outcome.agent_id,
+            config_path.display()
+        );
+    }
+    let ok_json = serde_json::json!({
+        "saved": true,
+        "service_started": true,
+        "attached": outcome.attached,
+        "invite_id": outcome.invite_id,
+        "agent_id": outcome.agent_id,
+        "inviter": outcome.inviter,
+        "org": outcome.org,
+        "access_until_ms": outcome.access_until_ms,
+    });
     println!();
     println!(
         "Accepted. {from} can reach this device for {}.",
         device_invite::remaining_words(outcome.access_until_ms, now_ms())
     );
+    println!("The MeshHarbor background service is starting.");
     println!("`mh leave` ends it now.");
-    if outcome.attached {
-        // Same enrollment, one more grant: nothing to restart.
-    } else if outcome.fresh_primary {
-        match meshharbord::service::start() {
-            Ok(()) => println!("The MeshHarbor service is starting."),
-            Err(e) => tracing::debug!(error = %e, "join: service start not available here"),
-        }
-    } else if outcome.needs_restart {
-        restart_service(config_path).await;
-    }
+    eprintln!("MESHHARBOR_JOIN_OK_JSON:{ok_json}");
     Ok(())
 }
 
@@ -6130,6 +6205,7 @@ async fn run_cmd(
                 let (org_view_tx, org_view_rx) =
                     tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
                 if let Ok(mut v) = org_views_for_join.lock() {
+                    v.retain(|(l, _)| l != &org.label);
                     v.push((org.label.clone(), org_view_rx));
                 }
                 let org_slot: signaling::RttSampleSlot = Default::default();
@@ -6276,21 +6352,22 @@ async fn run_cmd(
                 _ = tokio::time::sleep(std::time::Duration::from_secs(
                     config::CLEAN_RUN_THRESHOLD_SECS,
                 )) => {
-                    // P6: reload-modify-save under the daemon-wide write
-                    // lock so this save can't drop a route the LocalAPI
-                    // just persisted (and vice versa).
+                    // P6: reload-modify-save under BOTH the daemon-wide write
+                    // lock and the shared cross-process config file lock so this
+                    // save can't overwrite a LocalAPI or Desktop promotion.
                     let _write_guard = write_lock.lock().await;
-                    match config::load(&path) {
-                        Ok(mut current) => {
-                            config::record_clean_run_at(&mut current, &pkg);
-                            if let Err(e) = config::save(&path, &current) {
-                                tracing::warn!(error = %e, "could not persist clean-run promotion");
-                            } else {
-                                tracing::info!(
-                                    last_known_good = %pkg,
-                                    "clean-run threshold reached; promoted to last-known-good"
-                                );
-                            }
+                    let res = meshharbor_node_core::device_invite::with_config_lock(&path, || {
+                        let mut current = config::load(&path)?;
+                        config::record_clean_run_at(&mut current, &pkg);
+                        config::save(&path, &current)?;
+                        Ok(current)
+                    });
+                    match res {
+                        Ok(current) => {
+                            tracing::info!(
+                                last_known_good = %pkg,
+                                "clean-run threshold reached; promoted to last-known-good"
+                            );
                             // rc.52 Phase 4: this run proved healthy.
                             // If we're a SystemContext worker that
                             // loaded its config from a perUser path,
@@ -6301,7 +6378,7 @@ async fn run_cmd(
                             // struct preserves it verbatim.
                             self_heal_machine_global_config(&path, &current);
                         }
-                        Err(e) => tracing::warn!(error = %e, "could not reload config for clean-run promotion"),
+                        Err(e) => tracing::warn!(error = %e, "could not persist clean-run promotion"),
                     }
                 }
                 _ = shutdown.changed() => {}
@@ -6484,8 +6561,16 @@ async fn run_cmd(
                      stopped the service; this device stays enrolled"
                 );
             }
-            config::mark_clean_shutdown(&mut current);
-            if let Err(e) = config::save(config_path, &current) {
+            // Reload-modify-save under the shared cross-process config lock
+            // AFTER any async self-unenroll so a concurrent Desktop promotion
+            // or credential rotation is never overwritten on shutdown.
+            if let Err(e) =
+                meshharbor_node_core::device_invite::with_config_lock(config_path, || {
+                    let mut fresh = config::load(config_path)?;
+                    config::mark_clean_shutdown(&mut fresh);
+                    config::save(config_path, &fresh)
+                })
+            {
                 tracing::warn!(error = %e, "could not mark clean shutdown");
             }
         }
@@ -9041,16 +9126,24 @@ mod tests {
                 machine_id: None,
             }
         };
-        cfg.orgs
-            .push(make_org("secondary", "tid-secondary", "aid-secondary", true));
+        cfg.orgs.push(make_org(
+            "secondary",
+            "tid-secondary",
+            "aid-secondary",
+            true,
+        ));
         // Second enrollment in the SAME tenant_id (multi-invite coexistence).
-        cfg.orgs
-            .push(make_org("same-tenant", "tid-primary", "aid-primary-2", true));
+        cfg.orgs.push(make_org(
+            "same-tenant",
+            "tid-primary",
+            "aid-primary-2",
+            true,
+        ));
         cfg.orgs
             .push(make_org("disabled", "tid-disabled", "aid-disabled", false));
 
-        let desc_with = |org_id: &str, agent_id: &str| {
-            meshharbor_node_core::pty_resume::SessionDescriptor {
+        let desc_with =
+            |org_id: &str, agent_id: &str| meshharbor_node_core::pty_resume::SessionDescriptor {
                 sid: meshharbor_node_core::pty_resume::SessionId::generate(),
                 org_id: org_id.into(),
                 agent_id: agent_id.into(),
@@ -9072,8 +9165,7 @@ mod tests {
                 key_list_auth: false,
                 policy_digest: String::new(),
                 epoch: 0,
-            }
-        };
+            };
 
         // Current 0.5.5+ descriptors match their exact runtime key.
         assert_eq!(
