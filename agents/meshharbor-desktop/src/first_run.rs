@@ -199,12 +199,10 @@ pub fn cmd_desktop_state() -> DesktopStateView {
 /// The tour is finished (or skipped): it stops opening by itself.
 #[tauri::command]
 pub fn cmd_first_run_done() -> Result<(), String> {
-    let mut s = desktop_state::load();
-    if s.first_run_done {
-        return Ok(());
-    }
-    s.first_run_done = true;
-    desktop_state::save(&s).map_err(|e| format!("saving the desktop state: {e}"))
+    desktop_state::update(|s| {
+        s.first_run_done = true;
+    })
+    .map_err(|e| format!("saving the desktop state: {e}"))
 }
 
 // ─── free port for userspace mode ──────────────────────────────────────────
@@ -242,11 +240,45 @@ pub struct AutostartState {
     pub note: String,
 }
 
+fn should_probe_device_autostart_for_node(
+    node: &meshharbor_localapi::NodeStatus,
+    is_windows: bool,
+) -> bool {
+    if crate::commands::is_daemon_standby(node)
+        || node.node_id.trim().is_empty()
+        || crate::commands::is_node_invited_only(node)
+        || !crate::commands::is_personal_access_allowed(node)
+        || crate::commands::daemon_needs_reauth(node)
+    {
+        return false;
+    }
+    // On Unix system installs, the companion speaks to the person socket where
+    // `Request::ConfigGet` is always refused.
+    if !is_windows && node.privileged == Some(true) {
+        return false;
+    }
+    true
+}
+
+fn should_skip_startup_service_start(
+    localapi_reachable: bool,
+    system_service_installed: bool,
+    file_enrolled: bool,
+    has_invites: bool,
+) -> bool {
+    localapi_reachable || system_service_installed || (!file_enrolled && !has_invites)
+}
+
 /// The device's `companion_autostart`, asked of the running daemon; `None`
-/// when the daemon is not reachable or predates the key (treated as ON).
+/// when the daemon is not reachable, is in standby/guest/reauth, or predates
+/// the key (treated as ON).
 pub async fn device_autostart_switch() -> Option<bool> {
     let ask = async {
         let mut client = meshharbor_localapi::connect().await.ok()?;
+        let node = client.status().await.ok()?;
+        if !should_probe_device_autostart_for_node(&node, cfg!(windows)) {
+            return None;
+        }
         let entries = client.config_entries().await.ok()?;
         entries
             .into_iter()
@@ -278,7 +310,27 @@ pub async fn startup_checks<R: tauri::Runtime>(
     autostart: bool,
     first_run_done: bool,
 ) {
-    let device = device_autostart_switch().await;
+    let (file_enrolled, invites, _) =
+        tokio::task::spawn_blocking(crate::commands::active_account_probe)
+            .await
+            .unwrap_or_else(|_| (false, None, String::new()));
+    let has_invites = invites.is_some_and(|i| !i.grants.is_empty());
+
+    let device = if autostart || !first_run_done {
+        if file_enrolled
+            || has_invites
+            || tokio::task::spawn_blocking(crate::commands::is_system_service_installed)
+                .await
+                .unwrap_or(false)
+        {
+            device_autostart_switch().await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if autostart && device == Some(false) {
         tracing::info!("login start on a device whose companion_autostart is off — leaving");
         crate::companion_hello::notify_bye_and_exit(&app);
@@ -287,7 +339,7 @@ pub async fn startup_checks<R: tauri::Runtime>(
     if !first_run_done && device != Some(false) {
         let _ = tokio::task::spawn_blocking(ensure_user_login_start).await;
     }
-    ensure_device_service_running().await;
+    ensure_device_service_running(file_enrolled, has_invites).await;
 }
 
 /// A person opened the app (a double-click, the Start menu, a login start)
@@ -295,14 +347,19 @@ pub async fn startup_checks<R: tauri::Runtime>(
 /// supervises it (`meshharbord service start`: the logon task on Windows,
 /// `launchctl kickstart` of the LaunchAgent on macOS, `systemctl --user
 /// start` on Linux), without a window or a terminal on any of them.
-async fn ensure_device_service_running() {
+async fn ensure_device_service_running(file_enrolled: bool, has_invites: bool) {
+    if !file_enrolled && !has_invites {
+        tracing::debug!("idle/unenrolled state at app launch; skipping automatic service start");
+        return;
+    }
     if meshharbor_localapi::connect().await.is_ok() {
         return;
     }
-    if tokio::task::spawn_blocking(crate::commands::is_system_service_installed)
-        .await
-        .unwrap_or(false)
-    {
+    let system_installed =
+        tokio::task::spawn_blocking(crate::commands::is_system_service_installed)
+            .await
+            .unwrap_or(false);
+    if should_skip_startup_service_start(false, system_installed, file_enrolled, has_invites) {
         tracing::info!(
             "system device service is installed; skipping per-user service start at app launch"
         );
@@ -343,9 +400,10 @@ pub async fn cmd_autostart_set(enabled: bool) -> Result<AutostartState, String> 
 /// Record a person's choice in their desktop state.
 #[cfg(not(target_os = "macos"))]
 fn record_opt_out(opted_out: bool) -> Result<(), String> {
-    let mut s = desktop_state::load();
-    s.autostart_opt_out = opted_out;
-    desktop_state::save(&s).map_err(|e| format!("saving the desktop state: {e}"))
+    desktop_state::update(|s| {
+        s.autostart_opt_out = opted_out;
+    })
+    .map_err(|e| format!("saving the desktop state: {e}"))
 }
 
 #[cfg(windows)]
@@ -716,5 +774,80 @@ mod tests {
             got > port && u32::from(got) < u32::from(port) + 50,
             "{got} is not inside the requested span starting at {port}"
         );
+    }
+
+    #[test]
+    fn startup_probes_skip_idle_guest_reauth_and_unix_person_socket() {
+        let standby: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "",
+            "name": "box",
+            "version": "0.5.9",
+            "mode": "service",
+            "personal_enrolled": false,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+        assert!(!should_probe_device_autostart_for_node(&standby, true));
+        assert!(!should_probe_device_autostart_for_node(&standby, false));
+
+        let guest: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000055",
+            "name": "box",
+            "version": "0.5.9",
+            "mode": "service",
+            "personal_enrolled": false,
+            "tenant_id": "65f000000000000000000009",
+            "connected": true,
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f000000000000000000009",
+                "agent_id": "65f000000000000000000055",
+                "primary": true,
+                "temporary": true,
+                "enabled": true,
+                "connected": true
+            }]
+        }))
+        .unwrap();
+        assert!(!should_probe_device_autostart_for_node(&guest, true));
+
+        let mut personal: meshharbor_localapi::NodeStatus =
+            serde_json::from_value(serde_json::json!({
+                "node_id": "65f000000000000000000011",
+                "name": "box",
+                "version": "0.5.9",
+                "mode": "service",
+                "privileged": true,
+                "personal_enrolled": true,
+                "tenant_id": "65f000000000000000000001",
+                "connected": true,
+                "orgs": [{
+                    "label": "primary",
+                    "server_url": "https://mesh.example",
+                    "tenant_id": "65f000000000000000000001",
+                    "agent_id": "65f000000000000000000011",
+                    "primary": true,
+                    "temporary": false,
+                    "enabled": true,
+                    "connected": true
+                }]
+            }))
+            .unwrap();
+        // Windows SCM pipe may be probed when personal enrolled; Unix person socket skips ConfigGet.
+        assert!(should_probe_device_autostart_for_node(&personal, true));
+        assert!(!should_probe_device_autostart_for_node(&personal, false));
+
+        // ReauthRequired skips ConfigGet even on Windows.
+        personal.attention_reason = Some("auth_rejected".into());
+        assert!(!should_probe_device_autostart_for_node(&personal, true));
+
+        // Unenrolled idle startup skips service start completely.
+        assert!(should_skip_startup_service_start(false, false, false, false));
+        assert!(!should_skip_startup_service_start(false, false, true, false));
+        assert!(!should_skip_startup_service_start(false, false, false, true));
+        assert!(should_skip_startup_service_start(false, true, true, false));
+        assert!(should_skip_startup_service_start(true, false, true, false));
     }
 }

@@ -12,6 +12,12 @@
 (function (root) {
   'use strict';
 
+  const t = (key, params, fallback) => {
+    if (!root || !root.MeshHarborI18n) return fallback || key;
+    const val = root.MeshHarborI18n.t(key, params);
+    return val === key && fallback ? fallback : val;
+  };
+
   const UUID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
   const CADENCE_OPTIONS = [500, 1000, 2000];
   const DEFAULT_CADENCE_MS = 1000;
@@ -77,7 +83,7 @@
   }
 
   function decodeNvidiaXid(code) {
-    return XID_DESCRIPTIONS[code] || null;
+    return XID_DESCRIPTIONS[code] ? t('gpu.xid.' + code, null, XID_DESCRIPTIONS[code]) : null;
   }
 
   function cardFaultReasons(g) {
@@ -87,12 +93,22 @@
     }
     const reasons = [];
     if (g.lost === true) {
-      reasons.push({ scope: 'card', severity: 'critical', code: 'lost', summary: 'Accelerator fell off the bus (lost)' });
+      reasons.push({
+        scope: 'card',
+        severity: 'critical',
+        code: 'lost',
+        summary: t('gpu.fault.lost', null, 'Accelerator fell off the bus (lost)'),
+      });
     }
     if (Array.isArray(g.xid_errors) && g.xid_errors.length > 0) {
       const anyHw = g.xid_errors.some((x) => !APP_LEVEL_XIDS.includes(x));
       const summary = g.xid_errors
-        .map((c) => (decodeNvidiaXid(c) ? 'Xid ' + c + ' (' + decodeNvidiaXid(c) + ')' : 'Xid ' + c))
+        .map((c) => {
+          const desc = decodeNvidiaXid(c);
+          return desc
+            ? t('gpu.fault.xidWithDesc', { code: c, desc }, 'Xid ' + c + ' (' + desc + ')')
+            : t('gpu.fault.xidLabel', { code: c }, 'Xid ' + c);
+        })
         .join(', ');
       reasons.push({
         scope: 'card',
@@ -106,19 +122,29 @@
         scope: 'card',
         severity: 'critical',
         code: 'ecc_uncorrected',
-        summary: 'Uncorrected ECC: ' + g.ecc_uncorrected,
+        summary: t('gpu.fault.eccUncorrected', { n: g.ecc_uncorrected }, 'Uncorrected ECC: ' + g.ecc_uncorrected),
       });
     }
     if (g.remap_failure === true) {
-      reasons.push({ scope: 'card', severity: 'critical', code: 'remap_failure', summary: 'Row remapping failed (RMA)' });
+      reasons.push({
+        scope: 'card',
+        severity: 'critical',
+        code: 'remap_failure',
+        summary: t('gpu.fault.remapFailure', null, 'Row remapping failed (RMA)'),
+      });
     } else if (g.remap_pending === true) {
-      reasons.push({ scope: 'card', severity: 'critical', code: 'remap_pending', summary: 'Row remapping pending (reset)' });
+      reasons.push({
+        scope: 'card',
+        severity: 'critical',
+        code: 'remap_pending',
+        summary: t('gpu.fault.remapPending', null, 'Row remapping pending (reset)'),
+      });
     } else if (typeof g.remapped_rows === 'number' && g.remapped_rows > 0) {
       reasons.push({
         scope: 'card',
         severity: 'warning',
         code: 'remapped_rows',
-        summary: 'Remapped rows: ' + g.remapped_rows,
+        summary: t('gpu.fault.remappedRows', { n: g.remapped_rows }, 'Remapped rows: ' + g.remapped_rows),
       });
     }
     if (typeof g.vendor_health === 'string' && g.vendor_health.trim() && g.vendor_health.trim().toLowerCase() !== 'ok') {
@@ -128,18 +154,33 @@
         scope: 'card',
         severity: crit ? 'critical' : 'warning',
         code: 'vendor_health',
-        summary: 'Health: ' + g.vendor_health,
+        summary: t('gpu.fault.vendorHealth', { status: g.vendor_health }, 'Health: ' + g.vendor_health),
       });
     }
     if (Array.isArray(g.throttle)) {
       for (const raw of g.throttle) {
         const low = String(raw || '').toLowerCase();
         if (low === 'thermal' || low === 'sw_thermal') {
-          reasons.push({ scope: 'card', severity: 'warning', code: 'thermal_throttle', summary: 'Thermal throttling' });
+          reasons.push({
+            scope: 'card',
+            severity: 'warning',
+            code: 'thermal_throttle',
+            summary: t('gpu.fault.thermalThrottle', null, 'Thermal throttling'),
+          });
         } else if (low === 'hw_slowdown') {
-          reasons.push({ scope: 'card', severity: 'warning', code: 'hw_slowdown', summary: 'Hardware slowdown' });
+          reasons.push({
+            scope: 'card',
+            severity: 'warning',
+            code: 'hw_slowdown',
+            summary: t('gpu.fault.hwSlowdown', null, 'Hardware slowdown'),
+          });
         } else if (low === 'power_brake') {
-          reasons.push({ scope: 'card', severity: 'warning', code: 'power_brake', summary: 'Power brake throttling' });
+          reasons.push({
+            scope: 'card',
+            severity: 'warning',
+            code: 'power_brake',
+            summary: t('gpu.fault.powerBrake', null, 'Power brake throttling'),
+          });
         }
       }
     }
@@ -246,7 +287,9 @@
 
   function fmtVram(g) {
     if (g.unified) {
-      return g.mem_used_mb != null ? fmtMemGiB(g.mem_used_mb) + ' unified' : 'unified';
+      return g.mem_used_mb != null
+        ? fmtMemGiB(g.mem_used_mb) + t('gpu.fault.unified', null, ' unified')
+        : t('gpu.fault.unifiedOnly', null, 'unified');
     }
     if (g.mem_used_mb != null && g.mem_total_mb != null && g.mem_total_mb > 0) {
       return (g.mem_used_mb / 1024).toFixed(1) + ' / ' + (g.mem_total_mb / 1024).toFixed(1) + ' GiB';
@@ -352,12 +395,7 @@
   if (typeof document === 'undefined' || !root || !root.MeshHarbor) return;
 
   const R = root.MeshHarbor;
-  const { $, invoke, show, hide, on, get, navigate, currentView } = R;
-  const t = (key, params, fallback) => {
-    if (!root.MeshHarborI18n) return fallback || key;
-    const val = root.MeshHarborI18n.t(key, params);
-    return val === key && fallback ? fallback : val;
-  };
+  const { $, invoke, show, hide, on, get, navigate, currentView, formatGuiError, parseGuiError, hasLeakyRawError } = R;
 
   function loadStoredCadence() {
     try {
@@ -404,17 +442,58 @@
     return node;
   }
 
-  function parseErr(err) {
-    if (typeof err === 'string') {
+  const COMPAT_CODES = new Set([
+    'unsupported_daemon',
+    'unsupported_server',
+    'not_enrolled',
+    'daemon_unreachable',
+  ]);
+
+  function parseFailureCodeAndMessage(err) {
+    let rawObj = null;
+    if (err && typeof err === 'object' && typeof err.code === 'string') {
+      rawObj = err;
+    } else if (typeof err === 'string') {
       try {
         const parsed = JSON.parse(err);
-        if (parsed && parsed.message) return parsed.message;
+        if (parsed && typeof parsed === 'object' && typeof parsed.code === 'string') {
+          rawObj = parsed;
+        }
       } catch (_) {
         /* plain string */
       }
-      return err;
+    } else if (err && typeof err === 'object' && typeof err.message === 'string') {
+      try {
+        const parsed = JSON.parse(err.message);
+        if (parsed && typeof parsed === 'object' && typeof parsed.code === 'string') {
+          rawObj = parsed;
+        }
+      } catch (_) {
+        /* non-JSON message */
+      }
     }
-    return err && err.message ? err.message : t('common.unknownError', null, 'unknown error');
+    if (rawObj) {
+      const lowCode = String(rawObj.code).trim().toLowerCase();
+      if (COMPAT_CODES.has(lowCode) || (rawObj.code === lowCode && 'message' in rawObj)) {
+        const nested = rawObj.message != null ? rawObj.message : lowCode;
+        const msg =
+          typeof formatGuiError === 'function'
+            ? formatGuiError(nested, 'gpu')
+            : String(nested);
+        return { code: lowCode, message: msg, status: rawObj.status };
+      }
+    }
+    const msg =
+      typeof formatGuiError === 'function'
+        ? formatGuiError(err, 'gpu')
+        : err && err.message
+          ? String(err.message)
+          : String(err || t('common.unknownError', null, 'unknown error'));
+    return { code: null, message: msg };
+  }
+
+  function parseErr(err) {
+    return parseFailureCodeAndMessage(err).message;
   }
 
   function renderErrorBanner() {
@@ -444,10 +523,17 @@
   }
 
   function copyText(text) {
+    const epoch = get ? get('authEpoch') : 0;
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       navigator.clipboard.writeText(text).then(
-        () => showCopyToast(t('gpu.copiedCmd', { cmd: text }, 'Copied: ' + text), false),
-        () => showCopyToast(t('gpu.copyFailed', null, 'Clipboard copy failed'), true),
+        () => {
+          if (get && get('authEpoch') !== epoch) return;
+          showCopyToast(t('gpu.copiedCmd', { cmd: text }, 'Copied: ' + text), false);
+        },
+        () => {
+          if (get && get('authEpoch') !== epoch) return;
+          showCopyToast(t('gpu.copyFailed', null, 'Clipboard copy failed'), true);
+        },
       );
     } else {
       showCopyToast(t('gpu.copyFailed', null, 'Clipboard copy failed'), true);
@@ -622,7 +708,7 @@
         }
         const slot = cardSlotLabel(h, g);
         if (pg.fault_severity !== 'critical' && curSev === 'critical') {
-          const reason = cardFaultReasons(g)[0]?.summary || 'Fault';
+          const reason = cardFaultReasons(g)[0]?.summary || t('gpu.fault.title', null, 'Fault');
           pushChange(
             'gpu-change-fault',
             t('gpu.changes.faultDetected', { host: hName, slot, reason }, hName + ' ' + slot + ' fault: ' + reason),
@@ -1559,7 +1645,10 @@
     const webBtn = $('gpu-btn-open-web');
     if (webBtn) {
       webBtn.addEventListener('click', () => {
+        if (!isPersonalReady()) return;
+        const epoch = get ? get('authEpoch') : 0;
         invoke('cmd_open_gpu_web').catch((e) => {
+          if (!isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
           if (st.tab === 'users') st.usersError = parseErr(e);
           else st.fleetError = parseErr(e);
           renderErrorBanner();
@@ -1623,6 +1712,15 @@
     if (on) {
       on('identityReset', () => {
         lastAccessReady = false;
+        st.search = '';
+        st.filter = 'all';
+        if (search) search.value = '';
+        document.querySelectorAll('#gpu-filters .gpu-filter').forEach((b) => {
+          b.classList.toggle('active', b.dataset.gpuFilter === 'all');
+        });
+        document.querySelectorAll('#gpu-summary .gpu-kpi').forEach((k) => {
+          k.setAttribute('aria-pressed', k.dataset.gpuKpiFilter === 'all' ? 'true' : 'false');
+        });
         stopPollingAndClear();
       });
       on('auth', () => syncAccessGate(true));

@@ -14,89 +14,117 @@
   not sanitised — the two are not the same, and only one of them makes a
   string safe to put in innerHTML.
 -->
-<html lang="en">
+<html lang="en" data-theme="system">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title data-i18n="app.consentTitle">MeshHarbor — permission needed</title>
     <link rel="stylesheet" href="styles.css" />
     <style>
-      /* Its own window: no chrome, no scroll, fills the frame exactly. */
-      html,
-      body {
+      /* Its own window: scrollable details, pinned wrapping footer actions. */
+      html {
         margin: 0;
         height: 100%;
         overflow: hidden;
-        background: var(--bg-elev);
       }
       body {
+        margin: 0;
+        height: 100vh;
+        overflow: hidden;
+        background: var(--bg-surface);
         display: flex;
         flex-direction: column;
-        padding: 16px 18px;
+        padding: 14px 16px;
         gap: 8px;
         box-sizing: border-box;
-        /* Borderless + always-on-top: an outline is the only thing telling
-           the eye where the window ends. */
-        border: 1px solid var(--border-strong);
-        border-radius: 10px;
+        /* Borderless + always-on-top: an outline tells the eye where the window ends. */
+        border: 1px solid var(--border-control);
+        border-radius: 12px;
+      }
+      .p-body {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding-right: 2px;
       }
       .p-title {
         margin: 0;
-        font-size: 15px;
+        font-size: 16px;
+        line-height: 24px;
         font-weight: 600;
         letter-spacing: -0.01em;
+        color: var(--fg);
+        overflow-wrap: anywhere;
       }
       .p-lead {
         margin: 0;
-        font-size: 13px;
-        line-height: 1.45;
+        font-size: 14px;
+        line-height: 20px;
+        color: var(--fg);
+        overflow-wrap: anywhere;
       }
       .p-meta {
         margin: 0;
         font-size: 12px;
-        color: var(--muted);
+        line-height: 16px;
+        color: var(--fg-muted);
+        overflow-wrap: anywhere;
       }
       .p-detail {
         margin: 0;
-        padding: 7px 10px;
+        padding: 8px 10px;
         border: 1px solid var(--border);
-        border-radius: 6px;
+        border-radius: 8px;
         background: var(--bg-inset);
         font-family: var(--mh-font-mono);
-        font-size: 11.5px;
-        line-height: 1.4;
+        font-size: 12px;
+        line-height: 16px;
         max-height: 4.4em;
+        flex-shrink: 0;
         overflow-y: auto;
         overflow-wrap: anywhere;
         white-space: pre-wrap;
       }
       .p-actions {
-        margin-top: auto;
+        flex-shrink: 0;
         display: flex;
         align-items: center;
+        justify-content: flex-end;
+        flex-wrap: wrap;
         gap: 8px;
+        padding-top: 8px;
+        border-top: 1px solid var(--separator);
+      }
+      .p-actions .consent-btn {
+        min-height: 40px;
       }
       /* The countdown is the honest part: this decision expires, and a prompt
          that silently stops mattering is how "consent seems not to work"
          looks from the other end. */
       #p-countdown {
         font-size: 12px;
+        line-height: 16px;
         font-variant-numeric: tabular-nums;
-        color: var(--muted);
+        color: var(--fg-muted);
         margin-right: auto;
       }
     </style>
   </head>
-  <body>
-    <h1 class="p-title" id="p-title">Remote control request</h1>
-    <p class="p-lead"><strong id="p-who"></strong> <span id="p-verb"></span>.</p>
-    <p class="p-meta" id="p-org-row" hidden><span data-i18n="consent.orgPrefix">On behalf of </span><strong id="p-org"></strong></p>
-    <p class="p-detail" id="p-detail-row" hidden><span id="p-detail"></span></p>
-    <p class="p-meta" id="p-perms-row"><span data-i18n="consent.permsPrefix">Permissions: </span><span id="p-perms" class="mono"></span></p>
+  <body data-theme="system">
+    <main class="p-body">
+      <h1 class="p-title" id="p-title" data-i18n="panel.consentTitle">Remote control request</h1>
+      <p class="p-lead"><strong id="p-who"></strong> <span id="p-verb"></span>.</p>
+      <p class="p-meta" id="p-org-row" hidden><span data-i18n="consent.orgPrefix">On behalf of </span><strong id="p-org"></strong></p>
+      <p class="p-detail" id="p-detail-row" hidden><span id="p-detail"></span></p>
+      <p class="p-meta" id="p-perms-row"><span data-i18n="consent.permsPrefix">Permissions: </span><span id="p-perms" class="mono"></span></p>
+    </main>
     <div class="p-actions">
       <span id="p-countdown"></span>
-      <button type="button" id="p-deny" class="consent-btn consent-deny" data-i18n="consent.deny">Deny</button>
-      <button type="button" id="p-approve" class="consent-btn consent-approve" data-i18n="consent.approve">Approve</button>
+      <button type="button" id="p-deny" class="secondary consent-btn consent-deny" data-i18n="consent.deny">Decline</button>
+      <button type="button" id="p-approve" class="primary consent-btn consent-approve" data-i18n="consent.approve">Allow</button>
     </div>
     <script src="i18n.js"></script>
     <script src="panel-consent.js"></script>

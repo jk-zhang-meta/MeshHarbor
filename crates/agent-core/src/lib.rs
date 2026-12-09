@@ -57,6 +57,7 @@ pub mod notify;
 pub mod personal_system;
 #[cfg(any(target_os = "macos", test))]
 mod privacy_cache;
+pub mod profiles;
 /// FR-141 — resumable SSH wire protocol (`meshharbor-pty@v1`), daemon↔host
 /// local IPC framing (frozen `0x00 Terminate`), stateless HKDF/HMAC resume
 /// proofs, byte-offset replay ring, and VT100 snapshot/shadow engine.

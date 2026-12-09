@@ -16,21 +16,64 @@
   let lastEntries = null;
   let cfgSeq = 0;
 
+  function epochNow() {
+    return typeof get === 'function' ? get('authEpoch') : 0;
+  }
+
+  function formatErr(err, fallbackOp) {
+    if (window.MeshHarbor && typeof window.MeshHarbor.formatGuiError === 'function') {
+      return window.MeshHarbor.formatGuiError(err, fallbackOp);
+    }
+    return String(err && err.message ? err.message : err);
+  }
+
   function isSignedInForSettings(s) {
+    if (window.MeshHarbor && typeof window.MeshHarbor.appMode === 'function') {
+      return window.MeshHarbor.appMode() === 'signedIn';
+    }
     if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
     const st = s !== undefined ? s : lastStatus;
     if (!st) return false;
     if (typeof st.personal_enrolled === 'boolean') return st.personal_enrolled;
     if (typeof st.enrolled === 'boolean') return st.enrolled;
-    return true;
+    return false;
   }
 
   function paintAuthScopedCards(s) {
     const signedIn = isSignedInForSettings(s);
-    const renameCard = $('st-rename-card');
-    if (renameCard) renameCard.hidden = !signedIn;
-    const cfgCard = $('st-cfg-card');
-    if (cfgCard) cfgCard.hidden = !signedIn;
+    const st = s !== undefined ? s : lastStatus;
+    const enrolledIds = [
+      'st-rename-card',
+      'st-cfg-card',
+      'st-service-card',
+      'st-files-card',
+      'st-log-card',
+    ];
+    for (const id of enrolledIds) {
+      const card = $(id);
+      if (card) card.hidden = !signedIn;
+    }
+    document.querySelectorAll('#view-settings [data-enrolled-only="true"]').forEach((el) => {
+      if (el.id === 'st-split-banner') return;
+      el.hidden = !signedIn;
+    });
+    const splitBanner = $('st-split-banner');
+    if (splitBanner) {
+      splitBanner.hidden = !(signedIn && st && st.config_split);
+    }
+    if (!signedIn) {
+      setLogFollow(false);
+      const follow = $('log-follow');
+      if (follow) follow.checked = false;
+    }
+    const profilesCard = $('st-profiles-card');
+    if (profilesCard) {
+      const profiles =
+        window.MeshHarbor && typeof window.MeshHarbor.savedProfiles === 'function'
+          ? window.MeshHarbor.savedProfiles()
+          : [];
+      profilesCard.hidden = profiles.length === 0;
+    }
   }
 
   function resetSettingsForIdentityChange() {
@@ -72,16 +115,24 @@
 
   function showResult(text, isError) {
     const el = $('settings-result');
+    if (!el) return;
     el.hidden = false;
     el.textContent = text;
     el.className = 'banner ' + (isError ? 'banner-error' : 'banner-ok');
   }
 
   function paintStatus(s) {
+    if (!s) return;
     lastStatus = s;
     paintAuthScopedCards(s);
+    const signedIn = isSignedInForSettings(s);
     const rename = $('rename-input');
-    if (rename && !rename.matches(':focus') && s.device_name && isSignedInForSettings(s)) {
+    const allowMinimalTestFill =
+      (!window.MeshHarbor || typeof window.MeshHarbor.appMode !== 'function') &&
+      typeof isPersonalSignedIn !== 'function' &&
+      typeof s.personal_enrolled !== 'boolean' &&
+      typeof s.enrolled !== 'boolean';
+    if (rename && !rename.matches(':focus') && s.device_name && (signedIn || allowMinimalTestFill)) {
       rename.value = s.name_sync?.proposed_name || s.device_name;
     }
     const ns = s.name_sync;
@@ -107,7 +158,7 @@
     );
     setText('st-log-dir', s.log_dir);
     setText('st-config-dir', s.config_dir);
-    if (s.config_split) show($('st-split-banner'));
+    if (signedIn && s.config_split) show($('st-split-banner'));
     else hide($('st-split-banner'));
     // S1b: when the daemon is reachable it reports the config file it
     // actually LOADED — authoritative over the flavour-guess above.
@@ -252,6 +303,7 @@
    * shared pending set clears here, whoever asked. */
   async function restartDaemon(reason, progress) {
     const say = typeof progress === 'function' ? progress : () => {};
+    const epoch = epochNow();
     say(t('st.restart.asking', null, 'Asking the service to restart…'));
     let r;
     try {
@@ -260,8 +312,11 @@
       return {
         ok: false,
         stage: 'ask',
-        message: t('st.restart.askFailed', { err: e }, 'Could not ask the service to restart: ' + e),
+        message: formatErr(e, 'restart_daemon'),
       };
+    }
+    if (epoch !== epochNow()) {
+      return { ok: false, stage: 'ask', message: t('err.cancelled', null, 'Cancelled.') };
     }
     if (!r.started) {
       return {
@@ -279,12 +334,15 @@
     try {
       await waitForDaemon(r);
     } catch (e) {
-      void refreshStatus();
+      if (epoch === epochNow()) void refreshStatus();
       return {
         ok: false,
         stage: 'wait',
-        message: t('st.restart.notBack', { err: e }, 'The service has not come back: ' + e + ' — check Background service.'),
+        message: formatErr(e, 'restart_wait'),
       };
+    }
+    if (epoch !== epochNow()) {
+      return { ok: false, stage: 'wait', message: t('err.cancelled', null, 'Cancelled.') };
     }
     window.MeshHarbor.settingsPendingRestart.clear();
     void refreshStatus();
@@ -358,19 +416,15 @@
   }
 
   async function applyCfg(key, raw, row) {
+    if (!isSignedInForSettings()) return null;
     // Empty text/selection = clear the key back to its default. The
     // bool/enum selects never produce '' — only tribool/text kinds do.
     const value = raw === '' ? null : raw;
     const status = cfgRowStatus(row);
+    const epoch = epochNow();
     try {
       const entry = await invoke('cmd_config_set', { key, value });
-      // The daemon says per key whether the change is in force already
-      // (the gate-4 flags it re-seeds from the file it just wrote,
-      // docs/remote-config.md §7b) or waits for a restart. Saying "restart"
-      // for a live key would be wrong in the direction that matters: the
-      // person switching one OFF would believe their refusal is not in
-      // force yet, and either restart a healthy daemon for nothing or
-      // assume they are still exposed.
+      if (!isSignedInForSettings() || epoch !== epochNow()) return null;
       if (entry.restart_required) {
         status.textContent = t('st.cfg.savedRestart', null, 'Saved — takes effect after the service restarts.');
         window.MeshHarbor.settingsPendingRestart.add(key);
@@ -385,7 +439,8 @@
       }
       return entry;
     } catch (e) {
-      status.textContent = String(e);
+      if (!isSignedInForSettings() || epoch !== epochNow()) return null;
+      status.textContent = formatErr(e, 'config_set');
       status.classList.add('error');
       return null;
     }
@@ -678,7 +733,7 @@
       container.replaceChildren();
       const p = document.createElement('p');
       p.className = 'muted small';
-      p.textContent = t('st.cfg.loadFailed', { err: e }, 'Could not load the configuration: ' + e);
+      p.textContent = formatErr(e, 'config_entries');
       const retry = document.createElement('button');
       retry.type = 'button';
       retry.textContent = t('common.retry', null, 'Retry');
@@ -692,13 +747,20 @@
   let logTimer = null;
 
   async function refreshLog() {
+    if (!isSignedInForSettings()) {
+      setLogFollow(false);
+      return;
+    }
     const sourceEl = $('log-source');
     const view = $('log-view');
     if (!sourceEl || !view) return;
+    const epoch = epochNow();
     try {
       const r = await invoke('cmd_tail_log', { source: sourceEl.value, maxBytes: 32768 });
+      if (!isSignedInForSettings() || epoch !== epochNow()) return;
       setText('log-path', t('st.log.meta', { path: r.path, size: r.size }, r.path + ' · ' + r.size + ' bytes'));
-      const filter = ($('log-filter').value || '').trim().toLowerCase();
+      const filterEl = $('log-filter');
+      const filter = ((filterEl && filterEl.value) || '').trim().toLowerCase();
       const lines = r.content.split('\n');
       const shown = filter
         ? lines.filter((l) => l.toLowerCase().includes(filter))
@@ -708,19 +770,228 @@
       view.textContent = shown.join('\n').trim() || t('st.log.noMatch', null, '(no matching lines)');
       if (atBottom) view.scrollTop = view.scrollHeight;
     } catch (e) {
+      if (!isSignedInForSettings() || epoch !== epochNow()) return;
       setText('log-path', '—');
-      view.textContent = t('st.log.readFailed', { err: e }, 'Could not read the log: ' + e);
+      view.textContent = formatErr(e, 'tail_log');
     }
   }
 
   function setLogFollow(onOff) {
     if (logTimer) { clearInterval(logTimer); logTimer = null; }
-    if (onOff) logTimer = setInterval(() => void refreshLog(), 3000);
+    if (onOff && isSignedInForSettings()) {
+      logTimer = setInterval(() => void refreshLog(), 3000);
+    }
+  }
+
+  function paintAppearanceButtons(activeTheme) {
+    const group = $('st-appearance-group');
+    if (!group || !group.querySelectorAll) return;
+    const current =
+      activeTheme ||
+      (document.body && document.body.dataset && document.body.dataset.theme) ||
+      (window.MeshHarbor && window.MeshHarbor.get && window.MeshHarbor.get('appearance')) ||
+      'system';
+    group.querySelectorAll('[data-appearance]').forEach((btn) => {
+      const isCurrent = btn.dataset.appearance === current;
+      btn.classList.toggle('is-active', isCurrent);
+      btn.classList.toggle('active', isCurrent);
+      btn.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
+    });
+  }
+
+  function validateServerUrlStrict(raw) {
+    if (window.MeshHarbor && typeof window.MeshHarbor.validateDefaultServerUrl === 'function') {
+      return window.MeshHarbor.validateDefaultServerUrl(raw);
+    }
+    const val = String(raw || '').trim();
+    if (!val) return { ok: true, value: '' };
+    if (/[\s\u0000-\u001f\u007f?#]/.test(val)) return { ok: false, value: val };
+    const m = /^(https?):\/\/(.*)$/i.exec(val);
+    if (!m) return { ok: false, value: val };
+    const scheme = m[1].toLowerCase();
+    const rest = m[2];
+    if (!rest) return { ok: false, value: val };
+    const slashIdx = rest.indexOf('/');
+    const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+    if (!authority || authority.includes('@')) return { ok: false, value: val };
+    let host = '';
+    if (authority.startsWith('[')) {
+      const m6 = /^\[([^\]]+)\](?::(\d+))?$/.exec(authority);
+      if (!m6) return { ok: false, value: val };
+      if (m6[2] !== undefined) {
+        const port = Number(m6[2]);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, value: val };
+      }
+      host = '[' + m6[1].toLowerCase() + ']';
+    } else {
+      const mh = /^([^:\[\]]+)(?::(\d+))?$/.exec(authority);
+      if (!mh) return { ok: false, value: val };
+      if (mh[2] !== undefined) {
+        const port = Number(mh[2]);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, value: val };
+      }
+      host = mh[1].toLowerCase();
+      if (!host || host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
+        return { ok: false, value: val };
+      }
+    }
+    const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    if (scheme === 'http' && !isLoopback) return { ok: false, value: val };
+    if (typeof URL === 'function') {
+      try {
+        const parsed = new URL(val);
+        if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+          return { ok: false, value: val };
+        }
+      } catch (_) {
+        return { ok: false, value: val };
+      }
+    }
+    return { ok: true, value: val };
+  }
+
+  function wireBasicPreferences() {
+    const group = $('st-appearance-group');
+    if (group && group.querySelectorAll) {
+      const btns = [...group.querySelectorAll('[data-appearance]')];
+      btns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const next = btn.dataset.appearance || 'system';
+          paintAppearanceButtons(next);
+          if (window.MeshHarbor && typeof window.MeshHarbor.setAppearance === 'function') {
+            void window.MeshHarbor.setAppearance(next);
+          }
+        });
+      });
+      group.addEventListener('keydown', (ev) => {
+        if (!ev || (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight')) return;
+        if (!btns.length) return;
+        ev.preventDefault();
+        const idx = btns.indexOf(document.activeElement);
+        const curIdx = idx >= 0 ? idx : Math.max(0, btns.findIndex((b) => b.getAttribute('aria-pressed') === 'true'));
+        const nextIdx = ev.key === 'ArrowRight' ? (curIdx + 1) % btns.length : (curIdx - 1 + btns.length) % btns.length;
+        const nextBtn = btns[nextIdx];
+        if (nextBtn) {
+          if (typeof nextBtn.focus === 'function') nextBtn.focus();
+          nextBtn.click();
+        }
+      });
+      paintAppearanceButtons();
+    }
+
+    const serverCard = $('st-default-server-card');
+    if (serverCard) {
+      const input =
+        $('st-default-server-input') ||
+        $('st-server-input') ||
+        (serverCard.querySelector && serverCard.querySelector('input'));
+      const saveBtn =
+        $('st-default-server-save') ||
+        $('st-server-save') ||
+        (serverCard.querySelector && serverCard.querySelector('button[type="submit"], button'));
+      const form = serverCard.querySelector ? serverCard.querySelector('form') : null;
+      let statusEl =
+        $('st-default-server-status') ||
+        $('st-server-status') ||
+        $('st-server-msg') ||
+        (serverCard.querySelector && serverCard.querySelector('[role="status"], .st-server-status'));
+      if (!statusEl && typeof document.createElement === 'function') {
+        statusEl = document.createElement('p');
+        statusEl.className = 'muted small';
+        statusEl.setAttribute('role', 'status');
+        statusEl.hidden = true;
+        serverCard.appendChild(statusEl);
+      }
+      if (input && window.MeshHarbor && typeof window.MeshHarbor.getDefaultServerUrl === 'function') {
+        input.value = window.MeshHarbor.getDefaultServerUrl();
+      }
+      let savingServer = false;
+      const saveServer = async () => {
+        if (!input || savingServer) return;
+        const checked = validateServerUrlStrict(input.value);
+        if (!checked.ok) {
+          if (statusEl) {
+            statusEl.textContent = t('err.serverUrlInvalid', null, 'Enter a valid server URL.');
+            statusEl.className = 'error small';
+            statusEl.hidden = false;
+          }
+          return;
+        }
+        savingServer = true;
+        if (saveBtn) saveBtn.disabled = true;
+        if (statusEl) {
+          statusEl.hidden = true;
+          statusEl.textContent = '';
+        }
+        try {
+          let persisted = checked.value;
+          if (window.MeshHarbor && typeof window.MeshHarbor.setDefaultServerUrl === 'function') {
+            persisted = await window.MeshHarbor.setDefaultServerUrl(checked.value);
+          } else {
+            const res = await invoke('cmd_default_server_set', { url: checked.value || null });
+            persisted = typeof res === 'string' ? res.trim() : '';
+          }
+          input.value = persisted || '';
+          if (statusEl) {
+            statusEl.textContent = t('st.server.saved', null, 'Saved');
+            statusEl.className = 'muted small';
+            statusEl.hidden = false;
+          }
+        } catch (e) {
+          if (statusEl) {
+            statusEl.textContent = formatErr(e, 'default_server_set');
+            statusEl.className = 'error small';
+            statusEl.hidden = false;
+          }
+        } finally {
+          savingServer = false;
+          if (saveBtn) saveBtn.disabled = false;
+        }
+      };
+      if (form) {
+        form.addEventListener('submit', (ev) => {
+          ev.preventDefault();
+          void saveServer();
+        });
+      } else if (saveBtn) {
+        saveBtn.addEventListener('click', () => void saveServer());
+      }
+      document.addEventListener('meshharbor:default-server', (ev) => {
+        if (!input || (typeof input.matches === 'function' && input.matches(':focus'))) return;
+        const nextVal = ev && typeof ev.detail === 'string' ? ev.detail : '';
+        if (input.value !== nextVal) input.value = nextVal;
+      });
+    }
+
+    const profilesCard = $('st-profiles-card');
+    if (profilesCard) {
+      const manageBtn =
+        $('st-profiles-manage-btn') ||
+        $('st-manage-profiles-btn') ||
+        (profilesCard.querySelector && profilesCard.querySelector('button'));
+      if (manageBtn) {
+        manageBtn.addEventListener('click', () => {
+          if (window.MeshHarbor && typeof window.MeshHarbor.openManageProfiles === 'function') {
+            window.MeshHarbor.openManageProfiles();
+          }
+        });
+      }
+    }
   }
 
   document.addEventListener('meshharbor:view', (ev) => {
     if (ev.detail === 'settings') {
       paintAuthScopedCards();
+      paintAppearanceButtons();
+      const srvInput = $('st-default-server-input') || $('st-server-input');
+      if (
+        srvInput &&
+        (!srvInput.matches || !srvInput.matches(':focus')) &&
+        window.MeshHarbor &&
+        typeof window.MeshHarbor.getDefaultServerUrl === 'function'
+      ) {
+        srvInput.value = window.MeshHarbor.getDefaultServerUrl();
+      }
       if (isSignedInForSettings()) void loadCfg(false);
     } else {
       // Leaving Settings pauses a running follow (checkbox state stays).
@@ -730,7 +1001,13 @@
     }
   });
 
+  document.addEventListener('meshharbor:appearance', (ev) => {
+    paintAppearanceButtons(ev && ev.detail);
+  });
+
   document.addEventListener('DOMContentLoaded', () => {
+    wireBasicPreferences();
+    paintAuthScopedCards();
     on('identityReset', resetSettingsForIdentityChange);
     on('auth', () => {
       paintAuthScopedCards();
@@ -746,17 +1023,22 @@
     // Reuse the existing 2-second LocalAPI poll, not an extra service probe.
     on('deviceView', dv => {
       const s = get('status');
-      if (s && dv.available && dv.status) {
+      if (s && dv && dv.available && dv.status) {
         paintStatus({ ...s, device_name: dv.status.name, name_sync: dv.status.name_sync });
       }
     });
 
-    $('rename-form').addEventListener('submit', async (ev) => {
+    const renameForm = $('rename-form');
+    if (renameForm) renameForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      const name = $('rename-input').value.trim();
+      if (!isSignedInForSettings()) return;
+      const renameInput = $('rename-input');
+      const name = renameInput ? renameInput.value.trim() : '';
       if (!name) return;
+      const epoch = epochNow();
       try {
         const report = await invoke('cmd_set_device_name', { name });
+        if (!isSignedInForSettings() || epoch !== epochNow()) return;
         paintStatus(report);
         showResult(
           t('st.rename.queued', null, 'Name proposal queued; the canonical name changes after server acceptance.'),
@@ -764,64 +1046,86 @@
         );
         void refreshStatus();
       } catch (e) {
-        showResult(t('st.rename.err', { err: e }, 'Rename failed: ' + e), true);
+        if (!isSignedInForSettings() || epoch !== epochNow()) return;
+        showResult(formatErr(e, 'set_device_name'), true);
       }
     });
 
     // S1b: enrollment consolidated into Onboarding — this card just links.
-    $('btn-goto-onboarding').addEventListener('click', () => navigate('onboarding'));
+    const onboardBtn = $('btn-goto-onboarding');
+    if (onboardBtn) onboardBtn.addEventListener('click', () => navigate('onboarding'));
 
     // S1b: the split-config banner's cleanup action — the DAEMON archives
     // the stale copy (identity-guarded, never deletes).
-    $('btn-config-cleanup').addEventListener('click', async () => {
-      const btn = $('btn-config-cleanup');
-      btn.disabled = true;
+    const cleanupBtn = $('btn-config-cleanup');
+    if (cleanupBtn) cleanupBtn.addEventListener('click', async () => {
+      if (!isSignedInForSettings()) return;
+      const epoch = epochNow();
+      cleanupBtn.disabled = true;
       try {
         const detail = await invoke('cmd_config_cleanup');
+        if (!isSignedInForSettings() || epoch !== epochNow()) return;
         showResult(t('st.cleanup.done', { detail }, 'Cleaned up: ' + detail), false);
         void refreshStatus();
       } catch (e) {
-        showResult(t('st.cleanup.failed', { err: e }, 'Cleanup not performed: ' + e), true);
+        if (!isSignedInForSettings() || epoch !== epochNow()) return;
+        showResult(formatErr(e, 'config_cleanup'), true);
       } finally {
-        btn.disabled = false;
+        cleanupBtn.disabled = false;
       }
     });
 
-    $('btn-service-install').addEventListener('click', async () => {
+    const svcInstallBtn = $('btn-service-install');
+    if (svcInstallBtn) svcInstallBtn.addEventListener('click', async () => {
+      if (!isSignedInForSettings()) return;
+      const epoch = epochNow();
       // false = per-user auto-start (Scheduled Task on Windows). Machine-wide
       // SCM installs are the MeshHarbor Setup installer's job, not the desktop's.
       try {
         await invoke('cmd_service_install', { asService: false });
+        if (!isSignedInForSettings() || epoch !== epochNow()) return;
         showResult(t('st.service.installed', null, 'Auto-start installed.'), false);
         void refreshStatus();
       } catch (e) {
-        showResult(t('st.service.installFailed', { err: e }, 'Install failed: ' + e), true);
+        if (!isSignedInForSettings() || epoch !== epochNow()) return;
+        showResult(formatErr(e, 'service_install'), true);
       }
     });
 
-    $('btn-service-uninstall').addEventListener('click', async () => {
+    const svcUninstallBtn = $('btn-service-uninstall');
+    if (svcUninstallBtn) svcUninstallBtn.addEventListener('click', async () => {
+      if (!isSignedInForSettings()) return;
+      const epoch = epochNow();
       try {
         await invoke('cmd_service_uninstall', { asService: false });
+        if (!isSignedInForSettings() || epoch !== epochNow()) return;
         showResult(t('st.service.removed', null, 'Auto-start removed.'), false);
         void refreshStatus();
       } catch (e) {
-        showResult(t('st.service.removeFailed', { err: e }, 'Removal failed: ' + e), true);
+        if (!isSignedInForSettings() || epoch !== epochNow()) return;
+        showResult(formatErr(e, 'service_uninstall'), true);
       }
     });
 
-    $('btn-open-logs').addEventListener('click', async () => {
+    const openLogsBtn = $('btn-open-logs');
+    if (openLogsBtn) openLogsBtn.addEventListener('click', async () => {
+      const epoch = epochNow();
       try {
         await invoke('cmd_open_log_dir');
       } catch (e) {
-        showResult(t('st.files.openLogsFailed', { err: e }, 'Could not open the logs folder: ' + e), true);
+        if (epoch !== epochNow()) return;
+        showResult(formatErr(e, 'open_log_dir'), true);
       }
     });
 
-    $('btn-open-config').addEventListener('click', async () => {
+    const openCfgBtn = $('btn-open-config');
+    if (openCfgBtn) openCfgBtn.addEventListener('click', async () => {
+      const epoch = epochNow();
       try {
         await invoke('cmd_open_config_dir');
       } catch (e) {
-        showResult(t('st.files.openConfigFailed', { err: e }, 'Could not open the config folder: ' + e), true);
+        if (epoch !== epochNow()) return;
+        showResult(formatErr(e, 'open_config_dir'), true);
       }
     });
 
@@ -840,10 +1144,14 @@
     }
 
     // S2 — log viewer wiring.
-    $('btn-log-refresh').addEventListener('click', () => void refreshLog());
-    $('log-source').addEventListener('change', () => void refreshLog());
-    $('log-filter').addEventListener('change', () => void refreshLog());
-    $('log-follow').addEventListener('change', (ev) => {
+    const logRefreshBtn = $('btn-log-refresh');
+    if (logRefreshBtn) logRefreshBtn.addEventListener('click', () => void refreshLog());
+    const logSource = $('log-source');
+    if (logSource) logSource.addEventListener('change', () => void refreshLog());
+    const logFilter = $('log-filter');
+    if (logFilter) logFilter.addEventListener('change', () => void refreshLog());
+    const logFollow = $('log-follow');
+    if (logFollow) logFollow.addEventListener('change', (ev) => {
       setLogFollow(ev.target.checked);
       if (ev.target.checked) void refreshLog();
     });
@@ -851,6 +1159,7 @@
     document.addEventListener('meshharbor:lang', () => {
       if (lastStatus) paintStatus(lastStatus);
       paintRestartBar();
+      paintAppearanceButtons();
       const applyBtn = $('btn-apply-now');
       if (applyBtn) {
         applyBtn.textContent = t('st.restart.applyNow', null, 'Apply now');

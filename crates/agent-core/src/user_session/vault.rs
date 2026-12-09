@@ -50,6 +50,109 @@ pub fn delete(server: &str) -> Result<()> {
     platform::delete(&key(server)?)
 }
 
+/// Deterministic hashed vault key isolating multiple saved profiles on the
+/// same server URL.
+pub fn key_for_profile(server: &str, profile_id: &str) -> String {
+    let canonical = crate::profiles::canonicalize_server_url(server);
+    let pid = profile_id.trim();
+    let mut hasher = Sha256::new();
+    hasher.update((canonical.len() as u64).to_le_bytes());
+    hasher.update(canonical.as_bytes());
+    hasher.update((pid.len() as u64).to_le_bytes());
+    hasher.update(pid.as_bytes());
+    format!(
+        "MeshHarbor:native-user:profile:v1:{:x}",
+        hasher.finalize()
+    )
+}
+
+pub fn save_for_profile(server: &str, profile_id: &str, session: &SavedSession) -> Result<()> {
+    save_for_profile_with(server, profile_id, session, platform::write)
+}
+
+pub fn load_for_profile(server: &str, profile_id: &str) -> Result<Option<SavedSession>> {
+    load_for_profile_with(server, profile_id, platform::read)
+}
+
+pub fn load_for_profile_verified(
+    server: &str,
+    profile_id: &str,
+    expected_email: Option<&str>,
+) -> Result<Option<SavedSession>> {
+    load_for_profile_verified_with(server, profile_id, expected_email, platform::read)
+}
+
+pub fn clear_for_profile(server: &str, profile_id: &str) -> Result<()> {
+    clear_for_profile_with(server, profile_id, platform::delete_if_present)
+}
+
+fn save_for_profile_with(
+    server: &str,
+    profile_id: &str,
+    session: &SavedSession,
+    write: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<()> {
+    crate::profiles::validate_profile_id(profile_id)?;
+    let expected = trusted_base(server)?;
+    if trusted_base(&session.server)? != expected {
+        bail!("OS session server scope mismatch");
+    }
+    session.user.validate()?;
+    if session.refresh_token.is_empty() {
+        bail!("missing native user credential");
+    }
+    write(
+        &key_for_profile(server, profile_id),
+        &serde_json::to_string(session)?,
+    )
+}
+
+fn load_for_profile_with(
+    server: &str,
+    profile_id: &str,
+    read: impl FnOnce(&str) -> Result<Option<String>>,
+) -> Result<Option<SavedSession>> {
+    crate::profiles::validate_profile_id(profile_id)?;
+    let expected = trusted_base(server)?;
+    let Some(raw) = read(&key_for_profile(server, profile_id))? else {
+        return Ok(None);
+    };
+    let saved: SavedSession =
+        serde_json::from_str(&raw).context("invalid OS user session record")?;
+    if trusted_base(&saved.server)? != expected {
+        bail!("OS session server scope mismatch");
+    }
+    saved.user.validate()?;
+    Ok(Some(saved))
+}
+
+fn load_for_profile_verified_with(
+    server: &str,
+    profile_id: &str,
+    expected_email: Option<&str>,
+    read: impl FnOnce(&str) -> Result<Option<String>>,
+) -> Result<Option<SavedSession>> {
+    let Some(saved) = load_for_profile_with(server, profile_id, read)? else {
+        return Ok(None);
+    };
+    if let Some(expected) = expected_email.map(str::trim).filter(|s| !s.is_empty())
+        && !saved.user.email.trim().eq_ignore_ascii_case(expected)
+    {
+        bail!("OS session account email mismatch for profile {profile_id}");
+    }
+    Ok(Some(saved))
+}
+
+fn clear_for_profile_with(
+    server: &str,
+    profile_id: &str,
+    delete_fn: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    crate::profiles::validate_profile_id(profile_id)?;
+    let _ = trusted_base(server)?;
+    delete_fn(&key_for_profile(server, profile_id))
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -112,6 +215,9 @@ mod platform {
             }
         }
         Ok(())
+    }
+    pub fn delete_if_present(key: &str) -> Result<()> {
+        delete(key)
     }
 }
 
@@ -235,6 +341,28 @@ mod platform {
         }
         Ok(())
     }
+    pub fn delete_if_present(key: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let output = run(
+            "secret-tool",
+            &["clear", "service", "meshharbor-native-user", "scope", key],
+            None,
+        )?;
+        #[cfg(target_os = "macos")]
+        let output = run(
+            "/usr/bin/security",
+            &["delete-generic-password", "-s", key],
+            None,
+        )?;
+        #[cfg(target_os = "macos")]
+        if output.status.code() == Some(44) {
+            return Ok(());
+        }
+        if !output.status.success() {
+            bail!("OS credential store did not delete the session");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -249,6 +377,9 @@ mod platform {
     pub fn delete(_: &str) -> Result<()> {
         bail!("OS user credential store is not supported")
     }
+    pub fn delete_if_present(_: &str) -> Result<()> {
+        bail!("OS user credential store is not supported")
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +392,158 @@ mod tests {
         assert_ne!(a, key("https://example.com/ab").unwrap());
         assert_ne!(a, key("https://example.net/a").unwrap());
         assert_eq!(a, key("https://example.com/a/").unwrap());
+    }
+
+    #[test]
+    fn per_profile_vault_keys_isolate_profiles_on_same_server_and_normalize_url() {
+        let server_raw = "HTTPS://Example.COM:443/prefix/?q=1#frag";
+        let server_canon = "https://example.com/prefix/";
+        let k1 = key_for_profile(server_raw, "prof-1");
+        let k1_canon = key_for_profile(server_canon, "prof-1");
+        let k2 = key_for_profile(server_canon, "prof-2");
+
+        assert!(k1.starts_with("MeshHarbor:native-user:profile:v1:"));
+        assert_eq!(k1, k1_canon);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, key("https://example.com/prefix").unwrap());
+        assert_ne!(
+            k1,
+            key_for_profile("https://example.com/prefix2", "prof-1")
+        );
+    }
+
+    #[test]
+    fn per_profile_vault_roundtrip_validation_and_isolation() {
+        let store = std::cell::RefCell::new(std::collections::HashMap::<String, String>::new());
+        let server = "https://example.com/org";
+
+        let s1 = SavedSession {
+            server: server.into(),
+            refresh_token: "rt-alice".into(),
+            user: UserProfile {
+                id: "u1".into(),
+                email: "alice@example.com".into(),
+                email_verified: true,
+            },
+        };
+        let s2 = SavedSession {
+            server: server.into(),
+            refresh_token: "rt-bob".into(),
+            user: UserProfile {
+                id: "u2".into(),
+                email: "bob@example.com".into(),
+                email_verified: true,
+            },
+        };
+
+        save_for_profile_with(server, "prof-1", &s1, |k, v| {
+            store.borrow_mut().insert(k.to_string(), v.to_string());
+            Ok(())
+        })
+        .unwrap();
+        save_for_profile_with(server, "prof-2", &s2, |k, v| {
+            store.borrow_mut().insert(k.to_string(), v.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+        let l1 = load_for_profile_with(server, "prof-1", |k| Ok(store.borrow().get(k).cloned()))
+            .unwrap()
+            .unwrap();
+        let l2 = load_for_profile_with(server, "prof-2", |k| Ok(store.borrow().get(k).cloned()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(l1.user.email, "alice@example.com");
+        assert_eq!(l1.refresh_token, "rt-alice");
+        assert_eq!(l2.user.email, "bob@example.com");
+        assert_eq!(l2.refresh_token, "rt-bob");
+
+        // Clearing prof-1 leaves prof-2 untouched.
+        clear_for_profile_with(server, "prof-1", |k| {
+            store.borrow_mut().remove(k);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            load_for_profile_with(server, "prof-1", |k| Ok(store.borrow().get(k).cloned()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_for_profile_with(server, "prof-2", |k| Ok(store.borrow().get(k).cloned()))
+                .unwrap()
+                .is_some()
+        );
+
+        // Rejects invalid profile_id and server scope mismatch before touching vault.
+        assert!(save_for_profile_with(server, "../bad", &s1, |_, _| Ok(())).is_err());
+        assert!(
+            save_for_profile_with("https://other.example/org", "prof-1", &s1, |_, _| Ok(()))
+                .is_err()
+        );
+        assert!(clear_for_profile_with(server, "bad/id", |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn verified_profile_vault_load_checks_expected_email() {
+        let store = std::cell::RefCell::new(std::collections::HashMap::<String, String>::new());
+        let server = "https://example.com/org";
+        let s1 = SavedSession {
+            server: server.into(),
+            refresh_token: "rt-alice".into(),
+            user: UserProfile {
+                id: "u1".into(),
+                email: "Alice@Example.com".into(),
+                email_verified: true,
+            },
+        };
+        save_for_profile_with(server, "prof-1", &s1, |k, v| {
+            store.borrow_mut().insert(k.to_string(), v.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+        // Matching email (case-insensitive) succeeds.
+        let loaded = load_for_profile_verified_with(
+            server,
+            "prof-1",
+            Some("  alice@example.com "),
+            |k| Ok(store.borrow().get(k).cloned()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded.user.id, "u1");
+
+        // None / blank expected_email succeeds without email check.
+        assert!(
+            load_for_profile_verified_with(server, "prof-1", None, |k| {
+                Ok(store.borrow().get(k).cloned())
+            })
+            .unwrap()
+            .is_some()
+        );
+
+        // Mismatched expected email fails closed.
+        let err = load_for_profile_verified_with(
+            server,
+            "prof-1",
+            Some("bob@example.com"),
+            |k| Ok(store.borrow().get(k).cloned()),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("email mismatch"));
+
+        // Missing profile returns Ok(None).
+        assert!(
+            load_for_profile_verified_with(
+                server,
+                "prof-missing",
+                Some("alice@example.com"),
+                |k| Ok(store.borrow().get(k).cloned()),
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[cfg(windows)]

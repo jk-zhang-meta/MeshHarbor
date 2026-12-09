@@ -38,9 +38,43 @@
 (function () {
   'use strict';
   const R = window.MeshHarbor;
-  const { $, invoke, show, hide, fmtRelative, on, get, isPersonalSignedIn, isInvitedOnly, navigate, currentView } = R;
+  const { $, invoke, show, hide, fmtRelative, on, get, isPersonalSignedIn, isInvitedOnly, navigate, currentView, formatGuiError } = R;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
+
+  function epochNow() {
+    return typeof get === 'function' ? (get('authEpoch') || 0) : 0;
+  }
+
+  function formatErr(err, op) {
+    if (typeof formatGuiError === 'function') return formatGuiError(err, op || 'devices');
+    return err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err);
+  }
+
+  function prefersReducedMotion() {
+    try {
+      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function patchReducedMotionMapAnimations() {
+    const mgl = window.maplibregl;
+    const proto = mgl && mgl.Map && mgl.Map.prototype;
+    if (!proto || proto.__mhReducedMotionPatched) return;
+    proto.__mhReducedMotionPatched = true;
+    for (const method of ['flyTo', 'easeTo']) {
+      const orig = proto[method];
+      if (typeof orig !== 'function') continue;
+      proto[method] = function patchedMapMotion(options, eventData) {
+        if (prefersReducedMotion() && options && typeof options === 'object') {
+          options = Object.assign({}, options, { duration: 0, animate: false });
+        }
+        return orig.call(this, options, eventData);
+      };
+    }
+  }
 
   // ConnectionType (snake_case) → label; the badge class is `badge-<key>`.
   const CONN = {
@@ -407,18 +441,45 @@
     return currentView() === 'devices' && document.visibilityState === 'visible' && isPersonalReady();
   }
 
+  const COMPAT_CODES = new Set([
+    'unsupported_daemon',
+    'unsupported_server',
+    'not_enrolled',
+    'daemon_unreachable',
+  ]);
+
   /** A rejected cmd_devices / cmd_mesh carries `{code, message, status?}`. */
   function parseFailure(err) {
-    const text = String(err);
-    try {
-      const v = JSON.parse(text);
-      if (v && typeof v.code === 'string') {
-        return { code: v.code, message: String(v.message || v.code), status: v.status };
+    let rawObj = null;
+    if (err && typeof err === 'object' && typeof err.code === 'string') {
+      rawObj = err;
+    } else {
+      const text = err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err || '');
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && typeof parsed.code === 'string') {
+          rawObj = parsed;
+        }
+      } catch (_) {
+        /* not JSON — a bridge-level rejection */
       }
-    } catch (_) {
-      /* not JSON — a bridge-level rejection */
     }
-    return { code: 'error', message: text };
+    if (rawObj) {
+      const lowCode = String(rawObj.code).trim().toLowerCase();
+      if (COMPAT_CODES.has(lowCode) || (rawObj.code === lowCode && 'message' in rawObj)) {
+        const nestedMsg = rawObj.message != null ? String(rawObj.message) : lowCode;
+        return {
+          code: lowCode,
+          message: formatErr(nestedMsg, 'devices'),
+          status: rawObj.status,
+        };
+      }
+    }
+    const parsedGui = R.parseGuiError ? R.parseGuiError(err) : null;
+    if (parsedGui) {
+      return { code: parsedGui.code || 'error', message: formatErr(err, 'devices') };
+    }
+    return { code: 'error', message: formatErr(err, 'devices') };
   }
 
   /* ── orgs ───────────────────────────────────────────────────────── */
@@ -517,7 +578,7 @@
     if (confirmBox) confirmBox.hidden = true;
   }
 
-  function closeAllSplitMenus(exceptMenu) {
+  function closeAllSplitMenus(exceptMenu, restoreFocus) {
     const openMenus = document.querySelectorAll('.dv-split-menu:not([hidden])');
     for (const m of openMenus) {
       if (m !== exceptMenu) {
@@ -525,15 +586,35 @@
         resetSplitMenuState(m);
         const wrap = m.closest('.dv-split-wrap');
         const toggle = wrap && wrap.querySelector('.dv-split-toggle');
-        if (toggle) toggle.setAttribute('aria-expanded', 'false');
+        if (toggle) {
+          toggle.setAttribute('aria-expanded', 'false');
+          if (restoreFocus && typeof toggle.focus === 'function') toggle.focus();
+        }
       }
     }
   }
 
+  function visibleSplitMenuButtons(menu) {
+    if (!menu || typeof menu.querySelectorAll !== 'function') return [];
+    return Array.from(menu.querySelectorAll('button')).filter(
+      (b) => !b.hidden && !b.disabled && (!b.parentElement || !b.parentElement.hidden),
+    );
+  }
+
   document.addEventListener('click', (ev) => {
-    const t = ev.target;
-    if (!(t instanceof Element) || !t.closest('.dv-split-wrap')) {
+    const target = ev.target;
+    if (!(target instanceof Element) || !target.closest('.dv-split-wrap')) {
       closeAllSplitMenus(null);
+    }
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      const openMenus = document.querySelectorAll('.dv-split-menu:not([hidden])');
+      if (openMenus.length > 0) {
+        ev.preventDefault();
+        closeAllSplitMenus(null, true);
+      }
     }
   });
 
@@ -589,11 +670,13 @@
         btn.title = t('dv.action.connectTip', null, 'Remote control (does not lock the remote screen)');
         btn.addEventListener('click', async () => {
           closeAllSplitMenus(null);
-          if (!s.agentId) return;
+          if (!s.agentId || !isPersonalReady()) return;
+          const epoch = epochNow();
           st.rdpActionError = null;
           btn.disabled = true;
           try {
             const where = await invoke('cmd_open_remote', { agentId: s.agentId, org: orgArg() });
+            if (!isPersonalReady() || epoch !== epochNow()) return;
             btn.classList.remove('is-error');
             st.viewerNote = viewerNoteFor(where);
             // Say it now; the next paint keeps it (paintNotes).
@@ -603,7 +686,8 @@
               noteEl.hidden = false;
             }
           } catch (err) {
-            btn.title = String(err);
+            if (!isPersonalReady() || epoch !== epochNow()) return;
+            btn.title = formatErr(err, 'open_remote');
             btn.classList.add('is-error');
             st.viewerNote = null;
           } finally {
@@ -622,7 +706,7 @@
         menu.hidden = true;
 
         async function runRdpConfirmed(acceptBtn) {
-          if (!s.rdpOffer) {
+          if (!s.rdpOffer || !isPersonalReady()) {
             closeAllSplitMenus(null);
             return;
           }
@@ -631,6 +715,7 @@
             closeAllSplitMenus(null);
             return;
           }
+          const epoch = epochNow();
           st.rdpActionError = null;
           const errBanner = $('dv-grid-error');
           if (errBanner && !st.error) {
@@ -645,9 +730,11 @@
           if (s.rdpCertSha256 !== null) payload.certSha256 = s.rdpCertSha256;
           try {
             await invoke('cmd_open_rdp', payload);
+            if (!isPersonalReady() || epoch !== epochNow()) return;
             toggleBtn.classList.remove('is-error');
           } catch (err) {
-            const msg = err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err);
+            if (!isPersonalReady() || epoch !== epochNow()) return;
+            const msg = formatErr(err, 'open_rdp');
             toggleBtn.title = msg;
             toggleBtn.classList.add('is-error');
             st.rdpActionError = msg;
@@ -705,6 +792,7 @@
           unpinnedNote.hidden = !!s.rdpCertSha256;
           confirmBox.hidden = false;
           placeSplitMenu(menu);
+          if (typeof confirmCancelBtn.focus === 'function') confirmCancelBtn.focus();
         });
 
         confirmAcceptBtn.addEventListener('click', (ev) => {
@@ -714,12 +802,25 @@
 
         confirmCancelBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          closeAllSplitMenus(null);
+          closeAllSplitMenus(null, true);
         });
 
         confirmActions.append(confirmAcceptBtn, confirmCancelBtn);
         confirmBox.append(confirmText, unpinnedNote, confirmActions);
         menu.append(rdpItem, meshHint, confirmBox);
+
+        function openMenuAndFocus(index) {
+          closeAllSplitMenus(menu);
+          resetSplitMenuState(menu);
+          menu.hidden = false;
+          placeSplitMenu(menu);
+          toggleBtn.setAttribute('aria-expanded', 'true');
+          const items = visibleSplitMenuButtons(menu);
+          if (items.length > 0) {
+            const target = items[index < 0 ? items.length - 1 : Math.min(index, items.length - 1)];
+            if (target && typeof target.focus === 'function') target.focus();
+          }
+        }
 
         toggleBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
@@ -727,8 +828,59 @@
           closeAllSplitMenus(menu);
           resetSplitMenuState(menu);
           menu.hidden = !willOpen;
-          if (willOpen) placeSplitMenu(menu);
+          if (willOpen) {
+            placeSplitMenu(menu);
+            if (ev.detail === 0) {
+              const items = visibleSplitMenuButtons(menu);
+              if (items[0] && typeof items[0].focus === 'function') items[0].focus();
+            }
+          }
           toggleBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+        });
+
+        toggleBtn.addEventListener('keydown', (ev) => {
+          if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openMenuAndFocus(0);
+          } else if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openMenuAndFocus(-1);
+          } else if (ev.key === 'Escape' && !menu.hidden) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeAllSplitMenus(null, true);
+          }
+        });
+
+        menu.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeAllSplitMenus(null, true);
+            return;
+          }
+          if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
+            const items = visibleSplitMenuButtons(menu);
+            if (items.length === 0) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            let nextIdx = 0;
+            if (ev.key === 'End') {
+              nextIdx = items.length - 1;
+            } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+              const cur = items.indexOf(document.activeElement);
+              if (cur < 0) {
+                nextIdx = ev.key === 'ArrowUp' ? items.length - 1 : 0;
+              } else {
+                const step = ev.key === 'ArrowDown' ? 1 : -1;
+                nextIdx = (cur + step + items.length) % items.length;
+              }
+            }
+            const nextBtn = items[nextIdx];
+            if (nextBtn && typeof nextBtn.focus === 'function') nextBtn.focus();
+          }
         });
 
         group.append(btn, toggleBtn);
@@ -1143,7 +1295,9 @@
       update(s, row) {
         const ts = row.last_seen_at ? Date.parse(row.last_seen_at) : NaN;
         setText(s.td, Number.isFinite(ts) ? fmtRelative(ts) : '—');
-        const title = Number.isFinite(ts) ? new Date(ts).toLocaleString() : '';
+        const title = Number.isFinite(ts)
+          ? (typeof R.fmtLocaleDateTime === 'function' ? R.fmtLocaleDateTime(ts) : new Date(ts).toLocaleString())
+          : '';
         if (s.td.title !== title) s.td.title = title;
       },
     },
@@ -1178,7 +1332,7 @@
     } catch (err) {
       if (!isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
       // A short reason inline, the whole of it on hover.
-      const msg = String(err);
+      const msg = formatErr(err, 'ping');
       const short = msg.length > 60 ? msg.slice(0, 57) + '…' : msg;
       pingResults.set(target, { ok: false, text: t('dv.ping.failed', { msg: short }, 'failed — ' + short), title: msg });
     } finally {
@@ -1649,6 +1803,10 @@
     if (statusNote) { setText(statusNote, ''); statusNote.hidden = true; }
     const errBanner = $('dv-grid-error');
     if (errBanner) { setText(errBanner, ''); errBanner.hidden = true; }
+    const globeErr = $('dv-globe-error');
+    if (globeErr) { setText(globeErr, ''); globeErr.hidden = true; }
+    const mapStatus = $('dv-map-status');
+    if (mapStatus) { setText(mapStatus, ''); mapStatus.hidden = true; }
     const orgSel = $('dv-org');
     if (orgSel) {
       orgSel.dataset.sig = '';
@@ -2011,6 +2169,7 @@
       controls: $('dv-mesh-controls'),
     });
     if (R.NetworkMap && $('dv-map-stage')) {
+      patchReducedMotionMapAnimations();
       networkMap = R.NetworkMap.create({
         stage: $('dv-map-stage'),
         canvas: $('dv-map-canvas'),
@@ -2024,6 +2183,7 @@
         zoomIn: $('dv-map-zoom-in'),
         zoomOut: $('dv-map-zoom-out'),
         reset: $('dv-map-reset'),
+        reducedMotion: prefersReducedMotion(),
         invoke,
       });
     }
@@ -2069,7 +2229,8 @@
         paint();
         return;
       }
-      if (!dv.available || st.mode === 'legacy' || !st.lastPage) {
+      const content = $('devices-content');
+      if (!dv.available || st.mode === 'legacy' || !st.lastPage || (content && content.hidden)) {
         paint();
         return;
       }

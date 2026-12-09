@@ -39,11 +39,21 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, fmtBytes, on, get, isPersonalSignedIn, currentView } = window.MeshHarbor;
+  const { $, invoke, show, hide, fmtBytes, on, get, appMode, isPersonalSignedIn, currentView, formatGuiError } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
 
+  function epochNow() {
+    return typeof get === 'function' ? (get('authEpoch') || 0) : 0;
+  }
+
+  function formatErr(err, op) {
+    if (typeof formatGuiError === 'function') return formatGuiError(err, op || 'tunnels');
+    return err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err);
+  }
+
   function isPersonalReady() {
+    if (typeof appMode === 'function') return appMode() === 'signedIn';
     if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn());
     const s = get ? get('status') : null;
     if (!s) return false;
@@ -121,7 +131,7 @@
     } catch (err) {
       // The command never rejects by contract; if the bridge itself does,
       // that is a failure like any other — shown, never painted as data.
-      view = { available: false, reason: 'cmd_tunnels_view rejected: ' + String(err) };
+      view = { available: false, reason: formatErr(err, 'tunnels_view') };
     } finally {
       // A count, not a flag: a forced refresh that finishes while a stalled
       // poll is still waiting must not re-open the gate for the next tick.
@@ -244,19 +254,21 @@
     b.className = danger ? 'sm danger' : 'sm';
     b.style.marginRight = '6px';
     b.addEventListener('click', async () => {
-      if (busy) return;
+      if (busy || !isPersonalReady()) return;
+      const epoch = epochNow();
       busy = true;
       b.disabled = true;
       try {
         await onClick();
       } catch (err) {
+        if (!isPersonalReady() || epoch !== epochNow()) return;
         // Mutation errors are actionable — surface them on the form slot.
         const slot = $('tn-form-error');
-        if (slot) { slot.textContent = String(err); show(slot); }
+        if (slot) { slot.textContent = formatErr(err, 'tunnels_action'); show(slot); }
       } finally {
         busy = false;
         b.disabled = false;
-        await refresh({ force: true });
+        if (isPersonalReady() && epoch === epochNow()) await refresh({ force: true });
       }
     });
     return b;
@@ -569,7 +581,8 @@
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (busy) return;
+      if (busy || !isPersonalReady()) return;
+      const epoch = epochNow();
       const errSlot = $('tn-form-error');
       hide(errSlot);
 
@@ -600,18 +613,21 @@
       try {
         if (editing) {
           await invoke('cmd_route_update', { route });
+          if (!isPersonalReady() || epoch !== epochNow()) return;
           endEdit(form);
         } else {
           await invoke('cmd_route_add', { route });
+          if (!isPersonalReady() || epoch !== epochNow()) return;
           form.reset();
           $('tn-custom-node').hidden = true;
         }
       } catch (err) {
-        errSlot.textContent = String(err);
+        if (!isPersonalReady() || epoch !== epochNow()) return;
+        errSlot.textContent = formatErr(err, 'tunnels_save');
         show(errSlot);
       } finally {
         busy = false;
-        await refresh({ force: true });
+        if (isPersonalReady() && epoch === epochNow()) await refresh({ force: true });
       }
     });
   }
@@ -624,13 +640,17 @@
       if (!isPersonalReady()) {
         resetTunnelsState();
       } else if (visible()) {
+        paintNodeOptions();
         startPoll();
         void refresh({ force: true });
       }
     });
-    on('deviceView', paintNodeOptions);
+    on('deviceView', () => {
+      if (isPersonalReady() && visible()) paintNodeOptions();
+    });
     document.addEventListener('meshharbor:lang', () => {
-      paintNodeOptions();
+      if (!isPersonalReady()) return;
+      if (visible()) paintNodeOptions();
       setFormMode();
       paintRoutes(lastRoutes);
       paintFlows(lastFlows);
@@ -639,13 +659,16 @@
     // Refresh immediately when the view is entered; poll only while visible & signed in.
     document.addEventListener('meshharbor:view', (ev) => {
       if (ev.detail === 'tunnels' && isPersonalReady()) {
+        paintNodeOptions();
         startPoll();
         void refresh({ force: true });
       } else {
         stopPoll();
       }
     });
-    if (visible() && isPersonalReady()) {
+    if (!isPersonalReady()) {
+      resetTunnelsState();
+    } else if (visible()) {
       startPoll();
       void refresh({ force: true });
     }

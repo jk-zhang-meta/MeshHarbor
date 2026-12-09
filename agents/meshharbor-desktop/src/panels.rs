@@ -97,8 +97,8 @@ pub fn show_consent<R: Runtime>(app: &AppHandle<R>) {
         CONSENT,
         "panel-consent.html",
         "MeshHarbor — permission needed",
-        460.0,
-        260.0,
+        480.0,
+        380.0,
         // Focused: this one is a question, and a prompt nobody's keyboard can
         // reach is the failure mode we are here to fix.
         true,
@@ -298,6 +298,40 @@ impl Reveal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PanelGeometry {
+    width: f64,
+    height: f64,
+    min_width: f64,
+    min_height: f64,
+    max_size: Option<(f64, f64)>,
+    resizable: bool,
+}
+
+impl PanelGeometry {
+    fn for_panel(label: &str, default_w: f64, default_h: f64) -> Self {
+        if label == CONSENT {
+            Self {
+                width: default_w,
+                height: default_h,
+                min_width: 360.0,
+                min_height: 360.0,
+                max_size: None,
+                resizable: true,
+            }
+        } else {
+            Self {
+                width: default_w,
+                height: default_h,
+                min_width: default_w,
+                min_height: default_h,
+                max_size: Some((default_w, default_h)),
+                resizable: cfg!(target_os = "linux"),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show<R: Runtime>(
     app: &AppHandle<R>,
@@ -312,16 +346,16 @@ fn show<R: Runtime>(
         present(&win, focus);
         return;
     }
-    let built = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
+    let geom = PanelGeometry::for_panel(label, w, h);
+    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
         .title(title)
-        .inner_size(w, h)
-        // #2286 — and no bigger. On Linux a NON-resizable GTK window takes
+        .inner_size(geom.width, geom.height)
+        // #2286 — and no bigger for the banner. On Linux a NON-resizable GTK window takes
         // its child's natural size, and a webview's is ~200 px: the banner
         // asked for 76 px and came out 198 px tall, the rest of it empty.
         // Resizable with min = max is the same fixed size without that.
-        .min_inner_size(w, h)
-        .max_inner_size(w, h)
-        .resizable(cfg!(target_os = "linux"))
+        .min_inner_size(geom.min_width, geom.min_height)
+        .resizable(geom.resizable)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -333,8 +367,11 @@ fn show<R: Runtime>(
         // prompt is shown focused and keeps the default — a click-through on
         // an approval surface is not wanted. macOS only; a no-op elsewhere.
         .accept_first_mouse(takes_first_click(focus))
-        .visible(false)
-        .build();
+        .visible(false);
+    if let Some((max_w, max_h)) = geom.max_size {
+        builder = builder.max_inner_size(max_w, max_h);
+    }
+    let built = builder.build();
     let win = match built {
         Ok(win) => win,
         Err(e) => {
@@ -717,5 +754,18 @@ mod tests {
             !takes_first_click(true),
             "the consent prompt (shown focused)"
         );
+    }
+
+    #[test]
+    fn consent_panel_geometry_allows_resizing_and_prevents_cramped_clipping() {
+        let consent = PanelGeometry::for_panel(CONSENT, 480.0, 380.0);
+        assert!(consent.resizable);
+        assert!(consent.max_size.is_none());
+        assert!(consent.height >= 360.0);
+        assert!(consent.min_height >= 360.0);
+
+        let banner = PanelGeometry::for_panel(VIEWING, 360.0, 76.0);
+        assert_eq!(banner.max_size, Some((360.0, 76.0)));
+        assert_eq!(banner.height, 76.0);
     }
 }

@@ -1000,8 +1000,8 @@ async function flush() {
     }, '#/overview');
     hPartial.fireDomReady();
     await flush();
-    assert.equal(hPartial.byId.get('conn-label').textContent, 'Invite active · account offline');
-    assert.equal(hPartial.byId.get('ov-link').textContent, 'primary offline · invite connected');
+    assert.equal(hPartial.byId.get('conn-label').textContent, 'Guest connected');
+    assert.equal(hPartial.byId.get('ov-link').textContent, 'Guest connected');
     assert.equal(hPartial.byId.get('ov-invites-card').hidden, false);
     assert.equal(hPartial.byId.get('ov-attention-retire').hidden, false);
     hPartial.byId.get('ov-attention-retire').click();

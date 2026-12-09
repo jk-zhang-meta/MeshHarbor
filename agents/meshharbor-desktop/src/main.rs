@@ -39,6 +39,7 @@ mod commands;
 mod companion_hello;
 mod desktop_log;
 mod editor;
+mod error_map;
 mod first_run;
 mod globe_url;
 mod panels;
@@ -159,6 +160,13 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::cmd_status,
             commands::cmd_account_state,
+            commands::cmd_profiles_list,
+            commands::cmd_profile_switch,
+            commands::cmd_profile_delete,
+            commands::cmd_ui_appearance_get,
+            commands::cmd_ui_appearance_set,
+            commands::cmd_default_server_get,
+            commands::cmd_default_server_set,
             commands::cmd_sign_out,
             commands::cmd_switch_account_start,
             commands::cmd_switch_account_wait,
@@ -342,10 +350,44 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut banner_up = false;
+    let mut skipped_quiet = false;
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        if commands::should_skip_consent_poll() {
+            if !seen.is_empty() {
+                seen.clear();
+                panels::hide(&app, panels::CONSENT);
+            }
+            if banner_up {
+                banner_up = false;
+                panels::hide(&app, panels::VIEWING);
+            }
+            if !skipped_quiet {
+                tray::sessions_answered(&app, Some(&[]));
+                skipped_quiet = true;
+            }
+            continue;
+        }
+        skipped_quiet = false;
         let (pending, live) = match meshharbor_localapi::connect().await {
             Ok(mut c) => {
+                if commands::consent_poll_needs_mode_probe() {
+                    let node = c.status().await.ok();
+                    commands::update_app_mode_from_node_status(node.as_ref());
+                    if commands::should_skip_consent_poll() {
+                        if !seen.is_empty() {
+                            seen.clear();
+                            panels::hide(&app, panels::CONSENT);
+                        }
+                        if banner_up {
+                            banner_up = false;
+                            panels::hide(&app, panels::VIEWING);
+                        }
+                        tray::sessions_answered(&app, Some(&[]));
+                        skipped_quiet = true;
+                        continue;
+                    }
+                }
                 let pending: HashSet<String> = c
                     .consent_pending()
                     .await

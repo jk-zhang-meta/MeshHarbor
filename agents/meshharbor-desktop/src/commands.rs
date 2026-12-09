@@ -11,14 +11,28 @@
 use meshharbor_localapi::{self as localapi, ConsentRequest, FlowInfo, NodeStatus, PeerInfo};
 use meshharbor_node_core::config::{self, AgentConfig};
 use meshharbor_node_core::enrollment::{self, EnrollInputs};
-use meshharbor_node_core::{logging, notify};
-use serde::Serialize;
+use meshharbor_node_core::{desktop_state, logging, notify, profiles};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+fn gui_err(code: &str, op: &str, retryable: bool, detail: Option<&str>) -> String {
+    crate::error_map::to_wire_string(&crate::error_map::new_gui_error(
+        code, op, retryable, detail, None,
+    ))
+}
+
+fn gui_io_err(op: &str, e: &std::io::Error) -> String {
+    crate::error_map::to_wire_string(&crate::error_map::map_localapi_io(op, e))
+}
+
+fn gui_text_err(op: &str, raw: &str) -> String {
+    crate::error_map::to_wire_string(&crate::error_map::map_error_text(op, raw))
+}
 
 /// What the SPA shows on the status page. Returned from
 /// [`cmd_status`]. All fields are JSON-friendly primitives so the
@@ -246,10 +260,67 @@ pub(crate) fn reconcile_reload_pending_with_daemon_and_invites(
     }
 }
 
+const APP_MODE_UNKNOWN: u8 = 0;
+const APP_MODE_IDLE: u8 = 1;
+const APP_MODE_GUEST: u8 = 2;
+const APP_MODE_SIGNED_IN: u8 = 3;
+const APP_MODE_REAUTH_REQUIRED: u8 = 4;
+
+static CACHED_APP_MODE: AtomicU8 = AtomicU8::new(APP_MODE_UNKNOWN);
+
+fn encode_app_mode_str(mode: &str) -> u8 {
+    match mode {
+        "idle" => APP_MODE_IDLE,
+        "guest" => APP_MODE_GUEST,
+        "signedIn" => APP_MODE_SIGNED_IN,
+        "reauthRequired" => APP_MODE_REAUTH_REQUIRED,
+        _ => APP_MODE_UNKNOWN,
+    }
+}
+
+fn set_cached_app_mode_str(mode: &str) {
+    CACHED_APP_MODE.store(encode_app_mode_str(mode), Ordering::Release);
+}
+
+pub(crate) fn consent_poll_needs_mode_probe() -> bool {
+    CACHED_APP_MODE.load(Ordering::Acquire) == APP_MODE_UNKNOWN
+}
+
+pub(crate) fn should_skip_consent_poll_for_mode(mode_code: u8) -> bool {
+    matches!(mode_code, APP_MODE_IDLE | APP_MODE_REAUTH_REQUIRED)
+}
+
+pub(crate) fn should_skip_consent_poll() -> bool {
+    should_skip_consent_poll_for_mode(CACHED_APP_MODE.load(Ordering::Acquire))
+}
+
+pub(crate) fn update_app_mode_from_node_status(node: Option<&NodeStatus>) {
+    let Some(st) = node else {
+        return;
+    };
+    let code = if daemon_needs_reauth(st) {
+        APP_MODE_REAUTH_REQUIRED
+    } else if is_daemon_standby(st) || is_retired_daemon_still_alive(st) {
+        if st.orgs.iter().any(|o| o.temporary) {
+            APP_MODE_GUEST
+        } else {
+            APP_MODE_IDLE
+        }
+    } else if is_node_invited_only(st) {
+        APP_MODE_GUEST
+    } else if !st.node_id.is_empty() {
+        APP_MODE_SIGNED_IN
+    } else {
+        APP_MODE_IDLE
+    };
+    CACHED_APP_MODE.store(code, Ordering::Release);
+}
+
 /// Convenience wrapper when only [`NodeStatus`] is available (e.g. tray status
 /// poll); topology expectations that require [`localapi::InvitationsInfo`]
 /// stay pending until confirmed by an invitations-aware reconcile.
 pub(crate) fn reconcile_reload_pending_with_daemon(node: Option<&NodeStatus>) -> bool {
+    update_app_mode_from_node_status(node);
     reconcile_reload_pending_with_daemon_and_invites(node, None)
 }
 
@@ -317,12 +388,14 @@ pub(crate) fn is_retired_daemon_still_alive(node: &NodeStatus) -> bool {
 
 /// Whether a live daemon is authorized to serve personal-org data (Devices,
 /// Mesh, GPU fleet/users, personal web/globe). Fails closed on standby,
-/// invited-only, empty node identity, or a retiring daemon pending reload.
+/// invited-only, empty node identity, reauth-required attention, or a retiring
+/// daemon pending reload.
 pub(crate) fn is_personal_access_allowed(node: &NodeStatus) -> bool {
     !is_daemon_standby(node)
         && !node.node_id.is_empty()
         && !is_node_invited_only(node)
         && !is_retired_daemon_still_alive(node)
+        && !daemon_needs_reauth(node)
 }
 
 /// Authoritative active personal `device_id` (`agent_id` / `node_id`) from a
@@ -877,13 +950,9 @@ pub async fn cmd_ping(
     timeout_ms: Option<u64>,
     prefer_v6: Option<bool>,
 ) -> Result<PingResult, String> {
-    let mut client = localapi::connect().await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "device service not running".to_string()
-        } else {
-            format!("connecting to the device service: {e}")
-        }
-    })?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("ping", &e))?;
     let (overlay_ip, rtt_ms) = client
         .ping(
             &target,
@@ -891,7 +960,7 @@ pub async fn cmd_ping(
             prefer_v6.unwrap_or(false),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| gui_io_err("ping", &e))?;
     Ok(PingResult { overlay_ip, rtt_ms })
 }
 
@@ -906,16 +975,29 @@ pub async fn cmd_enroll(
     device_name: String,
 ) -> Result<StatusReport, String> {
     let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
-    let _ = enroll_with_token(server, token, device_name, false).await?;
+    let _ = enroll_with_token(server, token, device_name, false)
+        .await
+        .map_err(|e| gui_text_err("enroll", &e))?;
     clear_retired_personal_guard();
     if localapi::connect().await.is_ok() {
-        reload_running_daemon("enrollment changed").await?;
+        reload_running_daemon("enrollment changed")
+            .await
+            .map_err(|e| gui_text_err("enroll", &e))?;
     }
+    let _ = upsert_active_profile_from_desktop(None, None, None, None).await;
     clear_reload_pending();
     bump_auth_epoch();
     bump_auth_revision();
     crate::tray::wake_account_watch();
-    Ok(cmd_status().await)
+    let status = cmd_status().await;
+    let mode = compute_app_mode(
+        &status,
+        needs_reauth_from_attention(status.attention.as_deref(), status.attention_reason.as_deref()),
+        false,
+        usize::from(status.has_invitations),
+    );
+    set_cached_app_mode_str(mode);
+    Ok(status)
 }
 
 /// Active account-lifecycle operation shown in [`AccountStateSnapshot`].
@@ -946,6 +1028,38 @@ pub struct AccountIdentity {
     pub agent_id: String,
 }
 
+/// Tailscale-style saved account profile summary exposed to the UI and tray.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedProfileSummary {
+    pub profile_id: String,
+    pub label: String,
+    pub email: Option<String>,
+    pub tenant_id: String,
+    pub org_name: Option<String>,
+    pub server_url: String,
+    pub server_host: String,
+    pub node_id: Option<String>,
+    pub device_name: Option<String>,
+    pub overlay_ip: Option<String>,
+    pub credential_state: String, // "active" | "signedOut" | "reauthRequired"
+    pub last_used_at_ms: u64,
+    pub has_saved_credentials: bool,
+    pub active: bool,
+}
+
+/// Result of [`cmd_profile_switch`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileSwitchResponse {
+    pub switched: bool,
+    pub requires_browser_login: bool,
+    pub active_profile_id: Option<String>,
+    pub server_url: Option<String>,
+    pub reload_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_error: Option<String>,
+    pub snapshot: AccountStateSnapshot,
+}
+
 /// Token-free account state snapshot returned by [`cmd_account_state`] and
 /// emitted via `"meshharbor:auth-changed"` on every transition boundary.
 #[derive(Debug, Clone, Serialize)]
@@ -963,6 +1077,12 @@ pub struct AccountStateSnapshot {
     pub pending_verification_url: Option<String>,
     pub pending_browser_open_failed: bool,
     pub reload_pending: bool,
+    pub mode: String, // "idle" | "guest" | "signedIn" | "reauthRequired"
+    pub connection_state: String, // "idle" | "starting" | "connected" | "reconnecting" | "offline" | "reauthRequired"
+    pub active_profile_id: Option<String>,
+    pub profile_generation: u64,
+    pub saved_profiles: Vec<SavedProfileSummary>,
+    pub guest_invite_count: usize,
 }
 
 struct PendingLogin {
@@ -972,6 +1092,7 @@ struct PendingLogin {
     op_id: u64,
     op_label: String,
     kind: String, // "sign_in" | "switch"
+    device_name: String,
 }
 
 static AUTH_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -1242,6 +1363,259 @@ where
     }
 }
 
+fn normalize_profile_credential_state(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "signedout" | "signed_out" => "signedOut".to_string(),
+        "reauthrequired" | "reauth_required" => "reauthRequired".to_string(),
+        _ => "active".to_string(),
+    }
+}
+
+pub(crate) fn server_host_from_url(raw: &str) -> String {
+    let canonical = profiles::canonicalize_server_url(raw);
+    if let Ok(parsed) = tauri::Url::parse(&canonical)
+        && let Some(host) = parsed.host_str()
+    {
+        return match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+    }
+    canonical
+        .split("://")
+        .nth(1)
+        .unwrap_or(&canonical)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Sort saved profiles deterministically: active first, then `last_used_at_ms`
+/// descending, then `profile_id` ascending.
+pub(crate) fn sort_saved_profiles(profiles_list: &mut [SavedProfileSummary]) {
+    profiles_list.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.last_used_at_ms.cmp(&a.last_used_at_ms))
+            .then_with(|| a.profile_id.cmp(&b.profile_id))
+    });
+}
+
+fn summary_from_local_profile(p: localapi::LocalProfileSummary) -> SavedProfileSummary {
+    let server_url = profiles::canonicalize_server_url(&p.server_url);
+    let server_host = server_host_from_url(&server_url);
+    SavedProfileSummary {
+        profile_id: p.profile_id,
+        label: p.label,
+        email: p.email,
+        tenant_id: p.tenant_id,
+        org_name: p.org_name,
+        server_url,
+        server_host,
+        node_id: p.node_id,
+        device_name: p.device_name,
+        overlay_ip: p.overlay_ip,
+        credential_state: normalize_profile_credential_state(&p.credential_state),
+        last_used_at_ms: p.last_used_at_ms,
+        has_saved_credentials: p.has_saved_credentials,
+        active: p.active,
+    }
+}
+
+fn summary_from_manifest_record(
+    rec: profiles::SavedProfileRecord,
+    active_id: Option<&str>,
+) -> SavedProfileSummary {
+    let server_url = profiles::canonicalize_server_url(&rec.server_url);
+    let server_host = server_host_from_url(&server_url);
+    let active = active_id == Some(rec.profile_id.as_str());
+    SavedProfileSummary {
+        profile_id: rec.profile_id,
+        label: rec.label,
+        email: rec.email,
+        tenant_id: rec.tenant_id,
+        org_name: rec.org_name,
+        server_url,
+        server_host,
+        node_id: rec.node_id,
+        device_name: rec.device_name,
+        overlay_ip: rec.overlay_ip,
+        credential_state: rec.credential_state.as_str().to_string(),
+        last_used_at_ms: rec.last_used_at_ms,
+        has_saved_credentials: rec.has_saved_credentials,
+        active,
+    }
+}
+
+fn summaries_from_manifest(
+    manifest: profiles::ProfileManifest,
+) -> (Option<String>, u64, Vec<SavedProfileSummary>) {
+    let active_id = manifest.active_profile_id.clone();
+    let generation = manifest.generation;
+    let mut items: Vec<SavedProfileSummary> = profiles::sorted_profiles(&manifest)
+        .into_iter()
+        .map(|rec| summary_from_manifest_record(rec, active_id.as_deref()))
+        .collect();
+    sort_saved_profiles(&mut items);
+    (active_id, generation, items)
+}
+
+fn load_profiles_from_local_manifest_blocking() -> (Option<String>, u64, Vec<SavedProfileSummary>) {
+    let is_scm = probe_service_state().0 == "scmService";
+    let Ok(path) = active_config_path(is_scm) else {
+        return (None, 0, Vec::new());
+    };
+    match profiles::load_manifest_for_config(&path) {
+        Ok(manifest) => summaries_from_manifest(manifest),
+        Err(_) => (None, 0, Vec::new()),
+    }
+}
+
+async fn load_profiles_state_from_client(
+    client: &mut localapi::Client,
+) -> Result<(Option<String>, u64, Vec<SavedProfileSummary>), std::io::Error> {
+    let view = client.profile_list().await?;
+    let mut items: Vec<SavedProfileSummary> = view
+        .profiles
+        .into_iter()
+        .map(summary_from_local_profile)
+        .collect();
+    sort_saved_profiles(&mut items);
+    Ok((view.active_profile_id, view.generation, items))
+}
+
+async fn load_profiles_state_best_effort() -> (Option<String>, u64, Vec<SavedProfileSummary>) {
+    match localapi::connect().await {
+        Ok(mut client) => match load_profiles_state_from_client(&mut client).await {
+            Ok(res) => return res,
+            Err(e) if is_unknown_variant_error(&e) => {}
+            Err(_) => return (None, 0, Vec::new()),
+        },
+        Err(e) => {
+            let kind = e.kind();
+            let allow_local = tokio::task::spawn_blocking(move || {
+                can_use_stopped_user_local_fallback_kind(kind)
+            })
+            .await
+            .unwrap_or(false);
+            if !allow_local {
+                return (None, 0, Vec::new());
+            }
+        }
+    }
+    tokio::task::spawn_blocking(load_profiles_from_local_manifest_blocking)
+        .await
+        .unwrap_or_else(|_| (None, 0, Vec::new()))
+}
+
+async fn upsert_active_profile_from_desktop(
+    email: Option<String>,
+    subject_id: Option<String>,
+    org_name: Option<String>,
+    overlay_ip: Option<String>,
+) -> Option<String> {
+    let email_c = email.clone();
+    let subject_c = subject_id.clone();
+    let org_c = org_name.clone();
+    let ip_c = overlay_ip.clone();
+    let local_id = tokio::task::spawn_blocking(move || {
+        let is_scm = probe_service_state().0 == "scmService";
+        let path = active_config_path(is_scm).ok()?;
+        if !path.exists() {
+            return None;
+        }
+        let cfg = config::load(&path).ok()?;
+        if cfg.is_standby() || cfg.agent_token.trim().is_empty() {
+            return None;
+        }
+        let markers = meshharbor_node_core::device_invite::read_markers(&path);
+        if is_marked_temporary(&markers, &cfg.agent_id, true) {
+            return None;
+        }
+        profiles::upsert_active_from_config(&path, &cfg, email_c, subject_c, org_c, ip_c)
+            .ok()
+            .and_then(|m| m.active_profile_id)
+    })
+    .await
+    .ok()
+    .flatten();
+    if local_id.is_some() {
+        return local_id;
+    }
+    // On root/SYSTEM installs (e.g. macOS/Linux `/etc/meshharbor`), query the
+    // daemon's profile list to resolve the newly active profile ID.
+    if let Ok(mut client) = localapi::connect().await
+        && let Ok(view) = client.profile_list().await
+    {
+        return view.active_profile_id;
+    }
+    None
+}
+
+/// Authoritative 4-state app mode derivation with strict precedence:
+/// `reauthRequired` > `signedIn` > `guest` > `idle`.
+pub(crate) fn compute_app_mode(
+    status: &StatusReport,
+    needs_reauth: bool,
+    signing_out: bool,
+    guest_invite_count: usize,
+) -> &'static str {
+    if status.personal_enrolled && needs_reauth && !signing_out {
+        "reauthRequired"
+    } else if status.personal_enrolled && !needs_reauth && !signing_out {
+        "signedIn"
+    } else if !signing_out
+        && (status.has_invitations
+            || guest_invite_count > 0
+            || (status.enrolled && !status.personal_enrolled))
+    {
+        "guest"
+    } else {
+        "idle"
+    }
+}
+
+pub(crate) fn compute_connection_state(
+    mode: &str,
+    status: &StatusReport,
+    daemon_connected: Option<bool>,
+    operation: Option<&AuthOperationState>,
+    reload_pending: bool,
+) -> &'static str {
+    if mode == "reauthRequired" {
+        return "reauthRequired";
+    }
+    let applying = operation.is_some_and(|op| op.stage == "applying");
+    if mode == "idle" {
+        return if applying || reload_pending {
+            "starting"
+        } else {
+            "idle"
+        };
+    }
+    if applying || reload_pending {
+        return "starting";
+    }
+    match daemon_connected {
+        Some(true) => "connected",
+        Some(false) => {
+            if status.service_running {
+                "reconnecting"
+            } else {
+                "offline"
+            }
+        }
+        None => {
+            if status.service_running {
+                "starting"
+            } else {
+                "offline"
+            }
+        }
+    }
+}
+
 pub(crate) fn build_account_state_snapshot_from(
     status: StatusReport,
     cached_email: Option<String>,
@@ -1288,6 +1662,39 @@ pub(crate) fn build_account_state_snapshot_full(
     pending_browser: PendingBrowserApproval,
     reload_pending: bool,
 ) -> AccountStateSnapshot {
+    let daemon_connected = status.service_running.then_some(true);
+    let guest_invite_count = usize::from(status.has_invitations);
+    build_account_state_snapshot_detailed(
+        status,
+        cached_email,
+        revision,
+        auth_epoch,
+        operation,
+        pending_browser,
+        reload_pending,
+        daemon_connected,
+        None,
+        0,
+        Vec::new(),
+        guest_invite_count,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_account_state_snapshot_detailed(
+    status: StatusReport,
+    cached_email: Option<String>,
+    revision: u64,
+    auth_epoch: u64,
+    operation: Option<AuthOperationState>,
+    pending_browser: PendingBrowserApproval,
+    reload_pending: bool,
+    daemon_connected: Option<bool>,
+    mut active_profile_id: Option<String>,
+    profile_generation: u64,
+    mut saved_profiles: Vec<SavedProfileSummary>,
+    guest_invite_count: usize,
+) -> AccountStateSnapshot {
     let signing_out = operation.as_ref().is_some_and(|op| op.kind == "sign_out");
     let awaiting_browser = operation
         .as_ref()
@@ -1297,15 +1704,47 @@ pub(crate) fn build_account_state_snapshot_full(
         status.attention_reason.as_deref(),
     );
     let signed_in = status.personal_enrolled && !signing_out && !needs_reauth;
+    let mode = compute_app_mode(&status, needs_reauth, signing_out, guest_invite_count).to_string();
+    let connection_state = compute_connection_state(
+        &mode,
+        &status,
+        daemon_connected,
+        operation.as_ref(),
+        reload_pending,
+    )
+    .to_string();
     let phase = if operation.is_some() {
         "applying".to_string()
-    } else if status.personal_enrolled && needs_reauth {
+    } else if mode == "reauthRequired" {
         "reauthRequired".to_string()
     } else {
         "ready".to_string()
     };
 
-    let (account, identity_key, config_generation) = if signed_in {
+    if signing_out {
+        active_profile_id = None;
+    }
+    if active_profile_id.is_none() && !signing_out {
+        active_profile_id = saved_profiles
+            .iter()
+            .find(|p| p.active)
+            .map(|p| p.profile_id.clone());
+    }
+    if mode == "reauthRequired"
+        && let Some(ref active_id) = active_profile_id
+    {
+        for p in &mut saved_profiles {
+            if &p.profile_id == active_id && p.credential_state == "active" {
+                p.credential_state = "reauthRequired".to_string();
+            }
+        }
+    }
+    sort_saved_profiles(&mut saved_profiles);
+
+    // Keep AccountIdentity display metadata populated during BOTH `signedIn` AND
+    // `reauthRequired` so the recovery card shows which org/email lost access.
+    let show_account_identity = signed_in || mode == "reauthRequired";
+    let account = if show_account_identity {
         let server_url = status
             .server_url
             .as_deref()
@@ -1320,20 +1759,30 @@ pub(crate) fn build_account_state_snapshot_full(
             .trim()
             .to_string();
         let agent_id = status.agent_id.as_deref().unwrap_or("").trim().to_string();
-        let key = if !server_url.is_empty() && !tenant_id.is_empty() && !agent_id.is_empty() {
-            Some(format!("{server_url}|{tenant_id}|{agent_id}"))
-        } else {
-            None
-        };
-        let identity = AccountIdentity {
-            email: cached_email,
+        let fallback_email = cached_email.or_else(|| {
+            active_profile_id
+                .as_deref()
+                .and_then(|aid| saved_profiles.iter().find(|p| p.profile_id == aid))
+                .and_then(|p| p.email.clone())
+        });
+        Some(AccountIdentity {
+            email: fallback_email,
             server_url,
             tenant_id,
             agent_id,
-        };
-        (Some(identity), key, status.config_generation.clone())
+        })
     } else {
-        (None, None, None)
+        None
+    };
+
+    let (identity_key, config_generation) = if signed_in {
+        let key = account.as_ref().and_then(|a| {
+            (!a.server_url.is_empty() && !a.tenant_id.is_empty() && !a.agent_id.is_empty())
+                .then(|| format!("{}|{}|{}", a.server_url, a.tenant_id, a.agent_id))
+        });
+        (key, status.config_generation.clone())
+    } else {
+        (None, None)
     };
 
     let (pending_user_code, pending_verification_url, pending_browser_open_failed) =
@@ -1361,10 +1810,91 @@ pub(crate) fn build_account_state_snapshot_full(
         pending_verification_url,
         pending_browser_open_failed,
         reload_pending,
+        mode,
+        connection_state,
+        active_profile_id,
+        profile_generation,
+        saved_profiles,
+        guest_invite_count,
     }
 }
 
 const SNAPSHOT_EPOCH_MAX_ATTEMPTS: usize = 4;
+
+struct SnapshotReadInputs {
+    status: StatusReport,
+    email: Option<String>,
+    op: Option<AuthOperationState>,
+    pending_browser: PendingBrowserApproval,
+    reload_pending: bool,
+    daemon_connected: Option<bool>,
+    active_profile_id: Option<String>,
+    profile_generation: u64,
+    saved_profiles: Vec<SavedProfileSummary>,
+    guest_invite_count: usize,
+}
+
+async fn build_account_state_snapshot_retry_full<ReadEpoch, ReadRev, ReadInputs, Fut>(
+    read_epoch: ReadEpoch,
+    read_revision: ReadRev,
+    mut read_inputs: ReadInputs,
+) -> AccountStateSnapshot
+where
+    ReadEpoch: Fn() -> u64,
+    ReadRev: Fn() -> u64,
+    ReadInputs: FnMut() -> Fut,
+    Fut: std::future::Future<Output = SnapshotReadInputs>,
+{
+    for attempt in 0..SNAPSHOT_EPOCH_MAX_ATTEMPTS {
+        let epoch_before = read_epoch();
+        let rev_before = read_revision();
+        let inputs = read_inputs().await;
+        let epoch_after = read_epoch();
+        let rev_after = read_revision();
+        if epoch_after == epoch_before && rev_after == rev_before {
+            return build_account_state_snapshot_detailed(
+                inputs.status,
+                inputs.email,
+                rev_before,
+                epoch_before,
+                inputs.op,
+                inputs.pending_browser,
+                inputs.reload_pending,
+                inputs.daemon_connected,
+                inputs.active_profile_id,
+                inputs.profile_generation,
+                inputs.saved_profiles,
+                inputs.guest_invite_count,
+            );
+        }
+        tracing::debug!(
+            epoch_before,
+            epoch_after,
+            rev_before,
+            rev_after,
+            attempt,
+            "auth epoch or revision changed mid-snapshot; retrying"
+        );
+        if attempt + 1 == SNAPSHOT_EPOCH_MAX_ATTEMPTS {
+            // Never stamp stale pre-transition data with a newer epoch or revision.
+            return build_account_state_snapshot_detailed(
+                inputs.status,
+                inputs.email,
+                rev_before,
+                epoch_before,
+                inputs.op,
+                inputs.pending_browser,
+                inputs.reload_pending,
+                inputs.daemon_connected,
+                inputs.active_profile_id,
+                inputs.profile_generation,
+                inputs.saved_profiles,
+                inputs.guest_invite_count,
+            );
+        }
+    }
+    unreachable!()
+}
 
 async fn build_account_state_snapshot_retry<ReadEpoch, ReadRev, ReadInputs, Fut>(
     read_epoch: ReadEpoch,
@@ -1385,76 +1915,109 @@ where
         ),
     >,
 {
-    for attempt in 0..SNAPSHOT_EPOCH_MAX_ATTEMPTS {
-        let epoch_before = read_epoch();
-        let rev_before = read_revision();
-        let (status, email, op, pending_browser, reload_pending) = read_inputs().await;
-        let epoch_after = read_epoch();
-        let rev_after = read_revision();
-        if epoch_after == epoch_before && rev_after == rev_before {
-            return build_account_state_snapshot_full(
+    build_account_state_snapshot_retry_full(read_epoch, read_revision, || {
+        let fut = read_inputs();
+        async move {
+            let (status, email, op, pending_browser, reload_pending) = fut.await;
+            let daemon_connected = status.service_running.then_some(true);
+            let guest_invite_count = usize::from(status.has_invitations);
+            SnapshotReadInputs {
                 status,
                 email,
-                rev_before,
-                epoch_before,
                 op,
                 pending_browser,
                 reload_pending,
-            );
+                daemon_connected,
+                active_profile_id: None,
+                profile_generation: 0,
+                saved_profiles: Vec::new(),
+                guest_invite_count,
+            }
         }
-        tracing::debug!(
-            epoch_before,
-            epoch_after,
-            rev_before,
-            rev_after,
-            attempt,
-            "auth epoch or revision changed mid-snapshot; retrying"
-        );
-        if attempt + 1 == SNAPSHOT_EPOCH_MAX_ATTEMPTS {
-            // Never stamp stale pre-transition data with a newer epoch or revision.
-            return build_account_state_snapshot_full(
-                status,
-                email,
-                rev_before,
-                epoch_before,
-                op,
-                pending_browser,
-                reload_pending,
-            );
-        }
-    }
-    unreachable!()
+    })
+    .await
 }
 
 pub(crate) async fn build_account_state_snapshot() -> AccountStateSnapshot {
-    build_account_state_snapshot_retry(current_auth_epoch, current_auth_revision, || async {
-        let status = cmd_status().await;
-        let op = active_auth_operation();
-        let pending_browser = pending_browser_approval();
-        let reload_pending = is_reload_pending();
-        let signing_out = op.as_ref().is_some_and(|o| o.kind == "sign_out");
-        let active_device_id = status_personal_device_id(&status);
-        let email = if status.personal_enrolled && !signing_out {
-            if let Some(srv) = status.server_url.as_deref() {
-                match crate::user_account::cached_email_for(
-                    Some(srv),
-                    active_device_id.as_deref(),
-                ) {
-                    Some(email) => Some(email),
-                    None => {
-                        crate::user_account::peek_cached_email(srv, active_device_id.as_deref())
+    let snap = build_account_state_snapshot_retry_full(
+        current_auth_epoch,
+        current_auth_revision,
+        || async {
+            let mut status = tokio::task::spawn_blocking(status_report)
+                .await
+                .unwrap_or_else(|_| status_report());
+            let mut daemon_connected: Option<bool> = None;
+            let mut daemon_invites: Option<localapi::InvitationsInfo> = None;
+            let mut daemon_profiles: Option<(Option<String>, u64, Vec<SavedProfileSummary>)> = None;
+            if let Ok(mut client) = localapi::connect().await
+                && let Ok(live) = client.status().await
+            {
+                daemon_connected = Some(live.connected);
+                daemon_invites = client.invitations_list().await.ok();
+                reconcile_status_with_daemon(&mut status, &live, daemon_invites.as_ref());
+                daemon_profiles = load_profiles_state_from_client(&mut client).await.ok();
+            }
+            let (active_profile_id, profile_generation, saved_profiles) = match daemon_profiles {
+                Some(res) => res,
+                None => tokio::task::spawn_blocking(load_profiles_from_local_manifest_blocking)
+                    .await
+                    .unwrap_or_else(|_| (None, 0, Vec::new())),
+            };
+            let guest_invite_count = if let Some(ref inv) = daemon_invites {
+                inv.grants.len()
+            } else if status.has_invitations {
+                tokio::task::spawn_blocking(invitations)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|i| i.grants.len())
+                    .unwrap_or(1)
+            } else {
+                0
+            };
+            let op = active_auth_operation();
+            let pending_browser = pending_browser_approval();
+            let reload_pending = is_reload_pending();
+            let signing_out = op.as_ref().is_some_and(|o| o.kind == "sign_out");
+            let active_device_id = status_personal_device_id(&status);
+            let email = if status.personal_enrolled && !signing_out {
+                if let Some(srv) = status.server_url.as_deref() {
+                    match crate::user_account::cached_email_for(
+                        Some(srv),
+                        active_device_id.as_deref(),
+                    ) {
+                        Some(email) => Some(email),
+                        None => {
+                            crate::user_account::peek_cached_email(
+                                srv,
+                                active_device_id.as_deref(),
+                            )
                             .await
+                        }
                     }
+                } else {
+                    None
                 }
             } else {
                 None
+            };
+            SnapshotReadInputs {
+                status,
+                email,
+                op,
+                pending_browser,
+                reload_pending,
+                daemon_connected,
+                active_profile_id,
+                profile_generation,
+                saved_profiles,
+                guest_invite_count,
             }
-        } else {
-            None
-        };
-        (status, email, op, pending_browser, reload_pending)
-    })
-    .await
+        },
+    )
+    .await;
+    set_cached_app_mode_str(&snap.mode);
+    snap
 }
 
 pub(crate) fn emit_auth_changed<R: tauri::Runtime>(
@@ -1500,6 +2063,525 @@ pub(crate) async fn notify_external_invitation_change<R: tauri::Runtime>(
 #[tauri::command]
 pub async fn cmd_account_state() -> AccountStateSnapshot {
     build_account_state_snapshot().await
+}
+
+#[cfg(unix)]
+fn is_user_owned_config_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if path.starts_with("/etc") || path.starts_with("/Library") || path.starts_with("/var") {
+        return false;
+    }
+    let self_uid = std::fs::metadata("/proc/self")
+        .ok()
+        .map(|m| m.uid())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .and_then(|h| std::fs::metadata(h).ok())
+                .map(|m| m.uid())
+        });
+    let Some(uid) = self_uid else {
+        return false;
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != uid {
+                return false;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                return !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = dir.parent();
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn is_user_owned_config_dir(path: &Path) -> bool {
+    !is_machine_global(path)
+}
+
+fn can_use_stopped_user_local_fallback_kind(kind: std::io::ErrorKind) -> bool {
+    if !matches!(
+        kind,
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    ) {
+        return false;
+    }
+    let (service_kind, service_running) = probe_service_state();
+    if service_running || service_kind == "scmService" {
+        return false;
+    }
+    let Ok(path) = active_config_path(false) else {
+        return false;
+    };
+    !is_machine_global(&path) && is_user_owned_config_dir(&path)
+}
+
+#[tauri::command]
+pub async fn cmd_profiles_list() -> Result<Vec<SavedProfileSummary>, String> {
+    match localapi::connect().await {
+        Ok(mut client) => match load_profiles_state_from_client(&mut client).await {
+            Ok((_, _, items)) => return Ok(items),
+            Err(e) if is_unknown_variant_error(&e) => {}
+            Err(e) => return Err(gui_io_err("profiles_list", &e)),
+        },
+        Err(e) => {
+            let kind = e.kind();
+            let allow_local = tokio::task::spawn_blocking(move || {
+                can_use_stopped_user_local_fallback_kind(kind)
+            })
+            .await
+            .unwrap_or(false);
+            if !allow_local {
+                return Err(gui_io_err("profiles_list", &e));
+            }
+        }
+    }
+    let (_, _, items) = tokio::task::spawn_blocking(load_profiles_from_local_manifest_blocking)
+        .await
+        .map_err(|e| gui_text_err("profiles_list", &e.to_string()))?;
+    Ok(items)
+}
+
+async fn wait_after_profile_switch_settled(
+    old_instance: Option<(u32, Option<u64>)>,
+    expected_node_id: Option<&str>,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    while Instant::now() < deadline {
+        if let Some(st) = daemon_node_status().await {
+            let pid_changed = daemon_instance_changed(&st, old_instance);
+            let node_matches = expected_node_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .is_none_or(|want| {
+                    active_personal_device_id(&st).as_deref() == Some(want) || st.node_id == want
+                });
+            if pid_changed && node_matches && !is_daemon_standby(&st) {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    false
+}
+
+pub(crate) async fn profile_switch_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    profile_id: String,
+    expected_epoch: Option<u64>,
+) -> Result<ProfileSwitchResponse, String> {
+    let clean_id = profile_id.trim().to_string();
+    if clean_id.is_empty() {
+        return Err(gui_err(
+            crate::error_map::CODE_PROFILE_STALE,
+            "profile_switch",
+            false,
+            Some("empty profile_id"),
+        ));
+    }
+    if is_sign_out_in_progress()
+        || active_auth_operation().is_some_and(|op| op.stage == "applying")
+    {
+        return Err(gui_err(
+            crate::error_map::CODE_PROFILE_BUSY,
+            "profile_switch",
+            true,
+            Some("another profile transition is applying"),
+        ));
+    }
+
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+    if expected_epoch.is_some_and(|exp| exp != current_auth_epoch()) {
+        return Err(gui_err(
+            crate::error_map::CODE_PROFILE_STALE,
+            "profile_switch",
+            true,
+            Some("expected_epoch mismatch"),
+        ));
+    }
+
+    let (_, generation, profiles_list) = load_profiles_state_best_effort().await;
+    let Some(target) = profiles_list.into_iter().find(|p| p.profile_id == clean_id) else {
+        return Err(gui_err(
+            crate::error_map::CODE_PROFILE_STALE,
+            "profile_switch",
+            false,
+            Some("target profile not found"),
+        ));
+    };
+
+    if !target.has_saved_credentials || target.credential_state != "active" {
+        let snapshot = build_account_state_snapshot().await;
+        return Ok(ProfileSwitchResponse {
+            switched: false,
+            requires_browser_login: true,
+            active_profile_id: Some(target.profile_id),
+            server_url: Some(target.server_url),
+            reload_pending: false,
+            reload_error: None,
+            snapshot,
+        });
+    }
+
+    if target.active && target.credential_state == "active" {
+        let snapshot = build_account_state_snapshot().await;
+        return Ok(ProfileSwitchResponse {
+            switched: false,
+            requires_browser_login: false,
+            active_profile_id: Some(target.profile_id),
+            server_url: Some(target.server_url),
+            reload_pending: is_reload_pending(),
+            reload_error: None,
+            snapshot,
+        });
+    }
+
+    let op_id = next_auth_op_seq();
+    let op = AuthOperationState {
+        op_id,
+        id: format!("switch-{op_id}"),
+        kind: "switch".to_string(),
+        stage: "applying".to_string(),
+    };
+    let mut op_guard = OperationGuard::acquire(op);
+    bump_auth_revision();
+    let applying_snap = build_account_state_snapshot().await;
+    emit_auth_changed(app, &applying_snap);
+    crate::tray::wake_account_watch();
+
+    let old_instance = daemon_node_status()
+        .await
+        .and_then(|st| st.pid.map(|p| (p, st.started_at_ms)));
+
+    let switch_res: Result<bool, String> = match localapi::connect().await {
+        Ok(mut client) => match client.profile_switch(&target.profile_id, Some(generation)).await {
+            Ok(res) => Ok(res.restart_triggered),
+            Err(e) if is_localapi_transport_disconnect(&e) => {
+                drop(client);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let confirmed = load_profiles_state_best_effort()
+                    .await
+                    .0
+                    .as_deref()
+                    == Some(target.profile_id.as_str());
+                if confirmed {
+                    Ok(true)
+                } else {
+                    Err(gui_io_err("profile_switch", &e))
+                }
+            }
+            Err(e) => {
+                let raw = format_localapi_error(&e);
+                if is_invite_elevation_required_error(&raw) {
+                    Err(gui_err(
+                        crate::error_map::CODE_ADMIN_REQUIRED,
+                        "profile_switch",
+                        false,
+                        Some(&raw),
+                    ))
+                } else {
+                    Err(gui_io_err("profile_switch", &e))
+                }
+            }
+        },
+        Err(e) => {
+            let kind = e.kind();
+            let pid_local = target.profile_id.clone();
+            let activated = tokio::task::spawn_blocking(move || -> Result<(), Option<String>> {
+                if !can_use_stopped_user_local_fallback_kind(kind) {
+                    return Err(None);
+                }
+                let path = active_config_path(false).map_err(Some)?;
+                let (_manifest, _secret) =
+                    profiles::activate_profile_in_config(&path, &pid_local, Some(generation))
+                        .map_err(|err| Some(err.to_string()))?;
+                let _ = run_service_start();
+                Ok(())
+            })
+            .await
+            .map_err(|err| gui_text_err("profile_switch", &err.to_string()))?;
+            match activated {
+                Ok(()) => Ok(true),
+                Err(Some(local_err)) => Err(gui_text_err("profile_switch", &local_err)),
+                Err(None) => Err(gui_io_err("profile_switch", &e)),
+            }
+        }
+    };
+
+    let restart_triggered = match switch_res {
+        Ok(rt) => rt,
+        Err(err) => {
+            op_guard.clear_now();
+            bump_auth_revision();
+            let snap = build_account_state_snapshot().await;
+            emit_auth_changed(app, &snap);
+            crate::tray::wake_account_watch();
+            return Err(err);
+        }
+    };
+
+    invalidate_pending_login_op();
+    let _ = LOGIN.lock().await.take();
+    clear_retired_personal_guard();
+    bump_auth_epoch();
+    crate::account_window::close_all_auth_windows(app);
+    let _ = crate::user_account::activate_profile_session(
+        &target.server_url,
+        &target.profile_id,
+        target.node_id.as_deref(),
+    )
+    .await;
+
+    let (reload_pending, reload_error) = reconcile_profile_switch_reload_with(
+        restart_triggered,
+        old_instance,
+        target.node_id.clone(),
+        || reload_running_daemon("switching active profile"),
+        || wait_after_profile_switch_settled(old_instance, target.node_id.as_deref()),
+    )
+    .await;
+
+    let _ = op_guard.clear_now();
+    bump_auth_revision();
+    crate::tray::wake_account_watch();
+    let snapshot = build_account_state_snapshot().await;
+    emit_auth_changed(app, &snapshot);
+    Ok(ProfileSwitchResponse {
+        switched: true,
+        requires_browser_login: false,
+        active_profile_id: Some(target.profile_id),
+        server_url: Some(target.server_url),
+        reload_pending,
+        reload_error,
+        snapshot,
+    })
+}
+
+async fn reconcile_profile_switch_reload_with<TriggerF, TriggerFut, WaitF, WaitFut>(
+    restart_triggered: bool,
+    old_instance: Option<(u32, Option<u64>)>,
+    expected_agent_id: Option<String>,
+    trigger_restart: TriggerF,
+    wait_settled: WaitF,
+) -> (bool, Option<String>)
+where
+    TriggerF: FnOnce() -> TriggerFut,
+    TriggerFut: std::future::Future<Output = Result<(), String>>,
+    WaitF: FnOnce() -> WaitFut,
+    WaitFut: std::future::Future<Output = bool>,
+{
+    let exp = PendingReloadExpectation {
+        old_pid: old_instance.map(|(p, _)| p),
+        old_started_at_ms: old_instance.and_then(|(_, s)| s),
+        expected_agent_id,
+        ..PendingReloadExpectation::default()
+    };
+    set_reload_pending(exp);
+
+    if !restart_triggered
+        && let Err(err) = trigger_restart().await
+    {
+        return (true, Some(err));
+    }
+
+    if wait_settled().await {
+        clear_reload_pending();
+        (false, None)
+    } else {
+        (
+            true,
+            Some(
+                "Profile switched on disk, but the device service has not finished reloading yet."
+                    .to_string(),
+            ),
+        )
+    }
+}
+
+#[tauri::command]
+pub async fn cmd_profile_switch(
+    app: tauri::AppHandle,
+    profile_id: String,
+    expected_epoch: Option<u64>,
+) -> Result<ProfileSwitchResponse, String> {
+    profile_switch_impl(&app, profile_id, expected_epoch).await
+}
+
+/// Tray-callable entrypoint for 1-click Tailscale-style account switching.
+pub(crate) fn switch_profile_from_tray<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    profile_id: String,
+) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        use tauri::{Emitter, Manager};
+        match profile_switch_impl(&app_handle, profile_id, None).await {
+            Ok(resp) if resp.requires_browser_login => {
+                let _ = app_handle.emit(
+                    "meshharbor:profile-requires-signin",
+                    serde_json::json!({
+                        "profile_id": resp.active_profile_id,
+                        "server_url": resp.server_url,
+                    }),
+                );
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.eval("window.location.hash = '#/overview'");
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                crate::tray::report_ui_error(err);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn cmd_profile_delete(
+    app: tauri::AppHandle,
+    profile_id: String,
+) -> Result<AccountStateSnapshot, String> {
+    let clean_id = profile_id.trim().to_string();
+    if clean_id.is_empty() {
+        return Err(gui_err(
+            crate::error_map::CODE_PROFILE_STALE,
+            "profile_delete",
+            false,
+            Some("empty profile_id"),
+        ));
+    }
+    if is_sign_out_in_progress()
+        || active_auth_operation().is_some_and(|op| op.stage == "applying")
+    {
+        return Err(gui_err(
+            crate::error_map::CODE_PROFILE_BUSY,
+            "profile_delete",
+            true,
+            Some("another profile transition is applying"),
+        ));
+    }
+
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+    let (active_id, _, profiles_list) = load_profiles_state_best_effort().await;
+    let Some(target) = profiles_list.into_iter().find(|p| p.profile_id == clean_id) else {
+        return Err(gui_err(
+            crate::error_map::CODE_PROFILE_STALE,
+            "profile_delete",
+            false,
+            Some("target profile not found"),
+        ));
+    };
+    if target.active || active_id.as_deref() == Some(target.profile_id.as_str()) {
+        return Err(gui_err(
+            crate::error_map::CODE_NOT_ALLOWED,
+            "profile_delete",
+            false,
+            Some("cannot delete the active profile"),
+        ));
+    }
+
+    let deleted = match localapi::connect().await {
+        Ok(mut client) => match client.profile_delete(&target.profile_id).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let raw = format_localapi_error(&e);
+                if is_invite_elevation_required_error(&raw) {
+                    Err(gui_err(
+                        crate::error_map::CODE_ADMIN_REQUIRED,
+                        "profile_delete",
+                        false,
+                        Some(&raw),
+                    ))
+                } else {
+                    Err(gui_io_err("profile_delete", &e))
+                }
+            }
+        },
+        Err(e) => {
+            let kind = e.kind();
+            let pid_local = target.profile_id.clone();
+            let deleted_local =
+                tokio::task::spawn_blocking(move || -> Result<(), Option<String>> {
+                    if !can_use_stopped_user_local_fallback_kind(kind) {
+                        return Err(None);
+                    }
+                    let path = active_config_path(false).map_err(Some)?;
+                    profiles::delete_saved_profile(&path, &pid_local)
+                        .map_err(|err| Some(err.to_string()))?;
+                    Ok(())
+                })
+                .await
+                .map_err(|err| gui_text_err("profile_delete", &err.to_string()))?;
+            match deleted_local {
+                Ok(()) => Ok(()),
+                Err(Some(local_err)) => Err(gui_text_err("profile_delete", &local_err)),
+                Err(None) => Err(gui_io_err("profile_delete", &e)),
+            }
+        }
+    };
+    deleted?;
+
+    let _ = crate::user_account::clear_profile_vault_session(
+        &target.server_url,
+        &target.profile_id,
+    )
+    .await;
+    bump_auth_revision();
+    crate::tray::wake_account_watch();
+    let snapshot = build_account_state_snapshot().await;
+    emit_auth_changed(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn cmd_ui_appearance_get() -> String {
+    desktop_state::ui_appearance()
+}
+
+#[tauri::command]
+pub fn cmd_ui_appearance_set(app: tauri::AppHandle, mode: String) -> Result<String, String> {
+    use tauri::Emitter;
+    let saved = desktop_state::set_ui_appearance(&mode)
+        .map_err(|e| gui_text_err("ui_appearance_set", &e))?;
+    let _ = app.emit("meshharbor:appearance", &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn cmd_default_server_get() -> Option<String> {
+    desktop_state::default_server_url()
+}
+
+#[tauri::command]
+pub fn cmd_default_server_set(url: Option<String>) -> Result<Option<String>, String> {
+    desktop_state::set_default_server_url(url.as_deref()).map_err(|e| {
+        let lower = e.to_ascii_lowercase();
+        if lower.contains("saving the desktop state") || lower.contains("per-user data directory") {
+            gui_text_err("default_server", &e)
+        } else {
+            gui_err(
+                crate::error_map::CODE_SERVER_URL_INVALID,
+                "default_server",
+                false,
+                Some(&e),
+            )
+        }
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -1612,26 +2694,28 @@ fn is_elevation_launcher_error(err_msg: &str) -> bool {
 
 fn format_elevated_invite_error(err_msg: &str, fallback: impl FnOnce() -> String) -> String {
     if is_elevation_cancelled_error(err_msg) {
-        return "Administrator approval was cancelled.".to_string();
+        return gui_err(
+            crate::error_map::CODE_CANCELLED,
+            "invite",
+            false,
+            Some(err_msg),
+        );
     }
     let trimmed = err_msg.trim();
     if trimmed.is_empty() || is_elevation_launcher_error(trimmed) {
         return fallback();
     }
-    trimmed.to_string()
+    gui_text_err("invite", trimmed)
 }
 
 fn format_join_elevation_fallback_for_os(code: &str, is_windows: bool) -> String {
-    let clean_code = code.trim();
-    if is_windows {
-        format!(
-            "Administrator rights are required to accept an invitation on a system-installed device. Please approve the Windows Administrator (UAC) prompt, or run `mh join {clean_code}` in an Administrator terminal."
-        )
-    } else {
-        format!(
-            "Administrator rights are required to accept an invitation on a system-installed device. Run `sudo mh join {clean_code}` in a terminal."
-        )
-    }
+    let _ = (code, is_windows);
+    gui_err(
+        crate::error_map::CODE_ADMIN_REQUIRED,
+        "join",
+        false,
+        Some("administrator approval required to accept invitation"),
+    )
 }
 
 fn format_join_elevation_fallback(code: &str) -> String {
@@ -1643,15 +2727,13 @@ fn format_invite_features_elevation_fallback_for_os(
     features: &str,
     is_windows: bool,
 ) -> String {
-    if is_windows {
-        format!(
-            "Administrator rights are required to expand invitation permissions on a system-installed device. Please approve the Windows Administrator (UAC) prompt, or run `mh invite-features --invite {invite_id} --features {features}` in an Administrator terminal."
-        )
-    } else {
-        format!(
-            "Administrator rights are required to expand invitation permissions on a system-installed device. Run `sudo mh invite-features --invite {invite_id} --features {features}` in a terminal."
-        )
-    }
+    let _ = (invite_id, features, is_windows);
+    gui_err(
+        crate::error_map::CODE_ADMIN_REQUIRED,
+        "invite_features",
+        false,
+        Some("administrator approval required to expand invitation features"),
+    )
 }
 
 fn format_invite_features_elevation_fallback(invite_id: &str, features: &str) -> String {
@@ -1663,7 +2745,7 @@ fn format_join_localapi_error(e: &impl std::fmt::Display, code: &str) -> String 
     if is_invite_elevation_required_error(&msg) {
         return format_join_elevation_fallback(code);
     }
-    msg
+    gui_text_err("join", &msg)
 }
 
 pub(crate) fn invitations_from_localapi(info: localapi::InvitationsInfo) -> Invitations {
@@ -1711,12 +2793,12 @@ pub async fn cmd_invitations() -> Result<Option<Invitations>, String> {
                     "daemon predates LocalAPI InvitationsList; falling back to local config"
                 );
             }
-            Err(e) => return Err(format_localapi_error(&e)),
+            Err(e) => return Err(gui_io_err("invitations", &e)),
         }
     }
     tokio::task::spawn_blocking(invitations)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| gui_text_err("invitations", &e.to_string()))
 }
 
 /// Structured JSON result of [`cmd_invite_features`], exposing both
@@ -1745,12 +2827,18 @@ pub async fn cmd_invite_features(
     expected_revision: u32,
 ) -> Result<InviteFeaturesOutcome, String> {
     if invite_id.len() != 24 || !invite_id.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("not an invitation id".into());
+        return Err(gui_err(
+            crate::error_map::CODE_INVITE_INVALID,
+            "invite_features",
+            false,
+            Some("not an invitation id"),
+        ));
     }
     let selection = meshharbor_node_core::device_invite::parse_features(&features)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| gui_text_err("invite_features", &e.to_string()))?;
     let selection_str = meshharbor_node_core::device_invite::feature_names(&selection);
-    let features_val = serde_json::to_value(&selection).map_err(|e| e.to_string())?;
+    let features_val = serde_json::to_value(&selection)
+        .map_err(|e| gui_text_err("invite_features", &e.to_string()))?;
     if let Ok(mut client) = localapi::connect().await {
         let old_instance = client
             .status()
@@ -1792,19 +2880,17 @@ pub async fn cmd_invite_features(
                         )
                     })
                     .await
-                    .map_err(|err| format!("Elevated permission update task failed: {err}"))?
+                    .map_err(|err| gui_text_err("invite_features", &err.to_string()))?
                     .map_err(|err| {
                         format_elevated_invite_error(&err, || {
                             format_invite_features_elevation_fallback(&invite_id, &selection_str)
                         })
                     })?;
                     let res: localapi::EditInviteFeaturesResult = serde_json::from_value(val)
-                        .map_err(|err| {
-                            format!("invalid elevated invite-features response: {err}")
-                        })?;
+                        .map_err(|err| gui_text_err("invite_features", &err.to_string()))?;
                     Some(res)
                 } else {
-                    return Err(msg);
+                    return Err(gui_io_err("invite_features", &e));
                 }
             }
         };
@@ -1891,7 +2977,8 @@ pub async fn cmd_invite_features(
         ])
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| gui_text_err("invite_features", &e.to_string()))?
+    .map_err(|e| gui_text_err("invite_features", &e))?;
     bump_auth_revision();
     crate::tray::wake_account_watch();
     let snap = build_account_state_snapshot().await;
@@ -1934,15 +3021,21 @@ pub struct JoinPreview {
 #[tauri::command]
 pub async fn cmd_join_preview(code: String) -> Result<JoinPreview, String> {
     use meshharbor_node_core::device_invite;
-    let code = device_invite::normalize_code(&code)
-        .ok_or_else(|| "An invite code is 8 digits, like 1234-5678.".to_string())?;
+    let code = device_invite::normalize_code(&code).ok_or_else(|| {
+        gui_err(
+            crate::error_map::CODE_INVITE_INVALID,
+            "join_preview",
+            false,
+            Some("invite code must be 8 digits"),
+        )
+    })?;
     // The server this machine already talks to, or the default one.
     let server = server_origin()
         .await
         .unwrap_or_else(|_| meshharbor_node_core::device_login::DEFAULT_SERVER.to_string());
     let p = device_invite::preview(&server, &code)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| gui_text_err("join_preview", &e.to_string()))?;
     let from = match (p.inviter.is_empty(), p.org.is_empty()) {
         (false, false) => format!("{} ({})", p.inviter, p.org),
         (false, true) => p.inviter.clone(),
@@ -2034,10 +3127,16 @@ pub async fn cmd_join(
 ) -> Result<JoinOutcome, String> {
     let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
     let parsed_features = meshharbor_node_core::device_invite::parse_features(&features)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| gui_text_err("join", &e.to_string()))?;
     let features_str = meshharbor_node_core::device_invite::feature_names(&parsed_features);
-    let code = meshharbor_node_core::device_invite::normalize_code(&code)
-        .ok_or_else(|| "An invite code is 8 digits, like 1234-5678.".to_string())?;
+    let code = meshharbor_node_core::device_invite::normalize_code(&code).ok_or_else(|| {
+        gui_err(
+            crate::error_map::CODE_INVITE_INVALID,
+            "join",
+            false,
+            Some("invite code must be 8 digits"),
+        )
+    })?;
     let name = device_name.trim().to_string();
     let server_trimmed = server
         .as_deref()
@@ -2046,7 +3145,8 @@ pub async fn cmd_join(
         .map(str::to_string);
 
     if let Ok(mut client) = localapi::connect().await {
-        let features_val = serde_json::to_value(&parsed_features).map_err(|e| e.to_string())?;
+        let features_val =
+            serde_json::to_value(&parsed_features).map_err(|e| gui_text_err("join", &e.to_string()))?;
         let name_opt = (!name.is_empty()).then_some(name.as_str());
         let join_res: Option<localapi::JoinInviteResult> = match client
             .join_invite(
@@ -2088,12 +3188,12 @@ pub async fn cmd_join(
                         )
                     })
                     .await
-                    .map_err(|err| format!("Elevated join task failed: {err}"))?
+                    .map_err(|err| gui_text_err("join", &err.to_string()))?
                     .map_err(|err| {
                         format_elevated_invite_error(&err, || format_join_elevation_fallback(&code))
                     })?;
                     let res: localapi::JoinInviteResult = serde_json::from_value(val)
-                        .map_err(|err| format!("invalid elevated join response: {err}"))?;
+                        .map_err(|err| gui_text_err("join", &err.to_string()))?;
                     Some(res)
                 } else {
                     return Err(format_join_localapi_error(&e, &code));
@@ -2157,7 +3257,8 @@ pub async fn cmd_join(
         run_daemon_verb_raw(&args)
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| gui_text_err("join", &e.to_string()))?
+    .map_err(|e| gui_text_err("join", &e))?;
 
     let (ok, _stdout, stderr) = cli_res;
     let extract_marker = |prefix: &str| -> Option<serde_json::Value> {
@@ -2244,7 +3345,7 @@ pub async fn cmd_join(
         .unwrap_or("failed")
         .trim_start_matches("Error: ")
         .to_string();
-    Err(err_line)
+    Err(gui_text_err("join", &err_line))
 }
 
 /// Structured result of [`cmd_leave`], exposing honest `reload_pending` status
@@ -2405,7 +3506,12 @@ pub async fn cmd_leave(
     if let Some(id) = &invite_id
         && (id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return Err("not an invitation id".into());
+        return Err(gui_err(
+            crate::error_map::CODE_INVITE_INVALID,
+            "leave_invite",
+            false,
+            Some("not an invitation id"),
+        ));
     }
     let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
     let (old_instance, pre_invite_count) = match localapi::connect().await {
@@ -2661,9 +3767,9 @@ pub async fn cmd_leave(
                 }
 
                 clear_reload_pending();
-                return Err(orig_err);
+                return Err(gui_text_err("leave_invite", &orig_err));
             }
-            Err(e) => return Err(format_localapi_error(&e)),
+            Err(e) => return Err(gui_io_err("leave_invite", &e)),
         }
     }
     tokio::task::spawn_blocking(move || match invite_id {
@@ -2671,7 +3777,8 @@ pub async fn cmd_leave(
         None => run_daemon_verb(&["leave"]),
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| gui_text_err("leave_invite", &e.to_string()))?
+    .map_err(|e| gui_text_err("leave_invite", &e))?;
 
     bump_auth_epoch();
     bump_auth_revision();
@@ -2697,26 +3804,43 @@ fn resolve_login_server_and_personal(
     file_personal: bool,
     live_node: Option<&NodeStatus>,
 ) -> (String, bool) {
+    resolve_login_server_and_personal_with(
+        explicit_server,
+        file_server,
+        file_personal,
+        live_node,
+        false,
+        false,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_login_server_and_personal_with(
+    explicit_server: &str,
+    file_server: Option<String>,
+    file_personal: bool,
+    live_node: Option<&NodeStatus>,
+    is_switch: bool,
+    needs_reauth: bool,
+    active_profile_server: Option<&str>,
+    default_server_pref: Option<&str>,
+) -> (String, bool) {
     use meshharbor_node_core::device_login;
+    let valid_http = |raw: Option<&str>| -> Option<String> {
+        raw.map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    };
     let daemon_server = live_node
         .and_then(|n| n.orgs.iter().find(|o| o.primary))
-        .map(|o| o.server_url.trim().trim_end_matches('/').to_string())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+        .and_then(|o| valid_http(Some(&o.server_url)));
     let daemon_authoritative = live_node.is_some_and(|n| {
         is_daemon_standby(n) || n.system_privileged.or(n.privileged) == Some(true)
     });
-
-    let resolved_server = if !explicit_server.trim().is_empty() {
-        explicit_server.trim().trim_end_matches('/').to_string()
-    } else if let Some(s) = daemon_server {
-        s
-    } else if daemon_authoritative {
-        device_login::DEFAULT_SERVER.to_string()
-    } else if let Some(s) = file_server {
-        s
-    } else {
-        device_login::DEFAULT_SERVER.to_string()
-    };
+    let saved_default = valid_http(default_server_pref);
+    let profile_server = valid_http(active_profile_server);
+    let clean_file_server = valid_http(file_server.as_deref());
 
     let personally_enrolled = live_node
         .and_then(|n| n.personal_enrolled)
@@ -2725,6 +3849,29 @@ fn resolve_login_server_and_personal(
         } else {
             file_personal
         });
+
+    let resolved_server = if !explicit_server.trim().is_empty() {
+        explicit_server.trim().trim_end_matches('/').to_string()
+    } else if needs_reauth && !is_switch {
+        daemon_server
+            .or(profile_server)
+            .or(clean_file_server)
+            .or(saved_default)
+            .unwrap_or_else(|| device_login::DEFAULT_SERVER.to_string())
+    } else if is_switch {
+        saved_default
+            .or(daemon_server)
+            .or(clean_file_server)
+            .unwrap_or_else(|| device_login::DEFAULT_SERVER.to_string())
+    } else if personally_enrolled {
+        daemon_server
+            .or(profile_server)
+            .or(clean_file_server)
+            .or(saved_default)
+            .unwrap_or_else(|| device_login::DEFAULT_SERVER.to_string())
+    } else {
+        saved_default.unwrap_or_else(|| device_login::DEFAULT_SERVER.to_string())
+    };
 
     (resolved_server, personally_enrolled)
 }
@@ -2939,6 +4086,15 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
     let old_instance = live_node
         .as_ref()
         .and_then(|st| st.pid.map(|p| (p, st.started_at_ms)));
+    let (active_profile_id, _, profiles_list) = load_profiles_state_best_effort().await;
+    let outgoing_profile_id = active_profile_id.or_else(|| {
+        old_agent_id.as_deref().and_then(|did| {
+            profiles_list
+                .into_iter()
+                .find(|p| p.node_id.as_deref() == Some(did))
+                .map(|p| p.profile_id)
+        })
+    });
 
     // 1. Mark sign_out applying under an RAII drop guard (blocking concurrent
     //    browser login starts), WITHOUT bumping AUTH_EPOCH, closing windows, or
@@ -2971,65 +4127,91 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
     }
 
     let daemon_retirement = match localapi::connect().await {
-        Ok(mut client) => match client
-            .sign_out_personal(
-                wire_agent_id.as_deref(),
-                wire_server_url.as_deref(),
-                wire_generation.as_deref(),
-            )
-            .await
-        {
-            Ok(res) if res.stale => {
-                drop(client);
-                DaemonRetirement::Stale
-            }
-            Ok(res) => {
-                drop(client);
-                DaemonRetirement::Committed {
-                    restart_needed: res.restart_needed,
-                    restart_triggered: res.restart_triggered,
-                    already_confirmed: false,
-                    initial_reload_error: None,
+        Ok(mut client) => {
+            let rpc_res = match client
+                .sign_out_personal_with_options(
+                    wire_agent_id.as_deref(),
+                    wire_server_url.as_deref(),
+                    wire_generation.as_deref(),
+                    true,
+                )
+                .await
+            {
+                Ok(res) => Ok((res, false)),
+                Err(e) if is_unknown_variant_error(&e) => client
+                    .sign_out_personal(
+                        wire_agent_id.as_deref(),
+                        wire_server_url.as_deref(),
+                        wire_generation.as_deref(),
+                    )
+                    .await
+                    .map(|res| (res, true)),
+                Err(e) => Err(e),
+            };
+            match rpc_res {
+                Ok((res, _used_legacy)) if res.stale => {
+                    drop(client);
+                    DaemonRetirement::Stale
                 }
-            }
-            Err(e) if is_unknown_variant_error(&e) => DaemonRetirement::Failed(
-                "Your MeshHarbor device service is outdated and does not support signing out. Please update the service and try again."
-                    .to_string(),
-            ),
-            Err(e) => {
-                // If the pipe closed mid-reply while the daemon restarted into
-                // standby / invited-only, verify whether retirement committed.
-                drop(client);
-                let err_msg = format_localapi_error(&e);
-                match wait_after_sign_out_verified(true, old_instance).await {
-                    Ok(()) => DaemonRetirement::Committed {
-                        restart_needed: false,
-                        restart_triggered: false,
-                        already_confirmed: true,
+                Ok((mut res, used_legacy)) => {
+                    if used_legacy || res.promoted_temporary {
+                        if let Ok(leave_res) = client.leave_invite(None, true).await {
+                            res.restart_needed = res.restart_needed || leave_res.restart_needed;
+                            res.restart_triggered =
+                                res.restart_triggered || leave_res.restart_triggered;
+                        }
+                    }
+                    drop(client);
+                    DaemonRetirement::Committed {
+                        restart_needed: res.restart_needed,
+                        restart_triggered: res.restart_triggered,
+                        already_confirmed: false,
                         initial_reload_error: None,
-                    },
-                    Err(_) => {
-                        let still_on_disk = tokio::task::spawn_blocking(|| {
-                            let is_scm = probe_service_state().0 == "scmService";
-                            has_personal_enrollment_for(is_scm)
-                        })
-                        .await
-                        .unwrap_or(true);
-                        if !still_on_disk {
-                            // Retirement persisted to disk, but daemon reload hasn't settled yet.
-                            DaemonRetirement::Committed {
-                                restart_needed: false,
-                                restart_triggered: false,
-                                already_confirmed: false,
-                                initial_reload_error: Some(err_msg),
+                    }
+                }
+                Err(e) if is_unknown_variant_error(&e) => DaemonRetirement::Failed(
+                    gui_err(
+                        crate::error_map::CODE_INCOMPATIBLE_SERVICE,
+                        "sign_out",
+                        false,
+                        Some(&e.to_string()),
+                    ),
+                ),
+                Err(e) => {
+                    // If the pipe closed mid-reply while the daemon restarted into
+                    // standby / invited-only, verify whether retirement committed.
+                    drop(client);
+                    let err_msg = gui_io_err("sign_out", &e);
+                    match wait_after_sign_out_verified(true, old_instance).await {
+                        Ok(()) => DaemonRetirement::Committed {
+                            restart_needed: false,
+                            restart_triggered: false,
+                            already_confirmed: true,
+                            initial_reload_error: None,
+                        },
+                        Err(_) => {
+                            let still_on_disk = tokio::task::spawn_blocking(|| {
+                                let is_scm = probe_service_state().0 == "scmService";
+                                has_personal_enrollment_for(is_scm)
+                            })
+                            .await
+                            .unwrap_or(true);
+                            if !still_on_disk {
+                                // Retirement persisted to disk, but daemon reload hasn't settled yet.
+                                DaemonRetirement::Committed {
+                                    restart_needed: false,
+                                    restart_triggered: false,
+                                    already_confirmed: false,
+                                    initial_reload_error: Some(err_msg),
+                                }
+                            } else {
+                                DaemonRetirement::Failed(err_msg)
                             }
-                        } else {
-                            DaemonRetirement::Failed(err_msg)
                         }
                     }
                 }
             }
-        },
+        }
         Err(_) => {
             let has_personal_on_disk = tokio::task::spawn_blocking(|| {
                 let is_scm = probe_service_state().0 == "scmService";
@@ -3038,10 +4220,12 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
             .await
             .unwrap_or(false);
             if has_personal_on_disk {
-                DaemonRetirement::Failed(
-                    "The MeshHarbor device service is not running. Start the service to sign out and disconnect this device."
-                        .to_string(),
-                )
+                DaemonRetirement::Failed(gui_err(
+                    crate::error_map::CODE_SERVICE_UNAVAILABLE,
+                    "sign_out",
+                    true,
+                    Some("service not running during sign_out"),
+                ))
             } else {
                 DaemonRetirement::Committed {
                     restart_needed: false,
@@ -3089,7 +4273,7 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
                 let reconciled = build_account_state_snapshot().await;
                 emit_auth_changed(app, &reconciled);
                 crate::tray::wake_account_watch();
-                return Err(err);
+                return Err(gui_text_err("sign_out", &err));
             }
         };
 
@@ -3105,12 +4289,30 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
             old_pid: old_instance.map(|(p, _)| p),
             old_started_at_ms: old_instance.and_then(|(_, s)| s),
             expect_no_personal: true,
+            expect_standby: true,
             ..PendingReloadExpectation::default()
         });
     }
     let epoch = bump_auth_epoch();
     crate::account_window::close_all_auth_windows(app);
-    let _ = crate::user_account::sign_out_any_known_server(server_hint.as_deref()).await;
+    // Mark active profile SignedOut locally if writable (and daemon hasn't already)
+    // while keeping every other saved profile intact, and clear ONLY the outgoing
+    // profile's OS vault entry.
+    let _ = tokio::task::spawn_blocking(|| {
+        let is_scm = probe_service_state().0 == "scmService";
+        if let Ok(path) = active_config_path(is_scm)
+            && let Ok(manifest) = profiles::load_manifest_for_config(&path)
+            && manifest.active_profile_id.is_some()
+        {
+            let _ = profiles::mark_active_signed_out(&path, true);
+        }
+    })
+    .await;
+    let _ = crate::user_account::sign_out_profile(
+        server_hint.as_deref(),
+        outgoing_profile_id.as_deref(),
+    )
+    .await;
     let rev_committed = bump_auth_revision();
     let immediate = build_account_state_snapshot_from(
         initial_status,
@@ -3161,6 +4363,7 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
     bump_auth_revision();
     crate::tray::wake_account_watch();
     let final_snapshot = build_account_state_snapshot().await;
+    set_cached_app_mode_str(&final_snapshot.mode);
     emit_auth_changed(app, &final_snapshot);
     Ok(SignOutOutcome {
         signed_out: true,
@@ -3207,37 +4410,72 @@ async fn start_browser_auth_impl<R: tauri::Runtime>(
     // Resolve the active service flavour once on the blocking pool so neither
     // a stale cross-flavour Windows config nor an invitation-only (SIAT) active
     // config can misclassify `purpose` as `UserSession` and skip conversion.
-    let (file_server, file_personal, file_has_invitations, can_elevate, file_needs_reauth) =
-        tokio::task::spawn_blocking(move || {
-            let is_scm = probe_service_state().0 == "scmService";
-            let active_path = active_config_path(is_scm).ok();
-            let disk_server = active_path
-                .as_ref()
-                .and_then(|path| config::load(path).ok())
-                .filter(|cfg| !cfg.is_standby())
-                .map(|cfg| cfg.server_url.trim().trim_end_matches('/').to_string())
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
-            let personally_enrolled = has_personal_enrollment_for(is_scm);
-            let file_has_invitations = active_path
-                .as_ref()
-                .and_then(invitations_at)
-                .is_some_and(|inv| !inv.grants.is_empty());
-            let can_elevate = meshharbor_node_core::personal_system::can_current_user_elevate();
-            let attention_info = notify::read_any_attention();
-            let needs_reauth = needs_reauth_from_attention(
-                attention_info.as_ref().map(|_| "attention"),
-                attention_info.as_ref().and_then(|i| i.reason.as_deref()),
-            );
-            (
-                disk_server,
-                personally_enrolled,
-                file_has_invitations,
-                can_elevate,
-                needs_reauth,
-            )
-        })
-        .await
-        .map_err(|e| format!("task join: {e}"))?;
+    let (
+        file_server,
+        file_personal,
+        file_has_invitations,
+        can_elevate,
+        file_needs_reauth,
+        disk_device_name,
+        manifest_active_server,
+        manifest_active_device_name,
+        default_server_pref,
+    ) = tokio::task::spawn_blocking(move || {
+        let is_scm = probe_service_state().0 == "scmService";
+        let active_path = active_config_path(is_scm).ok();
+        let loaded_cfg = active_path
+            .as_ref()
+            .and_then(|path| config::load(path).ok())
+            .filter(|cfg| !cfg.is_standby());
+        let disk_server = loaded_cfg
+            .as_ref()
+            .map(|cfg| cfg.server_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+        let disk_device_name = loaded_cfg
+            .as_ref()
+            .map(|cfg| cfg.machine_name.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let active_prof = active_path
+            .as_ref()
+            .and_then(|path| profiles::load_manifest_for_config(path).ok())
+            .and_then(|manifest| {
+                let aid = manifest.active_profile_id?;
+                manifest.profiles.into_iter().find(|p| p.profile_id == aid)
+            });
+        let manifest_active_server = active_prof
+            .as_ref()
+            .map(|p| p.server_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+        let manifest_active_device_name = active_prof
+            .and_then(|p| p.device_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let personally_enrolled = has_personal_enrollment_for(is_scm);
+        let file_has_invitations = active_path
+            .as_ref()
+            .and_then(invitations_at)
+            .is_some_and(|inv| !inv.grants.is_empty());
+        let can_elevate = meshharbor_node_core::personal_system::can_current_user_elevate();
+        let attention_info = notify::read_any_attention();
+        let needs_reauth = needs_reauth_from_attention(
+            attention_info.as_ref().map(|_| "attention"),
+            attention_info.as_ref().and_then(|i| i.reason.as_deref()),
+        );
+        let default_server_pref = desktop_state::default_server_url();
+        (
+            disk_server,
+            personally_enrolled,
+            file_has_invitations,
+            can_elevate,
+            needs_reauth,
+            disk_device_name,
+            manifest_active_server,
+            manifest_active_device_name,
+            default_server_pref,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join: {e}"))?;
 
     let daemon_reports_reauth = live_node.as_ref().is_some_and(daemon_needs_reauth);
     let daemon_healthy_clears_file_attention = live_node.as_ref().is_some_and(|n| {
@@ -3248,11 +4486,41 @@ async fn start_browser_auth_impl<R: tauri::Runtime>(
     let needs_reauth =
         daemon_reports_reauth || (file_needs_reauth && !daemon_healthy_clears_file_attention);
 
-    let (resolved_server, personally_enrolled) = resolve_login_server_and_personal(
+    let (daemon_active_server, daemon_active_device_name) = if needs_reauth && !is_switch {
+        if let Ok(mut client) = localapi::connect().await
+            && let Ok((_, _, list)) = load_profiles_state_from_client(&mut client).await
+        {
+            let active = list.into_iter().find(|p| p.active);
+            (
+                active.as_ref().map(|p| p.server_url.clone()),
+                active.and_then(|p| p.device_name),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    let active_profile_server = daemon_active_server.or(manifest_active_server);
+
+    let (resolved_server, personally_enrolled) = resolve_login_server_and_personal_with(
         &server,
         file_server,
         file_personal,
         live_node.as_ref(),
+        is_switch,
+        needs_reauth,
+        active_profile_server.as_deref(),
+        default_server_pref.as_deref(),
+    );
+    let effective_device_name = resolve_effective_auth_device_name(
+        &device_name,
+        needs_reauth && !is_switch,
+        daemon_active_device_name
+            .or(manifest_active_device_name)
+            .as_deref(),
+        live_node.as_ref().map(|n| n.name.as_str()),
+        disk_device_name.as_deref(),
     );
     let system_privileged = live_node
         .as_ref()
@@ -3296,7 +4564,7 @@ async fn start_browser_auth_impl<R: tauri::Runtime>(
     crate::tray::wake_account_watch();
 
     let pending = match wait_or_cancelled(
-        device_login::start_with_purpose(&resolved_server, device_name.trim(), purpose),
+        device_login::start_with_purpose(&resolved_server, &effective_device_name, purpose),
         &mut cancel_rx,
     )
     .await
@@ -3358,6 +4626,7 @@ async fn start_browser_auth_impl<R: tauri::Runtime>(
             op_id,
             op_label,
             kind,
+            device_name: effective_device_name,
         });
     }
 
@@ -3638,6 +4907,11 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
     let expected_tenant = (!approved.tenant_id.trim().is_empty())
         .then(|| approved.tenant_id.trim().to_string());
     let replace = entry.replace_existing;
+    let effective_device_name = if device_name.trim().is_empty() {
+        entry.device_name.clone()
+    } else {
+        sanitize_device_name_or_default(&device_name)
+    };
 
     #[derive(Clone, Default)]
     struct SwitchCommitState {
@@ -3687,15 +4961,11 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                     true,
                     || crate::account_window::close_all_auth_windows(&app_commit),
                     || async move {
-                        let _ = crate::user_account::sign_out_any_known_server(
+                        crate::user_account::deactivate_active_session(
                             old_hint_commit
                                 .as_deref()
                                 .or(Some(new_server_commit.as_str())),
                         )
-                        .await;
-                        let _ = crate::user_account::sign_out_any_known_server(Some(
-                            &new_server_commit,
-                        ))
                         .await;
                     },
                     clear_retired_personal_guard,
@@ -3727,7 +4997,7 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                 promote_personal_device_to_system_with(
                     server_for_enroll,
                     enrollment_token,
-                    device_name,
+                    effective_device_name,
                     replace,
                     expected_tenant,
                     on_committed,
@@ -3737,7 +5007,7 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                 enroll_personal_device_user_mode_with(
                     server_for_enroll,
                     enrollment_token,
-                    device_name,
+                    effective_device_name,
                     replace,
                     on_committed,
                 )
@@ -3790,15 +5060,11 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                     outcome.reload_pending,
                     || crate::account_window::close_all_auth_windows(&app_for_teardown),
                     || async move {
-                        let _ = crate::user_account::sign_out_any_known_server(
+                        crate::user_account::deactivate_active_session(
                             old_hint_for_teardown
                                 .as_deref()
                                 .or(Some(new_server_for_teardown.as_str())),
                         )
-                        .await;
-                        let _ = crate::user_account::sign_out_any_known_server(Some(
-                            &new_server_for_teardown,
-                        ))
                         .await;
                     },
                     clear_retired_personal_guard,
@@ -3861,7 +5127,42 @@ async fn wait_browser_auth_impl<R: tauri::Runtime>(
                     None => status_personal_device_id(&cmd_status().await),
                 }
             };
-            crate::user_account::save_login(server_for_save, session, bound_device_id).await
+            let (org_name, overlay_ip) = match localapi::connect().await {
+                Ok(mut c) => {
+                    let ip = c.status().await.ok().and_then(|st| st.overlay_ip);
+                    let org = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        c.devices(
+                            "",
+                            &localapi::DevicesQuery {
+                                page: 1,
+                                per_page: 1,
+                                ..Default::default()
+                            },
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|p| p.org_name);
+                    (org, ip)
+                }
+                Err(_) => (None, None),
+            };
+            let profile_id = upsert_active_profile_from_desktop(
+                Some(session.user.email.clone()),
+                Some(session.user.id.clone()),
+                org_name,
+                overlay_ip,
+            )
+            .await;
+            crate::user_account::save_login_for_profile(
+                server_for_save,
+                profile_id,
+                session,
+                bound_device_id,
+            )
+            .await
         },
         move |access_token| async move {
             meshharbor_node_core::user_session::revoke(&server_for_revoke, &access_token)
@@ -4037,7 +5338,9 @@ pub async fn cmd_login_start(
     server: String,
     device_name: String,
 ) -> Result<LoginStarted, String> {
-    login_start_impl(&app, server, device_name).await
+    login_start_impl(&app, server, device_name)
+        .await
+        .map_err(|e| gui_text_err("login_start", &e))
 }
 
 /// Wait for the browser approval, then enroll exactly as `cmd_enroll` does.
@@ -4053,11 +5356,34 @@ pub(crate) fn login_purpose_for_personal_state(
 
 /// Whether an attention sentinel requires browser re-enrollment (refreshing
 /// revoked/removed device credentials) instead of a user-session-only login.
+///
+/// Only typed auth rejection reasons (`reauth_required`, `token_rejected`,
+/// `device_removed`, `auth_rejected`, `revoked`) or an explicit `REAUTH`
+/// marker trigger re-authentication; ordinary network disconnects, DNS/TLS
+/// failures, and `rollback_failed` NEVER trigger `reauthRequired`.
 pub(crate) fn needs_reauth_from_attention(
     attention: Option<&str>,
     attention_reason: Option<&str>,
 ) -> bool {
-    attention.is_some() && attention_reason != Some("rollback_failed")
+    if let Some(reason) = attention_reason.map(str::trim).filter(|r| !r.is_empty()) {
+        let lower = reason.to_ascii_lowercase();
+        return matches!(
+            lower.as_str(),
+            "reauth_required"
+                | "token_rejected"
+                | "device_removed"
+                | "server_goodbye"
+                | "auth_rejected"
+                | "revoked"
+        );
+    }
+    attention.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed.eq_ignore_ascii_case("REAUTH")
+            || trimmed.to_ascii_uppercase().starts_with("REAUTH:")
+            || trimmed.to_ascii_uppercase().ends_with("/REAUTH")
+            || trimmed.to_ascii_uppercase().ends_with("\\REAUTH")
+    })
 }
 
 /// Whether a live daemon's reported `attention_reason` / `attention_message`
@@ -4134,7 +5460,9 @@ pub async fn cmd_login_cancel(
     app: tauri::AppHandle,
     op_id: Option<u64>,
 ) -> Result<(), String> {
-    login_cancel_impl(&app, op_id).await
+    login_cancel_impl(&app, op_id)
+        .await
+        .map_err(|e| gui_text_err("login_cancel", &e))
 }
 
 #[tauri::command]
@@ -4143,7 +5471,9 @@ pub async fn cmd_login_wait(
     device_name: String,
     op_id: Option<u64>,
 ) -> Result<StatusReport, String> {
-    login_wait_impl(&app, device_name, op_id).await
+    login_wait_impl(&app, device_name, op_id)
+        .await
+        .map_err(|e| gui_text_err("login_wait", &e))
 }
 
 #[tauri::command]
@@ -4151,7 +5481,9 @@ pub async fn cmd_switch_account_start(
     app: tauri::AppHandle,
     device_name: String,
 ) -> Result<LoginStarted, String> {
-    switch_account_start_impl(&app, device_name).await
+    switch_account_start_impl(&app, device_name)
+        .await
+        .map_err(|e| gui_text_err("switch_account_start", &e))
 }
 
 #[tauri::command]
@@ -4160,7 +5492,9 @@ pub async fn cmd_switch_account_wait(
     device_name: String,
     op_id: Option<u64>,
 ) -> Result<AccountStateSnapshot, String> {
-    switch_account_wait_impl(&app, device_name, op_id).await
+    switch_account_wait_impl(&app, device_name, op_id)
+        .await
+        .map_err(|e| gui_text_err("switch_account_wait", &e))
 }
 
 // ─── FR-133: a device changes hands ─────────────────────────────────────
@@ -4267,11 +5601,12 @@ pub(crate) async fn move_start(
     let op_id = next_auth_op_seq();
     let op_label = format!("switch-{op_id}");
     ACTIVE_LOGIN_OP_SEQ.store(op_id, Ordering::Release);
+    let effective_device_name = sanitize_device_name_or_default(&device_name);
     let mut cancel_rx = allocate_login_cancel_token(op_id);
     let pending = wait_or_cancelled(
         meshharbor_node_core::device_login::start_with_purpose(
             &offer.server,
-            device_name.trim(),
+            &effective_device_name,
             meshharbor_node_core::device_login::Purpose::Enrollment,
         ),
         &mut cancel_rx,
@@ -4292,6 +5627,7 @@ pub(crate) async fn move_start(
         op_id,
         op_label,
         kind: "switch".to_string(),
+        device_name: effective_device_name,
     });
     Ok(out)
 }
@@ -4662,6 +5998,12 @@ pub async fn cmd_system_grant_state() -> SystemGrantState {
 /// [`crate::user_account::NO_ACCOUNT_SESSION`] when nobody is signed in here.
 #[tauri::command]
 pub async fn cmd_grant_system() -> Result<StatusReport, String> {
+    cmd_grant_system_inner()
+        .await
+        .map_err(|e| gui_text_err("grant_system", &e))
+}
+
+async fn cmd_grant_system_inner() -> Result<StatusReport, String> {
     let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
     let live = daemon_node_status()
         .await
@@ -5162,6 +6504,12 @@ async fn enroll_with_token_opts(
 /// under an SCM install would silently change nothing.
 #[tauri::command]
 pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
+    cmd_re_enroll_inner(token)
+        .await
+        .map_err(|e| gui_text_err("re_enroll", &e))
+}
+
+async fn cmd_re_enroll_inner(token: String) -> Result<StatusReport, String> {
     let trimmed = token.trim().to_string();
     if trimmed.is_empty() {
         return Err("Enrollment token is empty".to_string());
@@ -5216,11 +6564,11 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
 pub async fn cmd_config_cleanup() -> Result<String, String> {
     let mut client = localapi::connect()
         .await
-        .map_err(|e| format!("daemon unreachable: {e}"))?;
+        .map_err(|e| gui_io_err("config_cleanup", &e))?;
     match client.config_cleanup_stale().await {
         Ok((true, detail)) => Ok(detail),
-        Ok((false, detail)) => Err(detail),
-        Err(e) => Err(e.to_string()),
+        Ok((false, detail)) => Err(gui_text_err("config_cleanup", &detail)),
+        Err(e) => Err(gui_io_err("config_cleanup", &e)),
     }
 }
 
@@ -5231,19 +6579,32 @@ pub async fn cmd_config_cleanup() -> Result<String, String> {
 /// daemon is down.
 #[tauri::command]
 pub async fn cmd_config_entries() -> Result<Vec<localapi::ConfigEntry>, String> {
-    if let Ok(mut client) = localapi::connect().await
-        && let Ok(entries) = client.config_entries().await
-    {
-        return Ok(entries);
+    match localapi::connect().await {
+        Ok(mut client) => match client.config_entries().await {
+            Ok(entries) => return Ok(entries),
+            Err(e) if is_unknown_variant_error(&e) => {}
+            Err(e) => return Err(gui_io_err("config_entries", &e)),
+        },
+        Err(e) => {
+            let kind = e.kind();
+            let allow_local = tokio::task::spawn_blocking(move || {
+                can_use_stopped_user_local_fallback_kind(kind)
+            })
+            .await
+            .unwrap_or(false);
+            if !allow_local {
+                return Err(gui_io_err("config_entries", &e));
+            }
+        }
     }
-    tokio::task::spawn_blocking(|| {
-        let is_scm = probe_service_state().0 == "scmService";
-        let path = active_config_path(is_scm)?;
+    tokio::task::spawn_blocking(|| -> Result<Vec<localapi::ConfigEntry>, String> {
+        let path = active_config_path(false)?;
         let cfg = config::load(&path).map_err(|e| format!("Loading config: {e}"))?;
         Ok(meshharbor_node_core::config_surface::entries(&cfg))
     })
     .await
-    .map_err(|e| format!("task join: {e}"))?
+    .map_err(|e| gui_text_err("config_entries", &e.to_string()))?
+    .map_err(|e| gui_text_err("config_entries", &e))
 }
 
 /// S2 — set (`value` present) or clear (`value` null) one editable
@@ -5259,9 +6620,9 @@ pub async fn cmd_config_set(
     key: String,
     value: Option<String>,
 ) -> Result<localapi::ConfigEntry, String> {
-    let mut daemon_err: Option<String> = None;
-    if let Ok(mut client) = localapi::connect().await {
-        match client.config_set(&key, value.as_deref()).await {
+    let daemon_err: Option<String>;
+    match localapi::connect().await {
+        Ok(mut client) => match client.config_set(&key, value.as_deref()).await {
             Ok(entry) => return Ok(entry),
             // FR-85 — where recordings go is the DAEMON's to accept: its
             // listener refuses a `record_*` change from anyone but the
@@ -5269,20 +6630,36 @@ pub async fn cmd_config_set(
             // file behind its back would report a success it refused.
             // FR-84 D4 — the same for `files_dir` (see `is_daemon_owned_key`).
             Err(e) if is_daemon_owned_key(&key) => {
-                return Err(explain_daemon_owned_error(&key, &e.to_string()));
+                let explained = explain_daemon_owned_error(&key, &e.to_string());
+                return Err(gui_text_err("config_set", &explained));
             }
-            Err(e) => daemon_err = Some(e.to_string()),
+            Err(e) if is_unknown_variant_error(&e) => {
+                daemon_err = Some(gui_io_err("config_set", &e));
+            }
+            Err(e) => return Err(gui_io_err("config_set", &e)),
+        },
+        Err(e) => {
+            let kind = e.kind();
+            let allow_local = tokio::task::spawn_blocking(move || {
+                can_use_stopped_user_local_fallback_kind(kind)
+            })
+            .await
+            .unwrap_or(false);
+            if !allow_local {
+                return Err(gui_io_err("config_set", &e));
+            }
+            daemon_err = Some(gui_io_err("config_set", &e));
         }
     }
     let direct = tokio::task::spawn_blocking(move || config_set_blocking(key, value))
         .await
-        .map_err(|e| format!("task join: {e}"))?;
+        .map_err(|e| gui_text_err("config_set", &e.to_string()))?;
     // Prefer the daemon's message when the direct path ALSO failed — it
     // names the real gate (validation text, or why the verb refused).
     match (direct, daemon_err) {
         (Ok(entry), _) => Ok(entry),
         (Err(_), Some(de)) => Err(de),
-        (Err(fe), None) => Err(fe),
+        (Err(fe), None) => Err(gui_text_err("config_set", &fe)),
     }
 }
 
@@ -5365,6 +6742,15 @@ fn place_denied(entry: &str) -> Option<DeniedCell> {
 }
 
 impl EncoderCapsView {
+    fn gated() -> Self {
+        Self {
+            available: false,
+            reason: None,
+            caps: None,
+            denied_cells: Vec::new(),
+        }
+    }
+
     fn unavailable(reason: String) -> Self {
         Self {
             available: false,
@@ -5385,12 +6771,23 @@ impl EncoderCapsView {
     }
 }
 
+pub(crate) fn should_gate_encoder_caps_mode(mode: &str) -> bool {
+    matches!(mode, "idle" | "reauthRequired")
+}
+
+pub(crate) fn encoder_caps_io_reason(e: &std::io::Error) -> String {
+    gui_io_err("encoder_caps", e)
+}
+
 /// FR-84 D4 — what this device can encode, from the daemon's CACHED probe
-/// (the verb never starts one). The card polls this only while the answer
-/// is `not_probed`, and re-reads it when the daemon comes back or changes.
+/// (the verb never starts one). Gated in `idle` and `reauthRequired` modes
+/// (returning an empty/gated response with no LocalAPI call and no error).
 #[tauri::command]
 pub async fn cmd_encoder_caps() -> EncoderCapsView {
     const SURFACE: &str = "encoder_caps";
+    if is_sign_out_in_progress() || should_skip_consent_poll() {
+        return EncoderCapsView::gated();
+    }
     let mut client = match localapi::connect().await {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -5399,10 +6796,17 @@ pub async fn cmd_encoder_caps() -> EncoderCapsView {
         Err(e) => {
             return EncoderCapsView::unavailable(refresh_failed(
                 SURFACE,
-                describe_io("connect", &e),
+                encoder_caps_io_reason(&e),
             ));
         }
     };
+    if consent_poll_needs_mode_probe() {
+        let node = client.status().await.ok();
+        update_app_mode_from_node_status(node.as_ref());
+        if should_skip_consent_poll() {
+            return EncoderCapsView::gated();
+        }
+    }
     match client.encoder_caps().await {
         Ok(caps) => {
             refresh_ok(SURFACE);
@@ -5413,7 +6817,7 @@ pub async fn cmd_encoder_caps() -> EncoderCapsView {
             EncoderCapsView::unavailable("old_daemon".into())
         }
         Err(e) => {
-            EncoderCapsView::unavailable(refresh_failed(SURFACE, describe_io("encoder_caps", &e)))
+            EncoderCapsView::unavailable(refresh_failed(SURFACE, encoder_caps_io_reason(&e)))
         }
     }
 }
@@ -5540,11 +6944,13 @@ fn files_dir_value_for(picked: &Path, home: Option<&str>) -> String {
 /// write, as whom, into which profile; its refusal is the answer, shown in
 /// its own words — never a cue to write the file directly.
 async fn set_files_dir_via_daemon(value: Option<&str>) -> Result<localapi::ConfigEntry, String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("files_dir", &e))?;
     client
         .config_set("files_dir", value)
         .await
-        .map_err(|e| explain_files_dir_error(&e.to_string()))
+        .map_err(|e| gui_text_err("files_dir", &explain_files_dir_error(&e.to_string())))
 }
 
 fn explain_files_dir_error(message: &str) -> String {
@@ -5588,7 +6994,7 @@ pub async fn cmd_pick_files_dir(app: tauri::AppHandle) -> Result<FilesDirChange,
         dialog.blocking_pick_folder()
     })
     .await
-    .map_err(|e| format!("folder picker: {e}"))?;
+    .map_err(|e| gui_text_err("pick_files_dir", &e.to_string()))?;
     let Some(picked) = picked else {
         return Ok(FilesDirChange {
             cancelled: true,
@@ -5598,7 +7004,7 @@ pub async fn cmd_pick_files_dir(app: tauri::AppHandle) -> Result<FilesDirChange,
     };
     let path = picked
         .into_path()
-        .map_err(|e| format!("folder picker: {e}"))?;
+        .map_err(|e| gui_text_err("pick_files_dir", &e.to_string()))?;
     let value = files_dir_value_for(&path, own_home().as_deref());
     let entry = set_files_dir_via_daemon(Some(&value)).await?;
     Ok(FilesDirChange {
@@ -5621,14 +7027,20 @@ pub async fn cmd_files_dir_default() -> Result<localapi::ConfigEntry, String> {
 /// <file>` / `open <file>` would launch a file rather than show it.
 #[tauri::command]
 pub async fn cmd_open_files_dir() -> Result<(), String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("open_files_dir", &e))?;
     let status = client
         .status()
         .await
-        .map_err(|e| daemon_message(&e.to_string()))?;
+        .map_err(|e| gui_io_err("open_files_dir", &e))?;
     let dir = status.files_dir.ok_or_else(|| {
-        "The device service does not report where files land — update it, then try again."
-            .to_string()
+        gui_err(
+            crate::error_map::CODE_INCOMPATIBLE_SERVICE,
+            "open_files_dir",
+            false,
+            Some("files_dir not reported"),
+        )
     })?;
     tokio::task::spawn_blocking(move || {
         let target = Path::new(&dir)
@@ -5639,7 +7051,8 @@ pub async fn cmd_open_files_dir() -> Result<(), String> {
         open_path_in_explorer(&target)
     })
     .await
-    .map_err(|e| format!("task join: {e}"))?
+    .map_err(|e| gui_text_err("open_files_dir", &e.to_string()))?
+    .map_err(|e| gui_text_err("open_files_dir", &e))
 }
 
 /// S7 — the embedded web window's label. The main tray window keeps its
@@ -6011,8 +7424,12 @@ pub(crate) async fn ensure_personal_web_access_live() -> Result<Option<String>, 
 /// the embedded window / browser.
 #[tauri::command]
 pub async fn cmd_open_meshharbor(app: tauri::AppHandle) -> Result<(), String> {
-    let active_device_id = ensure_personal_web_access_live().await?;
-    let url = server_origin().await?;
+    let active_device_id = ensure_personal_web_access_live()
+        .await
+        .map_err(|e| gui_text_err("open_meshharbor", &e))?;
+    let url = server_origin()
+        .await
+        .map_err(|e| gui_text_err("open_meshharbor", &e))?;
     open_authenticated_web(
         &app,
         &url,
@@ -6021,6 +7438,7 @@ pub async fn cmd_open_meshharbor(app: tauri::AppHandle) -> Result<(), String> {
     )
     .await
     .map(|_| ())
+    .map_err(|e| gui_text_err("open_meshharbor", &e))
 }
 
 const INVITED_ONLY_WEB_ERR: &str = "This device is connected through temporary invitation access only. Sign in with your own MeshHarbor account first.";
@@ -6182,7 +7600,9 @@ pub async fn open_network_globe(
     lang: Option<String>,
     theme: Option<String>,
 ) -> Result<WebSurface, String> {
-    open_network_globe_impl(&app, lang, theme).await
+    open_network_globe_impl(&app, lang, theme)
+        .await
+        .map_err(|e| gui_text_err("open_network_globe", &e))
 }
 
 /// Personal directory and sharing are account-authenticated, never agent-token lists.
@@ -6193,23 +7613,42 @@ pub async fn cmd_open_account(
     section: String,
 ) -> Result<(), String> {
     if window.label() != "main" {
-        return Err("Only the local desktop window may open the account centre".into());
+        return Err(gui_err(
+            crate::error_map::CODE_NOT_ALLOWED,
+            "open_account",
+            false,
+            Some("Only the local desktop window may open the account centre"),
+        ));
     }
     let epoch_before = current_auth_epoch();
-    let active_device_id = ensure_personal_web_access_live().await?;
+    let active_device_id = ensure_personal_web_access_live()
+        .await
+        .map_err(|e| gui_text_err("open_account", &e))?;
     let src = enrollment_sources().await;
-    let server = account_centre_from(src.cfg.as_ref(), src.file_exists, &src.orgs)?;
+    let server = account_centre_from(src.cfg.as_ref(), src.file_exists, &src.orgs)
+        .map_err(|e| gui_text_err("open_account", &e))?;
     let target = match section.as_str() {
         "devices" => meshharbor_node_core::user_session::WebTarget::MyDevices,
         "sent" => meshharbor_node_core::user_session::WebTarget::DeviceSharesSent,
         "received" => meshharbor_node_core::user_session::WebTarget::DeviceSharesReceived,
-        _ => return Err("Unknown personal account section".into()),
+        _ => {
+            return Err(gui_err(
+                crate::error_map::CODE_NOT_ALLOWED,
+                "open_account",
+                false,
+                Some("Unknown personal account section"),
+            ));
+        }
     };
-    let launch = crate::user_account::prepare(&server, active_device_id.as_deref(), target).await?;
+    let launch = crate::user_account::prepare(&server, active_device_id.as_deref(), target)
+        .await
+        .map_err(|e| gui_text_err("open_account", &e))?;
     if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
-        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+        return Err(gui_text_err("open_account", NOT_SIGNED_IN_PERSONAL_ERR));
     }
-    crate::account_window::open_authorized_for_epoch(&app, &server, &launch, epoch_before).await
+    crate::account_window::open_authorized_for_epoch(&app, &server, &launch, epoch_before)
+        .await
+        .map_err(|e| gui_text_err("open_account", &e))
 }
 
 /// S2/S7 — open the remote-control viewer for one of the agent-backed
@@ -6232,12 +7671,21 @@ pub async fn cmd_open_remote(
     agent_id: String,
     org: Option<String>,
 ) -> Result<WebSurface, String> {
-    let active_device_id = ensure_personal_web_access_live().await?;
+    let active_device_id = ensure_personal_web_access_live()
+        .await
+        .map_err(|e| gui_text_err("open_remote", &e))?;
     let aid = agent_id.trim().to_ascii_lowercase();
     if aid.len() != 24 || !aid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid agent id".to_string());
+        return Err(gui_err(
+            crate::error_map::CODE_NOT_ALLOWED,
+            "open_remote",
+            false,
+            Some("invalid agent id"),
+        ));
     }
-    let (server, tenant_id) = enrollment_target(org).await?;
+    let (server, tenant_id) = enrollment_target(org)
+        .await
+        .map_err(|e| gui_text_err("open_remote", &e))?;
     open_authenticated_web(
         &app,
         &server,
@@ -6248,6 +7696,7 @@ pub async fn cmd_open_remote(
         },
     )
     .await
+    .map_err(|e| gui_text_err("open_remote", &e))
 }
 
 /// The `(server origin, tenant id)` of the enrollment `org` names, from
@@ -6744,6 +8193,7 @@ pub async fn cmd_open_rdp(
         reset_credential.unwrap_or(false),
     )
     .await
+    .map_err(|e| gui_text_err("open_rdp", &e))
 }
 
 /// S2 — what [`cmd_tail_log`] returns to the log-viewer card.
@@ -6760,16 +8210,31 @@ pub struct LogTailReport {
 /// for the files that ARE readable (per-user + `service-logs`).
 #[tauri::command]
 pub async fn cmd_tail_log(source: String, max_bytes: Option<u64>) -> Result<LogTailReport, String> {
-    if let Ok(mut client) = localapi::connect().await
-        && let Ok((path, size, content)) = client.tail_log(&source, max_bytes).await
-    {
-        return Ok(LogTailReport {
-            path,
-            size,
-            content,
-        });
+    match localapi::connect().await {
+        Ok(mut client) => match client.tail_log(&source, max_bytes).await {
+            Ok((path, size, content)) => {
+                return Ok(LogTailReport {
+                    path,
+                    size,
+                    content,
+                });
+            }
+            Err(e) if is_unknown_variant_error(&e) => {}
+            Err(e) => return Err(gui_io_err("tail_log", &e)),
+        },
+        Err(e) => {
+            let kind = e.kind();
+            let allow_local = tokio::task::spawn_blocking(move || {
+                can_use_stopped_user_local_fallback_kind(kind)
+            })
+            .await
+            .unwrap_or(false);
+            if !allow_local {
+                return Err(gui_io_err("tail_log", &e));
+            }
+        }
     }
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<LogTailReport, String> {
         let path = meshharbor_node_core::logging::tail_source_path(&source)
             .ok_or_else(|| format!("no log file found for source {source:?}"))?;
         let cap = max_bytes.unwrap_or(32 * 1024).clamp(512, 64 * 1024);
@@ -6782,7 +8247,8 @@ pub async fn cmd_tail_log(source: String, max_bytes: Option<u64>) -> Result<LogT
         })
     })
     .await
-    .map_err(|e| format!("task join: {e}"))?
+    .map_err(|e| gui_text_err("tail_log", &e.to_string()))?
+    .map_err(|e| gui_text_err("tail_log", &e))
 }
 
 /// Update the device name. Effective on next WS reconnect — the agent
@@ -6798,19 +8264,77 @@ pub async fn cmd_tail_log(source: String, max_bytes: Option<u64>) -> Result<LogT
 pub async fn cmd_set_device_name(name: String) -> Result<StatusReport, String> {
     let trimmed = name.trim().to_string();
     if trimmed.is_empty() {
-        return Err("Device name is empty".to_string());
+        return Err(gui_err(
+            crate::error_map::CODE_NOT_ALLOWED,
+            "set_device_name",
+            false,
+            Some("Device name is empty"),
+        ));
     }
     let mut client = localapi::connect()
         .await
-        .map_err(|e| format!("Daemon unavailable; name was not changed: {e}"))?;
+        .map_err(|e| gui_io_err("set_device_name", &e))?;
     let (canonical, state) = client
         .propose_device_name(&trimmed)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| gui_io_err("set_device_name", &e))?;
     let mut report = cmd_status().await;
     report.device_name = Some(canonical);
     report.name_sync = Some(state);
     Ok(report)
+}
+
+fn sanitize_device_name_or_default(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.chars().count() <= 64
+        && !trimmed.chars().any(char::is_control)
+    {
+        return trimmed.to_string();
+    }
+    let host = gethostname::gethostname()
+        .into_string()
+        .unwrap_or_else(|_| "my-device".to_string());
+    let cleaned: String = host
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "my-device".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn resolve_effective_auth_device_name(
+    explicit_name: &str,
+    prefer_saved_profile: bool,
+    active_profile_device_name: Option<&str>,
+    live_node_name: Option<&str>,
+    disk_device_name: Option<&str>,
+) -> String {
+    let explicit = explicit_name.trim();
+    if !explicit.is_empty() {
+        return sanitize_device_name_or_default(explicit);
+    }
+    if prefer_saved_profile {
+        for candidate in [active_profile_device_name, live_node_name, disk_device_name]
+            .into_iter()
+            .flatten()
+        {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty()
+                && trimmed.chars().count() <= 64
+                && !trimmed.chars().any(char::is_control)
+            {
+                return trimmed.to_string();
+            }
+        }
+    }
+    sanitize_device_name_or_default("")
 }
 
 /// Default device name for first enrollment — the local hostname.
@@ -6819,9 +8343,7 @@ pub async fn cmd_set_device_name(name: String) -> Result<StatusReport, String> {
 /// hostname call fails.
 #[tauri::command]
 pub fn cmd_default_device_name() -> String {
-    gethostname::gethostname()
-        .into_string()
-        .unwrap_or_else(|_| "my-device".to_string())
+    sanitize_device_name_or_default("")
 }
 
 /// Desktop-local fallback update status used only when the running daemon is
@@ -6906,13 +8428,10 @@ pub(crate) fn parse_cli_check_output(stdout: &str) -> localapi::UpdateStatusInfo
     }
     if lower.contains("could not reach") {
         info.stage = "failed".into();
-        info.message = Some(trimmed.to_string());
+        info.message = Some(gui_text_err("check_update", trimmed));
         return info;
     }
     info.stage = "idle".into();
-    if !trimmed.is_empty() {
-        info.message = Some(trimmed.to_string());
-    }
     info
 }
 
@@ -6920,24 +8439,21 @@ pub(crate) fn parse_cli_check_output(stdout: &str) -> localapi::UpdateStatusInfo
 #[tauri::command]
 pub async fn cmd_update_status() -> Result<localapi::UpdateStatusInfo, String> {
     match localapi::connect().await {
-        Ok(mut client) => {
-            match client.update_status().await {
-                Ok(info) => {
-                    clear_fallback_update_status();
-                    Ok(info)
-                }
-                Err(e) if is_predates_update_verb(&e) => Ok(get_fallback_update_status()
-                    .unwrap_or(localapi::UpdateStatusInfo {
-                        current: env!("CARGO_PKG_VERSION").to_string(),
-                        stage: "idle".into(),
-                        owner: Some("cli".into()),
-                        ..Default::default()
-                    })),
-                Err(e) => get_fallback_update_status()
-                    .ok_or_else(|| format!("Reading update status: {e}")),
+        Ok(mut client) => match client.update_status().await {
+            Ok(info) => {
+                clear_fallback_update_status();
+                Ok(info)
             }
-        }
-        Err(e) => get_fallback_update_status().ok_or_else(|| daemon_unreachable(e)),
+            Err(e) if is_predates_update_verb(&e) => Ok(get_fallback_update_status()
+                .unwrap_or(localapi::UpdateStatusInfo {
+                    current: env!("CARGO_PKG_VERSION").to_string(),
+                    stage: "idle".into(),
+                    owner: Some("cli".into()),
+                    ..Default::default()
+                })),
+            Err(e) => get_fallback_update_status().ok_or_else(|| gui_io_err("update_status", &e)),
+        },
+        Err(e) => get_fallback_update_status().ok_or_else(|| gui_io_err("update_status", &e)),
     }
 }
 
@@ -6954,7 +8470,10 @@ pub async fn cmd_check_update() -> Result<localapi::UpdateStatusInfo, String> {
                 return Ok(info);
             }
             Err(e) if !is_predates_update_verb(&e) => {
-                tracing::warn!(error = %e, "localapi check_update failed; falling back to CLI");
+                tracing::warn!(
+                    error = %crate::error_map::redact_for_log(&e.to_string()),
+                    "localapi check_update failed; falling back to CLI"
+                );
             }
             Err(_) => {}
         }
@@ -6983,7 +8502,8 @@ pub async fn cmd_check_update() -> Result<localapi::UpdateStatusInfo, String> {
         Ok(info)
     })
     .await
-    .map_err(|e| format!("Check update task failed: {e}"))?
+    .map_err(|e| gui_text_err("check_update", &e.to_string()))?
+    .map_err(|e| gui_text_err("check_update", &e))
 }
 
 /// Trigger an immediate self-update.
@@ -7007,12 +8527,15 @@ pub async fn cmd_apply_update() -> Result<localapi::UpdateStatusInfo, String> {
                 return Ok(info);
             }
             Err(e) if !is_predates_update_verb(&e) => {
-                tracing::warn!(error = %e, "localapi apply_update failed; falling back to CLI");
+                tracing::warn!(
+                    error = %crate::error_map::redact_for_log(&e.to_string()),
+                    "localapi apply_update failed; falling back to CLI"
+                );
             }
             Err(_) => {}
         }
     }
-    let exe = agent_exe_path()?;
+    let exe = agent_exe_path().map_err(|e| gui_text_err("apply_update", &e))?;
     let cfg = tokio::task::spawn_blocking(fallback_cli_config_arg)
         .await
         .ok()
@@ -7035,21 +8558,27 @@ pub async fn cmd_apply_update() -> Result<localapi::UpdateStatusInfo, String> {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let combined = if stderr.is_empty() { stdout } else { stderr };
+                let combined = match (stderr.is_empty(), stdout.is_empty()) {
+                    (false, false) => format!("{stderr}\n{stdout}"),
+                    (false, true) => stderr,
+                    (true, false) => stdout,
+                    (true, true) => String::new(),
+                };
                 let lower = combined.to_ascii_lowercase();
                 if !out.status.success()
                     || lower.contains("could not reach")
                     || lower.contains("error")
                 {
+                    let detail = if combined.is_empty() {
+                        format!("self-update exited {:?}", out.status.code())
+                    } else {
+                        combined
+                    };
                     set_fallback_update_status(localapi::UpdateStatusInfo {
                         current: env!("CARGO_PKG_VERSION").to_string(),
                         stage: "failed".into(),
                         owner: Some("cli".into()),
-                        message: Some(if combined.is_empty() {
-                            format!("self-update exited {:?}", out.status.code())
-                        } else {
-                            combined
-                        }),
+                        message: Some(gui_text_err("apply_update", &detail)),
                         ..Default::default()
                     });
                 } else if lower.contains("queued for the root update helper") {
@@ -7057,7 +8586,7 @@ pub async fn cmd_apply_update() -> Result<localapi::UpdateStatusInfo, String> {
                         current: env!("CARGO_PKG_VERSION").to_string(),
                         stage: "queued".into(),
                         owner: Some("helper".into()),
-                        message: Some(combined),
+                        message: None,
                         ..Default::default()
                     });
                 } else if lower.contains("up to date") {
@@ -7065,7 +8594,7 @@ pub async fn cmd_apply_update() -> Result<localapi::UpdateStatusInfo, String> {
                         current: env!("CARGO_PKG_VERSION").to_string(),
                         stage: "up_to_date".into(),
                         owner: Some("cli".into()),
-                        message: Some(combined),
+                        message: None,
                         ..Default::default()
                     });
                 } else {
@@ -7073,7 +8602,7 @@ pub async fn cmd_apply_update() -> Result<localapi::UpdateStatusInfo, String> {
                         current: env!("CARGO_PKG_VERSION").to_string(),
                         stage: "restarting".into(),
                         owner: Some("cli".into()),
-                        message: (!combined.is_empty()).then_some(combined),
+                        message: None,
                         ..Default::default()
                     });
                 }
@@ -7083,7 +8612,10 @@ pub async fn cmd_apply_update() -> Result<localapi::UpdateStatusInfo, String> {
                     current: env!("CARGO_PKG_VERSION").to_string(),
                     stage: "failed".into(),
                     owner: Some("cli".into()),
-                    message: Some(format!("Spawning self-update ({}): {e}", exe.display())),
+                    message: Some(gui_text_err(
+                        "apply_update",
+                        &format!("Spawning self-update failed: {e}"),
+                    )),
                     ..Default::default()
                 });
             }
@@ -7092,52 +8624,67 @@ pub async fn cmd_apply_update() -> Result<localapi::UpdateStatusInfo, String> {
     Ok(initial)
 }
 
+fn format_service_cli_failure(verb: &str, out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match (stderr.is_empty(), stdout.is_empty()) {
+        (false, false) => format!("{stderr}\n{stdout}"),
+        (false, true) => stderr,
+        (true, false) => stdout,
+        (true, true) => format!("{verb} exited {:?}", out.status.code()),
+    }
+}
+
+fn run_service_cli(args: &[&str]) -> Result<(), String> {
+    let exe = agent_exe_path()?;
+    let out = no_window_command(&exe)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Starting {} failed: {e}", args.join(" ")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format_service_cli_failure(&args.join(" "), &out))
+    }
+}
+
 /// Register the agent for auto-start via either Scheduled Task
 /// (perUser flavour) or SCM service (perMachine flavour). The CLI
 /// figures out which one based on its own install flavour.
 #[tauri::command]
 pub fn cmd_service_install(as_service: bool) -> Result<(), String> {
-    let exe = agent_exe_path()?;
-    let mut cmd = no_window_command(&exe);
-    cmd.arg("service").arg("install");
-    if as_service {
-        cmd.arg("--as-service");
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Spawning service install: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if !stderr.is_empty() {
-            return Err(stderr);
-        }
-        return Err(format!("service install exited {:?}", out.status.code()));
-    }
-    Ok(())
+    let args: &[&str] = if as_service {
+        &["service", "install", "--as-service"]
+    } else {
+        &["service", "install"]
+    };
+    run_service_cli(args).map_err(|e| gui_text_err("service_install", &e))
 }
 
 /// Start the authoritative background service (respecting system-service
 /// installs vs per-user installs, auto-installing per-user hooks when absent)
-/// and surface any OS-level failure verbatim for UI recovery.
+/// and surface any failure via the closed GUI error mapper.
 #[tauri::command]
 pub async fn cmd_service_start() -> Result<StatusReport, String> {
     tokio::task::spawn_blocking(|| {
         let is_system = probe_service_state().0 == "scmService";
         if is_system {
-            run_daemon_verb(&["service", "start", "--as-service"])?;
+            run_service_cli(&["service", "start", "--as-service"])?;
             return Ok::<(), String>(());
         }
-        if let Err(start_err) = run_daemon_verb(&["service", "start"]) {
-            run_daemon_verb(&["service", "install"])
+        if let Err(start_err) = run_service_cli(&["service", "start"]) {
+            run_service_cli(&["service", "install"])
                 .map_err(|install_err| format!("{start_err} (auto-install: {install_err})"))?;
-            run_daemon_verb(&["service", "start"]).map_err(|second_err| {
+            run_service_cli(&["service", "start"]).map_err(|second_err| {
                 format!("service installed, but start still failed: {second_err}")
             })?;
         }
         Ok::<(), String>(())
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| gui_text_err("service_start", &e.to_string()))?
+    .map_err(|e| gui_text_err("service_start", &e))?;
     Ok(cmd_status().await)
 }
 
@@ -7147,6 +8694,12 @@ pub async fn cmd_service_start() -> Result<StatusReport, String> {
 /// daemon. Refuses to retire personal primaries or promote dead/disabled orgs.
 #[tauri::command]
 pub async fn cmd_retire_stale_primary() -> Result<StatusReport, String> {
+    cmd_retire_stale_primary_inner()
+        .await
+        .map_err(|e| gui_text_err("retire_stale_primary", &e))
+}
+
+async fn cmd_retire_stale_primary_inner() -> Result<StatusReport, String> {
     let status = cmd_status().await;
     if status.attention_reason.as_deref() != Some("auth_rejected") {
         return Err(
@@ -7301,19 +8854,12 @@ pub async fn cmd_retire_stale_primary() -> Result<StatusReport, String> {
 /// Symmetric uninstall.
 #[tauri::command]
 pub fn cmd_service_uninstall(as_service: bool) -> Result<(), String> {
-    let exe = agent_exe_path()?;
-    let mut cmd = no_window_command(&exe);
-    cmd.arg("service").arg("uninstall");
-    if as_service {
-        cmd.arg("--as-service");
-    }
-    let status = cmd
-        .status()
-        .map_err(|e| format!("Spawning service uninstall: {e}"))?;
-    if !status.success() {
-        return Err(format!("service uninstall exited {:?}", status.code()));
-    }
-    Ok(())
+    let args: &[&str] = if as_service {
+        &["service", "uninstall", "--as-service"]
+    } else {
+        &["service", "uninstall"]
+    };
+    run_service_cli(args).map_err(|e| gui_text_err("service_uninstall", &e))
 }
 
 /// Report the service's current state (Running / Stopped /
@@ -7321,7 +8867,7 @@ pub fn cmd_service_uninstall(as_service: bool) -> Result<(), String> {
 /// a one-line status badge.
 #[tauri::command]
 pub fn cmd_service_status(as_service: bool) -> Result<String, String> {
-    let exe = agent_exe_path()?;
+    let exe = agent_exe_path().map_err(|e| gui_text_err("service_status", &e))?;
     let mut cmd = no_window_command(&exe);
     cmd.arg("service").arg("status");
     if as_service {
@@ -7329,7 +8875,7 @@ pub fn cmd_service_status(as_service: bool) -> Result<String, String> {
     }
     let out = cmd
         .output()
-        .map_err(|e| format!("Spawning service status: {e}"))?;
+        .map_err(|e| gui_text_err("service_status", &e.to_string()))?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -7364,11 +8910,13 @@ pub struct RestartReport {
 /// not be asked at all.
 #[tauri::command]
 pub async fn cmd_restart_daemon(reason: String) -> Result<RestartReport, String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("restart_daemon", &e))?;
     let answer = client
         .restart_daemon(&reason)
         .await
-        .map_err(|e| format!("asking the device service to restart: {e}"))?;
+        .map_err(|e| gui_io_err("restart_daemon", &e))?;
     let mut report = RestartReport {
         started: false,
         supervisor: String::new(),
@@ -7439,6 +8987,7 @@ pub async fn cmd_restart_wait(
     )
     .await
     .inspect_err(|why| tracing::warn!(%why, "restart: the device service did not come back"))
+    .map_err(|e| gui_text_err("restart_wait", &e))
 }
 
 /// `meshharbord service start`, the caller half of a restart under the Scheduled
@@ -7642,13 +9191,23 @@ pub fn cmd_request_permission(which: String) -> Result<(), String> {
                 tcc::open_settings_pane(tcc::PANE_ACCESSIBILITY);
                 Ok(())
             }
-            other => Err(format!("unknown permission {other:?}")),
+            other => Err(gui_err(
+                crate::error_map::CODE_NOT_ALLOWED,
+                "request_permission",
+                false,
+                Some(&format!("unknown permission {other:?}")),
+            )),
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = which;
-        Err("this platform does not gate capture or input permissions".into())
+        Err(gui_err(
+            crate::error_map::CODE_NOT_ALLOWED,
+            "request_permission",
+            false,
+            Some("this platform does not gate capture or input permissions"),
+        ))
     }
 }
 
@@ -7659,7 +9218,8 @@ pub fn cmd_request_permission(which: String) -> Result<(), String> {
 pub async fn cmd_open_log_dir() -> Result<(), String> {
     tokio::task::spawn_blocking(open_log_dir_blocking)
         .await
-        .map_err(|e| format!("task join: {e}"))?
+        .map_err(|e| gui_text_err("open_log_dir", &e.to_string()))?
+        .map_err(|e| gui_text_err("open_log_dir", &e))
 }
 
 /// The blocking body — also called from the tray menu (via its own
@@ -7685,7 +9245,8 @@ pub async fn cmd_open_config_dir() -> Result<(), String> {
         open_path_in_explorer(&dir)
     })
     .await
-    .map_err(|e| format!("task join: {e}"))?
+    .map_err(|e| gui_text_err("open_config_dir", &e.to_string()))?
+    .map_err(|e| gui_text_err("open_config_dir", &e))
 }
 
 /// Approve a pending operator-consent prompt over the LocalAPI (P2b). The daemon
@@ -7707,11 +9268,11 @@ pub async fn cmd_consent_deny(session: String) -> Result<String, String> {
 async fn consent_decide(session: &str, allow: bool) -> Result<String, String> {
     let mut client = localapi::connect()
         .await
-        .map_err(|e| format!("Device service unreachable: {e}"))?;
+        .map_err(|e| gui_io_err("consent_decide", &e))?;
     let ok = client
         .consent_decide(session, allow)
         .await
-        .map_err(|e| format!("LocalAPI error: {e}"))?;
+        .map_err(|e| gui_io_err("consent_decide", &e))?;
     if ok {
         Ok(if allow {
             "approved".into()
@@ -7719,7 +9280,12 @@ async fn consent_decide(session: &str, allow: bool) -> Result<String, String> {
             "denied".into()
         })
     } else {
-        Err("The device service rejected the decision (unknown or invalid session).".into())
+        Err(gui_err(
+            crate::error_map::CODE_NOT_ALLOWED,
+            "consent_decide",
+            false,
+            Some("unknown or invalid consent session"),
+        ))
     }
 }
 
@@ -7758,15 +9324,20 @@ pub async fn cmd_rc_sessions() -> Vec<meshharbor_localapi::RcSessionInfo> {
 pub async fn cmd_rc_disconnect(session: String) -> Result<(), String> {
     let mut client = localapi::connect()
         .await
-        .map_err(|e| format!("Device service unreachable: {e}"))?;
+        .map_err(|e| gui_io_err("rc_disconnect", &e))?;
     let ok = client
         .rc_disconnect(&session)
         .await
-        .map_err(|e| format!("LocalAPI error: {e}"))?;
+        .map_err(|e| gui_io_err("rc_disconnect", &e))?;
     if ok {
         Ok(())
     } else {
-        Err("That session is no longer active.".into())
+        Err(gui_err(
+            crate::error_map::CODE_NOT_ALLOWED,
+            "rc_disconnect",
+            false,
+            Some("session is no longer active"),
+        ))
     }
 }
 
@@ -7845,11 +9416,13 @@ pub async fn cmd_tunnels_view() -> TunnelsView {
 pub async fn cmd_route_update(
     route: meshharbor_localapi::RouteDescriptor,
 ) -> Result<meshharbor_localapi::RouteDescriptor, String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("route_update", &e))?;
     client
         .route_update(route)
         .await
-        .map_err(|e| explain_route_edit_error(&e.to_string()))
+        .map_err(|e| gui_io_err("route_update", &e))
 }
 
 /// The one reply an old daemon gives to a verb it has never heard of.
@@ -7870,36 +9443,43 @@ fn explain_route_edit_error(message: &str) -> String {
 pub async fn cmd_route_add(
     route: meshharbor_localapi::RouteDescriptor,
 ) -> Result<meshharbor_localapi::RouteDescriptor, String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
-    client.route_add(route).await.map_err(|e| e.to_string())
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("route_add", &e))?;
+    client
+        .route_add(route)
+        .await
+        .map_err(|e| gui_io_err("route_add", &e))
 }
 
 /// Remove a declared route (kills its live flow, deletes it from the
 /// daemon config). `Ok(false)` when the id was unknown.
 #[tauri::command]
 pub async fn cmd_route_remove(id: String) -> Result<bool, String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
-    client.route_remove(&id).await.map_err(|e| e.to_string())
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("route_remove", &e))?;
+    client
+        .route_remove(&id)
+        .await
+        .map_err(|e| gui_io_err("route_remove", &e))
 }
 
 /// Enable/disable a declared route (enabling clears a terminal `failed`).
 #[tauri::command]
 pub async fn cmd_route_set_enabled(id: String, enabled: bool) -> Result<bool, String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("route_set_enabled", &e))?;
     client
         .route_set_enabled(&id, enabled)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| gui_io_err("route_set_enabled", &e))
 }
 
-/// The shared connect-error mapping for the mutating route commands
-/// (mirrors [`cmd_ping`]'s wording so the two surfaces read the same).
+/// The shared connect-error mapping for the mutating commands.
 pub(crate) fn daemon_unreachable(e: std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::NotFound {
-        "device service not running".to_string()
-    } else {
-        format!("connecting to the device service: {e}")
-    }
+    gui_io_err("connect", &e)
 }
 
 // ─── FR-85 — screen recording (the Recordings view) ────────────────
@@ -8098,7 +9678,9 @@ pub async fn cmd_record_start(
     system_audio: Option<bool>,
     microphone: Option<bool>,
 ) -> Result<localapi::RecordingState, String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("record_start", &e))?;
     client
         .record_start(localapi::RecordStartOpts {
             fps,
@@ -8108,27 +9690,31 @@ pub async fn cmd_record_start(
             ..Default::default()
         })
         .await
-        .map_err(|e| explain_recording_error(&e.to_string()))
+        .map_err(|e| gui_io_err("record_start", &e))
 }
 
 /// Stop the recording. Resolves once the file is final.
 #[tauri::command]
 pub async fn cmd_record_stop() -> Result<localapi::RecordingState, String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("record_stop", &e))?;
     client
         .record_stop()
         .await
-        .map_err(|e| explain_recording_error(&e.to_string()))
+        .map_err(|e| gui_io_err("record_stop", &e))
 }
 
 /// Delete a recording (and its sidecar) by file name.
 #[tauri::command]
 pub async fn cmd_recording_delete(name: String) -> Result<(), String> {
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("recording_delete", &e))?;
     client
         .recording_delete(&name)
         .await
-        .map_err(|e| explain_recording_error(&e.to_string()))
+        .map_err(|e| gui_io_err("recording_delete", &e))
 }
 
 /// A recording's file name from the page: a bare `*.mp4` name, nothing
@@ -8152,13 +9738,15 @@ pub(crate) fn check_recording_name(name: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn cmd_recording_open(name: Option<String>, reveal: bool) -> Result<(), String> {
     if let Some(n) = &name {
-        check_recording_name(n)?;
+        check_recording_name(n).map_err(|e| gui_text_err("recording_open", &e))?;
     }
-    let mut client = localapi::connect().await.map_err(daemon_unreachable)?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err("recording_open", &e))?;
     let listing = client
         .recordings_list()
         .await
-        .map_err(|e| explain_recording_error(&e.to_string()))?;
+        .map_err(|e| gui_io_err("recording_open", &e))?;
     let dir = PathBuf::from(listing.dir);
     tokio::task::spawn_blocking(move || {
         let Some(name) = name else {
@@ -8177,7 +9765,8 @@ pub async fn cmd_recording_open(name: Option<String>, reveal: bool) -> Result<()
         }
     })
     .await
-    .map_err(|e| format!("task join: {e}"))?
+    .map_err(|e| gui_text_err("recording_open", &e.to_string()))?
+    .map_err(|e| gui_text_err("recording_open", &e))
 }
 
 /// Show `path` selected in the OS file manager (Linux has no portable
@@ -8238,7 +9827,7 @@ pub async fn cmd_pick_record_dir(
             .map(|p| p.to_string_lossy().into_owned()))
     })
     .await
-    .map_err(|e| format!("task join: {e}"))?
+    .map_err(|e| gui_text_err("pick_record_dir", &e.to_string()))?
 }
 
 // ─── the Devices page (FR-84 D5c) ──────────────────────────────────
@@ -8260,12 +9849,33 @@ struct DirectoryFailure<'a> {
 /// refresh ledger so a failing list is in the desktop log (rate-limited).
 fn directory_failure(surface: &'static str, stage: &str, e: localapi::DirectoryError) -> String {
     let message = match &e {
-        localapi::DirectoryError::Upstream { message, .. } => message.clone(),
-        localapi::DirectoryError::UnsupportedDaemon { .. } => {
-            "The device service on this machine predates the device list — update it to see \
-             every device your network lets this one see."
-                .to_string()
-        }
+        localapi::DirectoryError::Upstream { code, message, .. } => match code.as_str() {
+            "unsupported_server" => gui_err(
+                crate::error_map::CODE_INCOMPATIBLE_SERVICE,
+                stage,
+                false,
+                Some(message),
+            ),
+            "not_enrolled" => gui_err(
+                crate::error_map::CODE_NOT_ALLOWED,
+                stage,
+                false,
+                Some(message),
+            ),
+            "unauthorized" if message.contains("not signed in") => gui_err(
+                crate::error_map::CODE_NOT_ALLOWED,
+                stage,
+                false,
+                Some(message),
+            ),
+            _ => gui_text_err(stage, message),
+        },
+        localapi::DirectoryError::UnsupportedDaemon { message } => gui_err(
+            crate::error_map::CODE_INCOMPATIBLE_SERVICE,
+            stage,
+            false,
+            Some(message),
+        ),
         localapi::DirectoryError::Io(io) => describe_io(stage, io),
     };
     let failure = DirectoryFailure {
@@ -8436,21 +10046,28 @@ pub async fn cmd_gpu_users(
 #[tauri::command]
 pub async fn cmd_open_gpu_web(app: tauri::AppHandle) -> Result<(), String> {
     if is_sign_out_in_progress() {
-        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+        return Err(gui_text_err("open_gpu_web", NOT_SIGNED_IN_PERSONAL_ERR));
     }
     let epoch_before = current_auth_epoch();
     let primary_temp = tokio::task::spawn_blocking(active_primary_is_temporary)
         .await
         .unwrap_or(false);
-    ensure_personal_web_access(None, primary_temp)?;
+    ensure_personal_web_access(None, primary_temp)
+        .map_err(|e| gui_text_err("open_gpu_web", &e))?;
     let mut client = localapi::connect()
         .await
-        .map_err(|e| format!("connect: {e}"))?;
-    let status = client.status().await.map_err(|e| format!("status: {e}"))?;
-    ensure_personal_web_access(Some(&status), primary_temp)?;
-    let server = server_origin().await?;
+        .map_err(|e| gui_io_err("open_gpu_web", &e))?;
+    let status = client
+        .status()
+        .await
+        .map_err(|e| gui_io_err("open_gpu_web", &e))?;
+    ensure_personal_web_access(Some(&status), primary_temp)
+        .map_err(|e| gui_text_err("open_gpu_web", &e))?;
+    let server = server_origin()
+        .await
+        .map_err(|e| gui_text_err("open_gpu_web", &e))?;
     if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
-        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+        return Err(gui_text_err("open_gpu_web", NOT_SIGNED_IN_PERSONAL_ERR));
     }
     let base = server.trim_end_matches('/');
     let url = match status.tenant_id.filter(|s| !s.trim().is_empty()) {
@@ -8461,30 +10078,15 @@ pub async fn cmd_open_gpu_web(app: tauri::AppHandle) -> Result<(), String> {
     #[allow(deprecated)]
     app.shell()
         .open(&url, None)
-        .map_err(|e| format!("open browser: {e}"))
+        .map_err(|e| gui_text_err("open_gpu_web", &e.to_string()))
 }
 
 // ─── refresh failures: said once, on the page and in the log ───────
 
-/// One line naming WHAT failed (`stage`) and HOW — the io error kind and,
-/// when the OS supplied one, its raw code (`231` = `ERROR_PIPE_BUSY`, the one
-/// FR-84 chased). `NotFound` on connect is the daemon not running, said
-/// plainly.
+/// Map a LocalAPI I/O failure into a structured `__MH_GUI_ERR__` envelope so
+/// raw socket/OS/`[Other]`/`sudo` strings never leak to the UI.
 fn describe_io(stage: &str, e: &std::io::Error) -> String {
-    if stage == "connect" && e.kind() == std::io::ErrorKind::NotFound {
-        return "device service not running (no LocalAPI endpoint)".to_string();
-    }
-    let text = e.to_string();
-    match e.raw_os_error() {
-        Some(code) => {
-            // std's Display already ends an OS error with "(os error N)";
-            // keep the code once, after the kind.
-            let suffix = format!(" (os error {code})");
-            let text = text.strip_suffix(suffix.as_str()).unwrap_or(&text);
-            format!("{stage}: {text} [{:?}, os error {code}]", e.kind())
-        }
-        None => format!("{stage}: {text} [{:?}]", e.kind()),
-    }
+    gui_io_err(stage, e)
 }
 
 /// How the refresh-failure ledger wants a failure reported.
@@ -9463,30 +11065,28 @@ mod tests {
         );
     }
 
-    /// The reason the page shows names the stage, the kind and the raw OS
-    /// code once — and says "not running" plainly for an absent endpoint.
+    /// `describe_io` maps OS/LocalAPI I/O failures into structured `__MH_GUI_ERR__`
+    /// envelopes without leaking raw `[Other]`, `sudo`, or socket internals.
     #[test]
     fn describe_io_names_stage_kind_and_os_code_once() {
         let busy = std::io::Error::from_raw_os_error(231);
         let s = describe_io("connect", &busy);
-        assert!(s.starts_with("connect: "), "{s}");
-        assert_eq!(
-            s.matches("os error").count(),
-            1,
-            "std's own '(os error N)' suffix is folded into ours: {s}"
-        );
-        assert!(s.ends_with(", os error 231]"), "{s}");
+        let parsed = crate::error_map::parse_wire_string(&s).expect("structured gui error");
+        assert_eq!(parsed.code, crate::error_map::CODE_SERVICE_BUSY);
+        assert_eq!(parsed.operation, "connect");
+        assert!(parsed.retryable);
+        assert!(!s.contains("[Other]"));
 
         let gone = std::io::Error::new(std::io::ErrorKind::NotFound, "no pipe");
-        assert_eq!(
-            describe_io("connect", &gone),
-            "device service not running (no LocalAPI endpoint)"
-        );
+        let gone_parsed =
+            crate::error_map::parse_wire_string(&describe_io("connect", &gone)).unwrap();
+        assert_eq!(gone_parsed.code, crate::error_map::CODE_SERVICE_UNAVAILABLE);
+
         let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed early");
-        assert_eq!(
-            describe_io("route_list", &eof),
-            "route_list: closed early [UnexpectedEof]"
-        );
+        let eof_s = describe_io("route_list", &eof);
+        let eof_parsed = crate::error_map::parse_wire_string(&eof_s).unwrap();
+        assert_eq!(eof_parsed.operation, "route_list");
+        assert!(!eof_s.contains("[UnexpectedEof]"));
     }
 
     #[test]
@@ -9705,7 +11305,7 @@ mod tests {
     }
 
     /// FR-84 D5c — a rejected `cmd_devices` is `{code, message, status?}`,
-    /// with the cause the page keys its fallback on.
+    /// with the cause the page keys its fallback on and structured GuiError in `message`.
     #[test]
     fn directory_failures_are_json_with_the_cause() {
         let parse = |s: String| -> serde_json::Value { serde_json::from_str(&s).unwrap() };
@@ -9719,10 +11319,10 @@ mod tests {
                 status: Some(401),
             },
         ));
-        assert_eq!(
-            v,
-            serde_json::json!({"code": "unauthorized", "message": "refused", "status": 401})
-        );
+        assert_eq!(v["code"], "unauthorized");
+        assert_eq!(v["status"], 401);
+        let msg = crate::error_map::parse_wire_string(v["message"].as_str().unwrap()).unwrap();
+        assert_eq!(msg.operation, "devices");
 
         let v = parse(directory_failure(
             "devices",
@@ -9733,7 +11333,8 @@ mod tests {
         ));
         assert_eq!(v["code"], "unsupported_daemon");
         assert!(v.get("status").is_none());
-        assert!(v["message"].as_str().unwrap().contains("predates"));
+        let msg = crate::error_map::parse_wire_string(v["message"].as_str().unwrap()).unwrap();
+        assert_eq!(msg.code, crate::error_map::CODE_INCOMPATIBLE_SERVICE);
 
         let v = parse(directory_failure(
             "mesh",
@@ -9741,10 +11342,34 @@ mod tests {
             std::io::Error::new(std::io::ErrorKind::NotFound, "no pipe").into(),
         ));
         assert_eq!(v["code"], "daemon_unreachable");
-        assert_eq!(
-            v["message"],
-            "device service not running (no LocalAPI endpoint)"
-        );
+        let msg = crate::error_map::parse_wire_string(v["message"].as_str().unwrap()).unwrap();
+        assert_eq!(msg.code, crate::error_map::CODE_SERVICE_UNAVAILABLE);
+
+        let v = parse(directory_failure(
+            "devices",
+            "devices",
+            localapi::DirectoryError::Upstream {
+                code: "unsupported_server".into(),
+                message: "server lacks route".into(),
+                status: Some(404),
+            },
+        ));
+        assert_eq!(v["code"], "unsupported_server");
+        let msg = crate::error_map::parse_wire_string(v["message"].as_str().unwrap()).unwrap();
+        assert_eq!(msg.code, crate::error_map::CODE_INCOMPATIBLE_SERVICE);
+
+        let v = parse(directory_failure(
+            "devices",
+            "devices",
+            localapi::DirectoryError::Upstream {
+                code: "not_enrolled".into(),
+                message: "not enrolled".into(),
+                status: None,
+            },
+        ));
+        assert_eq!(v["code"], "not_enrolled");
+        let msg = crate::error_map::parse_wire_string(v["message"].as_str().unwrap()).unwrap();
+        assert_eq!(msg.code, crate::error_map::CODE_NOT_ALLOWED);
     }
 
     /// FR-84 D4 — `files_dir` is DAEMON-OWNED: once a daemon answered, its
@@ -10469,11 +12094,31 @@ mod system_login_purpose_tests {
             Some("/tmp/attn"),
             Some("rollback_failed")
         ));
-        assert!(needs_reauth_from_attention(
-            Some("/tmp/attn"),
-            Some("auth_rejected")
+        // Untyped path/network attention must NOT trigger reauthRequired.
+        assert!(!needs_reauth_from_attention(Some("/tmp/attn"), None));
+        assert!(!needs_reauth_from_attention(
+            Some("Could not resolve host (DNS failure)"),
+            Some("network_error")
         ));
-        assert!(needs_reauth_from_attention(Some("/tmp/attn"), None));
+        assert!(!needs_reauth_from_attention(
+            Some("TLS handshake failed"),
+            Some("server_unreachable")
+        ));
+
+        for reason in [
+            "reauth_required",
+            "token_rejected",
+            "device_removed",
+            "server_goodbye",
+            "auth_rejected",
+            "revoked",
+        ] {
+            assert!(
+                needs_reauth_from_attention(Some("/tmp/attn"), Some(reason)),
+                "reason {reason} must trigger reauthRequired"
+            );
+        }
+        assert!(needs_reauth_from_attention(Some("REAUTH"), None));
         assert_eq!(
             login_purpose_for_system_personal_state(
                 true && !needs_reauth_from_attention(Some("/tmp/attn"), Some("auth_rejected")),
@@ -10503,7 +12148,10 @@ mod system_login_purpose_tests {
         let err =
             parse_cli_check_output("Update check could not reach the release server: dns error");
         assert_eq!(err.stage, "failed");
-        assert!(err.message.as_deref().unwrap_or("").contains("dns error"));
+        let parsed_err = crate::error_map::parse_wire_string(err.message.as_deref().unwrap())
+            .expect("CLI check update error must be structured GuiError");
+        assert_eq!(parsed_err.code, crate::error_map::CODE_SERVER_UNREACHABLE);
+        assert!(!err.message.as_deref().unwrap().contains("dns error"));
     }
 
     #[test]
@@ -11042,13 +12690,28 @@ mod system_login_purpose_tests {
             Some("sign_out")
         );
 
-        // Attention sentinel requiring reauth -> phase == "reauthRequired", signed_in == false.
+        // Attention sentinel requiring reauth -> phase == "reauthRequired", signed_in == false,
+        // while keeping `account` display metadata populated so UI knows which org/email lost access!
         st.attention = Some("/var/lib/meshharbor/ATTENTION".into());
         st.attention_reason = Some("revoked".into());
-        let reauth = build_account_state_snapshot_from(st, None, 9, 4, None);
+        let reauth = build_account_state_snapshot_from(
+            st,
+            Some("alice@example.com".into()),
+            9,
+            4,
+            None,
+        );
         assert!(!reauth.signed_in);
         assert_eq!(reauth.phase, "reauthRequired");
-        assert!(reauth.account.is_none());
+        assert_eq!(reauth.mode, "reauthRequired");
+        assert_eq!(reauth.connection_state, "reauthRequired");
+        let reauth_acct = reauth
+            .account
+            .as_ref()
+            .expect("reauthRequired must preserve AccountIdentity display metadata");
+        assert_eq!(reauth_acct.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(reauth_acct.server_url, "https://mesh.example");
+        assert_eq!(reauth_acct.tenant_id, "65f000000000000000000001");
         assert!(reauth.identity_key.is_none());
     }
 
@@ -11256,6 +12919,57 @@ mod system_login_purpose_tests {
         );
         assert_eq!(srv_standby, meshharbor_node_core::device_login::DEFAULT_SERVER);
         assert!(!personal_standby);
+
+        // Fresh Idle sign-in uses saved default_server_pref when no explicit server is given.
+        let (srv_pref, personal_pref) = resolve_login_server_and_personal_with(
+            "",
+            None,
+            false,
+            Some(&standby),
+            false,
+            false,
+            None,
+            Some("https://custom-default.example/"),
+        );
+        assert_eq!(srv_pref, "https://custom-default.example");
+        assert!(!personal_pref);
+
+        // Reauth recovery uses the active profile's saved server instead of default_server_pref.
+        let (srv_reauth, _) = resolve_login_server_and_personal_with(
+            "",
+            None,
+            true,
+            None,
+            false,
+            true,
+            Some("https://profile-issuer.example/"),
+            Some("https://custom-default.example"),
+        );
+        assert_eq!(srv_reauth, "https://profile-issuer.example");
+
+        // Empty device name resolves to saved profile name on reauth and hostname otherwise.
+        assert_eq!(
+            resolve_effective_auth_device_name("", true, Some("workstation-a"), None, None),
+            "workstation-a"
+        );
+        let fallback_name = resolve_effective_auth_device_name("   ", false, Some("workstation-a"), None, None);
+        assert!(!fallback_name.trim().is_empty());
+
+        // Local manifest fallback MUST reject PermissionDenied / Other / WouldBlock.
+        assert!(!can_use_stopped_user_local_fallback_kind(
+            std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(!can_use_stopped_user_local_fallback_kind(
+            std::io::ErrorKind::Other
+        ));
+        assert!(!can_use_stopped_user_local_fallback_kind(
+            std::io::ErrorKind::TimedOut
+        ));
+
+        // Default server URL validator rejects invalid URLs with SERVER_URL_INVALID.
+        let bad_srv = cmd_default_server_set(Some("http://non-loopback.example".to_string())).unwrap_err();
+        let parsed_srv = crate::error_map::parse_wire_string(&bad_srv).unwrap();
+        assert_eq!(parsed_srv.code, crate::error_map::CODE_SERVER_URL_INVALID);
     }
 
     #[tokio::test]
@@ -12515,67 +14229,57 @@ mod system_login_purpose_tests {
 
     #[test]
     fn format_join_localapi_error_is_os_appropriate_and_never_suggests_sudo_on_windows() {
-        let win_join = format_join_elevation_fallback_for_os("1234-5678", true);
-        assert!(!win_join.contains("sudo"));
-        assert!(win_join.contains("UAC"));
-        assert!(win_join.contains("mh join 1234-5678"));
-
-        let unix_join = format_join_elevation_fallback_for_os("1234-5678", false);
-        assert!(unix_join.contains("sudo mh join 1234-5678"));
-
-        let win_edit = format_invite_features_elevation_fallback_for_os(
-            "65f0000000000000000000ab",
-            "shell,files",
-            true,
-        );
-        assert!(!win_edit.contains("sudo"));
-        assert!(win_edit.contains("UAC"));
-        assert!(win_edit.contains("mh invite-features"));
-
-        let unix_edit = format_invite_features_elevation_fallback_for_os(
-            "65f0000000000000000000ab",
-            "shell,files",
-            false,
-        );
-        assert!(unix_edit.contains("sudo mh invite-features"));
-
-        let localapi_err =
-            "localapi error: only the person at this device's console (or an administrator) may join";
-        let formatted = format_join_localapi_error(&localapi_err, "1234-5678");
-        #[cfg(windows)]
-        {
-            assert!(!formatted.contains("sudo"));
-            assert!(formatted.contains("UAC"));
-            assert!(formatted.contains("mh join 1234-5678"));
-        }
-        #[cfg(not(windows))]
-        {
-            assert!(formatted.contains("sudo mh join 1234-5678"));
+        for raw in [
+            format_join_elevation_fallback_for_os("1234-5678", true),
+            format_join_elevation_fallback_for_os("1234-5678", false),
+            format_invite_features_elevation_fallback_for_os(
+                "65f0000000000000000000ab",
+                "shell,files",
+                true,
+            ),
+            format_invite_features_elevation_fallback_for_os(
+                "65f0000000000000000000ab",
+                "shell,files",
+                false,
+            ),
+            format_join_localapi_error(
+                &"localapi error: only the person at this device's console (or an administrator) may join",
+                "1234-5678",
+            ),
+        ] {
+            assert!(!raw.contains("sudo"), "GUI errors must never contain sudo: {raw}");
+            let parsed = crate::error_map::parse_wire_string(&raw).expect("structured GuiError");
+            assert_eq!(parsed.code, crate::error_map::CODE_ADMIN_REQUIRED);
         }
 
         // Cancellation and domain-error handling after elevation attempt.
-        assert_eq!(
-            format_elevated_invite_error("Administrator approval (UAC) was cancelled.", || {
-                "fallback".into()
-            }),
-            "Administrator approval was cancelled."
-        );
-        assert_eq!(
-            format_elevated_invite_error("User canceled.", || "fallback".into()),
-            "Administrator approval was cancelled."
-        );
+        let cancel_a = crate::error_map::parse_wire_string(&format_elevated_invite_error(
+            "Administrator approval (UAC) was cancelled.",
+            || "fallback".into(),
+        ))
+        .unwrap();
+        assert_eq!(cancel_a.code, crate::error_map::CODE_CANCELLED);
+
+        let cancel_b = crate::error_map::parse_wire_string(&format_elevated_invite_error(
+            "User canceled.",
+            || "fallback".into(),
+        ))
+        .unwrap();
+        assert_eq!(cancel_b.code, crate::error_map::CODE_CANCELLED);
+
+        let win_join = format_join_elevation_fallback_for_os("1234-5678", true);
         assert_eq!(
             format_elevated_invite_error("Could not elevate meshharbord.exe (Win32 error 5).", || {
                 win_join.clone()
             }),
             win_join
         );
-        assert_eq!(
-            format_elevated_invite_error("This invitation code has expired.", || {
-                win_join.clone()
-            }),
-            "This invitation code has expired."
-        );
+        let expired = crate::error_map::parse_wire_string(&format_elevated_invite_error(
+            "This invitation code has expired.",
+            || win_join.clone(),
+        ))
+        .unwrap();
+        assert_eq!(expired.code, crate::error_map::CODE_INVITE_EXPIRED);
     }
 
     #[tokio::test]
@@ -12645,9 +14349,20 @@ mod system_login_purpose_tests {
 
         let snap = build_account_state_snapshot_from(report.clone(), None, 11, 6, None);
         assert_eq!(snap.phase, "reauthRequired");
+        assert_eq!(snap.mode, "reauthRequired");
         assert!(!snap.signed_in);
-        assert!(snap.account.is_none());
+        let acct = snap
+            .account
+            .as_ref()
+            .expect("reauthRequired keeps AccountIdentity metadata populated");
+        assert_eq!(acct.server_url, "https://mesh.example");
+        assert_eq!(acct.tenant_id, "65f000000000000000000001");
+        assert_eq!(acct.agent_id, "65f000000000000000000099");
         assert!(snap.identity_key.is_none());
+        assert!(
+            !is_personal_access_allowed(&rejected),
+            "personal access must fail closed when daemon_needs_reauth is true"
+        );
 
         // Healthy connected system daemon with no attention clears stale per-user attention!
         let healthy: NodeStatus = serde_json::from_value(serde_json::json!({
@@ -12695,5 +14410,231 @@ mod system_login_purpose_tests {
             Some("rollback_failed")
         );
         assert!(rollback_report.attention.is_some());
+    }
+
+    #[test]
+    fn app_mode_follows_strict_precedence_reauth_over_signed_in_over_guest_over_idle() {
+        let base = StatusReport {
+            enrolled: false,
+            personal_enrolled: false,
+            has_invitations: false,
+            agent_id: None,
+            tenant_id: None,
+            server_url: None,
+            config_generation: None,
+            device_name: None,
+            name_sync: None,
+            agent_version: "0.5.9".into(),
+            config_schema_version: None,
+            service_running: false,
+            service_kind: "none".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        };
+
+        // 1. Nothing enrolled, no invites -> idle.
+        assert_eq!(compute_app_mode(&base, false, false, 0), "idle");
+
+        // 2. Guest invite without personal enrollment -> guest.
+        let mut guest = base.clone();
+        guest.enrolled = true;
+        guest.has_invitations = true;
+        assert_eq!(compute_app_mode(&guest, false, false, 1), "guest");
+
+        // 3. Personal enrollment + secondary guest invite -> signedIn beats guest.
+        let mut personal_with_guest = guest.clone();
+        personal_with_guest.personal_enrolled = true;
+        assert_eq!(
+            compute_app_mode(&personal_with_guest, false, false, 2),
+            "signedIn"
+        );
+
+        // 4. Personal enrollment + guest invite + reauth -> reauthRequired beats everything.
+        assert_eq!(
+            compute_app_mode(&personal_with_guest, true, false, 2),
+            "reauthRequired"
+        );
+
+        // 5. Signing out clears personal/reauth/guest into idle.
+        assert_eq!(compute_app_mode(&personal_with_guest, true, true, 0), "idle");
+    }
+
+    #[test]
+    fn needs_reauth_rejects_ordinary_network_dns_tls_errors_and_daemon_personal_gate_blocks_reauth() {
+        let mut node: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000099",
+            "name": "box",
+            "version": "0.5.9",
+            "mode": "service",
+            "personal_enrolled": true,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+
+        for (reason, msg) in [
+            (Some("network_error"), Some("connection reset by peer")),
+            (None, Some("failed to lookup address: dns error")),
+            (Some("server_unreachable"), Some("TLS handshake failed: UnknownIssuer")),
+            (Some("rollback_failed"), Some("rollback failed")),
+        ] {
+            node.attention_reason = reason.map(str::to_string);
+            node.attention_message = msg.map(str::to_string);
+            assert!(
+                !daemon_needs_reauth(&node),
+                "network/DNS/TLS/rollback attention must NOT trigger reauthRequired: {reason:?} {msg:?}"
+            );
+            assert!(
+                is_personal_access_allowed(&node),
+                "transient network outage must not drop personal mode into reauthRequired"
+            );
+        }
+
+        for reason in [
+            "reauth_required",
+            "token_rejected",
+            "device_removed",
+            "auth_rejected",
+        ] {
+            node.attention_reason = Some(reason.to_string());
+            node.attention_message = Some("reauth needed".to_string());
+            assert!(daemon_needs_reauth(&node), "{reason} must trigger reauth");
+            assert!(
+                !is_personal_access_allowed(&node),
+                "{reason} must block is_personal_access_allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn cmd_encoder_caps_gating_and_error_mapping_never_leaks_raw_socket_or_sudo() {
+        assert!(should_gate_encoder_caps_mode("idle"));
+        assert!(should_gate_encoder_caps_mode("reauthRequired"));
+        assert!(!should_gate_encoder_caps_mode("signedIn"));
+        assert!(!should_gate_encoder_caps_mode("guest"));
+
+        let gated = EncoderCapsView::gated();
+        assert!(!gated.available);
+        assert_eq!(gated.reason, None);
+
+        let raw_io = std::io::Error::other(
+            "localapi error: this is the person-at-the-device socket of a system install; run `sudo mh status` [Other]",
+        );
+        let mapped = encoder_caps_io_reason(&raw_io);
+        assert!(!mapped.contains("person-at-the-device"), "{mapped}");
+        assert!(!mapped.contains("sudo"), "{mapped}");
+        assert!(!mapped.contains("[Other]"), "{mapped}");
+        let parsed = crate::error_map::parse_wire_string(&mapped)
+            .expect("encoder_caps IO error must produce structured GuiError");
+        assert_eq!(parsed.operation, "encoder_caps");
+        assert_eq!(parsed.code, crate::error_map::CODE_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn saved_profile_summary_sorting_places_active_first_then_last_used_desc_then_id_asc() {
+        let mk = |id: &str, active: bool, last_used_at_ms: u64| SavedProfileSummary {
+            profile_id: id.to_string(),
+            label: id.to_string(),
+            email: Some(format!("{id}@example.com")),
+            tenant_id: "t1".to_string(),
+            org_name: Some("Org".to_string()),
+            server_url: "https://mesh.example".to_string(),
+            server_host: "mesh.example".to_string(),
+            node_id: Some("n1".to_string()),
+            device_name: Some("mac".to_string()),
+            overlay_ip: Some("100.64.0.1".to_string()),
+            credential_state: "active".to_string(),
+            last_used_at_ms,
+            has_saved_credentials: true,
+            active,
+        };
+
+        let mut list = vec![
+            mk("prof-z", false, 500),
+            mk("prof-a", false, 500),
+            mk("prof-active-old", true, 100),
+            mk("prof-newer", false, 900),
+        ];
+        sort_saved_profiles(&mut list);
+        let order: Vec<&str> = list.iter().map(|p| p.profile_id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["prof-active-old", "prof-newer", "prof-a", "prof-z"]
+        );
+    }
+
+    #[test]
+    fn consent_poll_skips_in_idle_and_reauth_required_modes() {
+        assert!(should_skip_consent_poll_for_mode(APP_MODE_IDLE));
+        assert!(should_skip_consent_poll_for_mode(APP_MODE_REAUTH_REQUIRED));
+        assert!(!should_skip_consent_poll_for_mode(APP_MODE_SIGNED_IN));
+        assert!(!should_skip_consent_poll_for_mode(APP_MODE_GUEST));
+        assert!(!should_skip_consent_poll_for_mode(APP_MODE_UNKNOWN));
+    }
+
+    #[tokio::test]
+    async fn profile_switch_reload_triggers_restart_when_untriggered_and_marks_reload_pending_on_timeout()
+    {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        let _ = clear_reload_pending();
+
+        // 1. restart_triggered = false -> invokes trigger_restart, clears reload_pending when confirmed.
+        let triggered = std::sync::Arc::new(AtomicBool::new(false));
+        let trig_clone = triggered.clone();
+        let (pending, err) = reconcile_profile_switch_reload_with(
+            false,
+            Some((100, Some(1000))),
+            Some("aid-b".to_string()),
+            move || async move {
+                trig_clone.store(true, Ordering::Release);
+                Ok(())
+            },
+            || async { true },
+        )
+        .await;
+        assert!(triggered.load(Ordering::Acquire));
+        assert!(!pending);
+        assert_eq!(err, None);
+        assert!(!is_reload_pending());
+
+        // 2. restart_triggered = false + trigger_restart fails -> reload_pending = true and stays armed.
+        let (pending_err, err_msg) = reconcile_profile_switch_reload_with(
+            false,
+            Some((100, Some(1000))),
+            Some("aid-b".to_string()),
+            || async { Err("restart refused".to_string()) },
+            || async { panic!("wait must not run if trigger_restart failed") },
+        )
+        .await;
+        assert!(pending_err);
+        assert_eq!(err_msg.as_deref(), Some("restart refused"));
+        assert!(is_reload_pending());
+        let _ = clear_reload_pending();
+
+        // 3. Confirmation times out (even when old_instance was None) -> reload_pending = true!
+        let (pending_timeout, timeout_msg) = reconcile_profile_switch_reload_with(
+            true,
+            None,
+            Some("aid-b".to_string()),
+            || async { panic!("trigger_restart must not run when restart_triggered=true") },
+            || async { false },
+        )
+        .await;
+        assert!(pending_timeout);
+        assert!(timeout_msg.is_some());
+        assert!(is_reload_pending());
+        let snap = build_account_state_snapshot_from(
+            sample_status("aid-a", Some("gen-a")),
+            None,
+            1,
+            1,
+            None,
+        );
+        assert!(snap.reload_pending);
+        let _ = clear_reload_pending();
     }
 }

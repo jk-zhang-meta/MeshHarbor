@@ -1471,21 +1471,35 @@ pub async fn run(
                     retry_in_secs = auth_backoff.as_secs(),
                     "agent token rejected; will retry — re-enrollment may be required"
                 );
-                // If this enrollment is a temporary invitation whose deadline
-                // already passed while the device was offline/asleep, the
-                // server reaped the temporary agent row and answers HTTP 401
-                // instead of `rc:goodbye`. After 3 consecutive 401s + a locally
-                // expired temporary marker, end it cleanly just like a planned
-                // goodbye so the device does not stay stuck with a dead token.
+                // If this enrollment is a temporary invitation (whether its deadline
+                // already passed OR it was revoked offline while `access_until_ms`
+                // is still in the future), the server reaped the temporary agent
+                // row and answers HTTP 401 instead of `rc:goodbye`. Run bounded
+                // self-auth confirmation (`/self/temporary` + `/self/renew`) and
+                // retire the guest grant cleanly on definitive 401 instead of
+                // dialing forever.
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
+                let live_token = {
+                    let tok = ctx.token.get();
+                    if tok.trim().is_empty() {
+                        cfg.agent_token.clone()
+                    } else {
+                        tok
+                    }
+                };
                 let temporary_marker = meshharbor_node_core::device_invite::marker_for(
                     remote_cfg.config_path(),
                     &cfg.agent_id,
                     ctx.is_primary,
                 );
+                let known_unpromoted_history = temporary_marker.is_none()
+                    && !cfg.agent_id.is_empty()
+                    && meshharbor_node_core::device_invite::read_history(remote_cfg.config_path())
+                        .into_iter()
+                        .any(|h| h.agent_id == cfg.agent_id && !h.promoted_permanent);
                 let history_expired = auth_failures >= 3
                     && temporary_marker.is_none()
                     && meshharbor_node_core::device_invite::is_known_expired_invite_agent(
@@ -1493,7 +1507,11 @@ pub async fn run(
                         &cfg.agent_id,
                         now_ms,
                     );
-                let local_expired_candidate = should_reap_expired_temporary_on_auth_rejected(
+                let local_temporary_candidate = should_confirm_temporary_on_auth_rejected(
+                    auth_failures,
+                    temporary_marker.as_ref(),
+                    known_unpromoted_history,
+                ) || should_reap_expired_temporary_on_auth_rejected(
                     auth_failures,
                     temporary_marker.as_ref(),
                     now_ms,
@@ -1501,15 +1519,20 @@ pub async fn run(
                 // Authoritatively verify with the server before retiring: a
                 // renewed or promoted enrollment must NEVER be deleted based on
                 // stale local evidence or a transient socket-level 401.
-                let confirmed_reaped = if local_expired_candidate {
-                    match meshharbor_node_core::device_invite::probe_self_auth(
-                        &cfg.server_url,
-                        &cfg.agent_token,
+                let confirmed_reaped = if local_temporary_candidate {
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        meshharbor_node_core::device_invite::probe_self_auth(
+                            &cfg.server_url,
+                            &live_token,
+                        ),
                     )
                     .await
                     {
-                        meshharbor_node_core::device_invite::SelfAuthProbe::Rejected401 => true,
-                        meshharbor_node_core::device_invite::SelfAuthProbe::Temporary(live) => {
+                        Ok(meshharbor_node_core::device_invite::SelfAuthProbe::Rejected401) => {
+                            true
+                        }
+                        Ok(meshharbor_node_core::device_invite::SelfAuthProbe::Temporary(live)) => {
                             let _ = meshharbor_node_core::device_invite::write_marker_for(
                                 remote_cfg.config_path(),
                                 &cfg.agent_id,
@@ -1518,7 +1541,7 @@ pub async fn run(
                             );
                             false
                         }
-                        meshharbor_node_core::device_invite::SelfAuthProbe::Permanent => {
+                        Ok(meshharbor_node_core::device_invite::SelfAuthProbe::Permanent) => {
                             meshharbor_node_core::device_invite::mark_history_promoted(
                                 remote_cfg.config_path(),
                                 &cfg.agent_id,
@@ -1531,7 +1554,8 @@ pub async fn run(
                             );
                             false
                         }
-                        meshharbor_node_core::device_invite::SelfAuthProbe::Indeterminate => false,
+                        Ok(meshharbor_node_core::device_invite::SelfAuthProbe::Indeterminate)
+                        | Err(_) => false,
                     }
                 } else {
                     false
@@ -1545,7 +1569,7 @@ pub async fn run(
                     match meshharbor_node_core::device_invite::end_enrollment_locally_matching_token(
                         remote_cfg.config_path(),
                         &cfg.agent_id,
-                        &cfg.agent_token,
+                        &live_token,
                     ) {
                         Ok(LocalEnd::NotFound) => {
                             warn!(
@@ -1554,6 +1578,8 @@ pub async fn run(
                             );
                         }
                         Ok(done) => {
+                            connected.store(false, Ordering::SeqCst);
+                            let _ = overlay_view_tx.send(tunnel_core::localapi::OverlayView::default());
                             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                             {
                                 let org_key = cfg.org_runtime_key();
@@ -1562,12 +1588,13 @@ pub async fn run(
                                     &org_key,
                                 );
                                 crate::overlay::drop_runtime_slot(&org_key);
+                                crate::overlay::release_org(&org_key);
                             }
                             if !ctx.is_primary {
                                 info!(
                                     org = %ctx.label,
                                     ?done,
-                                    "temporary device: expired offline enrollment rejected (401); removed locally"
+                                    "temporary device: enrollment rejected (401); removed locally"
                                 );
                                 close_side(&mut side, "loop_ended").await;
                                 return Err(InvitationEnded {
@@ -1583,7 +1610,7 @@ pub async fn run(
                                     info!(
                                         %label,
                                         exit_code = code,
-                                        "temporary device: expired offline enrollment rejected (401); restarting with next enrollment as primary"
+                                        "temporary device: enrollment rejected (401); restarting with next enrollment as primary"
                                     );
                                     std::process::exit(code);
                                 }
@@ -1594,7 +1621,7 @@ pub async fn run(
                                     info!(
                                         ?other,
                                         exit_code = code,
-                                        "temporary device: expired offline enrollment rejected (401); restarting into standby"
+                                        "temporary device: enrollment rejected (401); restarting into standby"
                                     );
                                     std::process::exit(code);
                                 }
@@ -1606,9 +1633,20 @@ pub async fn run(
                             warn!(
                                 org = %ctx.label,
                                 error = %e,
-                                "temporary device: could not retire expired enrollment; preserving config"
+                                "temporary device: could not retire rejected enrollment; preserving config"
                             );
                         }
+                    }
+                }
+                // On fatal/persistent 401 (`>= 3`), release the overlay adapter/netstack
+                // surface and clear the published view so the host does not hold stale
+                // overlay state while awaiting re-authentication.
+                if auth_failures >= 3 {
+                    let _ = overlay_view_tx.send(tunnel_core::localapi::OverlayView::default());
+                    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                    {
+                        let org_key = cfg.org_runtime_key();
+                        crate::overlay::release_org(&org_key);
                     }
                 }
                 // Raise the attention sentinel after the third
@@ -1617,21 +1655,49 @@ pub async fn run(
                 // operator genuinely needs to act. Multi-org P1: the
                 // sentinel is primary-only; a secondary org's auth death
                 // is surfaced via the LocalAPI `OrgStatus` + logs.
-                if auth_failures == 3 && ctx.is_primary {
-                    let msg = "MeshHarbor agent: re-enrollment required.\n\n\
-                              The server is rejecting this agent's token. \
-                              Either the device was removed or re-enrolled \
-                              elsewhere, or its token expired and could not \
-                              be renewed. Run:\n\n\
-                              \tmeshharbord re-enroll --token <new-jwt>\n\n\
-                              with a fresh enrollment JWT from the admin UI \
-                              to restore service.";
-                    match notify::raise_attention_with_reason(notify::REASON_AUTH, msg) {
-                        Ok(path) => warn!(
-                            path = %path.display(),
-                            "wrote needs-attention sentinel"
-                        ),
-                        Err(e) => warn!(error = %e, "failed to write needs-attention sentinel"),
+                if auth_failures == 3
+                    && ctx.is_primary
+                    && temporary_marker.is_none()
+                    && !ctx.retired.load(Ordering::SeqCst)
+                {
+                    let still_current_disk = crate::config::read_if_present(
+                        &remote_cfg.config_path().to_path_buf(),
+                    )
+                    .is_none_or(|disk_cfg| {
+                        !disk_cfg.is_standby() && disk_cfg.agent_id == cfg.agent_id
+                    });
+                    let active_match = if still_current_disk {
+                        resolve_active_profile_id_for_agent(
+                            remote_cfg.config_path(),
+                            &cfg.server_url,
+                            &cfg.tenant_id,
+                            &cfg.agent_id,
+                        )
+                    } else {
+                        ActiveProfileMatch::ActiveBelongsToOtherProfile
+                    };
+                    if let ActiveProfileMatch::Matched(ref profile_id) = active_match {
+                        let _ = meshharbor_node_core::profiles::mark_profile_reauth_required(
+                            remote_cfg.config_path(),
+                            Some(profile_id.as_str()),
+                        );
+                    }
+                    if !matches!(active_match, ActiveProfileMatch::ActiveBelongsToOtherProfile) {
+                        let msg = "MeshHarbor agent: re-enrollment required.\n\n\
+                                  The server is rejecting this agent's token. \
+                                  Either the device was removed or re-enrolled \
+                                  elsewhere, or its token expired and could not \
+                                  be renewed. Run:\n\n\
+                                  \tmeshharbord re-enroll --token <new-jwt>\n\n\
+                                  with a fresh enrollment JWT from the admin UI \
+                                  to restore service.";
+                        match notify::raise_attention_with_reason(notify::REASON_AUTH, msg) {
+                            Ok(path) => warn!(
+                                path = %path.display(),
+                                "wrote needs-attention sentinel"
+                            ),
+                            Err(e) => warn!(error = %e, "failed to write needs-attention sentinel"),
+                        }
                     }
                 }
                 tokio::select! {
@@ -2031,6 +2097,46 @@ pub async fn run(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveProfileMatch {
+    Matched(String),
+    NoManifestOrUnbound,
+    ActiveBelongsToOtherProfile,
+}
+
+fn resolve_active_profile_id_for_agent(
+    config_path: &std::path::Path,
+    server_url: &str,
+    tenant_id: &str,
+    agent_id: &str,
+) -> ActiveProfileMatch {
+    let Ok(manifest) = meshharbor_node_core::profiles::load_manifest_for_config(config_path) else {
+        return ActiveProfileMatch::NoManifestOrUnbound;
+    };
+    let Some(active_id) = manifest.active_profile_id.as_deref() else {
+        return ActiveProfileMatch::NoManifestOrUnbound;
+    };
+    let canonical_server = meshharbor_node_core::profiles::canonicalize_server_url(server_url);
+    let matched = manifest
+        .profiles
+        .iter()
+        .find(|p| p.profile_id == active_id)
+        .is_some_and(|p| {
+            if let Some(nid) = p.node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                nid == agent_id
+            } else {
+                p.tenant_id == tenant_id
+                    && meshharbor_node_core::profiles::canonicalize_server_url(&p.server_url)
+                        == canonical_server
+            }
+        });
+    if matched {
+        ActiveProfileMatch::Matched(active_id.to_string())
+    } else {
+        ActiveProfileMatch::ActiveBelongsToOtherProfile
+    }
+}
+
 /// FR-130 — how long the org loop waits before its next dial while it holds a
 /// kept session: flat and short, whatever the ladder says.
 const KEPT_REDIAL: Duration = Duration::from_secs(5);
@@ -2079,6 +2185,19 @@ pub(crate) fn should_reap_expired_temporary_on_auth_rejected(
     now_ms: i64,
 ) -> bool {
     auth_failures >= 3 && marker.is_some_and(|m| m.is_expired_at(now_ms))
+}
+
+/// Run bounded self-auth confirmation (`/api/agent/self/temporary` +
+/// `/api/agent/self/renew`) on HTTP 401 (`AuthRejected`) whenever a temporary
+/// guest enrollment is flagged in `temporary.json` or unpromoted `invites.json`
+/// history — even when its local `access_until_ms` deadline is still in the
+/// future (e.g. host revoked the invite while this device was offline).
+pub(crate) fn should_confirm_temporary_on_auth_rejected(
+    auth_failures: u32,
+    marker: Option<&meshharbor_node_core::device_invite::TemporaryInfo>,
+    known_unpromoted_history: bool,
+) -> bool {
+    auth_failures >= 1 && (marker.is_some() || known_unpromoted_history)
 }
 
 /// W4(d) — ReplacedByNewer backoff ladder (displacements counted over a
@@ -10503,6 +10622,29 @@ mod tests {
     }
 
     #[test]
+    fn temporary_offline_revocation_triggers_confirmation_before_expiry() {
+        use meshharbor_node_core::device_invite::{GrantInfo, TemporaryInfo};
+        let future_marker = TemporaryInfo {
+            access_until_ms: 9_999_999_999_999,
+            inviter: "owner".into(),
+            org: "org".into(),
+            grants: vec![GrantInfo {
+                invite_id: "b".repeat(24),
+                inviter: "owner".into(),
+                org: "org".into(),
+                access_until_ms: 9_999_999_999_999,
+                features: None,
+                features_revision: 0,
+                revocation_pending: false,
+            }],
+        };
+        assert!(!should_confirm_temporary_on_auth_rejected(0, Some(&future_marker), false));
+        assert!(should_confirm_temporary_on_auth_rejected(1, Some(&future_marker), false));
+        assert!(should_confirm_temporary_on_auth_rejected(1, None, true));
+        assert!(!should_confirm_temporary_on_auth_rejected(3, None, false));
+    }
+
+    #[test]
     fn auth_backoff_is_monotonic_non_decreasing() {
         // Fleet stability: a regression that swapped two ladder
         // entries (e.g. 5min + 1h) would silently flap agents.
@@ -10784,5 +10926,77 @@ mod tests {
         assert_eq!(done, meshharbor_node_core::device_invite::LocalEnd::NotFound);
         let still_new = crate::config::load(&cfg_path).unwrap();
         assert_eq!(still_new.agent_token, "tok-new");
+    }
+
+    #[test]
+    fn late_401_from_outgoing_profile_a_never_marks_active_profile_b_reauth_required() {
+        use meshharbor_node_core::profiles::{
+            ProfileCredentialState, load_manifest_for_config, mark_profile_reauth_required,
+            upsert_active_from_config,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg_a = crate::config::test_fixture();
+        cfg_a.server_url = "https://app.example.com".into();
+        cfg_a.tenant_id = "tid-a".into();
+        cfg_a.agent_id = "aid-a".into();
+        cfg_a.agent_token = "tok-a".into();
+        let m_a = upsert_active_from_config(
+            &cfg_path,
+            &cfg_a,
+            Some("alice@example.com".into()),
+            Some("sub-a".into()),
+            Some("OrgA".into()),
+            None,
+        )
+        .unwrap();
+        let pid_a = m_a.active_profile_id.unwrap();
+
+        // While A is active, resolve_active_profile_id_for_agent matches pid_a.
+        assert_eq!(
+            resolve_active_profile_id_for_agent(
+                &cfg_path,
+                &cfg_a.server_url,
+                &cfg_a.tenant_id,
+                &cfg_a.agent_id
+            ),
+            ActiveProfileMatch::Matched(pid_a.clone())
+        );
+
+        // Activate B (same server or different tenant).
+        let mut cfg_b = crate::config::test_fixture();
+        cfg_b.server_url = "https://app.example.com".into();
+        cfg_b.tenant_id = "tid-b".into();
+        cfg_b.agent_id = "aid-b".into();
+        cfg_b.agent_token = "tok-b".into();
+        let m_b = upsert_active_from_config(
+            &cfg_path,
+            &cfg_b,
+            Some("bob@example.com".into()),
+            Some("sub-b".into()),
+            Some("OrgB".into()),
+            None,
+        )
+        .unwrap();
+        let pid_b = m_b.active_profile_id.unwrap();
+
+        // Late 401 from A must see that active profile now belongs to B.
+        assert_eq!(
+            resolve_active_profile_id_for_agent(
+                &cfg_path,
+                &cfg_a.server_url,
+                &cfg_a.tenant_id,
+                &cfg_a.agent_id
+            ),
+            ActiveProfileMatch::ActiveBelongsToOtherProfile
+        );
+
+        // Even if A's exact pid_a were marked, B stays Active!
+        mark_profile_reauth_required(&cfg_path, Some(&pid_a)).unwrap();
+        let manifest = load_manifest_for_config(&cfg_path).unwrap();
+        let rec_b = manifest.profiles.iter().find(|p| p.profile_id == pid_b).unwrap();
+        assert_eq!(rec_b.credential_state, ProfileCredentialState::Active);
     }
 }

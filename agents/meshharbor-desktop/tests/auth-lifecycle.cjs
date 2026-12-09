@@ -627,7 +627,7 @@ function makeSnapshot(overrides) {
     h.byId.get('sb-signout-btn').click();
     await flush();
     assert.equal(h.byId.get('sb-signout-modal').hidden, false);
-    assert.ok(h.byId.get('sb-signout-body').textContent.includes('disconnect immediately'));
+    assert.ok(h.byId.get('sb-signout-body').textContent.includes('disconnects'));
     assert.equal(h.byId.get('sb-signout-manage-invites').hidden, true);
 
     h.byId.get('sb-signout-confirm').click();
@@ -773,13 +773,13 @@ function makeSnapshot(overrides) {
     // Open sign-out confirmation in State D: MUST warn about 2 active invitations & show Manage invitations button!
     h.byId.get('sb-signout-btn').click();
     await flush();
-    assert.ok(h.byId.get('sb-signout-body').textContent.includes('2 active temporary invitation(s)'));
+    assert.ok(h.byId.get('sb-signout-body').textContent.includes('2 guest invitation(s)'));
     assert.equal(h.byId.get('sb-signout-manage-invites').hidden, false);
 
     // Live EN -> zh-CN switch while sign-out modal is open!
     h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
     await flush();
-    assert.ok(h.byId.get('sb-signout-body').textContent.includes('2 个生效中的临时邀请'), 'Sign-out modal must switch live to zh-CN');
+    assert.ok(h.byId.get('sb-signout-body').textContent.includes('2 个访客邀请'), 'Sign-out modal must switch live to zh-CN');
     assert.equal(h.byId.get('sb-signout-confirm').textContent, '退出登录');
     assert.equal(h.byId.get('conn-label').textContent, '已连接');
     // Switch back to EN
@@ -793,7 +793,7 @@ function makeSnapshot(overrides) {
     assert.equal(h.win.MeshHarbor.isPersonalSignedIn(), false);
     assert.equal(h.win.MeshHarbor.isInvitedOnly(), true);
     assert.equal(h.byId.get('ov-enrolled-chip').textContent, 'Invited-only');
-    assert.equal(h.byId.get('conn-label').textContent, 'Invite active');
+    assert.equal(h.byId.get('conn-label').textContent, 'Guest connected');
     assert.equal(h.byId.get('ov-counts').hidden, true);
     assert.equal(h.byId.get('ov-invites-card').hidden, false, 'Invitations must survive D -> B logout');
     for (const v of ['devices', 'gpu', 'account', 'tunnels']) {
@@ -1076,7 +1076,7 @@ function makeSnapshot(overrides) {
     await h.win.MeshHarbor.refreshDeviceView();
     await flush();
     assert.equal(h.win.MeshHarbor.isInvitedOnly(), true, 'Standby -> Invited-only must update immediately from fresh status');
-    assert.equal(h.byId.get('conn-label').textContent, 'Invite active');
+    assert.equal(h.byId.get('conn-label').textContent, 'Guest connected');
     assert.equal(h.byId.get('sb-invited-badge').hidden, false);
     assert.equal(h.byId.get('sb-invited-badge').textContent, 'Temporary access only');
     assert.equal(h.byId.get('ov-enrolled-chip').textContent, 'Invited-only');
@@ -1085,7 +1085,7 @@ function makeSnapshot(overrides) {
     h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
     await flush();
     assert.equal(h.byId.get('sb-invited-badge').textContent, '仅临时受邀访问');
-    assert.equal(h.byId.get('conn-label').textContent, '临时邀请在线');
+    assert.equal(h.byId.get('conn-label').textContent, '访客已连接');
     h.win.MeshHarborI18n.setLang('en', { syncNative: false });
     await flush();
 
@@ -1231,12 +1231,12 @@ function makeSnapshot(overrides) {
     assert.equal(h.win.MeshHarbor.isPersonalSignedIn(), false, 'Personal access must close immediately on reload_pending');
     assert.equal(h.navLinks.devices.hidden, true);
     assert.equal(h.byId.get('sb-account-notice').hidden, false, 'reload_pending must surface non-blocking notice');
-    assert.ok(h.byId.get('sb-account-notice').textContent.includes('finishing reload'));
+    assert.ok(h.byId.get('sb-account-notice').textContent.includes('Finishing disconnection'));
 
     // Live EN -> zh-CN re-translation of reload-pending notice!
     h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
     await flush();
-    assert.ok(h.byId.get('sb-account-notice').textContent.includes('正在完成重载'));
+    assert.ok(h.byId.get('sb-account-notice').textContent.includes('正在完成断开连接'));
     h.win.MeshHarborI18n.setLang('en', { syncNative: false });
     await flush();
 
@@ -1715,7 +1715,7 @@ function makeSnapshot(overrides) {
     h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
     await flush();
     assert.ok(h.byId.get('held-invitations-warn').textContent.includes('后台服务仍在完成重载'), 'cmd_leave reload_pending must re-translate live to zh-CN');
-    assert.ok(h.byId.get('sb-account-notice').textContent.includes('正在完成重载'));
+    assert.ok(h.byId.get('sb-account-notice').textContent.includes('正在完成断开连接'));
     h.win.MeshHarborI18n.setLang('en', { syncNative: false });
     await flush();
 

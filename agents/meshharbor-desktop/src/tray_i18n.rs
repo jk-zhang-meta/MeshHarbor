@@ -263,9 +263,10 @@ pub fn set_ui_language<R: Runtime>(
     let lang = Lang::parse_saved(&language).ok_or_else(|| {
         format!("unsupported language: {language} (expected \"en\" or \"zh-CN\")")
     })?;
-    let mut state = desktop_state::load();
-    state.ui_language = Some(lang.code().to_string());
-    desktop_state::save(&state).map_err(|e| format!("saving the desktop state: {e}"))?;
+    desktop_state::update(|state| {
+        state.ui_language = Some(lang.code().to_string());
+    })
+    .map_err(|e| format!("saving the desktop state: {e}"))?;
     set_cached_lang(lang);
     crate::tray::refresh_language(&app);
     let _ = app.emit("meshharbor:language", lang.code());
@@ -283,11 +284,19 @@ pub const fn app_name(_lang: Lang) -> &'static str {
 
 pub const fn login_ellipsis(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "Log in…",
+        Lang::En => "Sign in…",
         Lang::ZhCn => "登录…",
     }
 }
 
+pub const fn sign_in_again_ellipsis(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Sign in again…",
+        Lang::ZhCn => "需要重新登录…",
+    }
+}
+
+#[allow(dead_code)]
 pub const fn sign_in_ellipsis(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Sign in…",
@@ -295,6 +304,7 @@ pub const fn sign_in_ellipsis(lang: Lang) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub const fn switch_account(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Switch account…",
@@ -302,23 +312,59 @@ pub const fn switch_account(lang: Lang) -> &'static str {
     }
 }
 
+pub const fn accounts_submenu(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Accounts",
+        Lang::ZhCn => "账号",
+    }
+}
+
+#[allow(dead_code)]
+pub const fn active_label(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Active",
+        Lang::ZhCn => "当前",
+    }
+}
+
+pub const fn add_account_ellipsis(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Add Account…",
+        Lang::ZhCn => "添加账号…",
+    }
+}
+
+pub const fn manage_profiles_ellipsis(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Manage Profiles…",
+        Lang::ZhCn => "管理账号资料…",
+    }
+}
+
 pub const fn sign_out_account(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "Sign out…",
-        Lang::ZhCn => "退出登录…",
+        Lang::En => "Sign Out",
+        Lang::ZhCn => "退出登录",
     }
 }
 
 pub const fn invited_only(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "Invited-only",
-        Lang::ZhCn => "仅临时受邀",
+        Lang::En => "Guest Access",
+        Lang::ZhCn => "访客访问",
+    }
+}
+
+pub fn guest_access_count(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::En => format!("Guest Access · {count}"),
+        Lang::ZhCn => format!("访客访问 · {count}"),
     }
 }
 
 pub const fn join_invite(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "Join with an invite code…",
+        Lang::En => "Join with Invite Code…",
         Lang::ZhCn => "使用邀请码加入…",
     }
 }
@@ -346,8 +392,8 @@ pub const fn open_meshharbor(lang: Lang) -> &'static str {
 
 pub const fn open_globe(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "Open globe",
-        Lang::ZhCn => "打开地球",
+        Lang::En => "Network Map",
+        Lang::ZhCn => "网络地图",
     }
 }
 
@@ -531,9 +577,21 @@ pub fn format_remaining(lang: Lang, access_until_ms: i64, now_ms: i64) -> String
             } else if mins < 60 {
                 format!("{mins} 分钟")
             } else if mins < 24 * 60 {
-                format!("{} 小时 {} 分钟", mins / 60, mins % 60)
+                let h = mins / 60;
+                let m = mins % 60;
+                if m == 0 {
+                    format!("{h} 小时")
+                } else {
+                    format!("{h} 小时 {m} 分钟")
+                }
             } else {
-                format!("{} 天 {} 小时", mins / (24 * 60), (mins / 60) % 24)
+                let d = mins / (24 * 60);
+                let h = (mins / 60) % 24;
+                if h == 0 {
+                    format!("{d} 天")
+                } else {
+                    format!("{d} 天 {h} 小时")
+                }
             }
         }
     }
@@ -579,6 +637,211 @@ pub fn device_status_offline(lang: Lang, name: &str, ip: &str) -> String {
         Lang::En => format!("{name} · {ip} (offline)"),
         Lang::ZhCn => format!("{name} · {ip}（离线）"),
     }
+}
+
+pub fn signed_in_status(
+    lang: Lang,
+    email: Option<&str>,
+    device: &str,
+    ip: &str,
+    connected: bool,
+) -> String {
+    match email.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(email) => {
+            if connected {
+                format!("{email} · {device} ({ip})")
+            } else {
+                match lang {
+                    Lang::En => format!("{email} · {device} ({ip}, offline)"),
+                    Lang::ZhCn => format!("{email} · {device}（{ip}，离线）"),
+                }
+            }
+        }
+        None => {
+            if connected {
+                format!("{device} · {ip}")
+            } else {
+                device_status_offline(lang, device, ip)
+            }
+        }
+    }
+}
+
+pub const fn reauth_required_plain(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Sign in again",
+        Lang::ZhCn => "需要重新登录",
+    }
+}
+
+pub fn reauth_status_org(lang: Lang, org: &str) -> String {
+    let org = org.trim();
+    if org.is_empty() {
+        return reauth_required_plain(lang).to_string();
+    }
+    match lang {
+        Lang::En => format!("Sign in again — {org}"),
+        Lang::ZhCn => format!("需要重新登录 — {org}"),
+    }
+}
+
+pub const fn profile_signed_out_caption(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Signed out",
+        Lang::ZhCn => "已退出登录",
+    }
+}
+
+pub const fn no_saved_accounts(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "No saved accounts",
+        Lang::ZhCn => "暂无已保存账号",
+    }
+}
+
+#[allow(dead_code)]
+pub fn switching_to(lang: Lang, account: &str) -> String {
+    match lang {
+        Lang::En => format!("Switching to {account}…"),
+        Lang::ZhCn => format!("正在切换到 {account}…"),
+    }
+}
+
+pub const fn signed_out_reload_pending(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Signed out locally; device service reload is still pending.",
+        Lang::ZhCn => "已在本地退出登录；设备服务仍在等待重新加载。",
+    }
+}
+
+pub fn profile_menu_label(
+    lang: Lang,
+    display: &str,
+    server_host: Option<&str>,
+    active: bool,
+    credential_state: &str,
+) -> String {
+    profile_menu_label_with_tenant(lang, display, server_host, None, active, credential_state)
+}
+
+pub fn profile_menu_label_with_tenant(
+    lang: Lang,
+    display: &str,
+    server_host: Option<&str>,
+    tenant_or_org: Option<&str>,
+    active: bool,
+    credential_state: &str,
+) -> String {
+    let mut base = match server_host.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => format!("{display} ({h})"),
+        None => display.to_string(),
+    };
+    if let Some(org) = tenant_or_org.map(str::trim).filter(|o| !o.is_empty()) {
+        base = format!("{base} · {org}");
+    }
+    if active {
+        format!("✓ {base} — {}", active_label(lang))
+    } else if credential_state == "reauthRequired" {
+        format!("{base} — {}", reauth_required_plain(lang))
+    } else if credential_state == "signedOut" {
+        format!("{base} — {}", profile_signed_out_caption(lang))
+    } else {
+        base
+    }
+}
+
+pub fn gui_error_summary(lang: Lang, err: &crate::error_map::GuiError) -> String {
+    use crate::error_map::*;
+    match err.code.as_str() {
+        CODE_SERVICE_UNAVAILABLE => match lang {
+            Lang::En => "The device service is unavailable.".into(),
+            Lang::ZhCn => "设备服务暂不可用。".into(),
+        },
+        CODE_SERVICE_BUSY => match lang {
+            Lang::En => "The device service is busy. Try again shortly.".into(),
+            Lang::ZhCn => "设备服务正忙。请稍后重试。".into(),
+        },
+        CODE_NOT_ALLOWED => match lang {
+            Lang::En => "This action isn’t available here.".into(),
+            Lang::ZhCn => "此处无法执行此操作。".into(),
+        },
+        CODE_ADMIN_REQUIRED => match lang {
+            Lang::En => "This action requires a device administrator.".into(),
+            Lang::ZhCn => "此操作需要设备管理员权限。".into(),
+        },
+        CODE_POLICY_BLOCKED => match lang {
+            Lang::En => "Device policy blocks this action.".into(),
+            Lang::ZhCn => "设备策略阻止了此操作。".into(),
+        },
+        CODE_SERVER_UNREACHABLE => match lang {
+            Lang::En => "Couldn’t reach the server. Try again.".into(),
+            Lang::ZhCn => "无法连接服务器。请重试。".into(),
+        },
+        CODE_SERVER_TRUST => match lang {
+            Lang::En => "Couldn’t verify the server.".into(),
+            Lang::ZhCn => "无法验证服务器。".into(),
+        },
+        CODE_SERVER_URL_INVALID => match lang {
+            Lang::En => "Enter a valid server URL.".into(),
+            Lang::ZhCn => "请输入有效的服务器地址。".into(),
+        },
+        CODE_REAUTH_REQUIRED => match lang {
+            Lang::En => "Sign in again to reconnect.".into(),
+            Lang::ZhCn => "请重新登录以恢复连接。".into(),
+        },
+        CODE_INCOMPATIBLE_SERVICE => match lang {
+            Lang::En => "Update MeshHarbor to use this feature.".into(),
+            Lang::ZhCn => "请更新 MeshHarbor 后使用此功能。".into(),
+        },
+        CODE_ENCODER_UNAVAILABLE => match lang {
+            Lang::En => "Video encoding information is unavailable.".into(),
+            Lang::ZhCn => "视频编码信息暂不可用。".into(),
+        },
+        CODE_INVITE_INVALID => match lang {
+            Lang::En => "This invite code is invalid.".into(),
+            Lang::ZhCn => "此邀请码无效。".into(),
+        },
+        CODE_INVITE_EXPIRED => match lang {
+            Lang::En => "This invitation has expired.".into(),
+            Lang::ZhCn => "此邀请已过期。".into(),
+        },
+        CODE_INVITE_REVOKED => match lang {
+            Lang::En => "This invitation was revoked.".into(),
+            Lang::ZhCn => "此邀请已被撤销。".into(),
+        },
+        CODE_SIGNIN_TIMEOUT => match lang {
+            Lang::En => "The sign-in request timed out. Start again.".into(),
+            Lang::ZhCn => "登录请求已超时。请重新开始。".into(),
+        },
+        CODE_PROFILE_BUSY => match lang {
+            Lang::En => "Account switch in progress. Try again shortly.".into(),
+            Lang::ZhCn => "正在切换账号。请稍后重试。".into(),
+        },
+        CODE_PROFILE_STALE => match lang {
+            Lang::En => "Account list updated. Try again.".into(),
+            Lang::ZhCn => "账号列表已更新，请重试。".into(),
+        },
+        CODE_PROFILE_NEEDS_SIGNIN => match lang {
+            Lang::En => "The saved credentials couldn’t be opened. Sign in again.".into(),
+            Lang::ZhCn => "无法读取已保存的凭据。请重新登录。".into(),
+        },
+        CODE_CANCELLED => match lang {
+            Lang::En => "Cancelled".into(),
+            Lang::ZhCn => "已取消".into(),
+        },
+        _ => match (lang, err.reference_id.as_deref()) {
+            (Lang::En, Some(id)) => format!("Something went wrong. Reference {id}"),
+            (Lang::En, None) => "Something went wrong. Try again.".into(),
+            (Lang::ZhCn, Some(id)) => format!("操作未完成。参考编号 {id}"),
+            (Lang::ZhCn, None) => "操作未完成。请重试。".into(),
+        },
+    }
+}
+
+pub fn format_tray_error(lang: Lang, operation: &str, raw_or_wire: &str) -> String {
+    let mapped = crate::error_map::map_error_text(operation, raw_or_wire);
+    let summary = gui_error_summary(lang, &mapped);
+    summary.chars().take(80).collect()
 }
 
 pub fn waiting_code_cancel(lang: Lang, code: &str) -> String {
@@ -756,12 +1019,22 @@ pub fn gpu_servers_status(
     let base = gpu_servers_free(lang, free, total);
     if fault_cards > 0 {
         match lang {
-            Lang::En => format!("{base} · {fault_cards} fault"),
+            Lang::En => {
+                let noun = if fault_cards == 1 { "fault" } else { "faults" };
+                format!("{base} · {fault_cards} {noun}")
+            }
             Lang::ZhCn => format!("{base} · {fault_cards} 故障"),
         }
     } else if fault_hosts > 0 {
         match lang {
-            Lang::En => format!("{base} · {fault_hosts} host fault"),
+            Lang::En => {
+                let noun = if fault_hosts == 1 {
+                    "host fault"
+                } else {
+                    "host faults"
+                };
+                format!("{base} · {fault_hosts} {noun}")
+            }
             Lang::ZhCn => format!("{base} · {fault_hosts} 主机异常"),
         }
     } else {
@@ -857,6 +1130,36 @@ mod tests {
                 "sign_in_ellipsis",
                 sign_in_ellipsis(Lang::En).into(),
                 sign_in_ellipsis(Lang::ZhCn).into(),
+            ),
+            (
+                "sign_in_again_ellipsis",
+                sign_in_again_ellipsis(Lang::En).into(),
+                sign_in_again_ellipsis(Lang::ZhCn).into(),
+            ),
+            (
+                "accounts_submenu",
+                accounts_submenu(Lang::En).into(),
+                accounts_submenu(Lang::ZhCn).into(),
+            ),
+            (
+                "active_label",
+                active_label(Lang::En).into(),
+                active_label(Lang::ZhCn).into(),
+            ),
+            (
+                "add_account_ellipsis",
+                add_account_ellipsis(Lang::En).into(),
+                add_account_ellipsis(Lang::ZhCn).into(),
+            ),
+            (
+                "manage_profiles_ellipsis",
+                manage_profiles_ellipsis(Lang::En).into(),
+                manage_profiles_ellipsis(Lang::ZhCn).into(),
+            ),
+            (
+                "signed_out_reload_pending",
+                signed_out_reload_pending(Lang::En).into(),
+                signed_out_reload_pending(Lang::ZhCn).into(),
             ),
             (
                 "switch_account",
@@ -1158,7 +1461,12 @@ mod tests {
             format_remaining(Lang::ZhCn, 50 * 3_600_000, 0),
             "2 天 2 小时"
         );
-        assert_eq!(format_remaining(Lang::ZhCn, 3_600_000, 0), "1 小时 0 分钟");
+        assert_eq!(format_remaining(Lang::ZhCn, 48 * 3_600_000, 0), "2 天");
+        assert_eq!(format_remaining(Lang::ZhCn, 3_600_000, 0), "1 小时");
+        assert_eq!(
+            format_remaining(Lang::ZhCn, 3_600_000 + 5 * 60_000, 0),
+            "1 小时 5 分钟"
+        );
         assert_eq!(format_remaining(Lang::ZhCn, 120_000, 0), "2 分钟");
         assert_eq!(format_remaining(Lang::ZhCn, 10_000, 0), "不足 1 分钟");
 
@@ -1173,11 +1481,60 @@ mod tests {
         }
         assert!(move_question(Lang::En, "Acme").contains("Acme"));
         assert!(move_question(Lang::ZhCn, "Acme").contains("Acme"));
-        assert_eq!(switch_account(Lang::En), "Switch account…");
-        assert_eq!(switch_account(Lang::ZhCn), "切换账号…");
-        assert_eq!(sign_out_account(Lang::En), "Sign out…");
-        assert_eq!(sign_out_account(Lang::ZhCn), "退出登录…");
-        assert_eq!(invited_only(Lang::En), "Invited-only");
-        assert_eq!(invited_only(Lang::ZhCn), "仅临时受邀");
+        assert_eq!(login_ellipsis(Lang::En), "Sign in…");
+        assert_eq!(login_ellipsis(Lang::ZhCn), "登录…");
+        assert_eq!(sign_in_again_ellipsis(Lang::En), "Sign in again…");
+        assert_eq!(sign_in_again_ellipsis(Lang::ZhCn), "需要重新登录…");
+        assert_eq!(accounts_submenu(Lang::En), "Accounts");
+        assert_eq!(accounts_submenu(Lang::ZhCn), "账号");
+        assert_eq!(active_label(Lang::En), "Active");
+        assert_eq!(active_label(Lang::ZhCn), "当前");
+        assert_eq!(add_account_ellipsis(Lang::En), "Add Account…");
+        assert_eq!(add_account_ellipsis(Lang::ZhCn), "添加账号…");
+        assert_eq!(manage_profiles_ellipsis(Lang::En), "Manage Profiles…");
+        assert_eq!(manage_profiles_ellipsis(Lang::ZhCn), "管理账号资料…");
+        assert_eq!(sign_out_account(Lang::En), "Sign Out");
+        assert_eq!(sign_out_account(Lang::ZhCn), "退出登录");
+        assert_eq!(invited_only(Lang::En), "Guest Access");
+        assert_eq!(invited_only(Lang::ZhCn), "访客访问");
+        assert_eq!(join_invite(Lang::En), "Join with Invite Code…");
+        assert_eq!(join_invite(Lang::ZhCn), "使用邀请码加入…");
+        assert_eq!(open_globe(Lang::En), "Network Map");
+        assert_eq!(open_globe(Lang::ZhCn), "网络地图");
+        assert_eq!(
+            gpu_servers_status(Lang::En, 3, 8, 1, 0),
+            "GPU: 3/8 free · 1 fault"
+        );
+        assert_eq!(
+            gpu_servers_status(Lang::En, 3, 8, 2, 0),
+            "GPU: 3/8 free · 2 faults"
+        );
+        assert_eq!(
+            gpu_servers_status(Lang::En, 3, 8, 0, 1),
+            "GPU: 3/8 free · 1 host fault"
+        );
+        assert_eq!(
+            gpu_servers_status(Lang::En, 3, 8, 0, 2),
+            "GPU: 3/8 free · 2 host faults"
+        );
+        // UTF-8 multi-byte safety in format_tray_error.
+        let zh_err = format_tray_error(Lang::ZhCn, "record_toggle", "this is the person-at-the-device socket sudo mh");
+        assert_eq!(zh_err, "此处无法执行此操作。");
+
+        assert_eq!(
+            profile_menu_label(Lang::En, "alice@example.com", Some("mesh.example"), true, "active"),
+            "✓ alice@example.com (mesh.example) — Active"
+        );
+        assert_eq!(
+            profile_menu_label_with_tenant(
+                Lang::ZhCn,
+                "alice@example.com",
+                Some("mesh.example/org"),
+                Some("Acme"),
+                false,
+                "reauthRequired"
+            ),
+            "alice@example.com (mesh.example/org) · Acme — 需要重新登录"
+        );
     }
 }

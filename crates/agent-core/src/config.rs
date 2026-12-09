@@ -4089,12 +4089,23 @@ fn env_flag_disabled(key: &str) -> bool {
 }
 
 impl AgentConfig {
-    /// True when this config holds zero enrollments (empty primary token and
-    /// no secondary `[[orgs]]` entries). `meshharbord run` enters credential-free
-    /// standby mode on such a config so LocalAPI stays reachable without
-    /// starting any signaling, overlay, or tunnel loops.
+    /// True when this config holds at least one active enrollment: either a
+    /// non-empty primary `agent_token` or at least one enabled secondary
+    /// `[[orgs]]` entry with a non-empty `agent_token`.
+    pub fn has_active_enrollment(&self) -> bool {
+        !self.agent_token.trim().is_empty()
+            || self
+                .orgs
+                .iter()
+                .any(|o| o.enabled && !o.agent_token.trim().is_empty())
+    }
+
+    /// True when this config holds zero active enrollments
+    /// (`!self.has_active_enrollment()`). `meshharbord run` enters
+    /// credential-free standby mode on such a config so LocalAPI stays
+    /// reachable without starting any signaling, overlay, or tunnel loops.
     pub fn is_standby(&self) -> bool {
-        self.agent_token.trim().is_empty() && self.orgs.is_empty()
+        !self.has_active_enrollment()
     }
 
     /// Deterministic, non-secret generation tag identifying this primary
@@ -6020,5 +6031,69 @@ tenant_id = "tid2"
         .expect_err("post-rename dir sync error on save_without_prev must propagate");
         assert_eq!(call_num, 2, "both pre-rename and post-rename dir syncs must run");
         assert!(format!("{err3:#}").contains("after saving"));
+    }
+
+    #[test]
+    fn is_standby_and_has_active_enrollment_handle_disabled_and_empty_orgs() {
+        let mut cfg = test_fixture();
+        assert!(cfg.has_active_enrollment());
+        assert!(!cfg.is_standby());
+
+        cfg.clear_for_standby();
+        assert!(!cfg.has_active_enrollment());
+        assert!(cfg.is_standby());
+
+        // Whitespace-only primary token still counts as standby.
+        cfg.agent_token = "   \t\n ".into();
+        assert!(!cfg.has_active_enrollment());
+        assert!(cfg.is_standby());
+        cfg.agent_token.clear();
+
+        // Disabled org with a token does NOT count as active enrollment.
+        cfg.orgs.push(OrgEntry {
+            label: "disabled-org".into(),
+            server_url: "https://org.example".into(),
+            ws_url: None,
+            agent_token: "tok-disabled".into(),
+            agent_id: "aid-1".into(),
+            tenant_id: "tid-1".into(),
+            enabled: false,
+            overlay_mode: OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+            machine_id: None,
+        });
+        assert!(!cfg.has_active_enrollment());
+        assert!(cfg.is_standby());
+
+        // Enabled org with empty/whitespace token does NOT count as active enrollment.
+        cfg.orgs.push(OrgEntry {
+            label: "empty-tok-org".into(),
+            server_url: "https://org2.example".into(),
+            ws_url: None,
+            agent_token: "   ".into(),
+            agent_id: "aid-2".into(),
+            tenant_id: "tid-2".into(),
+            enabled: true,
+            overlay_mode: OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+            machine_id: None,
+        });
+        assert!(!cfg.has_active_enrollment());
+        assert!(cfg.is_standby());
+
+        // Enabling an org with a non-empty token activates enrollment.
+        cfg.orgs[0].enabled = true;
+        assert!(cfg.has_active_enrollment());
+        assert!(!cfg.is_standby());
     }
 }

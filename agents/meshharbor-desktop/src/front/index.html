@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,11 +9,22 @@
     <link rel="stylesheet" href="vendor/maplibre-gl.css" />
     <link rel="stylesheet" href="styles.css" />
   </head>
-  <body>
+  <body data-app-mode="booting" data-theme="system">
     <!-- ── Sidebar ─────────────────────────────────────────────────── -->
     <aside id="sidebar">
       <div class="brand">
-        <div class="brand-mark">R</div>
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="brand-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3.5L4.5 8v8L12 20.5 19.5 16V8L12 3.5z"></path>
+            <line x1="12" y1="12" x2="12" y2="3.5"></line>
+            <line x1="12" y1="12" x2="4.5" y2="16"></line>
+            <line x1="12" y1="12" x2="19.5" y2="16"></line>
+            <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"></circle>
+            <circle cx="12" cy="3.5" r="1.6" fill="currentColor" stroke="none"></circle>
+            <circle cx="4.5" cy="16" r="1.6" fill="currentColor" stroke="none"></circle>
+            <circle cx="19.5" cy="16" r="1.6" fill="currentColor" stroke="none"></circle>
+          </svg>
+        </div>
         <div>
           <div class="brand-name">MeshHarbor</div>
           <div class="brand-version" id="brand-version"></div>
@@ -101,24 +112,30 @@
             <span id="sb-account-label" class="sb-account-label"></span>
             <span class="sb-account-caret" aria-hidden="true">▾</span>
           </button>
-          <div id="sb-account-menu" class="sb-account-menu" role="menu" hidden>
-            <div id="sb-account-menu-email" class="sb-account-menu-email muted small"></div>
-            <button type="button" id="sb-switch-btn" class="sb-menu-item" role="menuitem" data-i18n="sb.account.switch">Switch account…</button>
+          <div id="sb-account-menu" class="sb-account-menu" role="menu" aria-labelledby="sb-profiles-header" hidden>
+            <div id="sb-profiles-header" class="sb-profiles-header" data-i18n="switcher.accounts">Accounts</div>
+            <div id="sb-account-menu-email" class="sb-account-menu-email muted small" hidden></div>
+            <div id="sb-profiles-list" class="sb-profiles-list" role="none"></div>
+            <div class="sb-menu-sep" role="separator"></div>
+            <button type="button" id="sb-add-account-btn" class="sb-menu-item" role="menuitem" data-i18n="switcher.addAccount">Add Account…</button>
+            <button type="button" id="sb-switch-btn" class="sb-menu-item" role="menuitem" data-i18n="sb.account.switch" hidden>Switch account…</button>
+            <button type="button" id="sb-manage-profiles-btn" class="sb-menu-item" role="menuitem" data-i18n="switcher.manageProfiles">Manage Profiles…</button>
+            <div class="sb-menu-sep" role="separator"></div>
             <button type="button" id="sb-signout-btn" class="sb-menu-item sb-menu-danger" role="menuitem" data-i18n="sb.account.signOut">Sign out…</button>
           </div>
         </div>
         <div id="sb-account-progress" class="sb-account-progress" hidden>
-          <p id="sb-account-progress-text" class="small" style="margin: 0 0 6px"></p>
+          <p id="sb-account-progress-text" class="small sb-progress-text"></p>
           <div id="sb-approval-manual" class="sb-approval-manual" hidden>
             <div class="sb-approval-row">
               <code id="sb-approval-code" class="sb-approval-code"></code>
               <button type="button" id="sb-approval-copy-code" class="sm" data-i18n="ob.login.copyCode">Copy code</button>
             </div>
             <code id="sb-approval-url" class="sb-approval-url"></code>
-            <div class="actions" style="margin-top: 6px">
+            <div class="actions actions-compact">
               <button type="button" id="sb-approval-copy-url" class="sm" data-i18n="ob.login.copyUrl">Copy link</button>
             </div>
-            <p id="sb-approval-copy-feedback" class="muted small" style="margin: 4px 0 0" hidden></p>
+            <p id="sb-approval-copy-feedback" class="muted small sb-copy-feedback" hidden></p>
           </div>
           <button type="button" id="sb-switch-cancel" class="sm" data-i18n="common.cancel">Cancel</button>
         </div>
@@ -126,10 +143,10 @@
         <p id="sb-account-error" class="error small sb-account-error" role="alert" hidden></p>
       </div>
 
-      <div id="conn-indicator">
+      <button type="button" id="conn-indicator">
         <span class="dot dot-off" id="conn-dot"></span>
-        <span id="conn-label">Connecting…</span>
-      </div>
+        <span id="conn-label" data-i18n="conn.connecting">Connecting…</span>
+      </button>
     </aside>
 
     <!-- ── Content pane ────────────────────────────────────────────── -->
@@ -140,17 +157,46 @@
         <p class="view-sub" data-i18n="ov.sub">This device and its place in your MeshHarbor network.</p>
 
         <div id="ov-update-ready-banner" class="banner banner-ok" hidden>
-          <div style="flex: 1">
-            <strong id="ov-update-banner-title">Update available</strong>
-            <p id="ov-update-banner-sub" class="muted small" style="margin: 4px 0 0"></p>
+          <div class="banner-body">
+            <strong id="ov-update-banner-title" data-i18n="ov.updates.title">Updates</strong>
+            <p id="ov-update-banner-sub" class="muted small banner-desc-tight"></p>
           </div>
           <button type="button" class="primary" id="ov-update-banner-btn" data-i18n="ov.updates.install">Install update</button>
         </div>
 
+        <div id="ov-idle-hero" class="idle-hero" hidden>
+          <div class="idle-hero-mark" aria-hidden="true">
+            <svg class="idle-hero-svg" viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3.5L4.5 8v8L12 20.5 19.5 16V8L12 3.5z"></path>
+              <line x1="12" y1="12" x2="12" y2="3.5"></line>
+              <line x1="12" y1="12" x2="4.5" y2="16"></line>
+              <line x1="12" y1="12" x2="19.5" y2="16"></line>
+              <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"></circle>
+              <circle cx="12" cy="3.5" r="1.6" fill="currentColor" stroke="none"></circle>
+              <circle cx="4.5" cy="16" r="1.6" fill="currentColor" stroke="none"></circle>
+              <circle cx="19.5" cy="16" r="1.6" fill="currentColor" stroke="none"></circle>
+            </svg>
+          </div>
+          <h1 id="ov-idle-title" class="idle-hero-title" tabindex="-1" data-i18n="idle.heroTitle">Get started with MeshHarbor</h1>
+          <p class="idle-hero-body" data-i18n="idle.heroBody">Sign in to access your devices, or use an invite code for temporary access.</p>
+          <div class="idle-hero-actions">
+            <button type="button" id="ov-idle-signin-btn" class="primary" data-i18n="idle.signIn">Sign In</button>
+            <button type="button" id="ov-idle-join-btn" class="secondary" data-i18n="idle.joinInvite">Join with Invite Code</button>
+            <button type="button" id="ov-idle-prefs-btn" class="ghost" data-i18n="idle.basicPrefs">Basic Preferences</button>
+          </div>
+          <div id="ov-idle-saved-profiles" class="card idle-saved-card" hidden>
+            <div class="card-title-row">
+              <h3 data-i18n="idle.savedAccountsTitle">Saved accounts</h3>
+            </div>
+            <p class="muted small idle-saved-hint" data-i18n="idle.savedAccountsHint">Select an account to reconnect on this device.</p>
+            <div id="ov-idle-saved-list" class="idle-saved-list"></div>
+          </div>
+        </div>
+
         <div id="ov-not-enrolled" class="banner banner-warn" hidden>
-          <div>
+          <div class="banner-body">
             <strong data-i18n="ov.notEnrolled.title">Not signed in</strong>
-            <p class="muted small" style="margin: 4px 0 8px" data-i18n="ov.notEnrolled.body">
+            <p class="muted small banner-desc" data-i18n="ov.notEnrolled.body">
               This device isn't connected to a MeshHarbor account yet. Sign in with
               your browser to add it to your organization, or accept an 8-digit
               invite code for temporary access.
@@ -159,15 +205,21 @@
           </div>
         </div>
 
-        <div id="ov-invited-only" class="banner banner-warn" hidden>
-          <div>
-            <strong data-i18n="ov.invitedOnly.title">Invited-only mode</strong>
-            <p class="muted small" style="margin: 4px 0 8px" data-i18n="ov.invitedOnly.body">
-              This device currently holds temporary invitation access only. Sign in with your
-              own MeshHarbor account to see your devices and GPU servers — your existing
-              invitations will be kept.
-            </p>
-            <button type="button" class="primary" id="ov-btn-signin-own" data-i18n="ov.invitedOnly.btn">Sign in with your account</button>
+        <div id="ov-invited-only" class="card guest-card" hidden>
+          <div class="card-title-row">
+            <div class="guest-head-left">
+              <h2 id="ov-guest-title" class="guest-title" tabindex="-1" data-i18n="guest.title">Guest Access</h2>
+              <span id="ov-guest-status-chip" class="chip chip-guest" data-i18n="guest.connected">Guest connected</span>
+            </div>
+          </div>
+          <p class="guest-subtitle" data-i18n="guest.subtitle">This device currently has temporary access through an invitation.</p>
+          <p id="ov-guest-signin-note" class="muted small guest-note" data-i18n="guest.signInConsequence">
+            Signing in will pause guest access and end guest sessions on this device.
+          </p>
+          <div class="actions">
+            <button type="button" class="secondary" id="ov-guest-join-btn" data-i18n="guest.joinAnother">Join with Invite Code</button>
+            <button type="button" class="tinted" id="ov-guest-signin-btn" data-i18n="guest.signInAction">Sign in to account</button>
+            <button type="button" class="tinted" id="ov-btn-signin-own" hidden data-i18n="ov.invitedOnly.btn">Sign in with your account</button>
           </div>
         </div>
 
@@ -177,16 +229,16 @@
           could have more; this grants it with one administrator prompt.
         -->
         <div id="ov-grant-system" class="banner banner-warn" hidden>
-          <div>
+          <div class="banner-body">
             <strong data-i18n="ov.grantSystem.title">This device runs with your user's rights only</strong>
-            <p class="muted small" style="margin: 4px 0 8px" data-i18n="ov.grantSystem.body">
+            <p class="muted small banner-desc" data-i18n="ov.grantSystem.body">
               Your account on this computer is an administrator, so MeshHarbor can run
               as a system service (Administrator / root, the default for a new sign-in):
               commands and SSH get full rights, and the device stays reachable when
               nobody is signed in. Your operating system asks for approval once.
             </p>
             <button type="button" class="primary" id="ov-btn-grant-system" data-i18n="ov.grantSystem.btn">Grant administrator rights…</button>
-            <p class="small" id="ov-grant-system-msg" style="margin: 8px 0 0; white-space: pre-wrap" hidden></p>
+            <p class="small banner-msg" id="ov-grant-system-msg" hidden></p>
           </div>
         </div>
 
@@ -197,13 +249,13 @@
           anywhere. This is the one place that says so before you find out.
         -->
         <div id="ov-permissions" class="banner banner-warn" hidden>
-          <div>
+          <div class="banner-body">
             <strong data-i18n="ov.perms.title">macOS permissions needed</strong>
-            <p class="muted small" style="margin: 4px 0 8px" data-i18n="ov.perms.body">
+            <p class="muted small banner-desc" data-i18n="ov.perms.body">
               macOS does not report an error when these are missing — the screen
               streams as wallpaper only, and remote clicks and keys do nothing.
             </p>
-            <div id="ov-perm-screen" class="row" hidden style="margin-bottom: 6px">
+            <div id="ov-perm-screen" class="row perm-row" hidden>
               <span data-i18n="ov.perms.screen">Screen Recording — the remote screen will be blank</span>
               <button type="button" class="primary" id="ov-btn-perm-screen" data-i18n="ov.perms.grant">Grant</button>
             </div>
@@ -211,42 +263,54 @@
               <span data-i18n="ov.perms.input">Accessibility — remote keyboard and mouse will do nothing</span>
               <button type="button" class="primary" id="ov-btn-perm-input" data-i18n="ov.perms.grant">Grant</button>
             </div>
-            <p class="muted small" style="margin: 8px 0 0" data-i18n="ov.perms.restart">
+            <p class="muted small banner-msg" data-i18n="ov.perms.restart">
               After enabling a toggle, restart the agent for it to take effect.
             </p>
           </div>
         </div>
 
-        <div id="ov-attention" class="banner banner-error" hidden>
-          <strong data-i18n="ov.attention.title">Attention required</strong>
-          <p class="small" id="ov-attention-msg" style="margin: 4px 0; white-space: pre-wrap"></p>
-          <span class="muted small" id="ov-attention-path"></span>
-          <div class="actions" style="margin-top: 6px">
-            <button type="button" class="primary" id="ov-attention-reenroll" hidden data-i18n="ov.attention.reenroll">
-              Re-enroll this device…
+        <div id="ov-attention" class="card reauth-card" hidden>
+          <div class="card-title-row">
+            <h2 id="ov-reauth-title" class="reauth-title" tabindex="-1" data-i18n="reauth.title">Sign in again</h2>
+            <span class="chip chip-warn" data-i18n="conn.reauthRequired">Sign in again</span>
+          </div>
+          <p id="ov-reauth-org-body" class="reauth-body" data-i18n="reauth.bodyGeneric">
+            This device lost access to your account. Sign in again to reconnect.
+          </p>
+          <p class="small reauth-msg" id="ov-attention-msg" hidden></p>
+          <div class="actions">
+            <button type="button" class="primary" id="ov-reauth-signin-btn" data-i18n="reauth.action">Sign in again</button>
+            <button type="button" class="secondary" id="ov-reauth-switch-btn" data-i18n="reauth.switchAccount">Switch Account</button>
+            <button type="button" class="secondary" id="ov-reauth-signout-btn" data-i18n="reauth.signOut">Sign Out</button>
+            <button type="button" class="secondary" id="ov-attention-reenroll" hidden data-i18n="ov.attention.reenroll">
+              Sign in again…
             </button>
-            <button type="button" id="ov-attention-retire" hidden data-i18n="ov.attention.retireStale">
-              Clear expired primary (keep active invites)
+            <button type="button" class="secondary" id="ov-attention-retire" hidden data-i18n="ov.attention.retireStale">
+              Clear expired credential &amp; restore
             </button>
           </div>
-          <p class="small" id="ov-attention-action-msg" hidden style="margin: 6px 0 0"></p>
+          <p class="small banner-msg" id="ov-attention-action-msg" hidden></p>
+          <details id="ov-attention-details" class="reauth-details">
+            <summary class="muted small" data-i18n="reauth.technicalDetails">Technical details</summary>
+            <span class="muted small mono reauth-path" id="ov-attention-path"></span>
+          </details>
         </div>
 
         <div class="card" id="ov-invites-card" hidden>
           <div class="card-title-row">
-            <h3 data-i18n="ov.invites.title">Temporary access granted</h3>
-            <span id="ov-invites-chip" class="chip chip-warn">0</span>
+            <h3 data-i18n="ov.invites.title">Active invitations</h3>
+            <span id="ov-invites-chip" class="chip chip-guest">0</span>
           </div>
-          <p class="muted small" style="margin: 0 0 8px" data-i18n="ov.invites.sub">
-            External invitations currently active on this device. Only the people you accepted can reach this machine within the features you allowed.
+          <p class="muted small card-desc" data-i18n="ov.invites.sub">
+            Organizations that currently have temporary access to this device.
           </p>
           <div id="ov-invites-list" class="inv-summary-list"></div>
-          <div class="actions" style="margin-top: 8px">
-            <button type="button" id="ov-btn-manage-invites" data-i18n="ov.invites.manage">Manage permissions / Leave…</button>
+          <div class="actions actions-compact">
+            <button type="button" id="ov-btn-manage-invites" data-i18n="ov.invites.manage">Manage invitations</button>
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" id="ov-device-card" data-enrolled-only="true">
           <div class="card-title-row">
             <h3 data-i18n="ov.device.title">This device</h3>
             <span id="ov-enrolled-chip" class="chip chip-muted">…</span>
@@ -275,12 +339,12 @@
           </dl>
           <!-- S7: the embedded web-app window (WebView2 on Windows;
                default browser elsewhere). -->
-          <div class="actions" id="ov-open-web-actions" style="margin-top: 8px">
+          <div class="actions actions-compact" id="ov-open-web-actions">
             <button type="button" class="primary" id="ov-btn-open-web" data-i18n="ov.device.openWeb">Open MeshHarbor</button>
           </div>
         </div>
 
-        <div class="card" id="ov-exit-card" hidden>
+        <div class="card" id="ov-exit-card" data-enrolled-only="true" hidden>
           <div class="card-title-row">
             <h3 data-i18n="ov.exit.title">Exit node</h3>
             <span id="ov-exit-chip" class="chip chip-muted">…</span>
@@ -297,10 +361,10 @@
              service advertises to viewers (`meshharbor caps` prints them too).
              The service probes at its first server connection; this card
              never starts a probe. -->
-        <div class="card" id="ov-enc-card">
+        <div class="card" id="ov-enc-card" data-enrolled-only="true">
           <div class="card-title-row">
             <h3 data-i18n="ov.enc.title">Hardware video encoding</h3>
-            <span id="ov-enc-chip" class="chip chip-muted">…</span>
+            <span id="ov-enc-chip" class="chip chip-muted" data-i18n="ov.enc.chipNotProbed">Not checked yet</span>
           </div>
           <p id="ov-enc-note" class="muted small" hidden></p>
           <div id="ov-enc-matrix" class="tbl-wrap" hidden>
@@ -309,17 +373,16 @@
               <tbody id="ov-enc-rows"></tbody>
             </table>
             <p class="muted small enc-legend">
-              <span class="enc-cell enc-hw">4:2:0</span> <span data-i18n="ov.enc.legendHw">hardware</span>
-              <span class="enc-cell enc-sw">4:2:0</span> <span data-i18n="ov.enc.legendSw">software</span>
-              <span class="enc-cell enc-denied">4:4:4</span> <span data-i18n="ov.enc.legendDenied">denied by</span>
-              <span class="mono">encoder_cells_deny</span>
+              <span class="enc-cell enc-hw">4:2:0</span> <span data-i18n="ov.enc.legendHw">Hardware</span>
+              <span class="enc-cell enc-sw">4:2:0</span> <span data-i18n="ov.enc.legendSw">Software</span>
+              <span class="enc-cell enc-denied">4:4:4</span> <span data-i18n="ov.enc.legendDenied">Disabled</span>
             </p>
           </div>
           <p id="ov-enc-foot" class="muted small" hidden></p>
           <p id="ov-enc-denied" class="muted small" hidden></p>
           <details id="ov-enc-raw" class="small" hidden>
-            <summary class="muted" data-i18n="ov.enc.rawSummary">As advertised to viewers</summary>
-            <dl class="kv" style="margin-top: 6px">
+            <summary class="muted" data-i18n="ov.enc.rawSummary">Encoder details</summary>
+            <dl class="kv kv-compact">
               <dt data-i18n="ov.enc.encoders">Encoders</dt>
               <dd id="ov-enc-hw" class="mono small">—</dd>
               <dt data-i18n="ov.enc.codecs">Codecs</dt>
@@ -331,12 +394,12 @@
         <!-- FR-84 D4: where files dropped onto this device land (`files_dir`).
              Every change goes through the service, which checks the folder
              for the identity it writes as; its refusals show verbatim. -->
-        <div class="card" id="ov-files-card">
+        <div class="card" id="ov-files-card" data-enrolled-only="true">
           <div class="card-title-row">
             <h3 data-i18n="ov.files.title">Incoming files</h3>
             <span id="ov-files-chip" class="chip chip-muted">…</span>
           </div>
-          <p class="muted small" style="margin: 0 0 8px" data-i18n="ov.files.sub">
+          <p class="muted small card-desc" data-i18n="ov.files.sub">
             Where files dropped onto this device during a remote session land.
           </p>
           <dl class="kv">
@@ -351,7 +414,7 @@
             <button type="button" id="ov-files-change" class="primary" data-i18n="ov.files.change">Change…</button>
             <button type="button" id="ov-files-default" data-i18n="ov.files.useDefault">Use default</button>
           </div>
-          <p id="ov-files-msg" class="small" hidden style="white-space: pre-wrap"></p>
+          <p id="ov-files-msg" class="small pre-wrap" hidden></p>
         </div>
 
         <div class="card" id="ov-updates-card">
@@ -363,8 +426,8 @@
             </div>
             <span id="ov-update-progress-text" class="small muted"></span>
           </div>
-          <div class="actions" style="margin-top: 0">
-            <button type="button" id="btn-check-update" data-i18n="ov.updates.check">Check for updates</button>
+          <div class="actions actions-flush">
+            <button type="button" id="btn-check-update" class="secondary" data-i18n="ov.updates.check">Check for updates</button>
             <button type="button" id="btn-apply-update" class="primary" hidden data-i18n="ov.updates.install">Install update</button>
           </div>
           <pre id="action-output" class="output" hidden></pre>
@@ -397,9 +460,9 @@
         </p>
 
         <div id="devices-unavailable" class="banner banner-warn" hidden>
-          <div>
+          <div class="banner-body">
             <strong data-i18n="dv.unavailable.title">Device service not running</strong>
-            <p class="muted small" style="margin: 4px 0 0" data-i18n="dv.unavailable.body">
+            <p class="muted small banner-desc-tight" data-i18n="dv.unavailable.body">
               The MeshHarbor service isn't running on this machine, so live device
               state is unavailable.
             </p>
@@ -407,9 +470,9 @@
         </div>
 
         <div id="devices-invited-gate" class="banner banner-warn" hidden>
-          <div>
+          <div class="banner-body">
             <strong data-i18n="dv.invitedGate.title">Sign in to view your devices</strong>
-            <p class="muted small" style="margin: 4px 0 8px" data-i18n="dv.invitedGate.body">
+            <p class="muted small banner-desc" data-i18n="dv.invitedGate.body">
               This device is currently connected through temporary invitation access only.
               Sign in with your own MeshHarbor account to browse and reach your devices — your
               existing invitations stay active.
@@ -613,7 +676,7 @@
               <p id="dv-globe-error" class="error small globe-card-err" role="alert" hidden></p>
             </div>
             <div id="dv-panel-mesh" class="dv-viz-panel" hidden>
-              <p id="dv-mesh-note" class="muted small dv-note">Loading the mesh graph…</p>
+              <p id="dv-mesh-note" class="muted small dv-note" data-i18n="dv.mesh.loading">Loading the mesh graph…</p>
               <div id="dv-mesh-body" hidden>
                 <div id="dv-mesh-controls" class="mesh-controls"></div>
                 <div id="dv-mesh-wrap" class="mesh-wrap">
@@ -631,7 +694,7 @@
         <dialog id="dv-cols-dialog" class="cols-dialog" aria-label="Columns" data-i18n-aria-label="dv.columns">
           <form method="dialog">
             <h3 data-i18n="dv.columns">Columns</h3>
-            <p class="muted small" style="margin: 0" data-i18n="dv.columnsHint">
+            <p class="muted small card-note" data-i18n="dv.columnsHint">
               Tick to show a column; drag a row or use ▲ ▼ to reorder. Saved per
               organization on this computer.
             </p>
@@ -650,7 +713,7 @@
         <div class="view-head gpu-head">
           <div>
             <h2 data-i18n="gpu.title">GPU Servers</h2>
-            <p class="view-sub" style="margin-bottom: 0" data-i18n="gpu.sub">
+            <p class="view-sub" data-i18n="gpu.sub">
               Live utilization, VRAM, processes, and per-user GPU-hours across marked GPU servers.
             </p>
           </div>
@@ -660,7 +723,7 @@
                 <input type="checkbox" id="gpu-live-toggle" checked />
                 <span data-i18n="gpu.liveToggle">Live</span>
               </label>
-              <div class="gpu-cadence-group mono" id="gpu-cadence" role="group" aria-label="Refresh cadence">
+              <div class="gpu-cadence-group mono" id="gpu-cadence" role="group" aria-label="Refresh cadence" data-i18n-aria-label="gpu.cadenceLabel">
                 <button type="button" class="gpu-cadence-btn" data-gpu-cadence="500">0.5s</button>
                 <button type="button" class="gpu-cadence-btn active" data-gpu-cadence="1000">1s</button>
                 <button type="button" class="gpu-cadence-btn" data-gpu-cadence="2000">2s</button>
@@ -672,9 +735,9 @@
         </div>
 
         <div id="gpu-invited-gate" class="banner banner-warn" hidden>
-          <div>
+          <div class="banner-body">
             <strong data-i18n="gpu.invitedGate.title">Sign in to view GPU servers</strong>
-            <p class="muted small" style="margin: 4px 0 8px" data-i18n="gpu.invitedGate.body">
+            <p class="muted small banner-desc" data-i18n="gpu.invitedGate.body">
               Sign in with your own MeshHarbor account to view GPU servers and usage.
               If this device holds temporary invitations, they will stay active.
             </p>
@@ -796,7 +859,7 @@
 
         <div class="card">
           <h3 data-i18n="tn.declaredTitle">Declared routes</h3>
-          <p id="tn-empty" class="muted small" style="margin: 0" hidden data-i18n="tn.empty">
+          <p id="tn-empty" class="muted small mh-empty-state" hidden data-i18n="tn.empty">
             No declared routes yet — add one below.
           </p>
           <div class="tbl-wrap">
@@ -817,7 +880,7 @@
           </div>
 
           <details id="tn-add">
-            <summary id="tn-form-title">Add route…</summary>
+            <summary id="tn-form-title" data-i18n="tn.form.addSummary">Add route…</summary>
             <form id="tn-form" class="form-narrow" autocomplete="off">
               <label><span data-i18n="tn.form.targetDevice">Target device</span>
                 <select id="tn-node"></select>
@@ -847,7 +910,7 @@
                 <input id="tn-id" type="text" placeholder="generated when empty" data-i18n-placeholder="tn.form.routeIdPlaceholder" spellcheck="false" />
               </label>
               <div class="actions">
-                <button type="submit" id="tn-submit" class="primary">Add route</button>
+                <button type="submit" id="tn-submit" class="primary" data-i18n="tn.addRoute">Add route</button>
                 <button type="button" id="tn-cancel" hidden data-i18n="common.cancel">Cancel</button>
               </div>
               <p id="tn-form-error" class="error small" hidden></p>
@@ -898,7 +961,7 @@
               <span class="dot rec-dot"></span> REC <span id="rec-live-time">0:00</span>
             </span>
           </div>
-          <p id="rec-status" class="muted small" style="margin: 0">Not recording.</p>
+          <p id="rec-status" class="muted small card-note" data-i18n="rec.notRecording">Not recording.</p>
           <p id="rec-unavailable" class="banner banner-warn small" hidden></p>
           <div class="actions" id="rec-options">
             <label><span data-i18n="rec.frameRate">Frame rate</span>
@@ -933,7 +996,7 @@
 
         <div class="card">
           <h3 data-i18n="rec.folderTitle">Where recordings are saved</h3>
-          <p class="mono small" id="rec-folder" style="margin: 0">—</p>
+          <p class="mono small card-note" id="rec-folder">—</p>
           <p id="rec-folder-note" class="muted small" hidden></p>
           <p id="rec-folder-reason" class="banner banner-warn small" hidden></p>
           <div class="actions">
@@ -948,7 +1011,7 @@
              device service that predates them). -->
         <div class="card" id="rec-remote" hidden>
           <h3 data-i18n="rec.remoteTitle">Recording by a remote controller</h3>
-          <p class="muted small" style="margin: 0 0 8px" data-i18n="rec.remoteDesc">
+          <p class="muted small card-desc" data-i18n="rec.remoteDesc">
             Off unless you turn it on. When on, someone controlling this device through MeshHarbor
             may ask to record the screen. The recording is saved on this device, a banner shows
             while it runs, and you can stop it at any time. Your microphone is never recorded
@@ -964,7 +1027,7 @@
 
         <div class="card">
           <h3 data-i18n="rec.savedTitle">Saved recordings</h3>
-          <p id="rec-empty" class="muted small" style="margin: 0" hidden data-i18n="rec.empty">No recordings yet.</p>
+          <p id="rec-empty" class="muted small mh-empty-state" hidden data-i18n="rec.empty">No recordings yet.</p>
           <div class="tbl-wrap">
             <table id="rec-table" class="tbl" hidden>
               <thead>
@@ -988,12 +1051,12 @@
              Non-destructive: the edits are saved beside the recording as
              `<name>.edit.json`, and an export is a new file beside it. -->
         <div id="rec-editor" hidden>
-          <div class="actions" style="margin-top: 0">
+          <div class="actions actions-flush">
             <button type="button" id="ed-back" data-i18n="ed.back">← Recordings</button>
           </div>
           <div class="card">
             <div class="card-title-row">
-              <h3 id="ed-title">Edit</h3>
+              <h3 id="ed-title" data-i18n="ed.edit">Edit</h3>
               <span id="ed-summary" class="muted small"></span>
             </div>
             <p id="ed-banner" class="banner banner-warn small" hidden></p>
@@ -1003,7 +1066,7 @@
               </div>
               <p id="ed-preview-note" class="muted small" hidden></p>
               <div class="actions">
-                <button type="button" id="ed-play">Play</button>
+                <button type="button" id="ed-play" data-i18n="ed.play">Play</button>
                 <span id="ed-time" class="mono small">0:00 / 0:00</span>
               </div>
               <div id="ed-timeline" class="ed-timeline" role="group" aria-label="Timeline: click a piece to select it" data-i18n-aria-label="ed.timelineAria">
@@ -1031,14 +1094,14 @@
 
           <div class="card" id="ed-sound" hidden>
             <h3 data-i18n="ed.soundTitle">Sound</h3>
-            <div class="actions" style="margin-top: 0">
+            <div class="actions actions-flush">
               <label><span data-i18n="ed.origVolume">The recording's sound</span>
                 <input type="range" id="ed-original-volume" min="0" max="100" value="100" />
                 <span id="ed-original-volume-value" class="mono small">100 %</span>
               </label>
             </div>
             <p id="ed-original-note" class="muted small" hidden data-i18n="ed.noSound">This recording has no sound of its own.</p>
-            <p class="muted small" style="margin: 0 0 8px" data-i18n="ed.speedMuteNote">
+            <p class="muted small card-desc" data-i18n="ed.speedMuteNote">
               Muted where a piece is sped up: sped-up speech is noise. Music plays on under it.
             </p>
             <div class="actions">
@@ -1058,7 +1121,7 @@
 
           <div class="card" id="ed-export-card" hidden>
             <h3 data-i18n="ed.exportTitle">Export</h3>
-            <p class="muted small" style="margin: 0 0 8px" data-i18n="ed.exportSub">
+            <p class="muted small card-desc" data-i18n="ed.exportSub">
               A new file beside the recording. The recording itself is never changed.
             </p>
             <div class="actions">
@@ -1097,23 +1160,23 @@
         <!-- FR-84 D2: keys saved this session that wait for a service restart.
              Sticky, so it stays in view while scrolling the long configuration
              card; D3 mounts its "Apply now" control in #cfg-restart-actions. -->
-        <div id="cfg-restart-bar" class="banner banner-warn cfg-restart-bar" hidden>
+        <div id="cfg-restart-bar" class="banner banner-warn cfg-restart-bar" data-enrolled-only="true" hidden>
           <span id="cfg-restart-text"></span>
           <span id="cfg-restart-actions" class="cfg-restart-actions"></span>
         </div>
 
-        <div id="st-split-banner" class="banner banner-warn" hidden>
-          <div>
+        <div id="st-split-banner" class="banner banner-warn" data-enrolled-only="true" hidden>
+          <div class="banner-body">
             <strong data-i18n="st.split.title">Two configurations found</strong>
-            <p class="muted small" style="margin: 4px 0 0" data-i18n="st.split.body">
+            <p class="muted small banner-desc-tight" data-i18n="st.split.body">
               Both a machine-wide and a per-user configuration exist on this
               machine. The service uses the one shown under Files below — the
               other copy is likely stale.
             </p>
-            <div class="actions" style="margin-top: 6px">
+            <div class="actions actions-compact">
               <button type="button" id="btn-config-cleanup" data-i18n="st.split.btn">Clean up the stale copy</button>
             </div>
-            <p class="muted small" style="margin: 4px 0 0" data-i18n="st.split.note">
+            <p class="muted small banner-desc-tight" data-i18n="st.split.note">
               The device service archives the stale file (never deletes) —
               only when both copies carry the same device identity.
             </p>
@@ -1124,17 +1187,63 @@
         <div class="card" id="st-language-card">
           <div class="card-title-row">
             <h3 data-i18n="st.lang.title">Language</h3>
-            <div class="mh-lang-toggle" id="st-lang-toggle" role="group" aria-label="Language" data-i18n-aria-label="lang.aria">
+            <div class="mh-lang-toggle mh-segmented" id="st-lang-toggle" role="group" aria-label="Language" data-i18n-aria-label="lang.aria">
               <button type="button" id="st-lang-en" data-lang-btn="en" aria-pressed="true" data-i18n="lang.en">English</button>
               <button type="button" id="st-lang-zh" data-lang-btn="zh-CN" aria-pressed="false" data-i18n="lang.zhCN">简体中文</button>
             </div>
           </div>
-          <p class="muted small" style="margin: 0" data-i18n="st.lang.desc">
+          <p class="muted small card-note" data-i18n="st.lang.desc">
             Applies to this companion window, panels, and the system tray menu.
           </p>
         </div>
 
-        <div class="card" id="st-rename-card">
+        <div class="card" id="st-appearance-card">
+          <div class="card-title-row">
+            <h3 data-i18n="st.appearance.title">Appearance</h3>
+            <div class="mh-segmented" id="st-appearance-group" role="group" aria-label="Appearance" data-i18n-aria-label="st.appearance.title">
+              <button type="button" data-appearance="system" aria-pressed="true" data-i18n="st.appearance.system">System</button>
+              <button type="button" data-appearance="light" aria-pressed="false" data-i18n="st.appearance.light">Light</button>
+              <button type="button" data-appearance="dark" aria-pressed="false" data-i18n="st.appearance.dark">Dark</button>
+            </div>
+          </div>
+          <p class="muted small card-note" data-i18n="st.appearance.hint">
+            Choose how MeshHarbor looks on this device.
+          </p>
+        </div>
+
+        <div class="card" id="st-default-server-card">
+          <h3 data-i18n="st.server.title">Server URL</h3>
+          <p class="muted small card-desc" data-i18n="st.server.hint">
+            Default server used for new sign-ins and invite codes on this device.
+          </p>
+          <form id="st-default-server-form" class="form-narrow" autocomplete="off">
+            <div class="input-row">
+              <input
+                type="url"
+                id="st-default-server-input"
+                placeholder="https://meshharbor.example.com"
+                data-i18n-placeholder="st.server.placeholder"
+                data-i18n-aria-label="st.server.title"
+                spellcheck="false"
+                autocapitalize="off"
+              />
+              <button type="submit" id="st-default-server-save" class="secondary" data-i18n="st.server.save">Save</button>
+            </div>
+          </form>
+          <p id="st-default-server-status" class="muted small status-note" role="status" hidden></p>
+        </div>
+
+        <div class="card" id="st-profiles-card" hidden>
+          <div class="card-title-row">
+            <h3 data-i18n="st.profiles.title">Saved accounts</h3>
+            <button type="button" id="st-manage-profiles-btn" class="secondary" data-i18n="st.profiles.manage">Manage Profiles…</button>
+          </div>
+          <p class="muted small card-note" data-i18n="st.profiles.hint">
+            View or remove accounts previously signed in on this device.
+          </p>
+        </div>
+
+        <div class="card" id="st-rename-card" data-enrolled-only="true">
           <h3 data-i18n="st.rename.title">Device name</h3>
           <form id="rename-form" class="form-narrow" autocomplete="off">
             <input
@@ -1162,9 +1271,9 @@
 
         <!-- S1b: enrollment lives in ONE place now — Onboarding handles
              sign-in, reconnection, account switching, and invitations. -->
-        <div class="card">
+        <div class="card" id="st-enroll-card">
           <h3 data-i18n="st.enroll.title">Account &amp; onboarding</h3>
-          <p class="muted small" style="margin: 0 0 8px" data-i18n="st.enroll.body">
+          <p class="muted small card-desc" data-i18n="st.enroll.body">
             Sign in with your browser, reconnect if device credentials were revoked,
             switch accounts, or manage temporary invitations in Onboarding.
           </p>
@@ -1189,7 +1298,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" id="st-service-card" data-enrolled-only="true">
           <h3 data-i18n="st.service.title">Background service</h3>
           <dl class="kv">
             <dt data-i18n="st.service.status">Status</dt>
@@ -1211,9 +1320,9 @@
              per-key editors keyed on the entry's `kind`. FR-84 D2: an
              Essentials section first, then one collapsible section per group
              the daemon names; a daemon without groups gets the flat list. -->
-        <div class="card" id="st-cfg-card">
+        <div class="card" id="st-cfg-card" data-enrolled-only="true">
           <h3 data-i18n="st.cfg.title">Device configuration</h3>
-          <p class="muted small" style="margin: 0 0 8px" data-i18n="st.cfg.sub">
+          <p class="muted small card-desc" data-i18n="st.cfg.sub">
             Per-device options — the essentials first, the rest grouped.
             Changes are saved to this device's configuration; each key says
             whether it takes effect at once or after the service restarts.
@@ -1233,7 +1342,7 @@
           <div id="cfg-rows"><p class="muted small" data-i18n="common.loading">Loading…</p></div>
         </div>
 
-        <div class="card">
+        <div class="card" id="st-files-card" data-enrolled-only="true">
           <h3 data-i18n="st.files.title">Files</h3>
           <dl class="kv">
             <dt data-i18n="st.files.logs">Logs</dt>
@@ -1249,7 +1358,7 @@
 
         <!-- S2: bounded log viewer (LocalAPI TailLog). The service resolves
              role-correct files the desktop can't even read itself. -->
-        <div class="card">
+        <div class="card" id="st-log-card" data-enrolled-only="true">
           <h3 data-i18n="st.log.title">Service log</h3>
           <div class="actions">
             <select id="log-source">
@@ -1260,21 +1369,20 @@
             <input
               type="text"
               id="log-filter"
+              class="flex-1"
               placeholder="filter, e.g. ERROR"
               data-i18n-placeholder="st.log.filterPlaceholder"
               spellcheck="false"
-              style="flex: 1"
             />
             <button type="button" id="btn-log-refresh" data-i18n="common.refresh">Refresh</button>
-            <label class="muted small" style="display: inline-flex; align-items: center; gap: 4px">
+            <label class="muted small inline-check">
               <input type="checkbox" id="log-follow" /> <span data-i18n="st.log.follow">Follow</span>
             </label>
           </div>
-          <p id="log-path" class="muted small mono" style="margin: 6px 0 4px">—</p>
+          <p id="log-path" class="muted small mono log-path">—</p>
           <pre
             id="log-view"
-            class="mono small"
-            style="max-height: 280px; overflow: auto; white-space: pre-wrap; margin: 0"
+            class="mono small log-view"
             data-i18n="st.log.initial"
           >(press Refresh to load)</pre>
         </div>
@@ -1299,7 +1407,7 @@
         <!-- Device login: handles both first-time enrollment and browser-based
              recovery when device credentials were revoked/removed. -->
         <div class="card form-narrow" id="login-card">
-          <h3 style="margin-top:0" data-i18n="ob.login.title">Sign in with your account</h3>
+          <h3 data-i18n="ob.login.title">Sign in with your account</h3>
           <div id="login-reenroll-note" class="banner banner-warn" hidden data-i18n="ob.login.reenrollNote">
             This device's credentials were revoked or removed. Sign in again in
             your browser to reconnect without losing existing settings.
@@ -1331,11 +1439,11 @@
         </div>
         <div class="card form-narrow" id="ob-switch-card" hidden>
           <div class="card-title-row">
-            <h3 style="margin-top:0" data-i18n="ob.switch.title">Connected account</h3>
+            <h3 data-i18n="ob.switch.title">Connected account</h3>
             <span id="ob-switch-chip" class="chip chip-ok" data-i18n="ov.device.enrolled">Enrolled</span>
           </div>
-          <p id="ob-switch-account-info" class="small mono" style="margin: 0 0 6px"></p>
-          <p class="muted small" style="margin: 0 0 10px" data-i18n="ob.switch.body">
+          <p id="ob-switch-account-info" class="small mono card-desc"></p>
+          <p class="muted small card-desc" data-i18n="ob.switch.body">
             This device is signed in to your personal account. You can switch to another MeshHarbor account via browser approval — any active temporary invitations will be preserved.
           </p>
           <div class="actions">
@@ -1351,7 +1459,7 @@
              account needed: only the person who invited it can reach it. -->
         <div class="card form-narrow" id="join-card">
           <div class="card-title-row">
-            <h3 style="margin-top:0" data-i18n="ob.join.title">Join with an invite code</h3>
+            <h3 data-i18n="ob.join.title">Join with an invite code</h3>
             <span class="chip chip-muted" data-i18n="ob.join.badge">8-digit code</span>
           </div>
           <p class="muted small" data-i18n="ob.join.body">
@@ -1360,7 +1468,7 @@
           <label for="join-code" data-i18n="ob.join.codeLabel">Invite code</label>
           <input type="text" id="join-code" class="inv-code-input mono" inputmode="numeric" autocomplete="off"
                  maxlength="64" placeholder="1234-5678" />
-          <p class="muted small" id="join-code-hint" style="margin: 4px 0 8px" data-i18n="ob.join.codeHint">
+          <p class="muted small banner-desc" id="join-code-hint" data-i18n="ob.join.codeHint">
             Supports pasting a code, full invite message, or mh join command.
           </p>
           <label for="join-device-name" data-i18n="ob.join.deviceNameLabel">Device name shown to inviter</label>
@@ -1377,7 +1485,7 @@
 
         <div class="card form-narrow" id="held-card">
           <div class="card-title-row">
-            <h3 style="margin-top:0" data-i18n="ob.held.title">Active invitations on this device</h3>
+            <h3 data-i18n="ob.held.title">Active invitations on this device</h3>
             <button type="button" class="sm" id="refresh-invitations" data-i18n="common.refresh">Refresh</button>
           </div>
           <p class="muted small" data-i18n="ob.held.body">
@@ -1425,9 +1533,9 @@
               </p>
             </div>
             <div id="wl-dev-unenrolled" class="banner banner-warn" hidden>
-              <div>
+              <div class="banner-body">
                 <strong data-i18n="wl.dev.notEnrolledTitle">Not signed in yet</strong>
-                <p class="muted small" style="margin: 4px 0 8px" data-i18n="wl.dev.notEnrolledBody">
+                <p class="muted small banner-desc" data-i18n="wl.dev.notEnrolledBody">
                   Sign in with your MeshHarbor account to join your organization,
                   or use an 8-digit invite code for temporary access. You can also
                   do this later.
@@ -1486,9 +1594,9 @@
               <dd id="wl-net-state">—</dd>
             </dl>
             <div id="wl-net-user" class="banner banner-warn" hidden>
-              <div>
+              <div class="banner-body">
                 <strong id="wl-net-user-title" data-i18n="wl.net.userTitle">Per-user installation</strong>
-                <p class="small" style="margin: 4px 0 0" id="wl-net-user-text"></p>
+                <p class="small banner-desc-tight" id="wl-net-user-text"></p>
               </div>
             </div>
             <div class="actions" id="wl-net-actions">
@@ -1562,9 +1670,9 @@
               <dd id="wl-sum-login">—</dd>
             </dl>
             <div id="wl-pending" class="banner banner-warn" hidden>
-              <div>
+              <div class="banner-body">
                 <span id="wl-pending-text"></span>
-                <div class="actions" style="margin-top: 6px">
+                <div class="actions actions-compact">
                   <button type="button" class="primary" id="wl-btn-apply" data-i18n="wl.done.restartBtn">Restart the service now</button>
                 </div>
                 <p id="wl-pending-result" class="small" hidden></p>
@@ -1576,7 +1684,7 @@
             <button type="button" id="wl-btn-back" data-i18n="common.back">Back</button>
             <button type="button" id="wl-btn-skip" class="wl-skip" data-i18n="wl.skip">Skip the tour</button>
             <span class="wl-nav-spacer"></span>
-            <button type="button" class="primary" id="wl-btn-next">Next</button>
+            <button type="button" class="primary" id="wl-btn-next" data-i18n="wl.next">Next</button>
           </div>
         </div>
       </section>
@@ -1585,14 +1693,51 @@
     <!-- Sign-out confirmation modal (shared by sidebar account menu & Onboarding) -->
     <div id="sb-signout-modal" class="mh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sb-signout-title" hidden>
       <div class="mh-modal-card card">
-        <h3 id="sb-signout-title" style="margin-top: 0" data-i18n="sb.signout.title">Sign out</h3>
-        <p id="sb-signout-account" class="small mono" style="margin: 0 0 8px" hidden></p>
-        <p id="sb-signout-body" class="muted small" style="margin: 0 0 12px"></p>
-        <p id="sb-signout-error" class="error small" role="alert" style="margin: 0 0 10px" hidden></p>
-        <div class="actions" style="margin-top: 0">
+        <h3 id="sb-signout-title" class="mh-modal-title" data-i18n="sb.signout.title">Sign out</h3>
+        <p id="sb-signout-account" class="small mono mh-modal-account" hidden></p>
+        <p id="sb-signout-body" class="muted small mh-modal-body"></p>
+        <p id="sb-signout-error" class="error small mh-modal-error" role="alert" hidden></p>
+        <div class="actions mh-modal-actions">
+          <button type="button" id="sb-signout-cancel" class="secondary" data-i18n="common.cancel">Cancel</button>
+          <button type="button" id="sb-signout-manage-invites" class="secondary" hidden data-i18n="sb.signout.manageInvites">Manage invitations…</button>
           <button type="button" id="sb-signout-confirm" class="danger" data-i18n="sb.signout.confirm">Sign out</button>
-          <button type="button" id="sb-signout-manage-invites" hidden data-i18n="sb.signout.manageInvites">Manage invitations…</button>
-          <button type="button" id="sb-signout-cancel" data-i18n="common.cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Switch-account confirmation modal when active sessions exist -->
+    <div id="sb-switch-confirm-modal" class="mh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sb-switch-confirm-title" hidden>
+      <div class="mh-modal-card card">
+        <h3 id="sb-switch-confirm-title" class="mh-modal-title" data-i18n="switcher.switchConfirmTitle">Switch account?</h3>
+        <p id="sb-switch-confirm-account" class="small mono mh-modal-account" hidden></p>
+        <p id="sb-switch-confirm-body" class="muted small mh-modal-body" data-i18n="switcher.switchActiveSessions">
+          Switching accounts will end the current sessions on this device.
+        </p>
+        <p id="sb-switch-confirm-error" class="error small mh-modal-error" role="alert" hidden></p>
+        <div class="actions mh-modal-actions">
+          <button type="button" id="sb-switch-confirm-cancel" class="secondary" data-cancel="1" data-i18n="common.cancel">Cancel</button>
+          <button type="button" id="sb-switch-confirm-ok" class="primary" data-i18n="reauth.switchAccount">Switch Account</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Manage Saved Profiles modal -->
+    <div id="sb-profiles-modal" class="mh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sb-profiles-modal-title" hidden>
+      <div class="mh-modal-card card profiles-modal-card">
+        <div class="card-title-row">
+          <h3 id="sb-profiles-modal-title" data-i18n="switcher.manageProfilesTitle">Manage Profiles</h3>
+          <button type="button" id="sb-profiles-close-btn" class="ghost sm sb-profiles-close" data-close="true" data-i18n="switcher.close">Done</button>
+        </div>
+        <div id="sb-profiles-modal-list" class="sb-profiles-modal-list profiles-modal-list"></div>
+        <p id="sb-profiles-modal-empty" class="muted small profiles-empty" hidden data-i18n="switcher.noSaved">No saved accounts on this device.</p>
+        <div id="sb-profile-delete-confirm" class="profiles-delete-confirm" hidden>
+          <h4 id="sb-profile-delete-title" class="profiles-delete-title" data-i18n="switcher.deleteTitle">Delete Saved Profile</h4>
+          <p id="sb-profile-delete-body" class="muted small profiles-delete-body"></p>
+          <p id="sb-profile-delete-error" class="error small" role="alert" hidden></p>
+          <div class="actions mh-modal-actions">
+            <button type="button" id="sb-profile-delete-cancel" class="secondary" data-cancel="1" data-i18n="common.cancel">Cancel</button>
+            <button type="button" id="sb-profile-delete-yes" class="danger" data-i18n="switcher.deleteConfirm">Delete</button>
+          </div>
         </div>
       </div>
     </div>

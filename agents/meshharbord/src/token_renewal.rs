@@ -284,6 +284,11 @@ pub async fn renew(enrollment: &Enrollment, remote_cfg: &RemoteConfigServices) -
         .await
     {
         Ok(TokenWrite::Saved) => {
+            let _ = meshharbor_node_core::profiles::rotate_active_profile_token(
+                remote_cfg.config_path(),
+                &enrollment.agent_id,
+                &fresh,
+            );
             enrollment.token.set(fresh);
             info!(
                 org = %enrollment.label,
@@ -293,6 +298,11 @@ pub async fn renew(enrollment: &Enrollment, remote_cfg: &RemoteConfigServices) -
             Outcome::Renewed
         }
         Ok(TokenWrite::Superseded(stored)) => {
+            let _ = meshharbor_node_core::profiles::rotate_active_profile_token(
+                remote_cfg.config_path(),
+                &enrollment.agent_id,
+                &stored,
+            );
             crate::exec::register_secret(&stored);
             enrollment.token.set(stored);
             info!(

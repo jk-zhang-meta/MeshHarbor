@@ -3364,6 +3364,7 @@ async fn daemon_main() -> Result<()> {
             let _ = sas_event;
             run_cmd(
                 &config_path,
+                cli.config.is_some(),
                 encoder.as_deref(),
                 supervised,
                 supervisor.as_deref(),
@@ -5225,12 +5226,88 @@ fn macos_permission_preflight() {
     );
 }
 
+struct StartupConfigPlan {
+    cfg: config::AgentConfig,
+    config_on_disk: bool,
+    unenrolled_worker: bool,
+    enter_standby: bool,
+}
+
+/// Resolve the startup [`config::AgentConfig`] after attempting pending profile
+/// transition recovery. When recovery fails, never activate an unrecovered
+/// `config.toml`: log the error, strip any credentials in memory, and force safe
+/// credential-free standby mode (`Idle`).
+fn resolve_startup_config(
+    config_path: &std::path::Path,
+    supervised: bool,
+    recovery: Result<Option<meshharbor_node_core::profiles::ProfileManifest>>,
+) -> Result<StartupConfigPlan> {
+    let config_on_disk = config_path.exists();
+    if let Err(e) = recovery {
+        tracing::error!(
+            path = %config_path.display(),
+            error = %format!("{e:#}"),
+            "profiles: pending transition recovery failed at startup; entering safe standby mode instead of activating unrecovered config"
+        );
+        let mut standby_cfg = if config_on_disk {
+            match config::load(&config_path.to_path_buf()) {
+                Ok(c) => c,
+                Err(load_err) => {
+                    tracing::error!(
+                        path = %config_path.display(),
+                        error = %format!("{load_err:#}"),
+                        "profiles: unrecovered config.toml failed to parse; using unenrolled standby config"
+                    );
+                    config::unenrolled()?
+                }
+            }
+        } else {
+            config::unenrolled()?
+        };
+        standby_cfg.clear_for_standby();
+        return Ok(StartupConfigPlan {
+            cfg: standby_cfg,
+            config_on_disk,
+            unenrolled_worker: false,
+            enter_standby: true,
+        });
+    }
+
+    let cfg = if config_on_disk {
+        config::load(&config_path.to_path_buf()).context("loading config")?
+    } else {
+        config::unenrolled()?
+    };
+    let unenrolled_worker = meshharbord::delegate::is_unenrolled_worker(supervised, &cfg);
+    let enter_standby = !unenrolled_worker && cfg.is_standby();
+    Ok(StartupConfigPlan {
+        cfg,
+        config_on_disk,
+        unenrolled_worker,
+        enter_standby,
+    })
+}
+
+/// Missing `config.toml` fails startup ONLY when the user explicitly passed a
+/// custom `--config <path>` in an unsupervised (non-service) CLI run. Service
+/// installs and default personal installs without `config.toml` boot cleanly
+/// into credential-free `run_standby_mode` (`Idle`) instead of crash-looping.
+fn should_fail_missing_config(
+    config_on_disk: bool,
+    explicit_config: bool,
+    supervised: bool,
+    supervision: meshharbord::supervision::Supervision,
+) -> bool {
+    !config_on_disk && explicit_config && !supervised && !supervision.is_supervised()
+}
+
 /// The daemon. `Ok(Some(code))` = it ended through the graceful path a
 /// requested restart (FR-84 D3, `Request::RestartDaemon`) started, and the
 /// process must leave with `code` for its supervisor to relaunch it;
 /// `Ok(None)` = every other clean end.
 async fn run_cmd(
     config_path: &PathBuf,
+    explicit_config: bool,
     cli_encoder: Option<&str>,
     supervised: bool,
     supervisor_flag: Option<&str>,
@@ -5241,12 +5318,16 @@ async fn run_cmd(
 ) -> Result<Option<i32>> {
     // FR-84 D3 — this process's own clock, for the restart verb's uptime rule.
     let process_started = std::time::Instant::now();
-    // FR-43 P3 — a GUI worker the root daemon spawned (`run --supervised`) may
-    // hold no enrollment: on a single-enrollment Mac the daemon's is the only
-    // one. Before this it bailed here on every spawn, the supervisor gave up
-    // after five, and the device had no picture.
+    // FR-84 D3 — who will relaunch this process if it exits, decided once,
+    // from evidence the supervisor left (argv, environment, cgroup) — never
+    // from the config file.
+    let supervision = meshharbord::supervision::detect_here(supervisor_flag, supervised);
+    // FR-43 P3 + strict Idle standby: a supervised service or a personal/default
+    // install without `config.toml` yet boots cleanly into standby (`Idle`)
+    // instead of exit-1 crash-looping. Only an explicit nonexistent `--config`
+    // in a non-service CLI run bails.
     let config_on_disk = config_path.exists();
-    if !config_on_disk && !supervised {
+    if should_fail_missing_config(config_on_disk, explicit_config, supervised, supervision) {
         bail!(
             "no config found at {}. Run `meshharbord enroll` first.",
             config_path.display()
@@ -5300,16 +5381,13 @@ async fn run_cmd(
     // with the session (`PartOf=`), and a user manager that outlives a logout
     // never reaches `default.target` twice. Per-user only, on its own thread.
     meshharbord::service::repair_session_wants_at_start();
-    let mut cfg = if config_on_disk {
-        config::load(config_path).context("loading config")?
-    } else {
-        config::unenrolled()?
-    };
-    // FR-43 P3 — no token means no identity of its own: this process serves the
-    // daemon's delegated sessions over the delegation channel, and talks to no
-    // server, persists nothing and runs no updater (the daemon owns all of it).
-    // A per-user file without a token (the person's own settings) counts too.
-    let unenrolled_worker = meshharbord::delegate::is_unenrolled_worker(supervised, &cfg);
+    let recovery = meshharbor_node_core::profiles::recover_pending_transition(config_path);
+    let StartupConfigPlan {
+        mut cfg,
+        config_on_disk,
+        unenrolled_worker,
+        enter_standby,
+    } = resolve_startup_config(config_path, supervised, recovery)?;
     if unenrolled_worker {
         tracing::info!(
             path = %config_path.display(),
@@ -5319,12 +5397,6 @@ async fn run_cmd(
         );
     }
 
-    // FR-84 D3 — who will relaunch this process if it exits, decided once,
-    // from evidence the supervisor left (argv, environment, cgroup) — never
-    // from the config file. `none` is the answer for a hand-run `meshharbord
-    // run`, and it is the one that makes "Apply now" refuse instead of
-    // taking the device offline.
-    let supervision = meshharbord::supervision::detect_here(supervisor_flag, supervised);
     tracing::info!(
         supervisor = supervision.wire(),
         detail = ?supervision,
@@ -5335,11 +5407,10 @@ async fn run_cmd(
     meshharbord::share_files::note_supervision(supervision);
 
     // Credential-free standby mode: when config.toml holds zero enrollments
-    // (and this is not a delegated macOS GUI worker), keep the daemon alive
-    // with LocalAPI + person socket reachable so Desktop / CLI can sign in or
-    // accept an invitation without systemd / Windows SCM exit-0 crash-loops,
-    // while starting ZERO signaling, overlay, DERP/TURN, tunnel, or RC loops.
-    if !unenrolled_worker && cfg.is_standby() {
+    // (and this is not a delegated macOS GUI worker), or when pending profile
+    // transition recovery failed, keep the daemon alive in Idle with LocalAPI
+    // + person socket reachable instead of activating unrecovered credentials.
+    if enter_standby {
         return run_standby_mode(config_path, &cfg, supervision, process_started, stop_event).await;
     }
 
@@ -6430,6 +6501,8 @@ async fn run_cmd(
     );
     let (primary_retire_tx, primary_retire_rx) = tokio::sync::watch::channel(false);
     let (primary_drained_tx, primary_drained_rx) = tokio::sync::watch::channel(false);
+    let org_stops: localapi_state::OrgStopRegistry =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let daemon_state = localapi_state::DaemonState::new(
         cfg.agent_id.clone(),
         cfg.machine_name.clone(),
@@ -6455,6 +6528,7 @@ async fn run_cmd(
     .with_primary_retired_flag(primary_retired_flag)
     .with_primary_rc_session_ids(primary_rc_session_ids)
     .with_primary_retire(primary_retire_tx, primary_drained_rx)
+    .with_overlay_view_tx(overlay_view_tx.clone())
     // …and the live gate-4 flags, so a `config set` here is in force
     // as fast as a pushed one (docs/remote-config.md).
     .with_remote_config(remote_cfg.clone())
@@ -6465,6 +6539,7 @@ async fn run_cmd(
     .with_rc_sessions(rc_sessions.clone())
     .with_orgs(org_registry.clone())
     .with_org_views(org_views.clone())
+    .with_org_stops(org_stops.clone())
     // FR-84 D5b — each enrollment's server + agent token, for the
     // companion's device list and mesh.
     .with_org_http(org_http.clone())
@@ -6675,6 +6750,25 @@ async fn run_cmd(
     // flows stay primary-only in P1 — see the route reconciler's org gate).
     // A terminal stop (server goodbye / duplicate duel) ends only that
     // org's task and is recorded for `NodeStatus.orgs`.
+    fn spawn_org_stop_bridge(
+        mut global: tokio::sync::watch::Receiver<bool>,
+        stops: localapi_state::OrgStopRegistry,
+        label: String,
+    ) {
+        tokio::spawn(async move {
+            while global.changed().await.is_ok() {
+                if *global.borrow() {
+                    if let Ok(m) = stops.lock()
+                        && let Some(tx) = m.get(&label)
+                    {
+                        let _ = tx.send(true);
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
     let mut org_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     for (org, org_ctx, org_connected, org_terminal) in org_spawns {
         // One clone per org task: each spawn MOVES its capture, so a shared
@@ -6692,7 +6786,16 @@ async fn run_cmd(
         let org_hub = meshharbord::tunnel::client_mgr::TunnelClientHub::new(
             env!("CARGO_PKG_VERSION").to_string(),
         );
-        let rx = shutdown_rx.clone();
+        let (org_sd_tx, rx) = tokio::sync::watch::channel(false);
+        let my_stop = org_sd_tx.clone();
+        if let Ok(mut m) = org_stops.lock() {
+            m.insert(org.label.clone(), org_sd_tx);
+        }
+        spawn_org_stop_bridge(shutdown_rx.clone(), org_stops.clone(), org.label.clone());
+        let cleanup_stops = org_stops.clone();
+        let cleanup_label = org.label.clone();
+        let cleanup_tenant =
+            config::AgentConfig::runtime_org_key(&org.tenant_id, &org.agent_id);
         let broker = consent_broker.clone();
         let span = tracing::info_span!("org", label = %org.label);
         org_tasks.push(tokio::spawn(tracing::Instrument::instrument(
@@ -6730,6 +6833,21 @@ async fn run_cmd(
                         }
                     }
                 }
+                let mine = match cleanup_stops.lock() {
+                    Ok(m) => m
+                        .get(&cleanup_label)
+                        .is_some_and(|cur| cur.same_channel(&my_stop)),
+                    Err(_) => false,
+                };
+                if mine {
+                    if let Ok(mut m) = cleanup_stops.lock() {
+                        m.remove(&cleanup_label);
+                    }
+                    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                    meshharbord::overlay::release_org(&cleanup_tenant);
+                    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+                    let _ = &cleanup_tenant;
+                }
             },
             span,
         )));
@@ -6749,11 +6867,7 @@ async fn run_cmd(
         let org_views_for_join = org_views.clone();
         let enc = encoder_preference;
         let config_path_for_join = config_path.clone();
-        // label -> that org loop's own shutdown sender, so a config change can
-        // cycle ONE enrollment without disturbing the others.
-        let org_stops: std::sync::Arc<
-            std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let org_stops = org_stops.clone();
         // Cloned for the org-join closure: it is an `Fn` (called per join), so
         // it must not consume the captured services.
         let remote_cfg2 = remote_cfg.clone();
@@ -6778,23 +6892,7 @@ async fn run_cmd(
                     m.insert(org.label.clone(), org_sd_tx);
                 }
                 // Global shutdown must still reach this loop.
-                {
-                    let mut global = shutdown.clone();
-                    let stops = org_stops.clone();
-                    let label = org.label.clone();
-                    tokio::spawn(async move {
-                        while global.changed().await.is_ok() {
-                            if *global.borrow() {
-                                if let Ok(m) = stops.lock()
-                                    && let Some(tx) = m.get(&label)
-                                {
-                                    let _ = tx.send(true);
-                                }
-                                break;
-                            }
-                        }
-                    });
-                }
+                spawn_org_stop_bridge(shutdown.clone(), org_stops.clone(), org.label.clone());
                 // FR-103 — a fresh slot for the joined (or re-spawned) org,
                 // shared by the rows below and its loop.
                 let org_ctx = signaling::OrgCtx::secondary(
@@ -7383,16 +7481,52 @@ async fn run_standby_mode(
     let auto_update_enabled = node_env("AUTO_UPDATE")
         .map(|v| !matches!(v.as_str(), "0" | "false" | "no" | "off"))
         .unwrap_or(true);
-    let update_interval = updater::resolve_check_interval(cfg);
     let update_trigger_rx = updater::install_update_trigger(auto_update_enabled);
-    let upd_task = update_trigger_rx.map(|rx| {
-        let srx = shutdown_rx.clone();
+    // Strict Idle guarantee: do NOT spawn periodic `updater::run_periodic`
+    // network polling while in standby/Idle. Keep only an on-demand trigger
+    // listener so explicit `Request::CheckUpdate` / `Request::ApplyUpdate` work
+    // when invoked without making background network requests in Idle.
+    let upd_task = update_trigger_rx.map(|mut rx| {
+        let mut srx = shutdown_rx.clone();
         let stx = shutdown_tx.clone();
-        tokio::spawn(async move { updater::run_periodic(srx, stx, update_interval, rx).await })
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = srx.changed() => {
+                        if changed.is_err() || *srx.borrow() {
+                            break;
+                        }
+                    }
+                    maybe = rx.recv() => {
+                        let Some(pin) = maybe else { break; };
+                        let outcome = match pin {
+                            Some(tag) => updater::pin_version(&tag).await,
+                            None => updater::check_once().await,
+                        };
+                        if let updater::CheckOutcome::UpdateReady {
+                            latest,
+                            installer_path,
+                            ..
+                        } = outcome
+                        {
+                            if let Err(e) = updater::spawn_installer_with_watch(
+                                &installer_path,
+                                Some(&latest),
+                            ) {
+                                tracing::error!(error = %e, "standby on-demand installer spawn failed");
+                            } else {
+                                let _ = stx.send(true);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        })
     });
 
     let localapi_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (_overlay_view_tx, overlay_view_rx) =
+    let (overlay_view_tx, overlay_view_rx) =
         tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
     let consent_dir = config_path
         .parent()
@@ -7429,6 +7563,7 @@ async fn run_standby_mode(
         rtt_cache,
     )
     .with_config_persist(config_path.clone(), cfg_write_lock)
+    .with_overlay_view_tx(overlay_view_tx)
     .with_restart(restart.clone());
 
     let localapi_state: std::sync::Arc<dyn tunnel_core::localapi::LocalApiState> =
@@ -10321,5 +10456,80 @@ mod tests {
                 beside_invitations: true,
             }
         );
+    }
+
+    #[test]
+    fn missing_config_boots_standby_for_service_and_default_personal_only_bails_explicit_cli() {
+        use meshharbord::supervision::{Supervision, SystemdUnit};
+
+        // Non-service CLI with explicit nonexistent `--config` still bails.
+        assert!(should_fail_missing_config(
+            false,
+            true,
+            false,
+            Supervision::None
+        ));
+        // Default personal install without `config.toml` yet boots cleanly into standby.
+        assert!(!should_fail_missing_config(
+            false,
+            false,
+            false,
+            Supervision::None
+        ));
+        // Supervised / service starts NEVER bail when `config.toml` is absent.
+        for sup in [
+            Supervision::WindowsScm,
+            Supervision::WindowsTask,
+            Supervision::Launchd,
+            Supervision::MacosSupervisor,
+            Supervision::Systemd(SystemdUnit {
+                name: "meshharbord.service",
+                user: false,
+            }),
+        ] {
+            assert!(!should_fail_missing_config(false, false, false, sup));
+            assert!(!should_fail_missing_config(false, true, false, sup));
+        }
+        assert!(!should_fail_missing_config(
+            false,
+            true,
+            true,
+            Supervision::None
+        ));
+        // Existing config on disk never triggers missing-config bail.
+        assert!(!should_fail_missing_config(
+            true,
+            true,
+            false,
+            Supervision::None
+        ));
+    }
+
+    #[test]
+    fn failed_pending_transition_recovery_enters_standby_without_activating_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut enrolled = config::test_fixture();
+        enrolled.machine_name = "workstation-1".into();
+        enrolled.server_url = "https://alpha.example".into();
+        enrolled.tenant_id = "tid-a".into();
+        enrolled.agent_id = "aid-a".into();
+        enrolled.agent_token = "tok-a".into();
+        config::save(&cfg_path, &enrolled).unwrap();
+
+        let plan = resolve_startup_config(
+            &cfg_path,
+            false,
+            Err(anyhow::anyhow!("corrupt or locked profile transition")),
+        )
+        .expect("recovery error must enter safe standby instead of bailing");
+        assert!(plan.enter_standby);
+        assert!(!plan.unenrolled_worker);
+        assert!(plan.cfg.is_standby());
+        assert!(plan.cfg.agent_token.is_empty());
+        assert_eq!(plan.cfg.machine_name, "workstation-1");
+        // Disk config.toml remains untouched for operator/recovery inspection.
+        assert_eq!(config::load(&cfg_path).unwrap().agent_id, "aid-a");
     }
 }

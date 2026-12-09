@@ -130,7 +130,7 @@ fn recording_unavailable() -> Response {
 /// `Arc<dyn LocalApiState>` for the listener; reads are cheap clones off a
 /// `watch` borrow + an atomic load.
 pub struct DaemonState {
-    node_id: String,
+    node_id: Mutex<String>,
     /// Mutable so a LocalAPI rename is reflected in `status()` immediately
     /// (the server-side name still updates on the next reconnect's hello).
     name: Mutex<String>,
@@ -140,7 +140,7 @@ pub struct DaemonState {
     /// account). `status` reports it beside `mode`, which names the kind of
     /// node, not the account.
     privileged: bool,
-    tenant_id: Option<String>,
+    tenant_id: Mutex<Option<String>>,
     /// Set while a signaling WS connection is live (updated by the signaling
     /// loop's per-connection guard). `peers()` reports none when this is false,
     /// since the overlay carriers are torn down on WS drop and the last view is
@@ -150,6 +150,9 @@ pub struct DaemonState {
     /// disabled or this build lacks `overlay-l3` (nothing publishes) — so
     /// `peers()` is simply empty there.
     overlay: watch::Receiver<OverlayView>,
+    /// Optional sender to immediately reset the published [`OverlayView`] to
+    /// `OverlayView::default()` when retiring into `Idle` or switching profiles.
+    overlay_view_tx: Option<watch::Sender<OverlayView>>,
     /// The SAME consent broker the signaling loop prompts on (injected from
     /// `run_cmd`) — so `consent_decide` gates on the LIVE pending set and reads
     /// the broker's own sentinel dir, rather than a throwaway broker over a
@@ -191,6 +194,9 @@ pub struct DaemonState {
     /// [`OrgViewRegistry`]). `None`/empty ⇒ single-org: `peers` returns the
     /// primary's flat list exactly as before.
     org_views: Option<OrgViewRegistry>,
+    /// Multi-org — per-secondary-org shutdown senders, so retiring secondary
+    /// temporary orgs stops their signaling loops in-process immediately.
+    org_stops: Option<OrgStopRegistry>,
     /// The daemon's live gate-4 flags, so a `ConfigSet` here takes effect at
     /// the same moment a pushed change would (`docs/remote-config.md`).
     /// `None` in unit tests → the save still lands, only the live re-seed is
@@ -485,6 +491,9 @@ pub type OrgStatusRegistry = Arc<Mutex<Vec<OrgRuntime>>>;
 /// `[[orgs]]` entry and on a live `rc:agent.join_org`.
 pub type OrgViewRegistry = Arc<Mutex<Vec<(String, watch::Receiver<OverlayView>)>>>;
 
+/// Multi-org — per-secondary-org shutdown senders, keyed by org label.
+pub type OrgStopRegistry = Arc<Mutex<std::collections::HashMap<String, watch::Sender<bool>>>>;
+
 impl DaemonState {
     /// Build from the enrolled config identity + the live handles. `mode` is the
     /// kind of node (today's agent is always the full "be accessed" node →
@@ -505,14 +514,15 @@ impl DaemonState {
         rtt_cache: RttCache,
     ) -> Self {
         Self {
-            node_id,
+            node_id: Mutex::new(node_id),
             name: Mutex::new(name),
             version: env!("CARGO_PKG_VERSION").to_string(),
             mode,
             privileged: process_is_privileged(),
-            tenant_id,
+            tenant_id: Mutex::new(tenant_id),
             connected,
             overlay,
+            overlay_view_tx: None,
             consent,
             rc_sessions: None,
             pinger,
@@ -522,6 +532,7 @@ impl DaemonState {
             config_persist: None,
             orgs: None,
             org_views: None,
+            org_stops: None,
             remote_config: None,
             self_view: None,
             ephemeral: false,
@@ -536,6 +547,33 @@ impl DaemonState {
             primary_rc_session_ids: None,
             startup_config_generation: None,
             primary_http_registry: None,
+        }
+    }
+
+    /// Attach the overlay view sender so [`Self::retire_primary_runtime`] can
+    /// reset `OverlayView` to `OverlayView::default()` (`self_ip: None`)
+    /// immediately on transition to `Idle` or profile switch.
+    pub fn with_overlay_view_tx(mut self, tx: watch::Sender<OverlayView>) -> Self {
+        self.overlay_view_tx = Some(tx);
+        self
+    }
+
+    fn current_node_id(&self) -> String {
+        if self.is_primary_retired() {
+            String::new()
+        } else {
+            self.node_id.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    fn current_tenant_id(&self) -> Option<String> {
+        if self.is_primary_retired() {
+            None
+        } else {
+            self.tenant_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
     }
 
@@ -666,6 +704,13 @@ impl DaemonState {
         self
     }
 
+    /// Attach per-secondary-org stop channels so signing out or switching
+    /// profiles stops outgoing guest secondary signaling loops immediately.
+    pub fn with_org_stops(mut self, stops: OrgStopRegistry) -> Self {
+        self.org_stops = Some(stops);
+        self
+    }
+
     /// Attach the declared-route reconciler (P6) so the `Route*` verbs are
     /// live. Separate from `new` to keep the constructor's existing call
     /// sites (incl. tests) unchanged.
@@ -684,11 +729,12 @@ impl DaemonState {
         path: std::path::PathBuf,
         lock: crate::config::WriteLock,
     ) -> Self {
+        let node_id = self.current_node_id();
         if self.startup_config_generation.is_none()
-            && !self.node_id.is_empty()
+            && !node_id.is_empty()
             && let Some(disk_cfg) = crate::config::read_if_present(&path)
             && !disk_cfg.is_standby()
-            && disk_cfg.agent_id == self.node_id
+            && disk_cfg.agent_id == node_id
         {
             self.startup_config_generation = disk_cfg.primary_config_generation();
         }
@@ -757,7 +803,8 @@ impl DaemonState {
         let is_primary =
             label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL);
         if is_primary {
-            return Self::is_enrollment_temporary(&markers, &self.node_id, true);
+            let nid = self.current_node_id();
+            return Self::is_enrollment_temporary(&markers, &nid, true);
         }
         let Some(rows) = self.orgs.as_ref().and_then(|o| o.lock().ok()) else {
             return false;
@@ -794,7 +841,7 @@ impl DaemonState {
         };
         let self_name = self.name.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let self_id = if is_primary {
-            self.node_id.clone()
+            self.current_node_id()
         } else {
             self.orgs
                 .as_ref()
@@ -882,11 +929,11 @@ impl DaemonState {
         let is_primary =
             label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL);
         if is_primary {
-            let tid = self.tenant_id.clone()?;
+            let tid = self.current_tenant_id()?;
             return Some((
                 self.connected.load(Ordering::Relaxed),
                 tid,
-                self.node_id.clone(),
+                self.current_node_id(),
             ));
         }
         let rows = self.orgs.as_ref()?.lock().ok()?;
@@ -956,7 +1003,7 @@ impl DaemonState {
         let mut rows: Vec<DeviceRowLite> = Vec::new();
         let primary_name = self.name.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (self_id, self_name) = if is_primary {
-            (self.node_id.clone(), primary_name)
+            (self.current_node_id(), primary_name)
         } else {
             let sec_id = if !agent_id.is_empty() {
                 agent_id.clone()
@@ -1178,6 +1225,109 @@ impl DaemonState {
             .unwrap_or_default()
     }
 
+    /// Fence & retire secondary org loops, status/HTTP/view registries, RC
+    /// sessions, and overlay slots. When `only_temporary` is `true`, only
+    /// guest/temporary secondary enrollments (present in `temporary.json`) are
+    /// retired while permanent secondary enrollments stay untouched.
+    fn retire_secondary_orgs(&self, only_temporary: bool) {
+        let markers = if only_temporary {
+            self.temporary_markers()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let mut retired_labels: Vec<String> = Vec::new();
+        let mut retired_sec_keys: Vec<String> = Vec::new();
+        let mut retired_agent_ids: Vec<String> = Vec::new();
+
+        if let Some(orgs) = self.orgs.as_ref()
+            && let Ok(mut rows) = orgs.lock()
+        {
+            for row in rows.iter() {
+                if row.primary {
+                    continue;
+                }
+                if only_temporary && !markers.contains_key(&row.agent_id) {
+                    continue;
+                }
+                row.connected.store(false, Ordering::SeqCst);
+                row.live_netmap_applied.store(false, Ordering::SeqCst);
+                retired_labels.push(row.label.clone());
+                if !row.agent_id.is_empty() {
+                    retired_agent_ids.push(row.agent_id.clone());
+                }
+                let key = crate::config::AgentConfig::runtime_org_key(
+                    &row.tenant_id,
+                    &row.agent_id,
+                );
+                if !key.is_empty() {
+                    retired_sec_keys.push(key);
+                }
+            }
+            if !only_temporary {
+                rows.clear();
+            } else if !retired_labels.is_empty() {
+                rows.retain(|r| r.primary || !retired_labels.iter().any(|l| l == &r.label));
+            }
+        }
+
+        if let Some(http_reg) = self.primary_http_registry.as_ref()
+            && let Ok(mut rows) = http_reg.lock()
+        {
+            if !only_temporary {
+                rows.clear();
+            } else if !retired_labels.is_empty() {
+                rows.retain(|r| r.primary || !retired_labels.iter().any(|l| l == &r.label));
+            }
+        }
+
+        if let Some(views) = self.org_views.as_ref()
+            && let Ok(mut rows) = views.lock()
+        {
+            if !only_temporary {
+                rows.clear();
+            } else if !retired_labels.is_empty() {
+                rows.retain(|(l, _)| !retired_labels.iter().any(|rl| rl == l));
+            }
+        }
+
+        if let Some(stops) = self.org_stops.as_ref()
+            && let Ok(mut map) = stops.lock()
+        {
+            if !only_temporary {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(true);
+                }
+            } else {
+                for label in &retired_labels {
+                    if let Some(tx) = map.remove(label) {
+                        let _ = tx.send(true);
+                    }
+                }
+            }
+        }
+
+        if let Some(reg) = self.rc_sessions.as_ref() {
+            for s in reg.list() {
+                if (!only_temporary || retired_labels.iter().any(|l| l == &s.org))
+                    && let Ok(oid) = bson::oid::ObjectId::parse_str(&s.session_id)
+                {
+                    let _ = reg.disconnect(&oid);
+                }
+            }
+        }
+
+        for aid in &retired_agent_ids {
+            crate::exec_service::invalidate_anchor_if_matching(aid);
+        }
+
+        #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+        for key in &retired_sec_keys {
+            crate::overlay::drop_runtime_slot(key);
+            crate::overlay::release_org(key);
+        }
+        let _ = &retired_sec_keys;
+    }
+
     /// Stop admitting work on the retiring primary enrollment and drain active
     /// primary signaling, overlay, SSH, exec, RC, and tunnel sessions BEFORE
     /// acknowledging sign-out / retirement. Even if daemon reload stalls or is
@@ -1188,6 +1338,9 @@ impl DaemonState {
     /// Returns `Ok(())` only when both primary signaling and SSH/exec drains
     /// confirmed completion without timeout or error.
     async fn retire_primary_runtime(&self) -> Result<(), String> {
+        let prev_nid = self.node_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let prev_tid = self.tenant_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
         self.primary_retired.store(true, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
         if let Some(orgs) = self.orgs.as_ref()
@@ -1201,14 +1354,16 @@ impl DaemonState {
             }
         }
 
-        // Drop any already-installed primary overlay runtime slot immediately so
-        // no traffic can traverse it while drain proceeds; we drop it again
-        // after signaling finishes draining to close any mid-setup race.
+        // Drop any already-installed primary overlay runtime slot + release the
+        // per-org TUN / netstack surface immediately so no traffic can traverse
+        // it while drain proceeds; we release again after signaling finishes
+        // draining to close any mid-setup race.
         #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-        if let Some(tid) = self.tenant_id.as_deref() {
-            let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
+        if let Some(tid) = prev_tid.as_deref() {
+            let org_key = crate::config::AgentConfig::runtime_org_key(tid, &prev_nid);
             if !org_key.is_empty() {
                 crate::overlay::drop_runtime_slot(&org_key);
+                crate::overlay::release_org(&org_key);
             }
         }
 
@@ -1314,19 +1469,37 @@ impl DaemonState {
             let _ = self.tunnel_hub.kill_flow(&flow.id);
         }
 
-        // Drop the primary overlay runtime slot again after signaling has
-        // drained/aborted so no mid-setup task could leave a slot behind.
+        // Drop & release the primary overlay runtime again after signaling has
+        // drained/aborted so no mid-setup task could leave a slot/TUN/netstack behind.
         #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-        if let Some(tid) = self.tenant_id.as_deref() {
-            let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
+        if let Some(tid) = prev_tid.as_deref() {
+            let org_key = crate::config::AgentConfig::runtime_org_key(tid, &prev_nid);
             if !org_key.is_empty() {
                 crate::overlay::drop_runtime_slot(&org_key);
+                crate::overlay::release_org(&org_key);
             }
         }
 
+        // Reset published overlay view + in-memory identity + attention state
+        // so Idle immediately reports zero overlay IP, zero node_id, and zero
+        // server connection even before process restart completes.
+        if let Some(tx) = self.overlay_view_tx.as_ref() {
+            let _ = tx.send(OverlayView::default());
+        }
+        *self.node_id.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+        *self.tenant_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some((path, _)) = self.config_persist.as_ref()
+            && let Some(dir) = path.parent()
+        {
+            let _ = std::fs::remove_file(dir.join(meshharbor_node_core::notify::ATTENTION_FILENAME));
+        }
+        crate::notify::clear_attention();
+
         if drain_errors.is_empty() {
+            let _ = (&prev_nid, &prev_tid);
             Ok(())
         } else {
+            let _ = (&prev_nid, &prev_tid);
             Err(drain_errors.join("; "))
         }
     }
@@ -1424,19 +1597,21 @@ impl DaemonState {
 impl LocalApiState for DaemonState {
     fn status(&self) -> NodeStatus {
         let primary_retired = self.is_primary_retired();
+        let node_id = self.current_node_id();
+        let tenant_id = self.current_tenant_id();
         let connected = !primary_retired && self.connected.load(Ordering::Relaxed);
         let markers = self.temporary_markers();
         let (personal_enrolled, config_generation) = match self.config_persist.as_ref() {
             Some(_) => {
-                if self.node_id.is_empty() || primary_retired {
+                if node_id.is_empty() || primary_retired {
                     (Some(false), None)
                 } else {
-                    let is_temp = Self::is_enrollment_temporary(&markers, &self.node_id, true);
+                    let is_temp = Self::is_enrollment_temporary(&markers, &node_id, true);
                     let live_generation = self.primary_http_registry.as_ref().and_then(|reg| {
                         let rows = reg.lock().unwrap_or_else(|p| p.into_inner());
                         let primary = rows.iter().find(|r| r.primary)?;
                         crate::config::AgentConfig::config_generation_for(
-                            &self.node_id,
+                            &node_id,
                             &primary.server_url,
                             &primary.token.get(),
                         )
@@ -1450,8 +1625,8 @@ impl LocalApiState for DaemonState {
             None => (None, None),
         };
         let primary_org_key = crate::config::AgentConfig::runtime_org_key(
-            self.tenant_id.as_deref().unwrap_or(""),
-            &self.node_id,
+            tenant_id.as_deref().unwrap_or(""),
+            &node_id,
         );
         #[cfg(unix)]
         let system_privileged = Some(self.privileged);
@@ -1460,7 +1635,7 @@ impl LocalApiState for DaemonState {
             self.privileged
                 || (self.restart.as_ref().is_some_and(|r| {
                     matches!(r.supervision(), crate::supervision::Supervision::WindowsScm)
-                }) && crate::exec_service::advertised_for(&self.node_id)),
+                }) && crate::exec_service::advertised_for(&node_id)),
         );
         // Snapshot the overlay view ONCE before building `NodeStatus`.
         // Calling `self.overlay.borrow()` repeatedly inside a struct literal
@@ -1469,30 +1644,41 @@ impl LocalApiState for DaemonState {
         // non-reentrant `parking_lot::RwLock`, a concurrent `send_modify` /
         // `send_replace` from `OverlayRuntime` between two field borrows
         // self-deadlocks this thread (and starves the Tokio runtime driver).
-        let overlay = self.overlay.borrow().clone();
-        let attention_info = self
-            .config_persist
-            .as_ref()
-            .and_then(|(p, _)| p.parent())
-            .and_then(|dir| {
-                meshharbor_node_core::notify::read_attention_at(
-                    &dir.join(meshharbor_node_core::notify::ATTENTION_FILENAME),
-                )
-            })
-            .or_else(meshharbor_node_core::notify::read_any_attention);
+        let overlay = if primary_retired {
+            OverlayView::default()
+        } else {
+            self.overlay.borrow().clone()
+        };
+        let attention_info = if primary_retired {
+            None
+        } else {
+            self.config_persist
+                .as_ref()
+                .and_then(|(p, _)| p.parent())
+                .and_then(|dir| {
+                    meshharbor_node_core::notify::read_attention_at(
+                        &dir.join(meshharbor_node_core::notify::ATTENTION_FILENAME),
+                    )
+                })
+                .or_else(meshharbor_node_core::notify::read_any_attention)
+        };
         let attention_message = attention_info.as_ref().map(|i| i.message.clone());
         let attention_reason = attention_info.and_then(|i| i.reason);
         NodeStatus {
-            name_sync: self
-                .remote_config
-                .as_ref()
-                .and_then(|r| r.names.snapshot())
-                .map(|s| s.1),
+            name_sync: if primary_retired {
+                None
+            } else {
+                self.remote_config
+                    .as_ref()
+                    .and_then(|r| r.names.snapshot())
+                    .map(|s| s.1)
+            },
             path_trials: connected.then_some(overlay.path_trials).flatten(),
-            node_id: self.node_id.clone(),
+            node_id,
             name: self
                 .remote_config
                 .as_ref()
+                .filter(|_| !primary_retired)
                 .and_then(|r| r.names.snapshot())
                 .map(|s| s.0)
                 .unwrap_or_else(|| self.name.lock().map(|n| n.clone()).unwrap_or_default()),
@@ -1503,7 +1689,7 @@ impl LocalApiState for DaemonState {
             system_privileged,
             attention_reason,
             attention_message,
-            tenant_id: self.tenant_id.clone(),
+            tenant_id,
             // The overlay IP the runtime last assigned us — a stable identity,
             // so it's kept even across a brief disconnect (but hidden once the
             // primary enrollment has been retired).
@@ -1524,7 +1710,7 @@ impl LocalApiState for DaemonState {
                 .flatten(),
             connected,
             // FR-51 P4 — the primary enrollment's nature, stamped at startup.
-            ephemeral: self.ephemeral,
+            ephemeral: !primary_retired && self.ephemeral,
             // FR-129 / FR-133 — whether two-factor is switched on locally.
             two_factor: Some(meshharbor_node_core::two_factor::active()),
             // P5/S4 — exit-node routing status the overlay runtime published.
@@ -1584,7 +1770,9 @@ impl LocalApiState for DaemonState {
             // never be refused a join it does not attempt, so `None` there is
             // the truth rather than a stub.
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-            join_refusal: crate::overlay::last_join_refusal(),
+            join_refusal: (!primary_retired)
+                .then(crate::overlay::last_join_refusal)
+                .flatten(),
             #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
             join_refusal: None,
             // C4 stage 1 — the warm TURN/UDP allocation's state.
@@ -1797,6 +1985,27 @@ impl LocalApiState for DaemonState {
     }
 
     fn encoder_caps(&self) -> Option<tunnel_core::localapi::EncoderCapsSummary> {
+        let st = self.status();
+        let reauth = st.attention_reason.as_deref().is_some_and(|r| {
+            matches!(
+                r.trim().to_ascii_lowercase().as_str(),
+                "auth_rejected"
+                    | "server_goodbye"
+                    | "token_rejected"
+                    | "device_removed"
+                    | "revoked"
+            )
+        });
+        let personally_signed_in = !self.is_primary_retired()
+            && !st.node_id.trim().is_empty()
+            && st.personal_enrolled != Some(false)
+            && !reauth;
+        if !personally_signed_in {
+            return Some(tunnel_core::localapi::EncoderCapsSummary {
+                state: "not_probed".into(),
+                ..Default::default()
+            });
+        }
         // FR-84 D4 — the probe's CACHED result and nothing else. This answers
         // every Overview poll; `caps::detect()` here would spawn the probe
         // children — vendor driver code — from a control-surface read on any
@@ -1811,8 +2020,9 @@ impl LocalApiState for DaemonState {
         // disconnected so `mh peers`, `mh rdp`, and Companion see reachable
         // local peers without reporting dead relay peers.
         let primary_retired = self.is_primary_retired();
+        let node_id = self.current_node_id();
         let markers = self.temporary_markers();
-        let primary_temporary = Self::is_enrollment_temporary(&markers, &self.node_id, true);
+        let primary_temporary = Self::is_enrollment_temporary(&markers, &node_id, true);
         let primary_connected = !primary_retired && self.connected.load(Ordering::Relaxed);
         let mut peers = if primary_retired || primary_temporary {
             Vec::new()
@@ -2893,8 +3103,9 @@ impl LocalApiState for DaemonState {
             return Self::primary_retired_error();
         }
         let Some(sink) = self.tunnel_hub.sink_now() else {
-            if let Some(tid) = self.tenant_id.as_deref() {
-                let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
+            if let Some(tid) = self.current_tenant_id() {
+                let nid = self.current_node_id();
+                let org_key = crate::config::AgentConfig::runtime_org_key(&tid, &nid);
                 return crate::p2pctl::exec_offline(
                     &org_key,
                     node,
@@ -2984,8 +3195,9 @@ impl LocalApiState for DaemonState {
             return Self::primary_retired_error();
         }
         let Some(sink) = self.tunnel_hub.sink_now() else {
-            if let Some(tid) = self.tenant_id.as_deref() {
-                let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
+            if let Some(tid) = self.current_tenant_id() {
+                let nid = self.current_node_id();
+                let org_key = crate::config::AgentConfig::runtime_org_key(&tid, &nid);
                 return crate::p2pctl::ssh_session_offline(
                     &org_key,
                     node,
@@ -3359,6 +3571,22 @@ impl LocalApiState for DaemonState {
         expected_server_url: Option<&str>,
         expected_generation: Option<&str>,
     ) -> Response {
+        self.sign_out_personal_with_options(
+            expected_agent_id,
+            expected_server_url,
+            expected_generation,
+            false,
+        )
+        .await
+    }
+
+    async fn sign_out_personal_with_options(
+        &self,
+        expected_agent_id: Option<&str>,
+        expected_server_url: Option<&str>,
+        expected_generation: Option<&str>,
+        clear_guest_invites: bool,
+    ) -> Response {
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -3369,53 +3597,318 @@ impl LocalApiState for DaemonState {
             expected_server_url,
             expected_generation,
         };
-        match sign_out_personal_checked_at_config(path, Some(lock), expected).await {
-            Ok(outcome) => {
-                if outcome.stale {
-                    return Response::PersonalSignedOut(
-                        tunnel_core::localapi::PersonalSignOutResult {
-                            signed_out: false,
-                            stale: true,
-                            promoted_temporary: false,
-                            restart_triggered: false,
-                            restart_needed: false,
-                        },
-                    );
-                }
-                if !outcome.changed {
+        if !clear_guest_invites {
+            match sign_out_personal_with_options_at_config(path, Some(lock), expected, false).await
+            {
+                Ok(outcome) => {
+                    if outcome.stale {
+                        return Response::PersonalSignedOut(
+                            tunnel_core::localapi::PersonalSignOutResult {
+                                signed_out: false,
+                                stale: true,
+                                promoted_temporary: false,
+                                restart_triggered: false,
+                                restart_needed: false,
+                            },
+                        );
+                    }
+                    if !outcome.changed {
+                        return Response::PersonalSignedOut(
+                            tunnel_core::localapi::PersonalSignOutResult {
+                                signed_out: outcome.signed_out,
+                                stale: false,
+                                promoted_temporary: false,
+                                restart_triggered: false,
+                                restart_needed: false,
+                            },
+                        );
+                    }
+                    let drain_res = self.retire_primary_runtime().await;
+                    let reason = if outcome.promoted_temporary {
+                        "signed out personal account; keeping active temporary invitations"
+                    } else {
+                        "signed out personal account; entering standby"
+                    };
+                    let (restart_triggered, restart_needed) =
+                        self.try_arm_supervisor_restart(reason).await;
+                    if let Err(drain_err) = drain_res {
+                        return Response::Error {
+                            message: format!(
+                                "personal account retired on disk, but primary runtime drain did not complete ({drain_err}); restart the daemon to finish cleanup"
+                            ),
+                        };
+                    }
                     return Response::PersonalSignedOut(
                         tunnel_core::localapi::PersonalSignOutResult {
                             signed_out: outcome.signed_out,
                             stale: false,
-                            promoted_temporary: false,
-                            restart_triggered: false,
-                            restart_needed: false,
+                            promoted_temporary: outcome.promoted_temporary,
+                            restart_triggered,
+                            restart_needed,
                         },
                     );
                 }
-                let drain_res = self.retire_primary_runtime().await;
-                let reason = if outcome.promoted_temporary {
-                    "signed out personal account; keeping active temporary invitations"
-                } else {
-                    "signed out personal account; entering standby"
-                };
-                let (restart_triggered, restart_needed) =
-                    self.try_arm_supervisor_restart(reason).await;
-                if let Err(drain_err) = drain_res {
+                Err(e) => {
                     return Response::Error {
-                        message: format!(
-                            "personal account retired on disk, but primary runtime drain did not complete ({drain_err}); restart the daemon to finish cleanup"
-                        ),
+                        message: format!("{e:#}"),
                     };
                 }
-                Response::PersonalSignedOut(tunnel_core::localapi::PersonalSignOutResult {
-                    signed_out: outcome.signed_out,
-                    stale: false,
-                    promoted_temporary: outcome.promoted_temporary,
-                    restart_triggered,
-                    restart_needed,
-                })
             }
+        }
+
+        // clear_guest_invites == true (Codex P1 #4):
+        // a) Snapshot any guest grants to leave remotely (validating stale / protected / 2FA first).
+        let leave_targets = match preflight_sign_out_clear_guest(path, Some(lock), expected).await {
+            Ok(SignOutClearGuestPreflight::AlreadyIdle) => {
+                self.retire_secondary_orgs(false);
+                if let Err(e) =
+                    meshharbor_node_core::profiles::mark_active_signed_out(path, true)
+                {
+                    tracing::error!(
+                        error = %format!("{e:#}"),
+                        "sign_out_personal: failed to mark active profile signed out while already idle"
+                    );
+                    return Response::Error {
+                        message: format!("{e:#}"),
+                    };
+                }
+                return Response::PersonalSignedOut(
+                    tunnel_core::localapi::PersonalSignOutResult {
+                        signed_out: true,
+                        stale: false,
+                        promoted_temporary: false,
+                        restart_triggered: false,
+                        restart_needed: false,
+                    },
+                );
+            }
+            Ok(SignOutClearGuestPreflight::Stale) => {
+                return Response::PersonalSignedOut(
+                    tunnel_core::localapi::PersonalSignOutResult {
+                        signed_out: false,
+                        stale: true,
+                        promoted_temporary: false,
+                        restart_triggered: false,
+                        restart_needed: false,
+                    },
+                );
+            }
+            Ok(SignOutClearGuestPreflight::Proceed(targets)) => targets,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
+            }
+        };
+
+        // b) IMMEDIATELY fence & retire all local access (secondary temp orgs + primary runtime),
+        //    then commit config.toml standby + profiles::mark_active_signed_out + delete temporary.json
+        //    BEFORE any network call!
+        self.retire_secondary_orgs(false);
+        if let Err(drain_err) = self.retire_primary_runtime().await {
+            tracing::warn!(
+                error = %drain_err,
+                "sign_out_personal(clear_guest_invites=true): primary runtime drain did not complete cleanly; proceeding with standby commit and restart"
+            );
+        }
+
+        let outcome = match commit_sign_out_clear_guest(path, Some(lock), expected).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    "sign_out_personal(clear_guest_invites=true): standby/manifest commit failed"
+                );
+                let (rt, _) = self
+                    .try_arm_supervisor_restart("recovering failed sign-out")
+                    .await;
+                if rt && let Some(r) = self.restart.as_ref() {
+                    let r = r.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        r.commit();
+                    });
+                }
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
+            }
+        };
+        if outcome.stale {
+            return Response::PersonalSignedOut(tunnel_core::localapi::PersonalSignOutResult {
+                signed_out: false,
+                stale: true,
+                promoted_temporary: false,
+                restart_triggered: false,
+                restart_needed: false,
+            });
+        }
+
+        // c) ONLY NOW run the bounded 2-second best-effort server leave HTTP cleanup.
+        best_effort_leave_guest_targets(leave_targets).await;
+
+        let (restart_triggered, restart_needed) = self
+            .try_arm_supervisor_restart(
+                "signed out personal account and cleared guest invites; entering standby",
+            )
+            .await;
+        Response::PersonalSignedOut(tunnel_core::localapi::PersonalSignOutResult {
+            signed_out: outcome.signed_out,
+            stale: false,
+            promoted_temporary: outcome.promoted_temporary,
+            restart_triggered,
+            restart_needed,
+        })
+    }
+
+    async fn profile_list(&self) -> Response {
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "this daemon has no authoritative config".into(),
+            };
+        };
+        let _guard = lock.lock().await;
+        match meshharbor_node_core::profiles::load_manifest_for_config(path) {
+            Ok(manifest) => {
+                let active_id = manifest.active_profile_id.clone();
+                let sorted = meshharbor_node_core::profiles::sorted_profiles(&manifest);
+                let profiles = sorted
+                    .into_iter()
+                    .map(|p| {
+                        let active = active_id.as_deref() == Some(p.profile_id.as_str());
+                        tunnel_core::localapi::LocalProfileSummary {
+                            profile_id: p.profile_id,
+                            label: p.label,
+                            email: p.email,
+                            tenant_id: p.tenant_id,
+                            org_name: p.org_name,
+                            server_url: p.server_url,
+                            node_id: p.node_id,
+                            device_name: p.device_name,
+                            overlay_ip: p.overlay_ip,
+                            credential_state: p.credential_state.as_str().to_string(),
+                            last_used_at_ms: p.last_used_at_ms,
+                            has_saved_credentials: p.has_saved_credentials,
+                            active,
+                        }
+                    })
+                    .collect();
+                Response::ProfileList {
+                    active_profile_id: active_id,
+                    generation: manifest.generation,
+                    profiles,
+                }
+            }
+            Err(e) => Response::Error {
+                message: format!("{e:#}"),
+            },
+        }
+    }
+
+    async fn profile_switch(
+        &self,
+        profile_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Response {
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "this daemon has no authoritative config".into(),
+            };
+        };
+        // a) Record pending_transition durably and validate generation + Active
+        //    credential state FIRST without mutating config.toml yet.
+        let prepared = {
+            let _guard = lock.lock().await;
+            meshharbor_node_core::profiles::prepare_profile_switch(
+                path,
+                profile_id,
+                expected_generation,
+            )
+        };
+        if let Err(e) = prepared {
+            return Response::Error {
+                message: format!("{e:#}"),
+            };
+        }
+        // b) Fence & drain outgoing runtime A (plus any temporary guest secondary orgs)
+        //    BEFORE committing B to config.toml.
+        self.retire_secondary_orgs(true);
+        if let Err(drain_err) = self.retire_primary_runtime().await {
+            tracing::error!(
+                target_profile = %profile_id,
+                error = %drain_err,
+                "profile_switch: primary runtime drain did not complete cleanly; leaving pending_transition durable and restarting to recover"
+            );
+            let (rt, _) = self
+                .try_arm_supervisor_restart("completing interrupted profile switch drain")
+                .await;
+            if rt && let Some(r) = self.restart.as_ref() {
+                let r = r.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    r.commit();
+                });
+            }
+            return Response::Error {
+                message: format!(
+                    "could not cleanly drain active session ({drain_err}); retry after the service restarts to complete switching"
+                ),
+            };
+        }
+        clear_non_rollback_host_attention();
+        // c) Commit target profile B to config.toml and manifest.
+        let committed = {
+            let _guard = lock.lock().await;
+            meshharbor_node_core::profiles::commit_profile_switch(path, profile_id)
+        };
+        let manifest = match committed {
+            Ok(manifest) => manifest,
+            Err(e) => {
+                tracing::error!(
+                    target_profile = %profile_id,
+                    error = %format!("{e:#}"),
+                    "profile_switch: failed to commit target profile after retiring outgoing runtime; triggering restart to recover pending transition"
+                );
+                let (rt, _) = self
+                    .try_arm_supervisor_restart("recovering interrupted profile switch")
+                    .await;
+                if rt && let Some(r) = self.restart.as_ref() {
+                    let r = r.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        r.commit();
+                    });
+                }
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
+            }
+        };
+        // d) Arm supervisor restart and ALWAYS return Response::ProfileSwitched when
+        //    committed so the LocalAPI dispatcher commits the restart.
+        let (restart_triggered, _restart_needed) =
+            self.try_arm_supervisor_restart("switching active profile").await;
+        Response::ProfileSwitched {
+            active_profile_id: manifest
+                .active_profile_id
+                .unwrap_or_else(|| profile_id.to_string()),
+            generation: manifest.generation,
+            restart_triggered,
+        }
+    }
+
+    async fn profile_delete(&self, profile_id: &str) -> Response {
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "this daemon has no authoritative config".into(),
+            };
+        };
+        let _guard = lock.lock().await;
+        match meshharbor_node_core::profiles::delete_saved_profile(path, profile_id) {
+            Ok(manifest) => Response::ProfileDeleted {
+                profile_id: profile_id.to_string(),
+                generation: manifest.generation,
+            },
             Err(e) => Response::Error {
                 message: format!("{e:#}"),
             },
@@ -5048,10 +5541,386 @@ pub async fn sign_out_personal_checked_at_config(
 
     if let Some((retired_agent_id, retired_org_key, retired_tenant_id)) = cleanup {
         delete_overlay_cache_for_enrollment(config_path, &retired_org_key, &retired_tenant_id);
-        crate::notify::clear_attention();
+        clear_non_rollback_host_attention();
         crate::exec_service::invalidate_anchor_if_matching(&retired_agent_id);
     }
 
+    Ok(outcome)
+}
+
+fn clear_non_rollback_host_attention() {
+    if let Some(info) = meshharbor_node_core::notify::read_any_attention()
+        && info.reason.as_deref() != Some("rollback_failed")
+    {
+        meshharbor_node_core::notify::clear_all_attention();
+    } else {
+        meshharbor_node_core::notify::clear_attention();
+    }
+}
+
+fn sign_out_expectation_stale(
+    cfg: &crate::config::AgentConfig,
+    expected: SignOutExpectation<'_>,
+) -> bool {
+    if let Some(exp_aid) = expected
+        .expected_agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && cfg.agent_id != exp_aid
+    {
+        return true;
+    }
+    if let Some(exp_srv) = expected
+        .expected_server_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && cfg.server_url.trim().trim_end_matches('/') != exp_srv.trim_end_matches('/')
+    {
+        return true;
+    }
+    if let Some(exp_gen) = expected
+        .expected_generation
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && cfg.primary_config_generation().as_deref() != Some(exp_gen)
+    {
+        return true;
+    }
+    false
+}
+
+enum SignOutClearGuestPreflight {
+    AlreadyIdle,
+    Stale,
+    Proceed(Vec<(String, String, Vec<String>)>),
+}
+
+async fn preflight_sign_out_clear_guest(
+    config_path: &std::path::Path,
+    write_lock: Option<&crate::config::WriteLock>,
+    expected: SignOutExpectation<'_>,
+) -> anyhow::Result<SignOutClearGuestPreflight> {
+    use anyhow::Context as _;
+    use meshharbor_node_core::device_invite;
+
+    let _guard = match write_lock {
+        Some(l) => Some(l.lock().await),
+        None => None,
+    };
+    device_invite::with_config_lock(config_path, || {
+        if !config_path.exists() {
+            return Ok(SignOutClearGuestPreflight::AlreadyIdle);
+        }
+        let cfg = crate::config::load(&config_path.to_path_buf())
+            .context("reading config for sign-out")?;
+        let markers = device_invite::read_markers(config_path);
+        let is_temp_primary = (!cfg.agent_id.is_empty() && markers.contains_key(&cfg.agent_id))
+            || markers.contains_key(device_invite::PRIMARY_KEY);
+        let has_personal_primary =
+            !cfg.is_standby() && !cfg.agent_token.trim().is_empty() && !is_temp_primary;
+
+        if has_personal_primary {
+            if sign_out_expectation_stale(&cfg, expected) {
+                return Ok(SignOutClearGuestPreflight::Stale);
+            }
+            if cfg.protected {
+                anyhow::bail!(
+                    "This device is protected; turn off device protection before signing out."
+                );
+            }
+            if meshharbor_node_core::device_move::two_factor_enabled_at(config_path) {
+                anyhow::bail!(
+                    "This device asks for a two-factor code, so it cannot be signed out. \
+                     Switch two-factor off first (on its organization's admin page, \
+                     or `meshharbord two-factor reset` on the device), then try again."
+                );
+            }
+        }
+
+        let now_ms = unix_now_ms() as i64;
+        if let Some(perm_secondary) = cfg.orgs.iter().find(|o| {
+            o.enabled
+                && !o.agent_token.trim().is_empty()
+                && !markers.contains_key(&o.agent_id)
+                && !device_invite::is_known_expired_invite_agent(
+                    config_path,
+                    &o.agent_id,
+                    now_ms,
+                )
+        }) {
+            anyhow::bail!(
+                "Cannot sign out personal account while permanent secondary organization {:?} \
+                 is still enrolled; remove or disable that organization first.",
+                perm_secondary.label
+            );
+        }
+
+        if cfg.is_standby() && markers.is_empty() {
+            return Ok(SignOutClearGuestPreflight::AlreadyIdle);
+        }
+
+        let mut leave_targets: Vec<(String, String, Vec<String>)> = Vec::new();
+        for (_label, server, _tid, aid, tok, primary) in config_enrollments(&cfg) {
+            let is_temp = if primary {
+                is_temp_primary
+            } else {
+                markers.contains_key(&aid)
+                    || device_invite::is_known_expired_invite_agent(config_path, &aid, now_ms)
+            };
+            if !is_temp {
+                continue;
+            }
+            let marker_info = if primary {
+                markers
+                    .get(&aid)
+                    .or_else(|| markers.get(device_invite::PRIMARY_KEY))
+            } else {
+                markers.get(&aid)
+            };
+            let invite_ids: Vec<String> = marker_info
+                .map(|info| {
+                    info.each()
+                        .into_iter()
+                        .map(|g| g.invite_id)
+                        .filter(|id| !id.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            leave_targets.push((server, tok, invite_ids));
+        }
+        Ok(SignOutClearGuestPreflight::Proceed(leave_targets))
+    })
+}
+
+async fn commit_sign_out_clear_guest(
+    config_path: &std::path::Path,
+    write_lock: Option<&crate::config::WriteLock>,
+    expected: SignOutExpectation<'_>,
+) -> anyhow::Result<PersonalSignOutOutcome> {
+    use anyhow::Context as _;
+    use meshharbor_node_core::device_invite;
+
+    let _guard = match write_lock {
+        Some(l) => Some(l.lock().await),
+        None => None,
+    };
+    let (outcome, retired) = device_invite::with_config_lock(config_path, || {
+        if !config_path.exists() {
+            return Ok((
+                PersonalSignOutOutcome {
+                    signed_out: true,
+                    stale: false,
+                    promoted_temporary: false,
+                    changed: false,
+                },
+                Vec::new(),
+            ));
+        }
+        let mut cfg = crate::config::load(&config_path.to_path_buf())
+            .context("reading config for sign-out")?;
+        let markers = device_invite::read_markers(config_path);
+        let is_temp_primary = (!cfg.agent_id.is_empty() && markers.contains_key(&cfg.agent_id))
+            || markers.contains_key(device_invite::PRIMARY_KEY);
+        let has_personal_primary =
+            !cfg.is_standby() && !cfg.agent_token.trim().is_empty() && !is_temp_primary;
+        if has_personal_primary {
+            if sign_out_expectation_stale(&cfg, expected) {
+                return Ok((
+                    PersonalSignOutOutcome {
+                        signed_out: false,
+                        stale: true,
+                        promoted_temporary: false,
+                        changed: false,
+                    },
+                    Vec::new(),
+                ));
+            }
+            if cfg.protected {
+                anyhow::bail!(
+                    "This device is protected; turn off device protection before signing out."
+                );
+            }
+            if meshharbor_node_core::device_move::two_factor_enabled_at(config_path) {
+                anyhow::bail!(
+                    "This device asks for a two-factor code, so it cannot be signed out. \
+                     Switch two-factor off first (on its organization's admin page, \
+                     or `meshharbord two-factor reset` on the device), then try again."
+                );
+            }
+        }
+        let now_ms = unix_now_ms() as i64;
+        if let Some(perm_secondary) = cfg.orgs.iter().find(|o| {
+            o.enabled
+                && !o.agent_token.trim().is_empty()
+                && !markers.contains_key(&o.agent_id)
+                && !device_invite::is_known_expired_invite_agent(config_path, &o.agent_id, now_ms)
+        }) {
+            anyhow::bail!(
+                "Cannot sign out personal account while permanent secondary organization {:?} \
+                 is still enrolled; remove or disable that organization first.",
+                perm_secondary.label
+            );
+        }
+        if cfg.is_standby() && markers.is_empty() {
+            return Ok((
+                PersonalSignOutOutcome {
+                    signed_out: true,
+                    stale: false,
+                    promoted_temporary: false,
+                    changed: false,
+                },
+                Vec::new(),
+            ));
+        }
+
+        let mut retired_list: Vec<(String, String, String)> = Vec::new();
+        if !cfg.agent_id.is_empty() || !cfg.tenant_id.is_empty() {
+            retired_list.push((
+                cfg.agent_id.clone(),
+                cfg.org_runtime_key(),
+                cfg.tenant_id.clone(),
+            ));
+        }
+        for o in &cfg.orgs {
+            let key = crate::config::AgentConfig::runtime_org_key(&o.tenant_id, &o.agent_id);
+            retired_list.push((o.agent_id.clone(), key, o.tenant_id.clone()));
+        }
+
+        device_invite::enter_standby_locally(config_path, &mut cfg)?;
+        for p in device_invite::load_pending_cleanups(config_path) {
+            let _ = device_invite::clear_pending_cleanup(config_path, &p.invite_id, &p.agent_id);
+        }
+        for p in device_invite::load_pending_feature_acks(config_path) {
+            let _ = device_invite::clear_pending_feature_ack(
+                config_path,
+                &p.invite_id,
+                &p.agent_id,
+                p.expected_revision,
+            );
+        }
+
+        Ok((
+            PersonalSignOutOutcome {
+                signed_out: true,
+                stale: false,
+                promoted_temporary: false,
+                changed: true,
+            },
+            retired_list,
+        ))
+    })?;
+
+    if outcome.changed {
+        if let Err(e) = meshharbor_node_core::profiles::mark_active_signed_out(config_path, true) {
+            tracing::error!(
+                error = %format!("{e:#}"),
+                "sign_out_personal: failed to mark active profile signed out in manifest"
+            );
+            return Err(e).context("marking active profile signed out");
+        }
+        for (aid, org_key, tid) in retired {
+            delete_overlay_cache_for_enrollment(config_path, &org_key, &tid);
+            if !aid.is_empty() {
+                crate::exec_service::invalidate_anchor_if_matching(&aid);
+            }
+        }
+        if let Some(dir) = config_path.parent() {
+            let _ = std::fs::remove_file(dir.join(meshharbor_node_core::notify::ATTENTION_FILENAME));
+        }
+        clear_non_rollback_host_attention();
+    }
+
+    Ok(outcome)
+}
+
+async fn best_effort_leave_guest_targets(leave_targets: Vec<(String, String, Vec<String>)>) {
+    use meshharbor_node_core::device_invite;
+    if leave_targets.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        for (server, token, invite_ids) in leave_targets {
+            if invite_ids.is_empty() {
+                let _ = crate::enrollment::self_unenroll(&server, &token).await;
+            } else {
+                for invite_id in invite_ids {
+                    let _ = device_invite::leave_one(&server, &token, &invite_id).await;
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// Like [`sign_out_personal_checked_at_config`], and when `clear_guest_invites`
+/// is `true`:
+/// - marks any active profile `SignedOut` and deletes its saved secret,
+/// - clears all temporary `[[orgs]]` entries, `temporary.json`, and overlay caches
+///   without auto-promoting any guest invite, leaving the host cleanly in `Idle`,
+/// - and only then performs a bounded 2s best-effort server leave on all held
+///   standalone guest grants.
+pub async fn sign_out_personal_with_options_at_config(
+    config_path: &std::path::Path,
+    write_lock: Option<&crate::config::WriteLock>,
+    expected: SignOutExpectation<'_>,
+    clear_guest_invites: bool,
+) -> anyhow::Result<PersonalSignOutOutcome> {
+    use anyhow::Context as _;
+
+    if !clear_guest_invites {
+        let outcome =
+            sign_out_personal_checked_at_config(config_path, write_lock, expected).await?;
+        if outcome.changed {
+            let _guard = match write_lock {
+                Some(l) => Some(l.lock().await),
+                None => None,
+            };
+            if let Err(e) =
+                meshharbor_node_core::profiles::mark_active_signed_out(config_path, true)
+            {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    "sign_out_personal: failed to mark active profile signed out in manifest"
+                );
+                return Err(e).context("marking active profile signed out");
+            }
+        }
+        return Ok(outcome);
+    }
+
+    let leave_targets = match preflight_sign_out_clear_guest(config_path, write_lock, expected).await? {
+        SignOutClearGuestPreflight::AlreadyIdle => {
+            let _guard = match write_lock {
+                Some(l) => Some(l.lock().await),
+                None => None,
+            };
+            meshharbor_node_core::profiles::mark_active_signed_out(config_path, true)
+                .context("marking active profile signed out")?;
+            return Ok(PersonalSignOutOutcome {
+                signed_out: true,
+                stale: false,
+                promoted_temporary: false,
+                changed: false,
+            });
+        }
+        SignOutClearGuestPreflight::Stale => {
+            return Ok(PersonalSignOutOutcome {
+                signed_out: false,
+                stale: true,
+                promoted_temporary: false,
+                changed: false,
+            });
+        }
+        SignOutClearGuestPreflight::Proceed(targets) => targets,
+    };
+
+    // Commit standby + manifest retirement + clear temporary.json BEFORE network leave.
+    let outcome = commit_sign_out_clear_guest(config_path, write_lock, expected).await?;
+    if outcome.stale {
+        return Ok(outcome);
+    }
+
+    best_effort_leave_guest_targets(leave_targets).await;
     Ok(outcome)
 }
 
@@ -5410,18 +6279,18 @@ pub async fn join_invite_at_config(
         Some(fresh)
     };
 
-    let mut fresh_primary = false;
     let mut needs_restart = false;
-    let (agent_id, spawned_secondary) = {
+    let (agent_id, spawned_secondary, fresh_primary) = {
         // Hold `write_lock` AND the cross-process config file lock across
-        // in-memory dead-enrollment retirement + replacement save + temporary
-        // marker + history append so retirement and replacement land in ONE
-        // atomic `config::save` (a failed save never loses the prior config).
+        // in-memory dead-enrollment retirement + temporary marker write +
+        // replacement save + history append so `temporary.json` is ALWAYS
+        // durable BEFORE any guest credential is written to `config.toml`
+        // (and rolled back if `config::save` fails).
         let _guard = match write_lock {
             Some(l) => Some(l.lock().await),
             None => None,
         };
-        let (agent_id, primary, spawned_secondary, retired_markers) =
+        let (agent_id, spawned_secondary, is_fresh_primary, set_needs_restart, had_retired) =
             device_invite::with_config_lock(config_path, || -> anyhow::Result<_> {
                 let mut current = crate::config::read_if_present(&config_path.to_path_buf());
                 let mut retired: Vec<(String, bool)> = Vec::new();
@@ -5491,7 +6360,14 @@ pub async fn join_invite_at_config(
                     retire_in_memory(dead_aid, dead_tok, dead_primary);
                 }
 
-                let (agent_id, primary, spawned_secondary) = if let Some(fresh) = fresh_enrollment {
+                let (
+                    agent_id,
+                    primary,
+                    spawned_secondary,
+                    next_cfg_to_save,
+                    is_fresh_primary,
+                    set_needs_restart,
+                ) = if let Some(fresh) = fresh_enrollment {
                     let enrolled_aid = fresh.agent_id.clone();
                     let had_existing_enrollment = current.as_ref().is_some_and(|c| !c.is_standby());
                     let (mut cfg, _outcome) =
@@ -5499,12 +6375,15 @@ pub async fn join_invite_at_config(
                     if !had_existing_enrollment {
                         device_invite::apply_fresh_features(&mut cfg, &selected);
                         cfg.overlay_enabled = true;
-                        crate::config::save(&config_path.to_path_buf(), &cfg)
-                            .context("saving fresh invitation enrollment")?;
-                        crate::notify::clear_attention();
-                        fresh_primary = true;
-                        needs_restart = true;
-                        (cfg.agent_id.clone(), true, None)
+                        let primary_aid = cfg.agent_id.clone();
+                        (
+                            primary_aid,
+                            true,
+                            None,
+                            Some((cfg, "saving fresh invitation enrollment")),
+                            true,
+                            true,
+                        )
                     } else {
                         let Some(pos) = cfg.orgs.iter().position(|o| o.agent_id == enrolled_aid)
                         else {
@@ -5513,78 +6392,131 @@ pub async fn join_invite_at_config(
                         cfg.orgs[pos].overlay_mode = crate::config::OrgOverlayMode::Netstack;
                         let _ = crate::org_join::heal_netstack_ports(&mut cfg);
                         let entry = cfg.orgs[pos].clone();
-                        crate::config::save(&config_path.to_path_buf(), &cfg)
-                            .context("saving updated multi-org invitation config")?;
-                        (enrolled_aid, false, Some(entry))
+                        (
+                            enrolled_aid,
+                            false,
+                            Some(entry),
+                            Some((cfg, "saving updated multi-org invitation config")),
+                            false,
+                            false,
+                        )
                     }
                 } else {
-                    if !retired.is_empty()
-                        && let Some(ref cfg) = current
-                    {
-                        crate::config::save(&config_path.to_path_buf(), cfg)
-                            .context("saving config after retiring dead enrollment")?;
-                    }
+                    let next_cfg = if !retired.is_empty() {
+                        current.map(|cfg| (cfg, "saving config after retiring dead enrollment"))
+                    } else {
+                        None
+                    };
                     let (_, _, _, aid, _, primary) =
                         here.clone().expect("attached to an enrollment we sent");
-                    (aid, primary, None)
+                    (aid, primary, None, next_cfg, false, false)
                 };
-                Ok((agent_id, primary, spawned_secondary, retired))
+
+                let now_ms = unix_now_ms() as i64;
+                let prev_marker = device_invite::marker_for(config_path, &agent_id, primary);
+                let prev_primary_legacy = if primary {
+                    device_invite::read_markers(config_path).remove(device_invite::PRIMARY_KEY)
+                } else {
+                    None
+                };
+                let mut info = prev_marker.clone().unwrap_or(device_invite::TemporaryInfo {
+                    access_until_ms: 0,
+                    inviter: redeemed.inviter.clone(),
+                    org: redeemed.org.clone(),
+                    grants: Vec::new(),
+                });
+                info.grants
+                    .retain(|g| g.invite_id != redeemed.invite_id && !g.invite_id.is_empty());
+                info.grants.push(device_invite::GrantInfo {
+                    invite_id: redeemed.invite_id.clone(),
+                    inviter: redeemed.inviter.clone(),
+                    org: redeemed.org.clone(),
+                    access_until_ms: redeemed.access_until_ms,
+                    features: redeemed.features,
+                    features_revision: redeemed.features_revision,
+                    revocation_pending: false,
+                });
+                info.access_until_ms = info.access_until_ms.max(redeemed.access_until_ms);
+
+                // Persist the temporary marker BEFORE writing any guest credential
+                // into config.toml so a crash or marker write failure can never
+                // leave an unmarked guest credential that boots as personal.
+                device_invite::write_marker_for(config_path, &agent_id, primary, Some(&info))
+                    .context("recording the temporary invitation marker")?;
+
+                if let Some((ref cfg, save_label)) = next_cfg_to_save
+                    && let Err(e) = crate::config::save(&config_path.to_path_buf(), cfg)
+                {
+                    let _ = device_invite::write_marker_for(
+                        config_path,
+                        &agent_id,
+                        primary,
+                        prev_marker.as_ref(),
+                    );
+                    if let Some(legacy_info) = prev_primary_legacy.as_ref() {
+                        let _ = device_invite::write_marker_for(
+                            config_path,
+                            device_invite::PRIMARY_KEY,
+                            false,
+                            Some(legacy_info),
+                        );
+                    }
+                    return Err(e).context(save_label);
+                }
+
+                if is_fresh_primary {
+                    crate::notify::clear_attention();
+                }
+                let had_retired = !retired.is_empty();
+                for (dead_aid, dead_primary) in retired {
+                    if dead_aid != agent_id {
+                        let _ = device_invite::write_marker_for(
+                            config_path,
+                            &dead_aid,
+                            dead_primary,
+                            None,
+                        );
+                    }
+                    if dead_primary {
+                        crate::notify::clear_attention();
+                    }
+                }
+
+                if !redeemed.invite_id.is_empty()
+                    && let Err(e) = device_invite::append_history(
+                        config_path,
+                        device_invite::HistoryEntry {
+                            invite_id: redeemed.invite_id.clone(),
+                            proof: redeemed.device_proof.clone(),
+                            server_url: server.clone(),
+                            tenant_id: redeemed.tenant_id.clone(),
+                            agent_id: agent_id.clone(),
+                            org: redeemed.org.clone(),
+                            inviter: redeemed.inviter.clone(),
+                            access_until_ms: redeemed.access_until_ms,
+                            accepted_at_ms: now_ms,
+                            promoted_permanent: false,
+                        },
+                    )
+                {
+                    tracing::warn!(error = %e, "join: could not record the invitation in the history");
+                }
+                Ok((
+                    agent_id,
+                    spawned_secondary,
+                    is_fresh_primary,
+                    set_needs_restart,
+                    had_retired,
+                ))
             })?;
 
-        for (dead_aid, dead_primary) in retired_markers {
-            let _ = device_invite::write_marker_for(config_path, &dead_aid, dead_primary, None);
-            if dead_primary {
-                crate::notify::clear_attention();
-            }
+        if set_needs_restart {
+            needs_restart = true;
+        }
+        if had_retired {
             cleared_stale_local = true;
         }
-
-        let now_ms = unix_now_ms() as i64;
-        let mut info = device_invite::marker_for(config_path, &agent_id, primary).unwrap_or(
-            device_invite::TemporaryInfo {
-                access_until_ms: 0,
-                inviter: redeemed.inviter.clone(),
-                org: redeemed.org.clone(),
-                grants: Vec::new(),
-            },
-        );
-        info.grants
-            .retain(|g| g.invite_id != redeemed.invite_id && !g.invite_id.is_empty());
-        info.grants.push(device_invite::GrantInfo {
-            invite_id: redeemed.invite_id.clone(),
-            inviter: redeemed.inviter.clone(),
-            org: redeemed.org.clone(),
-            access_until_ms: redeemed.access_until_ms,
-            features: redeemed.features,
-            features_revision: redeemed.features_revision,
-            revocation_pending: false,
-        });
-        info.access_until_ms = info.access_until_ms.max(redeemed.access_until_ms);
-        if let Err(e) =
-            device_invite::write_marker_for(config_path, &agent_id, primary, Some(&info))
-        {
-            tracing::warn!(error = %e, "join: could not record the temporary marker");
-        }
-        if !redeemed.invite_id.is_empty()
-            && let Err(e) = device_invite::append_history(
-                config_path,
-                device_invite::HistoryEntry {
-                    invite_id: redeemed.invite_id.clone(),
-                    proof: redeemed.device_proof.clone(),
-                    server_url: server.clone(),
-                    tenant_id: redeemed.tenant_id.clone(),
-                    agent_id: agent_id.clone(),
-                    org: redeemed.org.clone(),
-                    inviter: redeemed.inviter.clone(),
-                    access_until_ms: redeemed.access_until_ms,
-                    accepted_at_ms: now_ms,
-                    promoted_permanent: false,
-                },
-            )
-        {
-            tracing::warn!(error = %e, "join: could not record the invitation in the history");
-        }
-        (agent_id, spawned_secondary)
+        (agent_id, spawned_secondary, is_fresh_primary)
     };
 
     if !fresh_primary {
@@ -8705,6 +9637,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn join_invite_at_config_aborts_without_saving_config_when_temporary_marker_write_fails()
+    {
+        use meshharbor_node_core::device_invite;
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        // Start from a credential-free standby config.toml on disk.
+        let mut standby = crate::config::test_fixture();
+        standby.machine_name = "standby-box".into();
+        standby.allow_plaintext_server = true;
+        standby.clear_for_standby();
+        crate::config::save_without_prev(&cfg_path, &standby).unwrap();
+
+        // Block `temporary.json` creation by placing a directory at its exact path.
+        std::fs::create_dir_all(device_invite::marker_path(&cfg_path)).unwrap();
+
+        let invite_id = "abcdef0123456789abcdef02";
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) =
+                    if first_line.starts_with("POST /api/native/device-invite/preview") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "org": "GuestLab",
+                                "tenant_id": "tid-guest",
+                                "inviter": "Alice",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "features_supported": true,
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /api/native/device-invite/redeem") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "invite_id": invite_id,
+                                "device_proof": "proof-secret",
+                                "enrollment_token": "enroll-tok-guest",
+                                "tenant_id": "tid-guest",
+                                "org": "GuestLab",
+                                "inviter": "Alice",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "attached": false,
+                                "features": DeviceAccessFeatures::all(),
+                                "features_revision": 1,
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /api/agent/enroll") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "agent_id": "aid-guest-primary",
+                                "tenant_id": "tid-guest",
+                                "agent_token": "tok-guest-primary",
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let err = join_invite_at_config(
+            &cfg_path,
+            Some(&lock),
+            "1234-5678",
+            None,
+            DeviceAccessFeatures::all(),
+            Some(&server_url),
+            true,
+        )
+        .await
+        .unwrap_err();
+        server_task.abort();
+
+        assert!(
+            format!("{err:#}").contains("temporary invitation marker"),
+            "unexpected error: {err:#}"
+        );
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert!(
+            after.is_standby(),
+            "config.toml must remain untouched standby when temporary.json cannot be persisted"
+        );
+        assert!(after.agent_id.is_empty());
+    }
+
+    #[tokio::test]
     async fn leave_invite_returns_restart_contract_and_keeps_retiring_runtime_out_of_personal_status()
     {
         let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
@@ -10347,5 +11393,800 @@ mod tests {
             assert_eq!(cleared.attention_reason, None);
             assert_eq!(cleared.attention_message, None);
         }
+    }
+
+    #[tokio::test]
+    async fn retire_primary_runtime_clears_overlay_view_node_id_and_attention_for_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let cfg = crate::config::test_fixture();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let (ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.77".into()),
+            ..Default::default()
+        });
+        let (retire_tx, mut retire_rx) = watch::channel(false);
+        let (drained_tx, drained_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = retire_rx.changed().await;
+            let _ = drained_tx.send(true);
+        });
+
+        let sentinel = meshharbor_node_core::notify::raise_attention_at_with_reason(
+            dir.path(),
+            meshharbor_node_core::notify::REASON_AUTH,
+            "Needs reauth",
+        )
+        .unwrap();
+        assert!(sentinel.exists());
+
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            "aid-live".into(),
+            "idle-box".into(),
+            DaemonMode::Service,
+            Some("tid-live".into()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx.clone(),
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path, Arc::new(tokio::sync::Mutex::new(())))
+        .with_overlay_view_tx(ov_tx)
+        .with_primary_retire(retire_tx, drained_rx);
+
+        assert_eq!(state.status().overlay_ip.as_deref(), Some("100.64.0.77"));
+        assert!(state.status().connected);
+        assert_eq!(state.status().node_id, "aid-live");
+
+        state.retire_primary_runtime().await.unwrap();
+
+        assert_eq!(ov_rx.borrow().self_ip, None);
+        assert!(!sentinel.exists(), "sibling ATTENTION sentinel must be cleared");
+        let after = state.status();
+        assert_eq!(after.node_id, "");
+        assert_eq!(after.tenant_id, None);
+        assert!(!after.connected);
+        assert_eq!(after.overlay_ip, None);
+        assert_eq!(after.attention_reason, None);
+        assert_eq!(after.attention_message, None);
+    }
+
+    #[tokio::test]
+    async fn sign_out_with_clear_guest_invites_enters_idle_and_profile_verbs_manage_store() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use meshharbor_node_core::profiles::{self, ProfileCredentialState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Save profile A and profile B, leaving profile A active on config.toml.
+        let mut cfg_b = crate::config::test_fixture();
+        cfg_b.server_url = "https://beta.example.com".into();
+        cfg_b.tenant_id = "tid-b".into();
+        cfg_b.agent_id = "aid-b".into();
+        cfg_b.agent_token = "tok-b".into();
+        cfg_b.machine_name = "workstation".into();
+        crate::config::save(&cfg_path, &cfg_b).unwrap();
+        let m_b = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg_b,
+            Some("bob@example.com".into()),
+            None,
+            Some("Beta Org".into()),
+            None,
+        )
+        .unwrap();
+        let pid_b = m_b.active_profile_id.clone().unwrap();
+        profiles::snapshot_active_profile_secret(&cfg_path, &pid_b, &cfg_b, Some("Beta Org".into()))
+            .unwrap();
+
+        let mut cfg_a = crate::config::test_fixture();
+        cfg_a.server_url = "https://alpha.example.com".into();
+        cfg_a.tenant_id = "tid-a".into();
+        cfg_a.agent_id = "aid-a".into();
+        cfg_a.agent_token = "tok-a".into();
+        cfg_a.machine_name = "workstation".into();
+        // Attach a live temporary guest invitation org onto cfg_a!
+        cfg_a.orgs.push(crate::config::OrgEntry {
+            label: "guest-org".into(),
+            server_url: "http://127.0.0.1:1".into(),
+            ws_url: None,
+            tenant_id: "tid-guest".into(),
+            agent_id: "aid-guest".into(),
+            agent_token: "tok-guest".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(10888),
+            machine_id: None,
+        });
+        crate::config::save(&cfg_path, &cfg_a).unwrap();
+        let m_a = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg_a,
+            Some("alice@example.com".into()),
+            None,
+            Some("Alpha Org".into()),
+            Some("100.64.0.10".into()),
+        )
+        .unwrap();
+        let pid_a = m_a.active_profile_id.clone().unwrap();
+        profiles::snapshot_active_profile_secret(&cfg_path, &pid_a, &cfg_a, Some("Alpha Org".into()))
+            .unwrap();
+
+        device_invite::write_marker_for(
+            &cfg_path,
+            "aid-guest",
+            false,
+            Some(&TemporaryInfo {
+                access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                inviter: "Inviter".into(),
+                org: "Guest Lab".into(),
+                grants: vec![GrantInfo {
+                    invite_id: "c".repeat(24),
+                    inviter: "Inviter".into(),
+                    org: "Guest Lab".into(),
+                    access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                    features: None,
+                    features_revision: 1,
+                    revocation_pending: false,
+                }],
+            }),
+        )
+        .unwrap();
+
+        let (ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.10".into()),
+            ..Default::default()
+        });
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg_a.agent_id.clone(),
+            "workstation".into(),
+            DaemonMode::Service,
+            Some(cfg_a.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_overlay_view_tx(ov_tx);
+
+        // 1. ProfileList returns both profiles sorted with A active.
+        let gen_before_switch = match state.profile_list().await {
+            Response::ProfileList {
+                active_profile_id,
+                generation,
+                profiles,
+            } => {
+                assert_eq!(active_profile_id.as_deref(), Some(pid_a.as_str()));
+                assert_eq!(profiles.len(), 2);
+                assert!(profiles[0].active && profiles[0].profile_id == pid_a);
+                assert!(!profiles[1].active && profiles[1].profile_id == pid_b);
+                generation
+            }
+            other => panic!("expected ProfileList, got {other:?}"),
+        };
+
+        // 2. ProfileDelete refuses active profile A.
+        assert!(matches!(
+            state.profile_delete(&pid_a).await,
+            Response::Error { .. }
+        ));
+
+        // 3. ProfileSwitch rejects stale generation, succeeds on current generation.
+        assert!(matches!(
+            state
+                .profile_switch(&pid_b, Some(gen_before_switch + 99))
+                .await,
+            Response::Error { .. }
+        ));
+        let gen_after_switch = match state
+            .profile_switch(&pid_b, Some(gen_before_switch))
+            .await
+        {
+            Response::ProfileSwitched {
+                active_profile_id,
+                generation,
+                ..
+            } => {
+                assert_eq!(active_profile_id, pid_b);
+                assert!(generation > gen_before_switch);
+                generation
+            }
+            other => panic!("expected ProfileSwitched, got {other:?}"),
+        };
+        assert_eq!(
+            crate::config::load(&cfg_path).unwrap().agent_id,
+            "aid-b"
+        );
+        // Active B now, so A can be deleted, or sign-out clears active B.
+        match state.profile_delete(&pid_a).await {
+            Response::ProfileDeleted {
+                profile_id,
+                generation,
+            } => {
+                assert_eq!(profile_id, pid_a);
+                assert!(generation > gen_after_switch);
+            }
+            other => panic!("expected ProfileDeleted, got {other:?}"),
+        }
+
+        // 4. Re-plant guest org on config.toml and test sign_out_personal_with_options(clear_guest_invites = true):
+        //    must NEVER promote guest invite; must clear guest grants and enter Idle!
+        let mut with_guest = crate::config::load(&cfg_path).unwrap();
+        with_guest.orgs.push(cfg_a.orgs[0].clone());
+        crate::config::save(&cfg_path, &with_guest).unwrap();
+        device_invite::write_marker_for(
+            &cfg_path,
+            "aid-guest",
+            false,
+            Some(&TemporaryInfo {
+                access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                inviter: "Inviter".into(),
+                org: "Guest Lab".into(),
+                grants: vec![],
+            }),
+        )
+        .unwrap();
+
+        match state
+            .sign_out_personal_with_options(None, None, None, true)
+            .await
+        {
+            Response::PersonalSignedOut(res) => {
+                assert!(res.signed_out);
+                assert!(!res.stale);
+                assert!(
+                    !res.promoted_temporary,
+                    "clear_guest_invites=true must never auto-promote a guest invite"
+                );
+            }
+            other => panic!("expected PersonalSignedOut, got {other:?}"),
+        }
+
+        let after_cfg = crate::config::load(&cfg_path).unwrap();
+        assert!(after_cfg.is_standby(), "must land cleanly in Idle standby");
+        assert!(after_cfg.orgs.is_empty(), "guest orgs must be cleared");
+        assert!(
+            !device_invite::marker_path(&cfg_path).exists(),
+            "temporary.json must be cleared"
+        );
+        let manifest_after = profiles::load_manifest_for_config(&cfg_path).unwrap();
+        assert_eq!(manifest_after.active_profile_id, None);
+        let prof_b = manifest_after
+            .profiles
+            .iter()
+            .find(|p| p.profile_id == pid_b)
+            .unwrap();
+        assert_eq!(prof_b.credential_state, ProfileCredentialState::SignedOut);
+        assert!(!prof_b.has_saved_credentials);
+    }
+
+    #[tokio::test]
+    async fn profile_switch_fences_and_drains_outgoing_a_before_committing_b_and_defers_commit_on_drain_err()
+    {
+        use meshharbor_node_core::profiles;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg_a = crate::config::test_fixture();
+        cfg_a.server_url = "https://alpha.example".into();
+        cfg_a.tenant_id = "tid-a".into();
+        cfg_a.agent_id = "aid-a".into();
+        cfg_a.agent_token = "tok-a".into();
+        crate::config::save(&cfg_path, &cfg_a).unwrap();
+        let m_a = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg_a,
+            Some("a@example.com".into()),
+            Some("sub-a".into()),
+            Some("Alpha".into()),
+            None,
+        )
+        .unwrap();
+        let pid_a = m_a.active_profile_id.clone().unwrap();
+
+        let mut cfg_b = crate::config::test_fixture();
+        cfg_b.server_url = "https://beta.example".into();
+        cfg_b.tenant_id = "tid-b".into();
+        cfg_b.agent_id = "aid-b".into();
+        cfg_b.agent_token = "tok-b".into();
+        let m_b = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg_b,
+            Some("b@example.com".into()),
+            Some("sub-b".into()),
+            Some("Beta".into()),
+            None,
+        )
+        .unwrap();
+        let pid_b = m_b.active_profile_id.clone().unwrap();
+        let (m_back, _sec_a) = profiles::activate_profile_in_config(&cfg_path, &pid_a, None).unwrap();
+        let gen_a = m_back.generation;
+
+        // Observe disk config AT THE EXACT MOMENT retire_primary_runtime begins draining A:
+        // config.toml MUST STILL hold A (not B), and manifest MUST already have pending_transition!
+        let (retire_tx, mut retire_rx) = watch::channel(false);
+        let (drained_tx, drained_rx) = watch::channel(false);
+        let cfg_path_obs = cfg_path.clone();
+        let pid_b_obs = pid_b.clone();
+        let obs_task = tokio::spawn(async move {
+            let _ = retire_rx.changed().await;
+            let disk_during_drain = crate::config::load(&cfg_path_obs).unwrap();
+            assert_eq!(
+                disk_during_drain.agent_id, "aid-a",
+                "config.toml must still hold A while A is draining (fence & drain BEFORE commit)"
+            );
+            let manifest_during_drain = profiles::load_manifest_for_config(&cfg_path_obs).unwrap();
+            assert_eq!(
+                manifest_during_drain
+                    .pending_transition
+                    .as_ref()
+                    .map(|p| p.target_profile_id.as_str()),
+                Some(pid_b_obs.as_str()),
+                "pending_transition must be recorded before draining A"
+            );
+            // Drop drained_tx WITHOUT setting true so retire_primary_runtime returns Err!
+            drop(drained_tx);
+        });
+
+        let (ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.10".into()),
+            ..Default::default()
+        });
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let restart = RestartHandle::new(
+            crate::supervision::Supervision::Launchd,
+            shutdown_tx,
+            Instant::now(),
+            crate::supervision::restart_record_path(&cfg_path),
+        );
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg_a.agent_id.clone(),
+            "switch-box".into(),
+            DaemonMode::Service,
+            Some(cfg_a.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_overlay_view_tx(ov_tx)
+        .with_primary_retire(retire_tx, drained_rx)
+        .with_restart(restart.clone());
+
+        // When primary drain returns Err, profile_switch MUST NOT commit B over live A:
+        // it leaves pending_transition durable, arms supervisor restart, and returns Response::Error.
+        let resp = state.profile_switch(&pid_b, Some(gen_a)).await;
+        obs_task.await.unwrap();
+        match resp {
+            Response::Error { message } => {
+                assert!(
+                    message.contains("drain") || message.contains("restarts"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected Response::Error on failed drain, got {other:?}"),
+        }
+        assert!(state.is_primary_retired());
+        assert_eq!(
+            crate::config::load(&cfg_path).unwrap().agent_id,
+            "aid-a",
+            "config.toml MUST still hold A when drain fails (never overwrite live A with B)"
+        );
+        let manifest_after = profiles::load_manifest_for_config(&cfg_path).unwrap();
+        assert_eq!(
+            manifest_after.active_profile_id.as_deref(),
+            Some(pid_a.as_str())
+        );
+        assert_eq!(
+            manifest_after
+                .pending_transition
+                .as_ref()
+                .map(|p| p.target_profile_id.as_str()),
+            Some(pid_b.as_str()),
+            "pending_transition must stay durable so boot recovery finishes cleanly"
+        );
+        assert!(
+            restart.accepted_exit_code().is_some(),
+            "supervisor restart must be armed so boot recovery finishes"
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !*shutdown_rx.borrow() {
+                shutdown_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("armed supervisor restart must commit shutdown");
+
+        // Next startup boot recovery completes the deferred pending_transition cleanly.
+        let recovered = profiles::recover_pending_transition(&cfg_path)
+            .unwrap()
+            .expect("pending_transition should recover at startup");
+        assert_eq!(recovered.active_profile_id.as_deref(), Some(pid_b.as_str()));
+        assert_eq!(recovered.pending_transition, None);
+        assert_eq!(crate::config::load(&cfg_path).unwrap().agent_id, "aid-b");
+    }
+
+    #[tokio::test]
+    async fn profile_switch_commits_b_after_clean_primary_drain() {
+        use meshharbor_node_core::profiles;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg_a = crate::config::test_fixture();
+        cfg_a.server_url = "https://alpha.example".into();
+        cfg_a.tenant_id = "tid-a".into();
+        cfg_a.agent_id = "aid-a".into();
+        cfg_a.agent_token = "tok-a".into();
+        crate::config::save(&cfg_path, &cfg_a).unwrap();
+        let m_a = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg_a,
+            Some("a@example.com".into()),
+            Some("sub-a".into()),
+            Some("Alpha".into()),
+            None,
+        )
+        .unwrap();
+        let pid_a = m_a.active_profile_id.clone().unwrap();
+
+        let mut cfg_b = crate::config::test_fixture();
+        cfg_b.server_url = "https://beta.example".into();
+        cfg_b.tenant_id = "tid-b".into();
+        cfg_b.agent_id = "aid-b".into();
+        cfg_b.agent_token = "tok-b".into();
+        let m_b = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg_b,
+            Some("b@example.com".into()),
+            Some("sub-b".into()),
+            Some("Beta".into()),
+            None,
+        )
+        .unwrap();
+        let pid_b = m_b.active_profile_id.clone().unwrap();
+        let (m_back, _sec_a) = profiles::activate_profile_in_config(&cfg_path, &pid_a, None).unwrap();
+        let gen_a = m_back.generation;
+
+        let (retire_tx, mut retire_rx) = watch::channel(false);
+        let (drained_tx, drained_rx) = watch::channel(false);
+        let cfg_path_obs = cfg_path.clone();
+        let obs_task = tokio::spawn(async move {
+            let _ = retire_rx.changed().await;
+            assert_eq!(
+                crate::config::load(&cfg_path_obs).unwrap().agent_id,
+                "aid-a"
+            );
+            let _ = drained_tx.send(true);
+        });
+
+        let (ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.10".into()),
+            ..Default::default()
+        });
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg_a.agent_id.clone(),
+            "switch-box".into(),
+            DaemonMode::Service,
+            Some(cfg_a.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_overlay_view_tx(ov_tx)
+        .with_primary_retire(retire_tx, drained_rx);
+
+        let resp = state.profile_switch(&pid_b, Some(gen_a)).await;
+        obs_task.await.unwrap();
+        match resp {
+            Response::ProfileSwitched {
+                active_profile_id,
+                generation,
+                ..
+            } => {
+                assert_eq!(active_profile_id, pid_b);
+                assert!(generation > gen_a);
+            }
+            other => panic!("expected Response::ProfileSwitched, got {other:?}"),
+        }
+        assert!(state.is_primary_retired());
+        assert_eq!(crate::config::load(&cfg_path).unwrap().agent_id, "aid-b");
+        let manifest_after = profiles::load_manifest_for_config(&cfg_path).unwrap();
+        assert_eq!(manifest_after.active_profile_id.as_deref(), Some(pid_b.as_str()));
+        assert_eq!(manifest_after.pending_transition, None);
+    }
+
+    #[tokio::test]
+    async fn sign_out_clear_guest_cuts_local_access_and_commits_standby_before_network_leave() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use meshharbor_node_core::profiles;
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Bind a local TCP listener that accepts the HTTP leave request and stalls briefly
+        // so we can observe local state BEFORE the network call finishes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hit_tx, mut hit_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let srv_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = hit_tx.send(()).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.allow_plaintext_server = true;
+        cfg.server_url = format!("http://{addr}");
+        cfg.tenant_id = "tid-p".into();
+        cfg.agent_id = "aid-p".into();
+        cfg.agent_token = "tok-p".into();
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "guest-sec".into(),
+            server_url: format!("http://{addr}"),
+            ws_url: None,
+            tenant_id: "tid-g".into(),
+            agent_id: "aid-g".into(),
+            agent_token: "tok-g".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(10899),
+            machine_id: None,
+        });
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        let m = profiles::upsert_active_from_config(
+            &cfg_path,
+            &cfg,
+            Some("p@example.com".into()),
+            Some("sub-p".into()),
+            Some("Primary".into()),
+            None,
+        )
+        .unwrap();
+        let pid = m.active_profile_id.unwrap();
+
+        device_invite::write_marker_for(
+            &cfg_path,
+            "aid-g",
+            false,
+            Some(&TemporaryInfo {
+                access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                inviter: "Inviter".into(),
+                org: "Guest Sec".into(),
+                grants: vec![GrantInfo {
+                    invite_id: "d".repeat(24),
+                    inviter: "Inviter".into(),
+                    org: "Guest Sec".into(),
+                    access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                    features: None,
+                    features_revision: 1,
+                    revocation_pending: false,
+                }],
+            }),
+        )
+        .unwrap();
+
+        let (sec_stop_tx, sec_stop_rx) = watch::channel(false);
+        let org_stops: OrgStopRegistry = Arc::new(Mutex::new(std::collections::HashMap::from([(
+            "guest-sec".into(),
+            sec_stop_tx,
+        )])));
+        let org_reg: OrgStatusRegistry = Arc::new(Mutex::new(vec![OrgRuntime {
+            label: "guest-sec".into(),
+            server_url: format!("http://{addr}"),
+            tenant_id: "tid-g".into(),
+            agent_id: "aid-g".into(),
+            primary: false,
+            enabled: true,
+            connected: Arc::new(AtomicBool::new(true)),
+            terminal_error: Arc::new(Mutex::new(None)),
+            updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            overlay_mode: "netstack",
+            token: crate::token_slot::TokenSlot::new("tok-g"),
+            live_netmap_applied: Arc::new(AtomicBool::new(true)),
+        }]));
+        let org_http: crate::self_view::OrgHttpRegistry = Arc::new(Mutex::new(vec![
+            crate::self_view::OrgHttp::secondary(
+                &cfg.orgs[0],
+                true,
+                crate::token_slot::TokenSlot::new("tok-g"),
+            ),
+        ]));
+        let (_sec_ov_tx, sec_ov_rx) = watch::channel(OverlayView::default());
+        let org_views: OrgViewRegistry =
+            Arc::new(Mutex::new(vec![("guest-sec".into(), sec_ov_rx)]));
+
+        let (ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.10".into()),
+            ..Default::default()
+        });
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = Arc::new(
+            DaemonState::new(
+                cfg.agent_id.clone(),
+                "box".into(),
+                DaemonMode::Service,
+                Some(cfg.tenant_id.clone()),
+                Arc::new(AtomicBool::new(true)),
+                ov_rx,
+                consent,
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+            .with_overlay_view_tx(ov_tx)
+            .with_orgs(org_reg.clone())
+            .with_org_http(org_http.clone())
+            .with_org_views(org_views.clone())
+            .with_org_stops(org_stops),
+        );
+
+        let state_call = Arc::clone(&state);
+        let call = tokio::spawn(async move {
+            state_call
+                .sign_out_personal_with_options(None, None, None, true)
+                .await
+        });
+
+        // At the moment the HTTP leave arrives at the server, local access MUST ALREADY be cut!
+        tokio::time::timeout(Duration::from_secs(2), hit_rx.recv())
+            .await
+            .expect("server should receive best-effort leave")
+            .expect("hit_tx");
+        assert!(state.is_primary_retired());
+        assert!(*sec_stop_rx.borrow(), "secondary guest loop must be stopped before HTTP leave");
+        assert!(org_reg.lock().unwrap().is_empty(), "orgs must be cleared before HTTP leave");
+        assert!(org_http.lock().unwrap().is_empty(), "org_http must be cleared before HTTP leave");
+        assert!(org_views.lock().unwrap().is_empty(), "org_views must be cleared before HTTP leave");
+        assert!(
+            crate::config::load(&cfg_path).unwrap().is_standby(),
+            "config.toml must already be standby before HTTP leave"
+        );
+        assert!(
+            !device_invite::marker_path(&cfg_path).exists(),
+            "temporary.json must already be deleted before HTTP leave"
+        );
+        let m_during_http = profiles::load_manifest_for_config(&cfg_path).unwrap();
+        assert_eq!(m_during_http.active_profile_id, None);
+        assert_eq!(
+            m_during_http
+                .profiles
+                .iter()
+                .find(|p| p.profile_id == pid)
+                .unwrap()
+                .credential_state,
+            profiles::ProfileCredentialState::SignedOut
+        );
+
+        let resp = call.await.unwrap();
+        assert!(matches!(
+            resp,
+            Response::PersonalSignedOut(tunnel_core::localapi::PersonalSignOutResult {
+                signed_out: true,
+                stale: false,
+                promoted_temporary: false,
+                ..
+            })
+        ));
+        let _ = srv_task.await;
+    }
+
+    #[test]
+    fn daemon_state_encoder_caps_gates_standby_and_guest_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+
+        // Standby (empty node_id) -> not_probed with empty capabilities.
+        let standby = DaemonState::new(
+            String::new(),
+            "idle-box".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ov_rx.clone(),
+            consent.clone(),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+        let caps = standby.encoder_caps().unwrap();
+        assert_eq!(caps.state, "not_probed");
+        assert!(caps.cells.is_empty());
+        assert!(caps.denied.is_empty());
+        assert_eq!(caps.encoder_preference, None);
+
+        // Invited-only guest primary -> not_probed.
+        meshharbor_node_core::device_invite::write_marker_for(
+            &cfg_path,
+            "aid-guest-only",
+            true,
+            Some(&meshharbor_node_core::device_invite::TemporaryInfo {
+                access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                inviter: "Inviter".into(),
+                org: "Guest".into(),
+                grants: vec![],
+            }),
+        )
+        .unwrap();
+        let guest = DaemonState::new(
+            "aid-guest-only".into(),
+            "guest-box".into(),
+            DaemonMode::Service,
+            Some("tid-g".into()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path, Arc::new(tokio::sync::Mutex::new(())))
+        .with_startup_config_generation(Some("gen-1".into()));
+        let guest_caps = guest.encoder_caps().unwrap();
+        assert_eq!(guest_caps.state, "not_probed");
+        assert!(guest_caps.cells.is_empty());
     }
 }

@@ -13,7 +13,7 @@
   Draggable by its body, because an always-on-top strip WILL eventually sit
   over something the person needs to read.
 -->
-<html lang="en">
+<html lang="en" data-theme="system">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -25,7 +25,7 @@
         margin: 0;
         height: 100%;
         overflow: hidden;
-        background: var(--bg-elev);
+        background: var(--bg-surface);
       }
       body {
         display: flex;
@@ -34,10 +34,10 @@
         padding: 0 12px;
         box-sizing: border-box;
         border: 1px solid var(--error);
-        border-radius: 8px;
+        border-radius: 10px;
         user-select: none;
       }
-      /* A steady red dot, not a blinking one: this is a state, and something
+      /* A steady status dot, not a blinking one: this is a state, and something
          that flashes forever gets tuned out — which is the one thing an
          indicator must not do. */
       .dot {
@@ -50,8 +50,9 @@
       .who {
         flex: 1 1 auto;
         min-width: 0;
-        font-size: 12.5px;
-        line-height: 1.25;
+        font-size: 13px;
+        line-height: 18px;
+        color: var(--fg);
       }
       .who b {
         display: block;
@@ -62,8 +63,9 @@
       }
       .sub {
         display: block;
-        color: var(--muted);
-        font-size: 11px;
+        color: var(--fg-muted);
+        font-size: 12px;
+        line-height: 16px;
         font-variant-numeric: tabular-nums;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -72,9 +74,12 @@
       #v-stop,
       #v-rec-stop {
         flex: 0 0 auto;
-        font-size: 12px;
-        padding: 4px 10px;
+        min-height: min(40px, calc(100vh - 12px));
         min-width: 0;
+        font-size: 12px;
+        line-height: 16px;
+        padding: 4px 10px;
+        border-radius: 8px;
       }
     </style>
   </head>
@@ -83,17 +88,17 @@
        borderless, so there is no title bar to grab, and an always-on-top strip
        WILL eventually sit over something the person needs to read. Applied to
        the inert parts only — a button inside a drag region stops clicking. -->
-  <body data-tauri-drag-region>
+  <body data-tauri-drag-region data-theme="system">
     <span class="dot" aria-hidden="true" data-tauri-drag-region></span>
     <span class="who" data-tauri-drag-region>
-      <b id="v-who" data-tauri-drag-region>Being viewed</b>
+      <b id="v-who" data-tauri-drag-region data-i18n="panel.viewingTitle">Being viewed</b>
       <span class="sub" id="v-sub" data-tauri-drag-region></span>
     </span>
     <!-- FR-85 P3b — shown only while a controller RECORDS: stops the
          recording (the file is kept, and the controller is told the host
          stopped it) without ending the session. -->
-    <button type="button" id="v-rec-stop" class="consent-btn consent-deny" hidden data-i18n="viewing.stopRecording">Stop recording</button>
-    <button type="button" id="v-stop" class="consent-btn consent-deny" data-i18n="viewing.disconnect">Disconnect</button>
+    <button type="button" id="v-rec-stop" class="danger consent-btn consent-deny" hidden data-i18n="viewing.stopRecording">Stop recording</button>
+    <button type="button" id="v-stop" class="danger consent-btn consent-deny" data-i18n="viewing.disconnect">Disconnect</button>
     <script src="i18n.js"></script>
     <script src="panel-viewing.js"></script>
   </body>

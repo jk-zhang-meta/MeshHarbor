@@ -1781,6 +1781,8 @@ pub enum Request {
         expected_server_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_generation: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear_guest_invites: bool,
     },
     /// Update allowed capabilities for one active temporary invitation on the
     /// daemon's authoritative config. Narrowing is allowed for the console
@@ -1792,6 +1794,18 @@ pub enum Request {
         features: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<u32>,
+    },
+    /// List saved multi-account profiles from the daemon's manifest.
+    ProfileList,
+    /// Switch the daemon's active primary profile and trigger a controlled reload.
+    ProfileSwitch {
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_generation: Option<u64>,
+    },
+    /// Delete an inactive saved profile and its stored credentials.
+    ProfileDelete {
+        profile_id: String,
     },
 }
 
@@ -1816,6 +1830,60 @@ pub struct PersonalSignOutResult {
     /// `true` when the caller must trigger a restart (e.g. Windows Scheduled Task).
     #[serde(default)]
     pub restart_needed: bool,
+}
+
+/// Summary of one saved account profile served by [`Request::ProfileList`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocalProfileSummary {
+    pub profile_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+    pub server_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_ip: Option<String>,
+    pub credential_state: String,
+    pub last_used_at_ms: u64,
+    #[serde(default)]
+    pub has_saved_credentials: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Answer to [`Request::ProfileList`].
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileListView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub profiles: Vec<LocalProfileSummary>,
+}
+
+/// Answer to [`Request::ProfileSwitch`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSwitchView {
+    pub active_profile_id: String,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub restart_triggered: bool,
+}
+
+/// Answer to [`Request::ProfileDelete`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ProfileDeleteView {
+    pub profile_id: String,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Answer to [`Request::EditInviteFeatures`].
@@ -2319,6 +2387,29 @@ pub enum Response {
     PersonalSignedOut(PersonalSignOutResult),
     /// Answer to [`Request::EditInviteFeatures`].
     InviteFeaturesResult(EditInviteFeaturesResult),
+    /// Answer to [`Request::ProfileList`].
+    ProfileList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_profile_id: Option<String>,
+        #[serde(default)]
+        generation: u64,
+        #[serde(default)]
+        profiles: Vec<LocalProfileSummary>,
+    },
+    /// Answer to [`Request::ProfileSwitch`].
+    ProfileSwitched {
+        active_profile_id: String,
+        #[serde(default)]
+        generation: u64,
+        #[serde(default)]
+        restart_triggered: bool,
+    },
+    /// Answer to [`Request::ProfileDelete`].
+    ProfileDeleted {
+        profile_id: String,
+        #[serde(default)]
+        generation: u64,
+    },
 }
 
 /// FR-85 — options for a LOCAL recording. The microphone and system audio are
@@ -2629,6 +2720,14 @@ impl ClientPeer {
         peer_may_leave_invitations(self, scope, console_session_id(), own_uid())
     }
 
+    /// May this peer inspect, switch, or delete saved account profiles?
+    /// Enforces OS-seat isolation on Windows (`is_console_user()`, elevated
+    /// administrator, or SYSTEM) so a different signed-in Windows interactive
+    /// user cannot inspect, switch, or delete another seat's saved profiles.
+    pub fn may_manage_profiles(&self, scope: Scope) -> bool {
+        peer_may_manage_profiles(self, scope, console_session_id(), own_uid())
+    }
+
     /// May this peer accept a new temporary invitation (`JoinInvite`) or widen
     /// existing invitation capabilities?
     /// Requires `Scope::Full` plus administrative/owner privilege. When
@@ -2744,6 +2843,27 @@ pub fn peer_may_leave_invitations(
 ) -> bool {
     if scope == Scope::Person && peer.uid.is_some() {
         return true;
+    }
+    peer_is_console_user(peer, console_session, own_uid)
+        || peer.system_account == Some(true)
+        || peer.elevated == Some(true)
+}
+
+/// The pure decision behind [`ClientPeer::may_manage_profiles`], testable
+/// without an OS.
+pub fn peer_may_manage_profiles(
+    peer: &ClientPeer,
+    scope: Scope,
+    console_session: Option<u32>,
+    own_uid: Option<u32>,
+) -> bool {
+    if scope == Scope::Person && peer.uid.is_some() {
+        return true;
+    }
+    if let (Some(p), Some(c)) = (peer.session_id, console_session) {
+        return (p == c && p != 0)
+            || peer.system_account == Some(true)
+            || peer.elevated == Some(true);
     }
     peer_is_console_user(peer, console_session, own_uid)
         || peer.system_account == Some(true)
@@ -3472,6 +3592,40 @@ pub trait LocalApiState: Send + Sync {
             message: "signing out over LocalAPI is not supported on this daemon".into(),
         }
     }
+    /// Variant of [`Self::sign_out_personal`] that also honors
+    /// `clear_guest_invites`. Default forwards to [`Self::sign_out_personal`].
+    async fn sign_out_personal_with_options(
+        &self,
+        expected_agent_id: Option<&str>,
+        expected_server_url: Option<&str>,
+        expected_generation: Option<&str>,
+        _clear_guest_invites: bool,
+    ) -> Response {
+        self.sign_out_personal(expected_agent_id, expected_server_url, expected_generation)
+            .await
+    }
+    /// List saved account profiles on this daemon.
+    async fn profile_list(&self) -> Response {
+        Response::Error {
+            message: "listing saved profiles is not supported on this daemon".into(),
+        }
+    }
+    /// Switch the active primary profile on this daemon.
+    async fn profile_switch(
+        &self,
+        _profile_id: &str,
+        _expected_generation: Option<u64>,
+    ) -> Response {
+        Response::Error {
+            message: "switching saved profiles is not supported on this daemon".into(),
+        }
+    }
+    /// Delete an inactive saved profile on this daemon.
+    async fn profile_delete(&self, _profile_id: &str) -> Response {
+        Response::Error {
+            message: "deleting saved profiles is not supported on this daemon".into(),
+        }
+    }
     /// Whether Windows peers must be elevated or a service account to accept
     /// new invitations (`JoinInvite`) or widen existing invitation features.
     /// True for Windows SCM-supervised installs (including attended user-SID
@@ -3531,6 +3685,15 @@ fn not_the_console_user_for_invitations() -> Response {
     Response::Error {
         message: "only the person at this device's console (or an administrator) can accept or \
                   leave invitations"
+            .into(),
+    }
+}
+
+/// Refusal when a non-console, non-admin caller tries to inspect, switch, or delete saved profiles.
+fn not_the_console_user_for_profiles() -> Response {
+    Response::Error {
+        message: "only the person at this device's console (or an administrator) can inspect, \
+                  switch, or delete saved profiles"
             .into(),
     }
 }
@@ -3614,18 +3777,25 @@ pub fn person_may(req: &Request) -> bool {
         | Request::GpuFleet { .. }
         | Request::GpuUsers { .. }
         | Request::GpuAlerts { .. }
-        // Temporary device invitations & personal sign-out safety surface: the
-        // person sitting at the device can always see active invitations,
-        // narrow permissions (widening is gated inside `edit_invite_features`),
-        // immediately leave invitations, or sign out their own personal
-        // account (all mutating verbs are gated again on the peer in the
-        // dispatcher). Accepting a NEW invitation (`JoinInvite`) stays
-        // `Scope::Full`-only because attaching an external org onto a root
-        // daemon grants remote capabilities and requires administrator privilege.
+        // Temporary device invitations, saved account profile switching, and
+        // personal sign-out safety surface: the person sitting at the device
+        // can inspect active invitations, narrow permissions (widening is gated
+        // inside `edit_invite_features`), immediately leave invitations, sign out
+        // their own personal account, or list/switch/delete saved profiles
+        // (all profile verbs are gated again on `peer.may_manage_profiles(scope)`
+        // in `serve_connection_scoped` so only the verified console seat / root /
+        // SYSTEM / elevated admin can manage profiles). Accepting a NEW
+        // invitation (`JoinInvite`) stays `Scope::Full`-only because attaching
+        // an external org onto a root daemon grants remote capabilities and
+        // requires administrator privilege.
         | Request::InvitationsList
         | Request::LeaveInvite { .. }
         | Request::SignOutPersonal { .. }
-        | Request::EditInviteFeatures { .. } => true,
+        | Request::EditInviteFeatures { .. }
+        | Request::EncoderCaps
+        | Request::ProfileList
+        | Request::ProfileSwitch { .. }
+        | Request::ProfileDelete { .. } => true,
         Request::Flows
         | Request::Ping { .. }
         | Request::CreateForward { .. }
@@ -3655,7 +3825,6 @@ pub fn person_may(req: &Request) -> bool {
         | Request::AccessReady { .. }
         | Request::CloseAccess { .. }
         | Request::RestartDaemon { .. }
-        | Request::EncoderCaps
         | Request::JoinInvite { .. } => false,
     }
 }
@@ -3680,8 +3849,34 @@ pub fn person_view(resp: Response) -> Response {
             }
             Response::Peers(peers)
         }
+        Response::EncoderCaps(mut summary) => {
+            summary.denied.clear();
+            summary.encoder_preference = None;
+            Response::EncoderCaps(summary)
+        }
         other => other,
     }
+}
+
+fn is_reauth_attention_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "auth_rejected"
+            | "server_goodbye"
+            | "token_rejected"
+            | "device_removed"
+            | "revoked"
+    )
+}
+
+fn person_allows_encoder_caps(status: &NodeStatus) -> bool {
+    !status.node_id.trim().is_empty()
+        && status.personal_enrolled != Some(false)
+        && !status.orgs.iter().any(|o| o.primary && o.temporary)
+        && !status
+            .attention_reason
+            .as_deref()
+            .is_some_and(is_reauth_attention_reason)
 }
 
 /// FR-27 P11 — the answer to anything else on the person-at-the-device socket.
@@ -3772,7 +3967,10 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::JoinInvite { .. }
         | Request::LeaveInvite { .. }
         | Request::SignOutPersonal { .. }
-        | Request::EditInviteFeatures { .. } => Response::Error {
+        | Request::EditInviteFeatures { .. }
+        | Request::ProfileList
+        | Request::ProfileSwitch { .. }
+        | Request::ProfileDelete { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
     }
@@ -3849,6 +4047,17 @@ where
                     Response::Status(Box::new(status))
                 }
                 Ok(Request::Peers) => Response::Peers(state.peers_view().await),
+                Ok(Request::EncoderCaps) if scope == Scope::Person => {
+                    let status = state.status_view().await;
+                    if !person_allows_encoder_caps(&status) {
+                        Response::EncoderCaps(EncoderCapsSummary {
+                            state: "not_probed".into(),
+                            ..Default::default()
+                        })
+                    } else {
+                        handle(&Request::EncoderCaps, state)
+                    }
+                }
                 Ok(Request::Ping {
                     target,
                     timeout_ms,
@@ -4148,12 +4357,14 @@ where
                     expected_agent_id,
                     expected_server_url,
                     expected_generation,
+                    clear_guest_invites,
                 }) => {
                     state
-                        .sign_out_personal(
+                        .sign_out_personal_with_options(
                             expected_agent_id.as_deref(),
                             expected_server_url.as_deref(),
                             expected_generation.as_deref(),
+                            clear_guest_invites,
                         )
                         .await
                 }
@@ -4170,6 +4381,19 @@ where
                     state
                         .edit_invite_features(&invite_id, &features, expected_revision, allow_widen)
                         .await
+                }
+                Ok(
+                    Request::ProfileList
+                    | Request::ProfileSwitch { .. }
+                    | Request::ProfileDelete { .. },
+                ) if !peer.may_manage_profiles(scope) => not_the_console_user_for_profiles(),
+                Ok(Request::ProfileList) => state.profile_list().await,
+                Ok(Request::ProfileSwitch {
+                    profile_id,
+                    expected_generation,
+                }) => state.profile_switch(&profile_id, expected_generation).await,
+                Ok(Request::ProfileDelete { profile_id }) => {
+                    state.profile_delete(&profile_id).await
                 }
                 Ok(req) => handle(&req, state),
                 Err(e) => Response::Error {
@@ -4190,6 +4414,10 @@ where
                     | Response::LeaveInviteResult { .. }
                     | Response::PersonalSignedOut(_)
                     | Response::InviteFeaturesResult(_)
+                    | Response::ProfileSwitched {
+                        restart_triggered: true,
+                        ..
+                    }
             );
             // A Response always serialises; fall back to an Error line if a
             // custom serializer ever failed, so we never break the frame.
@@ -5120,6 +5348,9 @@ pub struct Client {
     stream: tokio::io::BufReader<Box<dyn ClientStream>>,
 }
 
+/// Alias matching the Desktop/contract name for [`Client`].
+pub type LocalApiClient = Client;
+
 /// Connect to the local daemon's LocalAPI endpoint (the fixed
 /// `\\.\pipe\meshharbor` / `$XDG_RUNTIME_DIR/meshharbor.sock`). "Daemon not running"
 /// surfaces as [`std::io::ErrorKind::NotFound`] — callers should render that as
@@ -5913,13 +6144,90 @@ impl Client {
         expected_server_url: Option<&str>,
         expected_generation: Option<&str>,
     ) -> std::io::Result<PersonalSignOutResult> {
+        self.sign_out_personal_with_options(
+            expected_agent_id,
+            expected_server_url,
+            expected_generation,
+            false,
+        )
+        .await
+    }
+
+    /// Retire this device's personal enrollment locally, optionally also
+    /// clearing held standalone guest invitations when `clear_guest_invites` is
+    /// `true` so the daemon transitions directly into `Idle` standby.
+    pub async fn sign_out_personal_with_options(
+        &mut self,
+        expected_agent_id: Option<&str>,
+        expected_server_url: Option<&str>,
+        expected_generation: Option<&str>,
+        clear_guest_invites: bool,
+    ) -> std::io::Result<PersonalSignOutResult> {
         let req = Request::SignOutPersonal {
             expected_agent_id: expected_agent_id.map(str::to_string),
             expected_server_url: expected_server_url.map(str::to_string),
             expected_generation: expected_generation.map(str::to_string),
+            clear_guest_invites,
         };
         match self.request(&req).await? {
             Response::PersonalSignedOut(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// List saved account profiles on the daemon.
+    pub async fn profile_list(&mut self) -> std::io::Result<ProfileListView> {
+        match self.request(&Request::ProfileList).await? {
+            Response::ProfileList {
+                active_profile_id,
+                generation,
+                profiles,
+            } => Ok(ProfileListView {
+                active_profile_id,
+                generation,
+                profiles,
+            }),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Switch the daemon's active primary profile.
+    pub async fn profile_switch(
+        &mut self,
+        profile_id: &str,
+        expected_generation: Option<u64>,
+    ) -> std::io::Result<ProfileSwitchView> {
+        let req = Request::ProfileSwitch {
+            profile_id: profile_id.to_string(),
+            expected_generation,
+        };
+        match self.request(&req).await? {
+            Response::ProfileSwitched {
+                active_profile_id,
+                generation,
+                restart_triggered,
+            } => Ok(ProfileSwitchView {
+                active_profile_id,
+                generation,
+                restart_triggered,
+            }),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Delete an inactive saved profile from the daemon's profile store.
+    pub async fn profile_delete(&mut self, profile_id: &str) -> std::io::Result<ProfileDeleteView> {
+        let req = Request::ProfileDelete {
+            profile_id: profile_id.to_string(),
+        };
+        match self.request(&req).await? {
+            Response::ProfileDeleted {
+                profile_id,
+                generation,
+            } => Ok(ProfileDeleteView {
+                profile_id,
+                generation,
+            }),
             other => Err(unexpected_response(other)),
         }
     }
@@ -8604,7 +8912,12 @@ mod tests {
             r#"{"t":"invitations_list"}"#,
             r#"{"t":"leave_invite","d":{"all":false}}"#,
             r#"{"t":"sign_out_personal","d":{"expected_agent_id":"a1","expected_server_url":"https://app.example","expected_generation":"g1"}}"#,
+            r#"{"t":"sign_out_personal","d":{"clear_guest_invites":true}}"#,
             r#"{"t":"sign_out_personal","d":{}}"#,
+            r#"{"t":"encoder_caps"}"#,
+            r#"{"t":"profile_list"}"#,
+            r#"{"t":"profile_switch","d":{"profile_id":"p1","expected_generation":1}}"#,
+            r#"{"t":"profile_delete","d":{"profile_id":"p1"}}"#,
         ];
         for j in allowed {
             let req: Request = serde_json::from_str(j).unwrap();
@@ -8617,7 +8930,6 @@ mod tests {
             Request::ConfigCleanupStale,
             Request::RecordStop,
             Request::RecordingsList,
-            Request::EncoderCaps,
             Request::KillFlow { id: "f".into() },
             Request::RouteRemove { id: "r".into() },
             Request::SetDeviceName { name: "x".into() },
@@ -10329,5 +10641,438 @@ mod personal_system_status_tests {
             drop(client);
             srv.await.unwrap().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn profile_verbs_and_sign_out_options_round_trip_and_scope() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ProfileMock {
+            signed_out_clear_guest: Mutex<Option<bool>>,
+            restart_committed: AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl LocalApiState for ProfileMock {
+            fn status(&self) -> NodeStatus {
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "n1",
+                    "name": "devbox",
+                    "version": "0.4.216",
+                    "mode": "service",
+                    "connected": true
+                }))
+                .unwrap()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            fn encoder_caps(&self) -> Option<EncoderCapsSummary> {
+                Some(EncoderCapsSummary {
+                    state: "not_probed".into(),
+                    ..Default::default()
+                })
+            }
+            async fn sign_out_personal_with_options(
+                &self,
+                _expected_agent_id: Option<&str>,
+                _expected_server_url: Option<&str>,
+                _expected_generation: Option<&str>,
+                clear_guest_invites: bool,
+            ) -> Response {
+                *self.signed_out_clear_guest.lock().unwrap() = Some(clear_guest_invites);
+                Response::PersonalSignedOut(PersonalSignOutResult {
+                    signed_out: true,
+                    stale: false,
+                    promoted_temporary: false,
+                    restart_triggered: false,
+                    restart_needed: false,
+                })
+            }
+            async fn profile_list(&self) -> Response {
+                Response::ProfileList {
+                    active_profile_id: Some("prof-1".into()),
+                    generation: 4,
+                    profiles: vec![LocalProfileSummary {
+                        profile_id: "prof-1".into(),
+                        label: "alice@example.com".into(),
+                        email: Some("alice@example.com".into()),
+                        tenant_id: "t1".into(),
+                        org_name: Some("Acme".into()),
+                        server_url: "https://app.example.com".into(),
+                        node_id: Some("n1".into()),
+                        device_name: Some("devbox".into()),
+                        overlay_ip: Some("100.64.0.10".into()),
+                        credential_state: "active".into(),
+                        last_used_at_ms: 1_700_000_000_000,
+                        has_saved_credentials: true,
+                        active: true,
+                    }],
+                }
+            }
+            async fn profile_switch(
+                &self,
+                profile_id: &str,
+                expected_generation: Option<u64>,
+            ) -> Response {
+                assert_eq!(expected_generation, Some(4));
+                Response::ProfileSwitched {
+                    active_profile_id: profile_id.to_string(),
+                    generation: 5,
+                    restart_triggered: true,
+                }
+            }
+            async fn profile_delete(&self, profile_id: &str) -> Response {
+                Response::ProfileDeleted {
+                    profile_id: profile_id.to_string(),
+                    generation: 6,
+                }
+            }
+            fn restart_commit(&self) {
+                self.restart_committed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Backward-compatible SignOutPersonal JSON without `clear_guest_invites`
+        // defaults to `false`.
+        let legacy_req: Request = serde_json::from_str(r#"{"t":"sign_out_personal","d":{}}"#).unwrap();
+        assert!(matches!(
+            legacy_req,
+            Request::SignOutPersonal {
+                clear_guest_invites: false,
+                ..
+            }
+        ));
+
+        // Scope::Person allows EncoderCaps, ProfileList, ProfileSwitch, and
+        // ProfileDelete for an authenticated console seat peer (`uid.is_some()`),
+        // and commits restart on ProfileSwitch when restart_triggered is true.
+        let person_state = Arc::new(ProfileMock {
+            signed_out_clear_guest: Mutex::new(None),
+            restart_committed: AtomicBool::new(false),
+        });
+        let (c_end, s_end) = tokio::io::duplex(16 * 1024);
+        let pst = Arc::clone(&person_state);
+        let person_peer = ClientPeer {
+            uid: Some(1000),
+            ..ClientPeer::UNKNOWN
+        };
+        let psrv = tokio::spawn(async move {
+            serve_connection_scoped(s_end, &*pst, person_peer, Scope::Person).await
+        });
+        let mut pclient: LocalApiClient = Client::new(Box::new(c_end));
+        let caps = pclient.encoder_caps().await.unwrap();
+        assert_eq!(caps.state, "not_probed");
+        let list = pclient.profile_list().await.unwrap();
+        assert_eq!(list.active_profile_id.as_deref(), Some("prof-1"));
+        assert_eq!(list.generation, 4);
+        assert_eq!(list.profiles.len(), 1);
+        let psw = pclient.profile_switch("prof-2", Some(4)).await.unwrap();
+        assert_eq!(
+            psw,
+            ProfileSwitchView {
+                active_profile_id: "prof-2".into(),
+                generation: 5,
+                restart_triggered: true,
+            }
+        );
+        assert!(person_state.restart_committed.load(Ordering::SeqCst));
+        let pdel = pclient.profile_delete("prof-2").await.unwrap();
+        assert_eq!(
+            pdel,
+            ProfileDeleteView {
+                profile_id: "prof-2".into(),
+                generation: 6,
+            }
+        );
+        drop(pclient);
+        psrv.await.unwrap().unwrap();
+
+        // Scope::Person STILL refuses profile management when peer identity is unknown (`uid: None`).
+        let unauth_state = Arc::new(ProfileMock {
+            signed_out_clear_guest: Mutex::new(None),
+            restart_committed: AtomicBool::new(false),
+        });
+        let (c_end, s_end) = tokio::io::duplex(16 * 1024);
+        let ust = Arc::clone(&unauth_state);
+        let usrv = tokio::spawn(async move {
+            serve_connection_scoped(s_end, &*ust, ClientPeer::UNKNOWN, Scope::Person).await
+        });
+        let mut uclient: LocalApiClient = Client::new(Box::new(c_end));
+        assert!(uclient.profile_list().await.is_err());
+        assert!(uclient.profile_switch("prof-2", Some(4)).await.is_err());
+        assert!(uclient.profile_delete("prof-2").await.is_err());
+        assert!(!unauth_state.restart_committed.load(Ordering::SeqCst));
+        drop(uclient);
+        usrv.await.unwrap().unwrap();
+
+        // Scope::Full allows ProfileSwitch + ProfileDelete + SignOutPersonal options and commits restart.
+        let full_state = Arc::new(ProfileMock {
+            signed_out_clear_guest: Mutex::new(None),
+            restart_committed: AtomicBool::new(false),
+        });
+        let (c_end, s_end) = tokio::io::duplex(16 * 1024);
+        let fst = Arc::clone(&full_state);
+        let full_peer = ClientPeer {
+            elevated: Some(true),
+            ..ClientPeer::UNKNOWN
+        };
+        let fsrv = tokio::spawn(async move {
+            serve_connection_scoped(s_end, &*fst, full_peer, Scope::Full).await
+        });
+        let mut fclient: LocalApiClient = Client::new(Box::new(c_end));
+        let sw = fclient.profile_switch("prof-2", Some(4)).await.unwrap();
+        assert_eq!(
+            sw,
+            ProfileSwitchView {
+                active_profile_id: "prof-2".into(),
+                generation: 5,
+                restart_triggered: true,
+            }
+        );
+        assert!(full_state.restart_committed.load(Ordering::SeqCst));
+        let del = fclient.profile_delete("prof-2").await.unwrap();
+        assert_eq!(
+            del,
+            ProfileDeleteView {
+                profile_id: "prof-2".into(),
+                generation: 6,
+            }
+        );
+        let so = fclient
+            .sign_out_personal_with_options(Some("a1"), Some("https://app.example.com"), Some("g1"), true)
+            .await
+            .unwrap();
+        assert!(so.signed_out);
+        assert_eq!(*full_state.signed_out_clear_guest.lock().unwrap(), Some(true));
+        fclient.sign_out_personal(None, None, None).await.unwrap();
+        assert_eq!(*full_state.signed_out_clear_guest.lock().unwrap(), Some(false));
+        drop(fclient);
+        fsrv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn windows_non_console_interactive_peer_refused_on_profile_operations() {
+        let win_console = ClientPeer {
+            session_id: Some(1),
+            system_account: Some(false),
+            sid: Some("S-1-5-21-1001".into()),
+            elevated: Some(false),
+            ..ClientPeer::UNKNOWN
+        };
+        let win_other_session = ClientPeer {
+            session_id: Some(2),
+            system_account: Some(false),
+            sid: Some("S-1-5-21-1002".into()),
+            elevated: Some(false),
+            ..ClientPeer::UNKNOWN
+        };
+        let win_session0 = ClientPeer {
+            session_id: Some(0),
+            system_account: Some(false),
+            sid: Some("S-1-5-21-1002".into()),
+            elevated: Some(false),
+            ..ClientPeer::UNKNOWN
+        };
+        let win_elevated = ClientPeer {
+            elevated: Some(true),
+            ..win_other_session.clone()
+        };
+        let win_system = ClientPeer {
+            system_account: Some(true),
+            session_id: Some(0),
+            sid: Some("S-1-5-18".into()),
+            elevated: Some(false),
+            ..ClientPeer::UNKNOWN
+        };
+
+        assert!(peer_may_manage_profiles(&win_console, Scope::Full, Some(1), None));
+        assert!(!peer_may_manage_profiles(
+            &win_other_session,
+            Scope::Full,
+            Some(1),
+            None
+        ));
+        assert!(!peer_may_manage_profiles(
+            &win_other_session,
+            Scope::Full,
+            None,
+            None
+        ));
+        assert!(!peer_may_manage_profiles(
+            &win_session0,
+            Scope::Full,
+            Some(0),
+            None
+        ));
+        assert!(peer_may_manage_profiles(&win_elevated, Scope::Full, Some(1), None));
+        assert!(peer_may_manage_profiles(&win_system, Scope::Full, Some(1), None));
+        assert!(!peer_may_manage_profiles(
+            &ClientPeer::UNKNOWN,
+            Scope::Person,
+            None,
+            Some(0)
+        ));
+
+        struct DenyProfileDispatchMock;
+        #[async_trait::async_trait]
+        impl LocalApiState for DenyProfileDispatchMock {
+            fn status(&self) -> NodeStatus {
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "n1",
+                    "name": "devbox",
+                    "version": "0.4.216",
+                    "mode": "service",
+                    "connected": true
+                }))
+                .unwrap()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            async fn profile_list(&self) -> Response {
+                panic!("profile_list must not be dispatched for non-console interactive peer");
+            }
+            async fn profile_switch(&self, _id: &str, _gen: Option<u64>) -> Response {
+                panic!("profile_switch must not be dispatched for non-console interactive peer");
+            }
+            async fn profile_delete(&self, _id: &str) -> Response {
+                panic!("profile_delete must not be dispatched for non-console interactive peer");
+            }
+        }
+
+        for peer in [win_other_session, ClientPeer::UNKNOWN] {
+            let st = std::sync::Arc::new(DenyProfileDispatchMock);
+            let (c_end, s_end) = tokio::io::duplex(16 * 1024);
+            let st_srv = std::sync::Arc::clone(&st);
+            let srv = tokio::spawn(async move {
+                serve_connection_scoped(s_end, &*st_srv, peer, Scope::Full).await
+            });
+            let mut client: LocalApiClient = Client::new(Box::new(c_end));
+            assert!(client.profile_list().await.is_err());
+            assert!(client.profile_switch("prof-2", Some(1)).await.is_err());
+            assert!(client.profile_delete("prof-2").await.is_err());
+            drop(client);
+            srv.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn person_scope_encoder_caps_gates_non_signed_in_and_redacts_internal_config() {
+        use std::sync::Mutex;
+
+        struct EncCapsMock {
+            status: Mutex<NodeStatus>,
+        }
+        #[async_trait::async_trait]
+        impl LocalApiState for EncCapsMock {
+            fn status(&self) -> NodeStatus {
+                self.status.lock().unwrap().clone()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            fn encoder_caps(&self) -> Option<EncoderCapsSummary> {
+                Some(EncoderCapsSummary {
+                    state: "ready".into(),
+                    cells: vec![EncoderCell {
+                        codec: "hevc".into(),
+                        backend: "nvenc".into(),
+                        chroma: vec!["yuv420".into()],
+                        hardware: true,
+                    }],
+                    hw_encoders: vec!["ffmpeg-hevc_nvenc".into()],
+                    codecs: vec!["h265".into()],
+                    probe_ms: Some(42),
+                    probe_cached: true,
+                    denied: vec!["hevc_qsv:yuv444".into()],
+                    encoder_preference: Some("hardware".into()),
+                })
+            }
+        }
+
+        let base_signed_in: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "aid-signed-in",
+            "name": "box",
+            "version": "0.4.216",
+            "mode": "service",
+            "connected": true,
+            "personal_enrolled": true
+        }))
+        .unwrap();
+
+        // 1. SignedIn on Scope::Person: keeps readiness, codec/backend support, freshness;
+        //    redacts `denied` and `encoder_preference`.
+        let mock = std::sync::Arc::new(EncCapsMock {
+            status: Mutex::new(base_signed_in.clone()),
+        });
+        let (c_end, s_end) = tokio::io::duplex(16 * 1024);
+        let m_srv = std::sync::Arc::clone(&mock);
+        let srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_end,
+                &*m_srv,
+                ClientPeer {
+                    uid: Some(1000),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Person,
+            )
+            .await
+        });
+        let mut client: LocalApiClient = Client::new(Box::new(c_end));
+        let signed_in_caps = client.encoder_caps().await.unwrap();
+        assert_eq!(signed_in_caps.state, "ready");
+        assert_eq!(signed_in_caps.cells.len(), 1);
+        assert!(signed_in_caps.cells[0].hardware);
+        assert_eq!(signed_in_caps.probe_ms, Some(42));
+        assert!(signed_in_caps.probe_cached);
+        assert!(signed_in_caps.denied.is_empty());
+        assert_eq!(signed_in_caps.encoder_preference, None);
+
+        // 2. Standby (empty node_id): gated to `not_probed` + empty capabilities.
+        {
+            let mut st = mock.status.lock().unwrap();
+            *st = base_signed_in.clone();
+            st.node_id = String::new();
+            st.personal_enrolled = Some(false);
+        }
+        let standby_caps = client.encoder_caps().await.unwrap();
+        assert_eq!(standby_caps.state, "not_probed");
+        assert!(standby_caps.cells.is_empty());
+        assert!(standby_caps.denied.is_empty());
+        assert_eq!(standby_caps.encoder_preference, None);
+
+        // 3. Invited-only / Guest (`personal_enrolled: false` with primary temp node): gated.
+        {
+            let mut st = mock.status.lock().unwrap();
+            *st = base_signed_in.clone();
+            st.personal_enrolled = Some(false);
+        }
+        let guest_caps = client.encoder_caps().await.unwrap();
+        assert_eq!(guest_caps.state, "not_probed");
+        assert!(guest_caps.cells.is_empty());
+
+        // 4. Reauth required (`attention_reason: "auth_rejected"`): gated.
+        {
+            let mut st = mock.status.lock().unwrap();
+            *st = base_signed_in;
+            st.attention_reason = Some("auth_rejected".into());
+        }
+        let reauth_caps = client.encoder_caps().await.unwrap();
+        assert_eq!(reauth_caps.state, "not_probed");
+        assert!(reauth_caps.cells.is_empty());
+
+        drop(client);
+        srv.await.unwrap().unwrap();
     }
 }

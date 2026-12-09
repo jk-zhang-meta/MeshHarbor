@@ -32,13 +32,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::tray_i18n::{self, Lang};
 
 /// Static tray menu items whose text updates immediately on language switch.
 struct TrayStaticItems<R: Runtime> {
-    switch_account: MenuItem<R>,
+    accounts: Submenu<R>,
     sign_out: MenuItem<R>,
     join: MenuItem<R>,
     devices: Submenu<R>,
@@ -56,15 +56,17 @@ static KEEP_BUSY_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_ne
 static UPDATE_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static GPU_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static GPU_ALERT_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
-const TRAY_ACCOUNT_UNKNOWN: u8 = 0;
-const TRAY_ACCOUNT_PERSONAL: u8 = 1;
-const TRAY_ACCOUNT_INVITED: u8 = 2;
+const TRAY_ACCOUNT_IDLE: u8 = 0;
+const TRAY_ACCOUNT_GUEST: u8 = 1;
+const TRAY_ACCOUNT_SIGNED_IN: u8 = 2;
+const TRAY_ACCOUNT_REAUTH_REQUIRED: u8 = 3;
 
-/// 3-state mirror of the account watcher (`UNKNOWN` until the first poll,
-/// `PERSONAL` when confirmed enrolled with own account, `INVITED` when
-/// invited-only) so GPU watchers fail closed on startup and skip polling
-/// immediately when the device holds only temporary invitation access.
-static TRAY_ACCOUNT_STATE: AtomicU8 = AtomicU8::new(TRAY_ACCOUNT_UNKNOWN);
+/// 4-state mirror of the account watcher (`IDLE` on startup / unenrolled,
+/// `GUEST` when temporary invitation access only, `SIGNED_IN` when confirmed
+/// enrolled with own account, `REAUTH_REQUIRED` when device credential was
+/// rejected) so enrolled watchers fail closed and skip LocalAPI polling in
+/// `IDLE` and `REAUTH_REQUIRED`.
+static TRAY_ACCOUNT_STATE: AtomicU8 = AtomicU8::new(TRAY_ACCOUNT_IDLE);
 
 fn is_node_invited_only(node: &meshharbor_localapi::NodeStatus) -> bool {
     crate::commands::is_node_invited_only(node)
@@ -75,16 +77,30 @@ fn gpu_poll_allowed(node: Option<&meshharbor_localapi::NodeStatus>, account_stat
     if crate::commands::is_sign_out_in_progress() {
         return false;
     }
-    if account_state == TRAY_ACCOUNT_INVITED {
+    if matches!(
+        account_state,
+        TRAY_ACCOUNT_GUEST | TRAY_ACCOUNT_REAUTH_REQUIRED
+    ) {
         return false;
     }
     let Some(node) = node else {
         return false;
     };
+    if crate::commands::daemon_needs_reauth(node) {
+        return false;
+    }
     if !crate::commands::is_personal_access_allowed(node) {
         return false;
     }
-    node.personal_enrolled == Some(true) || account_state == TRAY_ACCOUNT_PERSONAL
+    node.personal_enrolled == Some(true) || account_state == TRAY_ACCOUNT_SIGNED_IN
+}
+
+fn recording_poll_allowed(account_state: u8, signing_out: bool) -> bool {
+    !signing_out && account_state == TRAY_ACCOUNT_SIGNED_IN
+}
+
+fn keep_busy_poll_allowed(account_state: u8, signing_out: bool) -> bool {
+    !signing_out && matches!(account_state, TRAY_ACCOUNT_SIGNED_IN | TRAY_ACCOUNT_GUEST)
 }
 
 /// Final pre-publication epoch & account-state gate for async tray GPU and
@@ -96,14 +112,14 @@ fn should_publish_tray_gpu_update(
     account_state: u8,
     signing_out: bool,
 ) -> bool {
-    epoch_now == epoch_before && account_state == TRAY_ACCOUNT_PERSONAL && !signing_out
+    epoch_now == epoch_before && account_state == TRAY_ACCOUNT_SIGNED_IN && !signing_out
 }
 
 /// Refresh every tray label immediately after the user switches UI language.
 pub fn refresh_language<R: Runtime>(app: &AppHandle<R>) {
     let lang = tray_i18n::current_lang();
     if let Some(items) = app.try_state::<TrayStaticItems<R>>() {
-        let _ = items.switch_account.set_text(tray_i18n::switch_account(lang));
+        let _ = items.accounts.set_text(tray_i18n::accounts_submenu(lang));
         let _ = items.sign_out.set_text(tray_i18n::sign_out_account(lang));
         let _ = items.join.set_text(tray_i18n::join_invite(lang));
         let _ = items.devices.set_text(tray_i18n::network_devices(lang));
@@ -122,27 +138,32 @@ pub fn refresh_language<R: Runtime>(app: &AppHandle<R>) {
     GPU_WATCH_WAKE.notify_one();
 }
 
-/// Wake the tray account and GPU watchers immediately after any account
-/// transition (sign-out, switch, login, cancel, or error).
+/// Wake the tray account and gated background watchers immediately after any
+/// account transition (sign-out, switch, login, cancel, or error).
 pub(crate) fn wake_account_watch() {
     ACCOUNT_WATCH_WAKE.notify_one();
+    RECORD_WATCH_WAKE.notify_one();
+    KEEP_BUSY_WATCH_WAKE.notify_one();
     GPU_WATCH_WAKE.notify_one();
     GPU_ALERT_WATCH_WAKE.notify_one();
 }
 
 /// Surface a non-fatal auth/viewer error in the tray status line immediately.
 pub(crate) fn report_ui_error(error: String) {
+    report_ui_error_for("tray", error);
+}
+
+pub(crate) fn report_ui_error_for(operation: &str, error: String) {
     LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).error =
-        Some((error, std::time::Instant::now()));
+        Some((operation.to_string(), error, std::time::Instant::now()));
     ACCOUNT_WATCH_WAKE.notify_one();
 }
 
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let lang = tray_i18n::current_lang();
-    // Build the menu. IDs are inspected in `on_menu_event` below.
-    // Account rows first, as Tailscale has them: who/what this device is,
-    // Log in…, and the network's devices. `spawn_account_watch` keeps them
-    // current.
+    // Build the menu. IDs are inspected in `on_menu` below.
+    // Account rows first, Tailscale-style: status header, primary auth row,
+    // `Accounts ▸` saved profiles submenu, Sign Out, invitations, and devices.
     let account_status = MenuItem::with_id(
         app,
         "account_status",
@@ -157,12 +178,11 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         false,
         None::<&str>,
     )?;
-    let switch_account = MenuItem::with_id(
+    let accounts = Submenu::with_id(
         app,
-        SWITCH_ACCOUNT_ITEM_ID,
-        tray_i18n::switch_account(lang),
-        false,
-        None::<&str>,
+        ACCOUNTS_SUBMENU_ID,
+        tray_i18n::accounts_submenu(lang),
+        true,
     )?;
     let sign_out = MenuItem::with_id(
         app,
@@ -189,9 +209,9 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
-    // T8b — open the primary org's live 3D globe in the embedded web window
-    // (Windows) or Chromium app window / default browser (macOS & Linux).
-    // Disabled until `spawn_account_watch` confirms a personal account.
+    // T8b — open the primary org's live 3D network map in the embedded web
+    // window (Windows) or Chromium app window / default browser (macOS & Linux).
+    // Disabled until `spawn_account_watch` confirms a signed-in account.
     let open_globe = MenuItem::with_id(
         app,
         "open_globe",
@@ -201,7 +221,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
     // S7 — the embedded web-app window (WebView2 on Windows; browser
     // elsewhere). Distinct from the LOCAL status window above.
-    // Disabled until `spawn_account_watch` confirms a personal account.
+    // Disabled until `spawn_account_watch` confirms a signed-in account.
     let open_web = MenuItem::with_id(
         app,
         "open_web",
@@ -264,7 +284,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
     let quit = MenuItem::with_id(app, "quit", tray_i18n::quit(lang), true, None::<&str>)?;
     app.manage(TrayStaticItems {
-        switch_account: switch_account.clone(),
+        accounts: accounts.clone(),
         sign_out: sign_out.clone(),
         join: join.clone(),
         devices: devices.clone(),
@@ -284,7 +304,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         &[
             &account_status,
             &login,
-            &switch_account,
+            &accounts,
             &sign_out,
             &join,
             &invites,
@@ -306,6 +326,8 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         "open_globe" => open_network_globe(app),
         "open_web" => open_meshharbor_web(app),
         GPU_ITEM_ID => open_gpu_servers(app),
+        ADD_ACCOUNT_ITEM_ID => start_add_account_from_tray(app),
+        MANAGE_PROFILES_ITEM_ID => open_manage_profiles_modal(app),
         SWITCH_ACCOUNT_ITEM_ID => start_switch_account(app),
         SIGN_OUT_ITEM_ID => start_sign_out(app),
         RECORD_ITEM_ID => toggle_recording(app),
@@ -326,6 +348,12 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         LOGIN_ITEM_ID => start_login(app),
         JOIN_ITEM_ID => show_window(app, "/onboarding?focus=join"),
         "invite-features" => show_window(app, "/onboarding?focus=held"),
+        id if id.starts_with(PROFILE_ITEM_PREFIX) => {
+            let profile_id = id[PROFILE_ITEM_PREFIX.len()..].trim().to_string();
+            if !profile_id.is_empty() && profile_id != "none" {
+                crate::commands::switch_profile_from_tray(app, profile_id);
+            }
+        }
         id if id.starts_with(INVITE_ITEM_PREFIX) => {
             let invite_id = &id[INVITE_ITEM_PREFIX.len()..];
             // Open the invitation card with an explicit confirmation prompt
@@ -357,7 +385,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         AccountMenuItems {
             status: account_status,
             login,
-            switch_account,
+            accounts,
             sign_out,
             join,
             invites,
@@ -470,20 +498,32 @@ fn keep_busy_labels_in(
 }
 
 /// FR-92 — keep the item in step with the device, every 3 s (the same
-/// cadence and connection pool as the recording item).
+/// cadence and connection pool as the recording item). Gated off in `IDLE` and
+/// `REAUTH_REQUIRED` so zero LocalAPI polling happens before admission.
 fn spawn_keep_busy_watch<R: Runtime>(item: MenuItem<R>) {
     tauri::async_runtime::spawn(async move {
         let mut shown: Option<(String, bool)> = None;
         loop {
-            let answer = match meshharbor_localapi::connect().await {
-                Ok(mut c) => c.keep_busy_status().await.ok(),
-                Err(_) => None,
+            let account_state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
+            let signing_out = crate::commands::is_sign_out_in_progress();
+            let answer = if keep_busy_poll_allowed(account_state, signing_out) {
+                match meshharbor_localapi::connect().await {
+                    Ok(mut c) => c.keep_busy_status().await.ok(),
+                    Err(_) => None,
+                }
+            } else {
+                None
             };
-            let labels = keep_busy_labels_in(answer.as_ref(), tray_i18n::current_lang());
+            let allowed_after = keep_busy_poll_allowed(
+                TRAY_ACCOUNT_STATE.load(Ordering::Acquire),
+                crate::commands::is_sign_out_in_progress(),
+            );
+            let effective = if allowed_after { answer } else { None };
+            let labels = keep_busy_labels_in(effective.as_ref(), tray_i18n::current_lang());
             if shown.as_ref() != Some(&labels) {
                 let _ = item.set_text(&labels.0);
                 let _ = item.set_enabled(labels.1);
-                if let Some(s) = answer.as_ref()
+                if let Some(s) = effective.as_ref()
                     && s.on
                 {
                     tracing::info!(
@@ -771,24 +811,41 @@ fn record_labels_in(
 
 /// Keep the menu item, the tooltip and the icon in step with the recorder,
 /// started by this item, the Recordings view, `mh record` or a
-/// controller alike. One LocalAPI request every 3 s — the listener keeps a
-/// pool of instances (FR-84 D1).
+/// controller alike. Gated off in `IDLE`, `GUEST`, and `REAUTH_REQUIRED`.
 fn spawn_recording_watch<R: Runtime>(app: AppHandle<R>, item: MenuItem<R>) {
     tauri::async_runtime::spawn(async move {
         let mut shown: Option<(String, bool, String)> = None;
         let mut last_answer: Option<Option<meshharbor_localapi::RecordingState>> = None;
         let mut shown_gen = tray_i18n::language_generation();
         loop {
+            let account_state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
+            let signing_out = crate::commands::is_sign_out_in_progress();
+            let allowed = recording_poll_allowed(account_state, signing_out);
             // `Some(Some(state))` answered; `Some(None)` there is no service
-            // at all; `None` the poll failed.
-            let answer = match meshharbor_localapi::connect().await {
-                Ok(mut c) => c.record_status().await.ok().map(Some),
-                Err(e) if no_service(&e) => Some(None),
-                Err(_) => None,
+            // or recording is gated off; `None` the poll failed.
+            let answer = if allowed {
+                match meshharbor_localapi::connect().await {
+                    Ok(mut c) => c.record_status().await.ok().map(Some),
+                    Err(e) if no_service(&e) => Some(None),
+                    Err(_) => None,
+                }
+            } else {
+                last_answer = None;
+                Some(None)
             };
-            if answer.is_some() {
-                last_answer = answer.clone();
-            }
+            let allowed_after = recording_poll_allowed(
+                TRAY_ACCOUNT_STATE.load(Ordering::Acquire),
+                crate::commands::is_sign_out_in_progress(),
+            );
+            let answer = if allowed_after {
+                if answer.is_some() {
+                    last_answer = answer.clone();
+                }
+                answer
+            } else {
+                last_answer = None;
+                Some(None)
+            };
             let cur_gen = tray_i18n::language_generation();
             let effective = answer.as_ref().or(last_answer.as_ref());
             // Only an answer changes the tray, the words as well as the icon
@@ -857,32 +914,35 @@ fn set_tray_look<R: Runtime>(
 }
 
 /// Start or stop a recording from the tray. A refusal (not the console
-/// user, no encoder, a SYSTEM/root service) is shown in the Recordings view,
-/// where it can be read — a tray has nowhere to put a sentence.
+/// user, no encoder, a SYSTEM/root service) is mapped via [`crate::error_map`]
+/// and shown in the Recordings view, never passing raw LocalAPI strings.
 fn toggle_recording<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let outcome: Result<(), String> = async {
             let mut client = meshharbor_localapi::connect()
                 .await
-                .map_err(|e| format!("connecting to the device service: {e}"))?;
-            let state = client.record_status().await.map_err(|e| e.to_string())?;
+                .map_err(|e| crate::error_map::to_wire_string(&crate::error_map::map_localapi_io("record_toggle", &e)))?;
+            let state = client
+                .record_status()
+                .await
+                .map_err(|e| crate::error_map::to_wire_string(&crate::error_map::map_localapi_io("record_toggle", &e)))?;
             if state.active {
                 client.record_stop().await.map(|_| ())
             } else {
                 client.record_start(Default::default()).await.map(|_| ())
             }
             .map_err(|e| {
-                let m = e.to_string();
-                m.strip_prefix("localapi error: ").unwrap_or(&m).to_string()
+                let raw = e.to_string();
+                crate::error_map::to_wire_string(&crate::error_map::map_error_text("record_toggle", &raw))
             })
         }
         .await;
-        if let Err(message) = outcome {
-            tracing::warn!(%message, "tray: recording toggle refused");
+        if let Err(wire_error) = outcome {
+            tracing::warn!(%wire_error, "tray: recording toggle refused");
             show_window(&app, "/recordings");
             if let Some(window) = app.get_webview_window("main") {
-                let text = serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".into());
+                let text = serde_json::to_string(&wire_error).unwrap_or_else(|_| "\"\"".into());
                 let _ = window.eval(format!(
                     "window.MeshHarborRecordings && window.MeshHarborRecordings.showError({text})"
                 ));
@@ -915,16 +975,17 @@ fn raise_main_window<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// T8b — open the primary org's 3D network globe from the tray menu using the
-/// active persisted UI language (with OS fallback) and `theme=system`.
+/// T8b — open the primary org's 3D network map from the tray menu using the
+/// active persisted UI language (with OS fallback) and persisted appearance.
 fn open_network_globe<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let appearance = meshharbor_node_core::desktop_state::ui_appearance();
         if let Err(error) =
-            crate::commands::open_network_globe_impl(&app, None, Some("system".to_string())).await
+            crate::commands::open_network_globe_impl(&app, None, Some(appearance)).await
         {
-            tracing::warn!(%error, "tray: could not open network globe");
-            report_ui_error(error);
+            tracing::warn!(%error, "tray: could not open network map");
+            report_ui_error_for("open_network_map", error);
         }
     });
 }
@@ -949,7 +1010,7 @@ fn open_meshharbor_web<R: Runtime>(app: &AppHandle<R>) {
         }
         .await;
         if let Err(error) = result {
-            report_ui_error(error);
+            report_ui_error_for("open_admin_console", error);
         }
     });
 }
@@ -1004,7 +1065,11 @@ fn check_updates<R: Runtime>(app: &AppHandle<R>) {
             }
             Err(e) => {
                 tracing::warn!(%e, "check-update failed");
-                serde_json::json!({ "error": e })
+                let wire = crate::error_map::to_wire_string(&crate::error_map::map_error_text(
+                    "check_update",
+                    &e,
+                ));
+                serde_json::json!({ "error": wire })
             }
         };
         if let Some(window) = handle.get_webview_window("main") {
@@ -1067,16 +1132,16 @@ fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
                 last_label = None;
                 last_epoch = epoch;
             }
-            let state = TRAY_ACCOUNT_STATE.load(Ordering::Relaxed);
+            let state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
             let mut gated_off =
-                state != TRAY_ACCOUNT_PERSONAL || crate::commands::is_sign_out_in_progress();
+                state != TRAY_ACCOUNT_SIGNED_IN || crate::commands::is_sign_out_in_progress();
             let fetched = if gated_off {
                 None
             } else {
                 match meshharbor_localapi::connect().await {
                     Ok(mut c) => match c.status().await {
                         Ok(node) => {
-                            let cur_state = TRAY_ACCOUNT_STATE.load(Ordering::Relaxed);
+                            let cur_state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
                             if !gpu_poll_allowed(Some(&node), cur_state)
                                 || crate::commands::current_auth_epoch() != epoch
                             {
@@ -1091,10 +1156,10 @@ fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
                     Err(_) => None,
                 }
             };
-            // Recheck identity epoch and personal state IMMEDIATELY before
+            // Recheck identity epoch and signed-in state IMMEDIATELY before
             // mutating any tray item so a late reply from account A is dropped.
             let epoch_now = crate::commands::current_auth_epoch();
-            let state_now = TRAY_ACCOUNT_STATE.load(Ordering::Relaxed);
+            let state_now = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
             let signing_out_now = crate::commands::is_sign_out_in_progress();
             if !should_publish_tray_gpu_update(epoch, epoch_now, state_now, signing_out_now) {
                 gated_off = true;
@@ -1185,10 +1250,10 @@ fn spawn_gpu_alert_watch() {
                 last_epoch = epoch;
             }
             if !crate::commands::is_sign_out_in_progress()
-                && TRAY_ACCOUNT_STATE.load(Ordering::Relaxed) == TRAY_ACCOUNT_PERSONAL
+                && TRAY_ACCOUNT_STATE.load(Ordering::Acquire) == TRAY_ACCOUNT_SIGNED_IN
                 && let Ok(mut client) = meshharbor_localapi::connect().await
                 && let Ok(node) = client.status().await
-                && gpu_poll_allowed(Some(&node), TRAY_ACCOUNT_STATE.load(Ordering::Relaxed))
+                && gpu_poll_allowed(Some(&node), TRAY_ACCOUNT_STATE.load(Ordering::Acquire))
                 && crate::commands::current_auth_epoch() == epoch
                 && let Ok(page) = client.gpu_alerts(last_seq).await
             {
@@ -1198,7 +1263,7 @@ fn spawn_gpu_alert_watch() {
                 if !should_publish_tray_gpu_update(
                     epoch,
                     epoch_now,
-                    TRAY_ACCOUNT_STATE.load(Ordering::Relaxed),
+                    TRAY_ACCOUNT_STATE.load(Ordering::Acquire),
                     crate::commands::is_sign_out_in_progress(),
                 ) {
                     last_seq = 0;
@@ -1217,7 +1282,7 @@ fn spawn_gpu_alert_watch() {
                     if !should_publish_tray_gpu_update(
                         epoch,
                         cur_epoch,
-                        TRAY_ACCOUNT_STATE.load(Ordering::Relaxed),
+                        TRAY_ACCOUNT_STATE.load(Ordering::Acquire),
                         crate::commands::is_sign_out_in_progress(),
                     ) {
                         last_seq = 0;
@@ -1232,7 +1297,7 @@ fn spawn_gpu_alert_watch() {
                         let _ = maybe_notify_os_gpu_alert_for_epoch(
                             epoch,
                             crate::commands::current_auth_epoch,
-                            || TRAY_ACCOUNT_STATE.load(Ordering::Relaxed),
+                            || TRAY_ACCOUNT_STATE.load(Ordering::Acquire),
                             crate::commands::is_sign_out_in_progress,
                             || notify_os_gpu_alert(&title, &body, &severity),
                         );
@@ -1650,7 +1715,8 @@ struct LoginUi {
     busy: bool,
     login_waiting: bool,
     code: Option<String>,
-    error: Option<(String, std::time::Instant)>,
+    /// `(operation, raw_or_wire_error, timestamp)`.
+    error: Option<(String, String, std::time::Instant)>,
 }
 
 static LOGIN_UI: Mutex<LoginUi> = Mutex::new(LoginUi {
@@ -1663,12 +1729,35 @@ static LOGIN_UI: Mutex<LoginUi> = Mutex::new(LoginUi {
 static ACCOUNT_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub(crate) const LOGIN_ITEM_ID: &str = "login";
+pub(crate) const ACCOUNTS_SUBMENU_ID: &str = "accounts";
+pub(crate) const ADD_ACCOUNT_ITEM_ID: &str = "accounts:add";
+pub(crate) const MANAGE_PROFILES_ITEM_ID: &str = "accounts:manage";
 pub(crate) const SWITCH_ACCOUNT_ITEM_ID: &str = "user_switch_account";
 pub(crate) const SIGN_OUT_ITEM_ID: &str = "user_sign_out";
 pub(crate) const JOIN_ITEM_ID: &str = "join";
+const PROFILE_ITEM_PREFIX: &str = "prof:";
 const DEVICE_ITEM_PREFIX: &str = "dev:";
 /// `inv:<invitation id>` — leave that invitation.
 const INVITE_ITEM_PREFIX: &str = "inv:";
+
+fn start_add_account_from_tray<R: Runtime>(app: &AppHandle<R>) {
+    let state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
+    if matches!(state, TRAY_ACCOUNT_SIGNED_IN | TRAY_ACCOUNT_REAUTH_REQUIRED) {
+        start_switch_account(app);
+    } else {
+        start_login(app);
+    }
+}
+
+fn open_manage_profiles_modal<R: Runtime>(app: &AppHandle<R>) {
+    raise_main_window(app);
+    let _ = app.emit("meshharbor:open-manage-profiles", ());
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.eval(
+            "window.MeshHarbor && window.MeshHarbor.openManageProfiles ? window.MeshHarbor.openManageProfiles() : (window.location.hash = '#/settings')",
+        );
+    }
+}
 
 /// `Log in…` / `Sign in…`: start a device login through the unified coordinator,
 /// open the approval page in the browser, wait for approval, and commit.
@@ -1693,12 +1782,20 @@ fn start_login<R: Runtime>(app: &AppHandle<R>) {
         ui.code = None;
         ui.error = None;
     }
+    let is_reauth = TRAY_ACCOUNT_STATE.load(Ordering::Acquire) == TRAY_ACCOUNT_REAUTH_REQUIRED;
     wake_account_watch();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let name = crate::commands::cmd_default_device_name();
+        let (server, name) = if is_reauth {
+            (String::new(), String::new())
+        } else {
+            (
+                meshharbor_node_core::desktop_state::default_server_url().unwrap_or_default(),
+                crate::commands::cmd_default_device_name(),
+            )
+        };
         let outcome =
-            match crate::commands::login_start_impl(&app, String::new(), name.clone()).await {
+            match crate::commands::login_start_impl(&app, server, name.clone()).await {
                 Ok(started) => {
                     LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).code =
                         Some(started.user_code.clone());
@@ -1725,7 +1822,7 @@ fn start_login<R: Runtime>(app: &AppHandle<R>) {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "tray: sign-in did not complete");
-                    ui.error = Some((e, std::time::Instant::now()));
+                    ui.error = Some(("sign_in".to_string(), e, std::time::Instant::now()));
                 }
             }
         }
@@ -1791,7 +1888,7 @@ fn start_switch_account<R: Runtime>(app: &AppHandle<R>) {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "tray: account switch did not complete");
-                    ui.error = Some((e, std::time::Instant::now()));
+                    ui.error = Some(("switch_account".to_string(), e, std::time::Instant::now()));
                 }
             }
         }
@@ -1824,14 +1921,15 @@ fn start_sign_out<R: Runtime>(app: &AppHandle<R>) {
             match outcome {
                 Err(error) => {
                     tracing::warn!(%error, "tray: sign-out failed");
-                    ui.error = Some((error, std::time::Instant::now()));
+                    ui.error = Some(("sign_out".to_string(), error, std::time::Instant::now()));
                 }
                 Ok(res) if res.reload_pending => {
+                    let lang = tray_i18n::current_lang();
                     let msg = res.reload_error.unwrap_or_else(|| {
-                        "Signed out locally; device service reload is still pending.".to_string()
+                        tray_i18n::signed_out_reload_pending(lang).to_string()
                     });
                     tracing::warn!(error = %msg, "tray: signed out locally with reload pending");
-                    ui.error = Some((msg, std::time::Instant::now()));
+                    ui.error = Some(("sign_out".to_string(), msg, std::time::Instant::now()));
                 }
                 Ok(_) => {
                     tracing::info!("tray: signed out");
@@ -1840,6 +1938,14 @@ fn start_sign_out<R: Runtime>(app: &AppHandle<R>) {
         }
         wake_account_watch();
     });
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TrayProfileRow {
+    profile_id: String,
+    label: String,
+    active: bool,
+    enabled: bool,
 }
 
 /// One poll's view of the account, for the account rows.
@@ -1852,14 +1958,19 @@ struct AccountView {
     sign_out_enabled: bool,
     admin_enabled: bool,
     join_enabled: bool,
-    /// Confirmed personal account enrollment (enrolled and not invited-only).
+    add_account_enabled: bool,
+    manage_profiles_enabled: bool,
+    /// Confirmed personal account enrollment (signed in and not guest/reauth).
     personal: bool,
-    /// The machine holds only invitations (no account of its own): no device
-    /// list and no admin console.
+    /// The machine holds only invitations (no account of its own): Guest Access.
     temporary: bool,
+    /// Selected personal account lost device access and must re-authenticate.
+    reauth_required: bool,
     devices: Vec<String>,
     /// (invitation id, menu text), soonest end first.
     invitations: Vec<(String, String)>,
+    /// Saved profiles rendered inside `Accounts ▸`.
+    profiles: Vec<TrayProfileRow>,
 }
 
 fn apply_account_menu_gates(
@@ -1870,23 +1981,176 @@ fn apply_account_menu_gates(
 ) {
     if sign_out_in_progress {
         view.personal = false;
+        view.reauth_required = false;
         view.devices.clear();
     }
-    view.switch_account_enabled = !busy_now && !sign_out_in_progress && view.personal;
+    view.switch_account_enabled =
+        !busy_now && !sign_out_in_progress && (view.personal || view.reauth_required);
     view.sign_out_enabled = !busy_now
         && !sign_out_in_progress
-        && (view.personal || (!view.temporary && has_vault_identity));
+        && (view.personal || view.reauth_required || (!view.temporary && has_vault_identity));
     view.admin_enabled = view.personal && !sign_out_in_progress && has_vault_identity;
+    view.add_account_enabled = !busy_now && !sign_out_in_progress;
+    view.manage_profiles_enabled = !busy_now && !sign_out_in_progress;
+    if busy_now || sign_out_in_progress {
+        for row in &mut view.profiles {
+            row.enabled = false;
+        }
+    }
 }
 
 fn tray_account_state_for(view: &AccountView) -> u8 {
-    if view.temporary {
-        TRAY_ACCOUNT_INVITED
+    if view.reauth_required {
+        TRAY_ACCOUNT_REAUTH_REQUIRED
     } else if view.personal {
-        TRAY_ACCOUNT_PERSONAL
+        TRAY_ACCOUNT_SIGNED_IN
+    } else if view.temporary {
+        TRAY_ACCOUNT_GUEST
     } else {
-        TRAY_ACCOUNT_UNKNOWN
+        TRAY_ACCOUNT_IDLE
     }
+}
+
+fn server_endpoint_label(server_url: &str, server_host: &str) -> String {
+    let trimmed_url = server_url.trim();
+    if let Ok(parsed) = tauri::Url::parse(trimmed_url)
+        && let Some(host) = parsed.host_str()
+    {
+        let host_port = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let path = parsed.path().trim_end_matches('/');
+        if !path.is_empty() {
+            return format!("{host_port}{path}");
+        }
+        return host_port;
+    }
+    server_host.trim().to_string()
+}
+
+fn short_tenant_id(tenant_id: &str) -> String {
+    let t = tenant_id.trim();
+    let count = t.chars().count();
+    if count <= 10 {
+        return t.to_string();
+    }
+    let head: String = t.chars().take(4).collect();
+    let tail: String = t
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{head}…{tail}")
+}
+
+fn profile_rows_for(
+    saved_profiles: &[crate::commands::SavedProfileSummary],
+    lang: Lang,
+    busy_ui: bool,
+) -> Vec<TrayProfileRow> {
+    let mut name_counts = std::collections::HashMap::<String, usize>::new();
+    let mut host_counts = std::collections::HashMap::<String, usize>::new();
+    let mut name_endpoint_org_counts =
+        std::collections::HashMap::<(String, String, String), usize>::new();
+
+    for p in saved_profiles {
+        let display = p
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(p.label.as_str())
+            .to_ascii_lowercase();
+        let endpoint = server_endpoint_label(&p.server_url, &p.server_host).to_ascii_lowercase();
+        let host_key = p.server_host.trim().to_ascii_lowercase();
+        let org_key = p
+            .org_name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        *name_counts.entry(display.clone()).or_insert(0) += 1;
+        if !host_key.is_empty() {
+            *host_counts.entry(host_key).or_insert(0) += 1;
+        }
+        *name_endpoint_org_counts
+            .entry((display, endpoint, org_key))
+            .or_insert(0) += 1;
+    }
+
+    saved_profiles
+        .iter()
+        .map(|p| {
+            let display = p
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(p.label.as_str());
+            let name_key = display.to_ascii_lowercase();
+            let host_key = p.server_host.trim().to_ascii_lowercase();
+            let endpoint = server_endpoint_label(&p.server_url, &p.server_host);
+            let endpoint_key = endpoint.to_ascii_lowercase();
+            let org = p
+                .org_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let org_key = org.unwrap_or("").to_ascii_lowercase();
+
+            let duplicate_name = name_counts.get(&name_key).copied().unwrap_or(0) > 1;
+            let duplicate_host =
+                !host_key.is_empty() && host_counts.get(&host_key).copied().unwrap_or(0) > 1;
+            let disambiguate = duplicate_name || duplicate_host;
+
+            let server_hint = if disambiguate && !endpoint.is_empty() {
+                Some(endpoint.as_str())
+            } else {
+                None
+            };
+            let tenant_hint = if disambiguate {
+                let duplicate_org_at_endpoint = name_endpoint_org_counts
+                    .get(&(name_key, endpoint_key, org_key))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+                let tid = p.tenant_id.trim();
+                match org {
+                    Some(org_name) if duplicate_org_at_endpoint && !tid.is_empty() => {
+                        Some(format!("{org_name} ({})", short_tenant_id(tid)))
+                    }
+                    Some(org_name) => Some(org_name.to_string()),
+                    None if !tid.is_empty() => Some(short_tenant_id(tid)),
+                    None => p
+                        .device_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                }
+            } else {
+                None
+            };
+
+            TrayProfileRow {
+                profile_id: p.profile_id.clone(),
+                label: tray_i18n::profile_menu_label_with_tenant(
+                    lang,
+                    display,
+                    server_hint,
+                    tenant_hint.as_deref(),
+                    p.active,
+                    &p.credential_state,
+                ),
+                active: p.active,
+                enabled: !p.active && !busy_ui,
+            }
+        })
+        .collect()
 }
 
 fn now_ms() -> i64 {
@@ -1949,6 +2213,57 @@ fn account_view_at_in(
     now_ms: i64,
     lang: Lang,
 ) -> AccountView {
+    account_view_at_with_profiles(
+        enrolled,
+        node,
+        peers,
+        invitations,
+        now_ms,
+        lang,
+        None,
+        None,
+        &[],
+    )
+}
+
+fn resolve_reauth_org_label(
+    reauth_org: Option<&str>,
+    node: Option<&meshharbor_localapi::NodeStatus>,
+) -> String {
+    if let Some(org) = reauth_org.map(str::trim).filter(|s| !s.is_empty()) {
+        return org.to_string();
+    }
+    if let Some(primary) = node.and_then(|n| n.orgs.iter().find(|o| o.primary)) {
+        let label = primary.label.trim();
+        if !label.is_empty() && label != "primary" {
+            return label.to_string();
+        }
+        if let Some(host) = primary
+            .server_url
+            .trim()
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .filter(|h| !h.is_empty())
+        {
+            return host.to_string();
+        }
+    }
+    String::new()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn account_view_at_with_profiles(
+    enrolled: bool,
+    node: Option<&meshharbor_localapi::NodeStatus>,
+    peers: &[meshharbor_localapi::PeerInfo],
+    invitations: Option<crate::commands::Invitations>,
+    now_ms: i64,
+    lang: Lang,
+    active_email: Option<&str>,
+    reauth_org: Option<&str>,
+    saved_profiles: &[crate::commands::SavedProfileSummary],
+) -> AccountView {
     let standby = node.is_some_and(crate::commands::is_daemon_standby);
     let daemon_enrolled = node.is_some_and(|n| {
         !n.node_id.is_empty() && n.tenant_id.as_deref().is_some_and(|t| !t.is_empty())
@@ -1965,6 +2280,10 @@ fn account_view_at_in(
     let temporary = !standby
         && (invitations.as_ref().is_some_and(|i| !i.own_account)
             || node.is_some_and(|n| !n.node_id.is_empty() && is_node_invited_only(n)));
+    let needs_reauth = node.is_some_and(crate::commands::daemon_needs_reauth);
+    let reauth_required = enrolled && !temporary && !standby && needs_reauth;
+    let personal = enrolled && !temporary && !standby && !reauth_required;
+
     let ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
     let coord_op = crate::commands::active_auth_operation();
     let shared_code = ui
@@ -1977,37 +2296,27 @@ fn account_view_at_in(
     let recent_error = ui
         .error
         .as_ref()
-        .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60))
-        .map(|(e, _)| e.clone());
+        .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_secs(60))
+        .map(|(op, e, _)| (op.clone(), e.clone()));
+    drop(ui);
+
     let status = if busy_ui {
         match &shared_code {
             Some(code) => tray_i18n::approve_in_browser(lang, code),
             None => tray_i18n::working(lang).to_string(),
         }
-    } else if let Some(e) = recent_error {
-        let mut e = e;
-        e.truncate(80);
-        tray_i18n::failed(lang, &e)
+    } else if let Some((op, e)) = recent_error {
+        let summary = tray_i18n::format_tray_error(lang, &op, &e);
+        tray_i18n::failed(lang, &summary)
     } else if !enrolled {
         tray_i18n::not_signed_in(lang).to_string()
     } else if temporary && grants.is_empty() {
         tray_i18n::invited_only(lang).to_string()
-    } else if temporary && grants.len() == 1 {
-        let g = &grants[0].1;
-        let left = tray_i18n::format_remaining(lang, g.access_until_ms, now_ms);
-        if g.inviter.is_empty() {
-            tray_i18n::temporary_device_left(lang, &left)
-        } else {
-            tray_i18n::managed_by_left(lang, &g.inviter, &left)
-        }
     } else if temporary {
-        let next = grants
-            .iter()
-            .map(|(_, g)| g.access_until_ms)
-            .min()
-            .unwrap_or(now_ms);
-        let left = tray_i18n::format_remaining(lang, next, now_ms);
-        tray_i18n::invitations_next_ends(lang, grants.len(), &left)
+        tray_i18n::guest_access_count(lang, grants.len())
+    } else if reauth_required {
+        let org = resolve_reauth_org_label(reauth_org, node);
+        tray_i18n::reauth_status_org(lang, &org)
     } else {
         match node {
             None => tray_i18n::service_not_running(lang).to_string(),
@@ -2016,11 +2325,7 @@ fn account_view_at_in(
                     .overlay_ip
                     .as_deref()
                     .unwrap_or_else(|| tray_i18n::no_address_yet(lang));
-                if n.connected {
-                    format!("{} · {ip}", n.name)
-                } else {
-                    tray_i18n::device_status_offline(lang, &n.name, ip)
-                }
+                tray_i18n::signed_in_status(lang, active_email, &n.name, ip, n.connected)
             }
         }
     };
@@ -2032,10 +2337,12 @@ fn account_view_at_in(
         (label, true)
     } else if busy_ui {
         (tray_i18n::working(lang).to_string(), false)
-    } else if enrolled && !temporary {
+    } else if reauth_required {
+        (tray_i18n::sign_in_again_ellipsis(lang).to_string(), true)
+    } else if personal {
         (tray_i18n::signed_in(lang).to_string(), false)
     } else {
-        // Signing in keeps every invitation this machine holds.
+        // Signing in keeps/parks any standalone invitations on the device.
         (tray_i18n::login_ellipsis(lang).to_string(), true)
     };
     let temp_orgs: std::collections::HashSet<&str> = node
@@ -2047,7 +2354,7 @@ fn account_view_at_in(
                 .collect()
         })
         .unwrap_or_default();
-    let mut devices: Vec<String> = if temporary || !enrolled || standby {
+    let mut devices: Vec<String> = if !personal {
         Vec::new()
     } else {
         peers
@@ -2061,54 +2368,63 @@ fn account_view_at_in(
             .collect()
     };
     devices.sort_by(|a, b| a.get(4..).cmp(&b.get(4..)));
-    let invitations = grants
-        .iter()
-        .map(|(_, g)| {
-            (
-                g.invite_id.clone(),
-                tray_i18n::leave_invite(
-                    lang,
-                    &who(g, lang),
-                    &tray_i18n::format_remaining(lang, g.access_until_ms, now_ms),
-                ),
-            )
-        })
-        .collect();
-    let personal = enrolled && !temporary && !standby;
+    let invitations = if reauth_required {
+        Vec::new()
+    } else {
+        grants
+            .iter()
+            .map(|(_, g)| {
+                (
+                    g.invite_id.clone(),
+                    tray_i18n::leave_invite(
+                        lang,
+                        &who(g, lang),
+                        &tray_i18n::format_remaining(lang, g.access_until_ms, now_ms),
+                    ),
+                )
+            })
+            .collect()
+    };
+    let profiles = profile_rows_for(saved_profiles, lang, busy_ui);
     AccountView {
         status,
         login_text,
         login_enabled,
-        switch_account_enabled: !busy_ui && personal,
+        switch_account_enabled: !busy_ui && (personal || reauth_required),
         sign_out_enabled: false,
         admin_enabled: false,
         join_enabled: !busy_ui,
+        add_account_enabled: !busy_ui,
+        manage_profiles_enabled: !busy_ui,
         personal,
         temporary,
+        reauth_required,
         devices,
         invitations,
+        profiles,
     }
 }
 
 struct AccountMenuItems<R: Runtime> {
     status: MenuItem<R>,
     login: MenuItem<R>,
-    switch_account: MenuItem<R>,
+    accounts: Submenu<R>,
     sign_out: MenuItem<R>,
     join: MenuItem<R>,
-    invites: tauri::menu::Submenu<R>,
-    devices: tauri::menu::Submenu<R>,
+    invites: Submenu<R>,
+    devices: Submenu<R>,
     open_globe: MenuItem<R>,
     admin: MenuItem<R>,
 }
 
-/// Account mode tracked by [`spawn_account_watch`] so Standby and Invited-only
-/// NEVER collapse into the same identity tuple.
+/// Account mode tracked by [`spawn_account_watch`] so Idle, Guest, SignedIn,
+/// and ReauthRequired NEVER collapse into the same identity tuple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObservedAccountMode {
-    Standby,
-    InvitedOnly,
-    Personal,
+    Idle,
+    Guest,
+    SignedIn,
+    ReauthRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2128,18 +2444,20 @@ fn observed_tray_state(
     server: &str,
     view: &AccountView,
 ) -> ObservedTrayState {
-    let mode = if view.personal {
-        ObservedAccountMode::Personal
+    let mode = if view.reauth_required {
+        ObservedAccountMode::ReauthRequired
+    } else if view.personal {
+        ObservedAccountMode::SignedIn
     } else if view.temporary {
-        ObservedAccountMode::InvitedOnly
+        ObservedAccountMode::Guest
     } else {
-        ObservedAccountMode::Standby
+        ObservedAccountMode::Idle
     };
     let invite_ids: Vec<String> = view.invitations.iter().map(|(id, _)| id.clone()).collect();
     let invitations_count = invite_ids.len();
     let attention_reason = node.and_then(|n| n.attention_reason.clone());
     let needs_reauth = node.is_some_and(crate::commands::daemon_needs_reauth);
-    if mode == ObservedAccountMode::Standby {
+    if mode == ObservedAccountMode::Idle {
         return ObservedTrayState {
             mode,
             server_url: None,
@@ -2180,7 +2498,7 @@ fn observed_tray_state(
 }
 
 /// Returns `true` when the transition changes the active account mode
-/// (e.g. Standby <-> InvitedOnly, Personal <-> Standby/InvitedOnly), changes
+/// (e.g. Idle <-> Guest, SignedIn <-> Idle/Guest/ReauthRequired), changes
 /// re-authentication attention status, or changes the personal identity
 /// (server/tenant/agent). Adding/removing a secondary invitation while the SAME
 /// personal account remains signed in returns `false` so we emit a fresh
@@ -2189,7 +2507,10 @@ fn observed_state_changed_identity(prev: &ObservedTrayState, next: &ObservedTray
     if prev.mode != next.mode || prev.needs_reauth != next.needs_reauth {
         return true;
     }
-    if next.mode == ObservedAccountMode::Personal {
+    if matches!(
+        next.mode,
+        ObservedAccountMode::SignedIn | ObservedAccountMode::ReauthRequired
+    ) {
         return prev.server_url != next.server_url
             || prev.tenant_id != next.tenant_id
             || prev.agent_id != next.agent_id;
@@ -2201,7 +2522,7 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
     let AccountMenuItems {
         status,
         login,
-        switch_account,
+        accounts,
         sign_out,
         join,
         invites,
@@ -2239,8 +2560,10 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                     let node = c.status().await.ok();
                     let peers = if node
                         .as_ref()
-                        .is_some_and(crate::commands::is_personal_access_allowed)
-                    {
+                        .is_some_and(|n| {
+                            crate::commands::is_personal_access_allowed(n)
+                                && !crate::commands::daemon_needs_reauth(n)
+                        }) {
                         c.peers().await.unwrap_or_default()
                     } else {
                         Vec::new()
@@ -2254,25 +2577,43 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 }
                 Err(_) => (None, Vec::new(), None),
             };
+            let saved_profiles = crate::commands::cmd_profiles_list().await.unwrap_or_default();
+            let active_profile = saved_profiles.iter().find(|p| p.active);
+            let active_profile_email = active_profile.and_then(|p| p.email.clone());
+            let reauth_org = active_profile.and_then(|p| {
+                p.org_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| (!p.server_host.trim().is_empty()).then(|| p.server_host.clone()))
+            });
+
             let effective_invites = daemon_invites.or(active_invites);
             let server = resolve_tray_server(enrolled, server, node.as_ref());
-            let mut view = account_view_at_in(
+            let active_device_id = node
+                .as_ref()
+                .and_then(crate::commands::active_personal_device_id);
+            let initial_email = active_profile_email.clone().or_else(|| {
+                crate::user_account::cached_email_for(Some(&server), active_device_id.as_deref())
+            });
+            let mut view = account_view_at_with_profiles(
                 enrolled,
                 node.as_ref(),
                 &peers,
                 effective_invites,
                 now_ms(),
                 lang,
+                initial_email.as_deref(),
+                reauth_org.as_deref(),
+                &saved_profiles,
             );
             let sign_out_in_progress = crate::commands::is_sign_out_in_progress();
             let busy_now = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy
                 || crate::commands::active_auth_operation().is_some();
             // Require confirmed `personal` enrollment AND matching active
             // personal `device_id` before loading or displaying a cached email
-            // — NEVER load cached email in standby or invited-only!
-            let active_device_id = node
-                .as_ref()
-                .and_then(crate::commands::active_personal_device_id);
+            // — NEVER load cached email in idle, guest, or reauthRequired!
             let has_vault_identity = if view.personal
                 && !sign_out_in_progress
                 && !node
@@ -2296,6 +2637,33 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                     );
                     view.login_text = label;
                     view.login_enabled = enabled;
+                    if let Some(n) = node.as_ref() {
+                        let resolved_email = active_profile_email.clone().or_else(|| {
+                            crate::user_account::cached_email_for(
+                                Some(&server),
+                                active_device_id.as_deref(),
+                            )
+                        });
+                        if LOGIN_UI
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .error
+                            .as_ref()
+                            .is_none_or(|(_, _, at)| at.elapsed() >= std::time::Duration::from_secs(60))
+                        {
+                            let ip = n
+                                .overlay_ip
+                                .as_deref()
+                                .unwrap_or_else(|| tray_i18n::no_address_yet(lang));
+                            view.status = tray_i18n::signed_in_status(
+                                lang,
+                                resolved_email.as_deref(),
+                                &n.name,
+                                ip,
+                                n.connected,
+                            );
+                        }
+                    }
                 }
                 crate::user_account::has_identity_for(&server, active_device_id.as_deref())
             } else {
@@ -2304,6 +2672,7 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                     .is_some_and(crate::commands::is_retired_daemon_still_alive)
                 {
                     view.personal = false;
+                    view.reauth_required = false;
                     view.devices.clear();
                 }
                 false
@@ -2326,16 +2695,17 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
             }
 
             let next_state = tray_account_state_for(&view);
-            let prev_state = TRAY_ACCOUNT_STATE.swap(next_state, Ordering::Relaxed);
+            let prev_state = TRAY_ACCOUNT_STATE.swap(next_state, Ordering::AcqRel);
             if prev_state != next_state {
+                RECORD_WATCH_WAKE.notify_one();
+                KEEP_BUSY_WATCH_WAKE.notify_one();
                 GPU_WATCH_WAKE.notify_one();
                 GPU_ALERT_WATCH_WAKE.notify_one();
             }
 
-            // Detect external identity or Standby <-> Invited-only changes
-            // (e.g. CLI `mh login` / `mh logout` / `mh join` / `mh leave`) or
-            // replacement-daemon confirmation clearing `reload_pending`, and
-            // broadcast `meshharbor:auth-changed` to the main window.
+            // Detect external identity or mode changes (CLI login/logout/join/leave,
+            // token revocation, or replacement daemon confirmation) and broadcast
+            // `meshharbor:auth-changed` to the main window.
             let reload_cleared =
                 crate::commands::reconcile_reload_pending_with_daemon(node.as_ref());
             let observed = observed_tray_state(node.as_ref(), &server, &view);
@@ -2362,13 +2732,70 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 let _ = status.set_text(&view.status);
                 let _ = login.set_text(&view.login_text);
                 let _ = login.set_enabled(view.login_enabled);
-                let _ = switch_account.set_enabled(view.switch_account_enabled);
                 let _ = sign_out.set_enabled(view.sign_out_enabled);
                 let _ = join.set_enabled(view.join_enabled);
                 let _ = devices.set_enabled(view.personal);
                 let _ = open_globe.set_enabled(view.personal);
                 let _ = admin.set_enabled(view.admin_enabled);
                 let _ = invites.set_enabled(!view.invitations.is_empty());
+
+                let profiles_changed = shown.as_ref().map(|s| &s.profiles) != Some(&view.profiles)
+                    || shown
+                        .as_ref()
+                        .map(|s| (s.add_account_enabled, s.manage_profiles_enabled))
+                        != Some((view.add_account_enabled, view.manage_profiles_enabled));
+                if profiles_changed || lang_changed {
+                    if let Ok(existing) = accounts.items() {
+                        for item in existing {
+                            let _ = accounts.remove(&item);
+                        }
+                    }
+                    if view.profiles.is_empty() {
+                        if let Ok(empty_row) = MenuItem::with_id(
+                            &app,
+                            "prof:none",
+                            tray_i18n::no_saved_accounts(lang),
+                            false,
+                            None::<&str>,
+                        ) {
+                            let _ = accounts.append(&empty_row);
+                        }
+                    } else {
+                        for row in &view.profiles {
+                            if let Ok(item) = MenuItem::with_id(
+                                &app,
+                                format!("{PROFILE_ITEM_PREFIX}{}", row.profile_id),
+                                &row.label,
+                                row.enabled,
+                                None::<&str>,
+                            ) {
+                                let _ = accounts.append(&item);
+                            }
+                        }
+                    }
+                    if let Ok(sub_sep) = PredefinedMenuItem::separator(&app) {
+                        let _ = accounts.append(&sub_sep);
+                    }
+                    if let Ok(add_item) = MenuItem::with_id(
+                        &app,
+                        ADD_ACCOUNT_ITEM_ID,
+                        tray_i18n::add_account_ellipsis(lang),
+                        view.add_account_enabled,
+                        None::<&str>,
+                    ) {
+                        let _ = accounts.append(&add_item);
+                    }
+                    if let Ok(manage_item) = MenuItem::with_id(
+                        &app,
+                        MANAGE_PROFILES_ITEM_ID,
+                        tray_i18n::manage_profiles_ellipsis(lang),
+                        view.manage_profiles_enabled,
+                        None::<&str>,
+                    ) {
+                        let _ = accounts.append(&manage_item);
+                    }
+                }
+
                 if shown.as_ref().map(|s| &s.invitations) != Some(&view.invitations) || lang_changed
                 {
                     if let Ok(items) = invites.items() {
@@ -2444,8 +2871,29 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
 mod account_tests {
     use super::*;
 
+    static LOGIN_UI_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    struct LoginUiTestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl LoginUiTestGuard {
+        fn acquire() -> Self {
+            let guard = LOGIN_UI_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()) = LoginUi::default();
+            Self(guard)
+        }
+    }
+
+    impl Drop for LoginUiTestGuard {
+        fn drop(&mut self) {
+            *LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()) = LoginUi::default();
+        }
+    }
+
     #[test]
     fn root_or_system_daemon_with_unreadable_config_still_shows_signed_in() {
+        let _guard = LoginUiTestGuard::acquire();
         let mut st: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
             "node_id": "65f000000000000000000099",
             "name": "root-workstation",
@@ -2490,7 +2938,8 @@ mod account_tests {
         };
         let v_temp = account_view_at(false, Some(&st), &[], Some(daemon_temp_invites), 0);
         assert!(v_temp.temporary);
-        assert_eq!(v_temp.login_text, "Log in…");
+        assert_eq!(v_temp.status, "Guest Access · 1");
+        assert_eq!(v_temp.login_text, "Sign in…");
         assert!(v_temp.login_enabled);
         assert_eq!(
             v_temp.invitations,
@@ -2504,6 +2953,7 @@ mod account_tests {
 
     #[test]
     fn tray_devices_hide_peers_from_temporary_orgs_and_gpu_detects_invited_only() {
+        let _guard = LoginUiTestGuard::acquire();
         let st: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
             "node_id": "65f000000000000000000099",
             "name": "my-laptop",
@@ -2576,6 +3026,7 @@ mod account_tests {
 
     #[test]
     fn gpu_poll_gate_fails_closed_until_personal_confirmed() {
+        let _guard = LoginUiTestGuard::acquire();
         let mut personal_st: meshharbor_localapi::NodeStatus =
             serde_json::from_value(serde_json::json!({
                 "node_id": "65f000000000000000000099",
@@ -2600,33 +3051,49 @@ mod account_tests {
             .unwrap();
 
         // Missing status (Err from LocalAPI) always fails closed.
-        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_UNKNOWN));
-        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_PERSONAL));
-        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_INVITED));
+        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_IDLE));
+        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_SIGNED_IN));
+        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_GUEST));
+        assert!(!gpu_poll_allowed(None, TRAY_ACCOUNT_REAUTH_REQUIRED));
 
-        // Confirmed personal node is allowed unless account watcher marked INVITED.
-        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_UNKNOWN));
-        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_PERSONAL));
-        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_INVITED));
+        // Confirmed personal node is allowed unless account watcher marked GUEST/REAUTH.
+        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_IDLE));
+        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_SIGNED_IN));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_GUEST));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_REAUTH_REQUIRED));
 
-        // Older daemon without `personal_enrolled`: fail closed while UNKNOWN,
-        // allow once account watcher confirms PERSONAL, fail closed if temporary.
+        // Older daemon without `personal_enrolled`: fail closed while IDLE,
+        // allow once account watcher confirms SIGNED_IN, fail closed if temporary or reauth.
         personal_st.personal_enrolled = None;
-        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_UNKNOWN));
-        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_PERSONAL));
-        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_INVITED));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_IDLE));
+        assert!(gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_SIGNED_IN));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_GUEST));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_REAUTH_REQUIRED));
 
         personal_st.orgs[0].temporary = true;
-        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_PERSONAL));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_SIGNED_IN));
 
         personal_st.orgs[0].temporary = false;
         personal_st.personal_enrolled = Some(false);
-        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_PERSONAL));
+        assert!(!gpu_poll_allowed(Some(&personal_st), TRAY_ACCOUNT_SIGNED_IN));
 
-        // AccountView personal flag & 3-state mapping.
+        // Recording and keep-busy background poll gates.
+        assert!(!recording_poll_allowed(TRAY_ACCOUNT_IDLE, false));
+        assert!(!recording_poll_allowed(TRAY_ACCOUNT_GUEST, false));
+        assert!(!recording_poll_allowed(TRAY_ACCOUNT_REAUTH_REQUIRED, false));
+        assert!(recording_poll_allowed(TRAY_ACCOUNT_SIGNED_IN, false));
+        assert!(!recording_poll_allowed(TRAY_ACCOUNT_SIGNED_IN, true));
+
+        assert!(!keep_busy_poll_allowed(TRAY_ACCOUNT_IDLE, false));
+        assert!(keep_busy_poll_allowed(TRAY_ACCOUNT_GUEST, false));
+        assert!(!keep_busy_poll_allowed(TRAY_ACCOUNT_REAUTH_REQUIRED, false));
+        assert!(keep_busy_poll_allowed(TRAY_ACCOUNT_SIGNED_IN, false));
+        assert!(!keep_busy_poll_allowed(TRAY_ACCOUNT_SIGNED_IN, true));
+
+        // AccountView 4-state mapping.
         let unenrolled = account_view_at(false, None, &[], None, 0);
         assert!(!unenrolled.personal);
-        assert_eq!(tray_account_state_for(&unenrolled), TRAY_ACCOUNT_UNKNOWN);
+        assert_eq!(tray_account_state_for(&unenrolled), TRAY_ACCOUNT_IDLE);
 
         let invited = account_view_at(
             true,
@@ -2639,15 +3106,16 @@ mod account_tests {
             0,
         );
         assert!(!invited.personal);
-        assert_eq!(tray_account_state_for(&invited), TRAY_ACCOUNT_INVITED);
+        assert_eq!(tray_account_state_for(&invited), TRAY_ACCOUNT_GUEST);
 
         let personal = account_view_at(true, None, &[], None, 0);
         assert!(personal.personal);
-        assert_eq!(tray_account_state_for(&personal), TRAY_ACCOUNT_PERSONAL);
+        assert_eq!(tray_account_state_for(&personal), TRAY_ACCOUNT_SIGNED_IN);
     }
 
     #[test]
     fn login_waiting_exposes_clickable_cancel_label_in_tray() {
+        let _guard = LoginUiTestGuard::acquire();
         {
             let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
             ui.busy = true;
@@ -2655,21 +3123,16 @@ mod account_tests {
             ui.code = Some("BCDFG-HJKLM".to_string());
         }
         let v = account_view_at(false, None, &[], None, 0);
-        {
-            let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
-            ui.busy = false;
-            ui.login_waiting = false;
-            ui.code = None;
-        }
         assert_eq!(v.login_text, "Waiting (BCDFG-HJKLM) · click to cancel");
         assert!(v.login_enabled, "waiting row must be clickable to cancel");
     }
 
     #[test]
     fn the_status_line_follows_the_account_like_tailscale() {
+        let _guard = LoginUiTestGuard::acquire();
         let v = account_view_at(false, None, &[], None, 0);
         assert_eq!(v.status, "Not signed in");
-        assert_eq!((v.login_text.as_str(), v.login_enabled), ("Log in…", true));
+        assert_eq!((v.login_text.as_str(), v.login_enabled), ("Sign in…", true));
         assert!(v.devices.is_empty());
         let v = account_view_at(true, None, &[], None, 0);
         assert_eq!(v.status, "MeshHarbor service is not running");
@@ -2704,15 +3167,16 @@ mod account_tests {
 
     #[test]
     fn a_temporary_device_shows_its_manager_and_time_and_no_devices() {
+        let _guard = LoginUiTestGuard::acquire();
         let t = crate::commands::Invitations {
             own_account: false,
             grants: vec![grant("aa", "Alex", 50 * 3_600_000)],
         };
         let v = account_view_at(true, None, &[], Some(t.clone()), 0);
-        assert_eq!(v.status, "Managed by Alex · 2 d 2 h left");
+        assert_eq!(v.status, "Guest Access · 1");
         assert_eq!(
             (v.login_text.as_str(), v.login_enabled),
-            ("Log in…", true),
+            ("Sign in…", true),
             "signing in keeps it"
         );
         assert!(v.temporary && v.join_enabled && v.devices.is_empty());
@@ -2732,6 +3196,7 @@ mod account_tests {
 
     #[test]
     fn several_invitations_are_listed_and_the_owners_account_stays_in_charge() {
+        let _guard = LoginUiTestGuard::acquire();
         let only = crate::commands::Invitations {
             own_account: false,
             grants: vec![
@@ -2740,7 +3205,7 @@ mod account_tests {
             ],
         };
         let v = account_view_at(true, None, &[], Some(only), 0);
-        assert_eq!(v.status, "2 invitations · next ends in 1 h 0 min");
+        assert_eq!(v.status, "Guest Access · 2");
         assert_eq!(v.invitations.len(), 2);
         // Signed in with its own account: the account rows are the owner's,
         // the invitations are still listed with their leave.
@@ -2759,6 +3224,7 @@ mod account_tests {
 
     #[test]
     fn localized_zh_cn_tray_labels_cover_account_recording_and_keep_busy() {
+        let _guard = LoginUiTestGuard::acquire();
         let v = account_view_at_in(false, None, &[], None, 0, Lang::ZhCn);
         assert_eq!(v.status, "未登录");
         assert_eq!((v.login_text.as_str(), v.login_enabled), ("登录…", true));
@@ -2768,7 +3234,7 @@ mod account_tests {
             grants: vec![grant("aa", "Alex", 50 * 3_600_000)],
         };
         let vt = account_view_at_in(true, None, &[], Some(temp), 0, Lang::ZhCn);
-        assert_eq!(vt.status, "由 Alex 管理 · 剩余 2 天 2 小时");
+        assert_eq!(vt.status, "访客访问 · 1");
         assert_eq!(
             vt.invitations,
             vec![(
@@ -2847,6 +3313,7 @@ mod account_tests {
 
     #[test]
     fn temporary_with_empty_grants_shows_invited_only_bilingual() {
+        let _guard = LoginUiTestGuard::acquire();
         let temp_empty = crate::commands::Invitations {
             own_account: false,
             grants: Vec::new(),
@@ -2854,16 +3321,17 @@ mod account_tests {
         let en = account_view_at_in(true, None, &[], Some(temp_empty.clone()), 0, Lang::En);
         assert!(en.temporary);
         assert!(!en.personal);
-        assert_eq!(en.status, "Invited-only");
+        assert_eq!(en.status, "Guest Access");
 
         let zh = account_view_at_in(true, None, &[], Some(temp_empty), 0, Lang::ZhCn);
         assert!(zh.temporary);
         assert!(!zh.personal);
-        assert_eq!(zh.status, "仅临时受邀");
+        assert_eq!(zh.status, "访客访问");
     }
 
     #[test]
     fn standby_and_signed_out_gate_personal_tray_items_cleanly() {
+        let _guard = LoginUiTestGuard::acquire();
         let standby: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
             "node_id": "",
             "name": "standby-host",
@@ -2877,8 +3345,8 @@ mod account_tests {
         .unwrap();
 
         // GPU polling must fail closed on standby.
-        assert!(!gpu_poll_allowed(Some(&standby), TRAY_ACCOUNT_PERSONAL));
-        assert!(!gpu_poll_allowed(Some(&standby), TRAY_ACCOUNT_UNKNOWN));
+        assert!(!gpu_poll_allowed(Some(&standby), TRAY_ACCOUNT_SIGNED_IN));
+        assert!(!gpu_poll_allowed(Some(&standby), TRAY_ACCOUNT_IDLE));
 
         // Standby daemon overrides stale file_enrolled=true and shows signed out.
         let mut signed_out = account_view_at(true, Some(&standby), &[], None, 0);
@@ -2920,6 +3388,7 @@ mod account_tests {
 
     #[test]
     fn watcher_state_tuple_distinguishes_standby_vs_invited_only_and_personal() {
+        let _guard = LoginUiTestGuard::acquire();
         let standby_node: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
             "node_id": "",
             "name": "box",
@@ -3006,10 +3475,10 @@ mod account_tests {
         let s_personal_1 =
             observed_tray_state(Some(&personal_node), "https://mesh.example", &personal_view_1);
 
-        // Standby and Invited-only MUST differ and MUST trigger an identity/mode change!
+        // Standby and Guest MUST differ and MUST trigger an identity/mode change!
         assert_ne!(s_standby, s_invited);
-        assert_eq!(s_standby.mode, ObservedAccountMode::Standby);
-        assert_eq!(s_invited.mode, ObservedAccountMode::InvitedOnly);
+        assert_eq!(s_standby.mode, ObservedAccountMode::Idle);
+        assert_eq!(s_invited.mode, ObservedAccountMode::Guest);
         assert_eq!(s_invited.invitations_count, 1);
         assert!(observed_state_changed_identity(&s_standby, &s_invited));
         assert!(observed_state_changed_identity(&s_invited, &s_standby));
@@ -3020,17 +3489,42 @@ mod account_tests {
         assert_ne!(s_personal_0, s_personal_1);
         assert!(!observed_state_changed_identity(&s_personal_0, &s_personal_1));
 
-        // Transitioning into daemon-reported auth_rejected triggers an identity/auth
-        // change notification so the UI immediately enters reauthRequired.
+        // Transitioning into daemon-reported auth_rejected enters ReauthRequired,
+        // clears devices, enables Sign Out + Sign in again, and triggers an
+        // identity/auth change notification.
         let mut rejected_node = personal_node.clone();
         rejected_node.connected = false;
         rejected_node.attention_reason = Some("auth_rejected".into());
-        let rejected_view = account_view_at(true, Some(&rejected_node), &[], None, 0);
+        let mut rejected_view = account_view_at_with_profiles(
+            true,
+            Some(&rejected_node),
+            &[],
+            None,
+            0,
+            Lang::En,
+            Some("alice@example.com"),
+            Some("Acme Org"),
+            &[],
+        );
+        apply_account_menu_gates(&mut rejected_view, false, false, false);
+        assert!(rejected_view.reauth_required);
+        assert!(!rejected_view.personal);
+        assert!(rejected_view.devices.is_empty());
+        assert!(rejected_view.sign_out_enabled);
+        assert_eq!(rejected_view.status, "Sign in again — Acme Org");
+        assert_eq!(rejected_view.login_text, "Sign in again…");
+        assert!(rejected_view.login_enabled);
+        assert_eq!(
+            tray_account_state_for(&rejected_view),
+            TRAY_ACCOUNT_REAUTH_REQUIRED
+        );
+
         let s_rejected = observed_tray_state(
             Some(&rejected_node),
             "https://mesh.example",
             &rejected_view,
         );
+        assert_eq!(s_rejected.mode, ObservedAccountMode::ReauthRequired);
         assert!(s_rejected.needs_reauth);
         assert_eq!(
             s_rejected.attention_reason.as_deref(),
@@ -3041,39 +3535,185 @@ mod account_tests {
     }
 
     #[test]
+    fn signed_in_status_and_accounts_submenu_rows_follow_tailscale_layout() {
+        let _guard = LoginUiTestGuard::acquire();
+        let personal_node: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000011",
+            "name": "studio-mac",
+            "version": "0.5.9",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": true,
+            "tenant_id": "65f000000000000000000001",
+            "overlay_ip": "100.64.0.15",
+            "connected": true,
+            "orgs": [{
+                "label": "Acme",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f000000000000000000001",
+                "agent_id": "65f000000000000000000011",
+                "primary": true,
+                "temporary": false,
+                "enabled": true,
+                "connected": true
+            }]
+        }))
+        .unwrap();
+        let profiles = vec![
+            crate::commands::SavedProfileSummary {
+                profile_id: "p1".into(),
+                label: "alice@example.com".into(),
+                email: Some("alice@example.com".into()),
+                tenant_id: "t1".into(),
+                org_name: Some("Acme".into()),
+                server_url: "https://mesh.example".into(),
+                server_host: "mesh.example".into(),
+                node_id: Some("n1".into()),
+                device_name: Some("studio-mac".into()),
+                overlay_ip: Some("100.64.0.15".into()),
+                credential_state: "active".into(),
+                last_used_at_ms: 200,
+                has_saved_credentials: true,
+                active: true,
+            },
+            crate::commands::SavedProfileSummary {
+                profile_id: "p2".into(),
+                label: "alice@example.com".into(),
+                email: Some("alice@example.com".into()),
+                tenant_id: "t2".into(),
+                org_name: Some("Beta".into()),
+                server_url: "https://beta.example".into(),
+                server_host: "beta.example".into(),
+                node_id: Some("n2".into()),
+                device_name: Some("studio-mac".into()),
+                overlay_ip: None,
+                credential_state: "signedOut".into(),
+                last_used_at_ms: 100,
+                has_saved_credentials: false,
+                active: false,
+            },
+        ];
+        let view = account_view_at_with_profiles(
+            true,
+            Some(&personal_node),
+            &[],
+            None,
+            0,
+            Lang::En,
+            Some("alice@example.com"),
+            Some("Acme"),
+            &profiles,
+        );
+        assert_eq!(view.status, "alice@example.com · studio-mac (100.64.0.15)");
+        assert_eq!(view.profiles.len(), 2);
+        assert!(view.profiles[0].label.starts_with("✓ alice@example.com (mesh.example)"));
+        assert!(!view.profiles[0].enabled);
+        assert!(view.profiles[1].label.contains("beta.example"));
+        assert!(view.profiles[1].label.contains("Signed out"));
+        assert!(view.profiles[1].enabled);
+    }
+
+    #[test]
+    fn accounts_submenu_disambiguates_same_email_and_host_across_tenants_and_paths() {
+        let mk = |id: &str, org: Option<&str>, tenant: &str, url: &str, host: &str| {
+            crate::commands::SavedProfileSummary {
+                profile_id: id.into(),
+                label: "alice@example.com".into(),
+                email: Some("alice@example.com".into()),
+                tenant_id: tenant.into(),
+                org_name: org.map(str::to_string),
+                server_url: url.into(),
+                server_host: host.into(),
+                node_id: Some(format!("node-{id}")),
+                device_name: Some("mac-pro".into()),
+                overlay_ip: None,
+                credential_state: "active".into(),
+                last_used_at_ms: 100,
+                has_saved_credentials: true,
+                active: id == "p1",
+            }
+        };
+
+        // Case 1: Same email AND same host, different tenants.
+        let same_host = vec![
+            mk("p1", Some("Acme"), "65f000000000000000000001", "https://mesh.example", "mesh.example"),
+            mk("p2", Some("Beta"), "65f000000000000000000002", "https://mesh.example", "mesh.example"),
+        ];
+        let rows_same_host = profile_rows_for(&same_host, Lang::En, false);
+        assert_ne!(rows_same_host[0].label, rows_same_host[1].label);
+        assert!(rows_same_host[0].label.contains("mesh.example") && rows_same_host[0].label.contains("Acme"));
+        assert!(rows_same_host[1].label.contains("mesh.example") && rows_same_host[1].label.contains("Beta"));
+
+        // Case 2: Same email AND same host, different deployment paths & no org_name.
+        let diff_paths = vec![
+            mk("p1", None, "65f000000000000000000001", "https://portal.example/acme", "portal.example"),
+            mk("p2", None, "65f000000000000000000002", "https://portal.example/beta", "portal.example"),
+        ];
+        let rows_diff_paths = profile_rows_for(&diff_paths, Lang::En, false);
+        assert_ne!(rows_diff_paths[0].label, rows_diff_paths[1].label);
+        assert!(rows_diff_paths[0].label.contains("portal.example/acme"));
+        assert!(rows_diff_paths[1].label.contains("portal.example/beta"));
+        assert!(rows_diff_paths[0].label.contains("65f0…0001"));
+        assert!(rows_diff_paths[1].label.contains("65f0…0002"));
+    }
+
+    #[test]
+    fn utf8_multibyte_tray_error_never_panics_and_never_leaks_raw_strings() {
+        let _guard = LoginUiTestGuard::acquire();
+        {
+            let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
+            ui.error = Some((
+                "record_toggle".to_string(),
+                "localapi error: this is the person-at-the-device socket — run sudo mh — 中文长错误文本测试避免字节截断崩溃中文长错误文本测试".to_string(),
+                std::time::Instant::now(),
+            ));
+        }
+        let zh = account_view_at_in(false, None, &[], None, 0, Lang::ZhCn);
+        assert!(zh.status.contains("此处无法执行此操作"));
+        assert!(!zh.status.contains("sudo"));
+        assert!(!zh.status.contains("person-at-the-device"));
+    }
+
+    #[test]
     fn late_tray_gpu_and_alert_replies_are_rejected_after_epoch_advance() {
-        // Matching epoch + personal + not signing out -> allowed.
+        // Matching epoch + signed_in + not signing out -> allowed.
         assert!(should_publish_tray_gpu_update(
             5,
             5,
-            TRAY_ACCOUNT_PERSONAL,
+            TRAY_ACCOUNT_SIGNED_IN,
             false
         ));
         // Epoch advanced (logout or switch from A to B) -> rejected!
         assert!(!should_publish_tray_gpu_update(
             5,
             6,
-            TRAY_ACCOUNT_PERSONAL,
+            TRAY_ACCOUNT_SIGNED_IN,
             false
         ));
         // Sign-out in progress -> rejected!
         assert!(!should_publish_tray_gpu_update(
             5,
             5,
-            TRAY_ACCOUNT_PERSONAL,
+            TRAY_ACCOUNT_SIGNED_IN,
             true
         ));
-        // Transitioned to invited-only or standby -> rejected!
+        // Transitioned to guest, reauthRequired, or idle -> rejected!
         assert!(!should_publish_tray_gpu_update(
             5,
             5,
-            TRAY_ACCOUNT_INVITED,
+            TRAY_ACCOUNT_GUEST,
             false
         ));
         assert!(!should_publish_tray_gpu_update(
             5,
             5,
-            TRAY_ACCOUNT_UNKNOWN,
+            TRAY_ACCOUNT_REAUTH_REQUIRED,
+            false
+        ));
+        assert!(!should_publish_tray_gpu_update(
+            5,
+            5,
+            TRAY_ACCOUNT_IDLE,
             false
         ));
     }
@@ -3081,11 +3721,11 @@ mod account_tests {
     #[test]
     fn queued_gpu_notification_rechecks_epoch_inside_blocking_closure() {
         let mut posted = 0usize;
-        // Epoch still matches + personal + not signing out -> posts once.
+        // Epoch still matches + signed_in + not signing out -> posts once.
         assert!(maybe_notify_os_gpu_alert_for_epoch(
             7,
             || 7,
-            || TRAY_ACCOUNT_PERSONAL,
+            || TRAY_ACCOUNT_SIGNED_IN,
             || false,
             || posted += 1,
         ));
@@ -3095,7 +3735,7 @@ mod account_tests {
         assert!(!maybe_notify_os_gpu_alert_for_epoch(
             7,
             || 8,
-            || TRAY_ACCOUNT_PERSONAL,
+            || TRAY_ACCOUNT_SIGNED_IN,
             || false,
             || posted += 1,
         ));
@@ -3105,7 +3745,7 @@ mod account_tests {
         assert!(!maybe_notify_os_gpu_alert_for_epoch(
             7,
             || 7,
-            || TRAY_ACCOUNT_PERSONAL,
+            || TRAY_ACCOUNT_SIGNED_IN,
             || true,
             || posted += 1,
         ));

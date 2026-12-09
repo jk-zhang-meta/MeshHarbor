@@ -25,11 +25,25 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, navigate, refreshStatus } = window.MeshHarbor;
+  const { $, invoke, show, hide, setText, on, get, appMode, isPersonalSignedIn, navigate, currentView, refreshStatus, formatGuiError } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
 
+  function epochNow() {
+    return typeof get === 'function' ? (get('authEpoch') || 0) : 0;
+  }
+
+  function isOnWelcome() {
+    return typeof currentView === 'function' && currentView() === 'welcome';
+  }
+
+  function formatErr(e, op) {
+    if (typeof formatGuiError === 'function') return formatGuiError(e, op || 'welcome');
+    return String(e && e.message ? e.message : e);
+  }
+
   function isPersonallyEnrolled(s) {
+    if (typeof appMode === 'function' && s === undefined) return appMode() === 'signedIn';
     if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
     const st = s !== undefined ? s : get('status');
     if (!st) return false;
@@ -46,6 +60,7 @@
 
   let step = 0;
   let busy = false;
+  let wlSeq = 0;
   // Keys waiting for a service restart: the app's one set, Settings' restart
   // bar included (settings.js). A local stand-in only if that is absent.
   const localPending = new Set();
@@ -103,8 +118,11 @@
   }
 
   async function loadEntries() {
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     try {
       const list = await invoke('cmd_config_entries');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
       entries = new Map((Array.isArray(list) ? list : []).map((e) => [e.key, e]));
     } catch (e) {
       console.warn('welcome: config entries unavailable', e);
@@ -181,15 +199,19 @@
   function paintDevice() {
     const s = get('status');
     const dv = get('deviceView');
+    const mode = typeof appMode === 'function' ? appMode() : null;
     const enrolled = isPersonallyEnrolled(s);
-    el('wl-dev-enrolled').hidden = !enrolled;
-    el('wl-dev-unenrolled').hidden = enrolled || (!s && !(get && get('auth')));
+    const devEnrolled = el('wl-dev-enrolled');
+    const devUnenrolled = el('wl-dev-unenrolled');
+    const devOffline = el('wl-dev-offline');
+    if (devEnrolled) devEnrolled.hidden = !enrolled;
+    if (devUnenrolled) devUnenrolled.hidden = enrolled || mode === 'booting' || (!s && !(get && get('auth')));
     if (enrolled) {
       const liveName = dv && dv.available && dv.status && dv.status.name;
       setText('wl-dev-name', liveName || (s && s.device_name) || '—');
       setText('wl-dev-server', (s && s.server_url) || '—');
     }
-    el('wl-dev-offline').hidden = !dv || dv.available;
+    if (devOffline) devOffline.hidden = !dv || dv.available;
   }
 
   function networkState() {
@@ -217,6 +239,7 @@
   function paintNetwork() {
     const btn = el('wl-btn-net-enable');
     const userBox = el('wl-net-user');
+    if (!btn || !userBox) return;
     // A Mac is two enrollments: this app talks to the per-user (capture)
     // half, and the mesh belongs to the privileged half. Offering to put THIS
     // half on the mesh as well would make the Mac two nodes.
@@ -299,10 +322,15 @@
   let filesBusy = false;
 
   async function refreshFiles() {
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     try {
-      filesView = await invoke('cmd_files_dir_view');
+      const v = await invoke('cmd_files_dir_view');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      filesView = v;
     } catch (e) {
-      filesView = { available: false, reason: String(e) };
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      filesView = { available: false, reason: formatErr(e, 'files_dir_view') };
     }
     paintFiles();
   }
@@ -313,7 +341,7 @@
     const useDefault = el('wl-btn-files-default');
     if (!v) {
       setText('wl-files-path', '…');
-      actions.hidden = true;
+      if (actions) actions.hidden = true;
       return;
     }
     if (!v.available) {
@@ -325,7 +353,7 @@
           ? t('wl.files.noteOffline', null, 'The MeshHarbor service is not running, so the folder cannot be shown or changed right now.')
           : t('ov.files.noteError', { reason }, 'Could not read the setting: ' + reason),
       );
-      actions.hidden = true;
+      if (actions) actions.hidden = true;
       return;
     }
     setText('wl-files-path', v.effective || t('wl.files.downloads', null, 'your Downloads folder'));
@@ -338,11 +366,11 @@
           'This version of the MeshHarbor service always uses your Downloads folder; updating it lets you choose.',
         ),
       );
-      actions.hidden = true;
+      if (actions) actions.hidden = true;
       return;
     }
-    actions.hidden = false;
-    useDefault.hidden = !v.configured;
+    if (actions) actions.hidden = false;
+    if (useDefault) useDefault.hidden = !v.configured;
     const suffix = v.configured && v.configured.startsWith('~')
       ? t('ov.files.perUserSuffix', null, ' (inside the profile of whoever is signed in)')
       : '';
@@ -360,17 +388,21 @@
 
   async function filesAction(run) {
     if (filesBusy) return;
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     filesBusy = true;
     say('wl-files-result', '');
     try {
       const text = await run();
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
       if (text) say('wl-files-result', text, 'ok');
     } catch (e) {
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
       // The service's own words: a refusal names the rule it applied.
-      say('wl-files-result', String(e), 'error');
+      say('wl-files-result', formatErr(e, 'files_action'), 'error');
     } finally {
       filesBusy = false;
-      await refreshFiles();
+      if (epoch === epochNow() && mySeq === wlSeq) await refreshFiles();
     }
   }
 
@@ -414,7 +446,8 @@
       loginOn ? t('common.enabledOn', null, 'On') : t('common.enabledOff', null, 'Off'),
     );
     const n = pending.size();
-    el('wl-pending').hidden = n === 0;
+    const pendingBox = el('wl-pending');
+    if (pendingBox) pendingBox.hidden = n === 0;
     if (n > 0) {
       setText(
         'wl-pending-text',
@@ -445,10 +478,12 @@
     return entry;
   }
 
-  async function waitForOverlayIp(deadlineMs) {
+  async function waitForOverlayIp(deadlineMs, epoch, mySeq) {
     const until = Date.now() + deadlineMs;
     while (Date.now() < until) {
+      if (epoch !== epochNow() || mySeq !== wlSeq) return null;
       await window.MeshHarbor.refreshDeviceView();
+      if (epoch !== epochNow() || mySeq !== wlSeq) return null;
       const dv = get('deviceView');
       const ip = dv && dv.available && dv.status && dv.status.overlay_ip;
       if (ip) return ip;
@@ -459,7 +494,7 @@
 
   /* Why no address came: the server's refusal if there is one, the link to
    * the server, else the last overlay warning in the service log. */
-  async function whyNoAddress() {
+  async function whyNoAddress(epoch, mySeq) {
     const dv = get('deviceView');
     if (!dv || !dv.available) {
       return t('wl.net.noIpServiceDown', null, 'The MeshHarbor service did not come back. Settings → Service log says why.');
@@ -478,6 +513,7 @@
     }
     try {
       const tail = await invoke('cmd_tail_log', { source: 'daemon', maxBytes: 32768 });
+      if (epoch !== epochNow() || mySeq !== wlSeq) return '';
       const lines = (tail.content || '').split('\n').filter(
         (l) => /overlay|wintun|\btun\b|netstack/i.test(l) && /\b(WARN|ERROR)\b/.test(l),
       );
@@ -491,10 +527,11 @@
     return t('wl.net.noIpTimeout', null, 'No address after a minute. Settings → Service log has the details.');
   }
 
-  async function freeSocksPort() {
+  async function freeSocksPort(epoch, mySeq) {
     let exclude = [];
     try {
       const tv = await invoke('cmd_tunnels_view');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return SOCKS_PORT_BASE;
       if (tv && tv.available) {
         exclude = (tv.routes || []).map((r) => r.route && r.route.local).filter((p) => p);
       }
@@ -506,6 +543,8 @@
 
   async function enableNetwork() {
     if (busy) return;
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     busy = true;
     paintNetwork();
     paintProgress();
@@ -514,12 +553,18 @@
     try {
       say('wl-net-result', t('wl.net.saving', null, 'Saving…'));
       if (scope === 'user') {
-        socksPort = await freeSocksPort();
+        socksPort = await freeSocksPort(epoch, mySeq);
+        if (epoch !== epochNow() || mySeq !== wlSeq) return;
         await setKey('netstack_socks_port', String(socksPort));
+        if (epoch !== epochNow() || mySeq !== wlSeq) return;
       }
       await setKey('overlay_enabled', 'true');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
 
-      const r = await restartService('welcome: private network', (text) => say('wl-net-result', text));
+      const r = await restartService('welcome: private network', (text) => {
+        if (epoch === epochNow() && mySeq === wlSeq) say('wl-net-result', text);
+      });
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
       if (r.manual) {
         outcome.network = { kind: 'afterRestart' };
         say('wl-net-result', r.message ? t('wl.savedPrefix', { msg: r.message }, 'Saved. ' + r.message) : manualRestartHint());
@@ -533,7 +578,8 @@
       }
       pending.clear();
       say('wl-net-result', t('wl.net.waitingIp', null, 'Waiting for this computer to get its address (up to a minute)…'));
-      const ip = await waitForOverlayIp(OVERLAY_WAIT_MS);
+      const ip = await waitForOverlayIp(OVERLAY_WAIT_MS, epoch, mySeq);
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
       if (ip) {
         outcome.network = { kind: 'ip', ip };
         let text = t('wl.net.connected', { ip }, 'Connected. This computer is ' + ip + ' on your private network.');
@@ -547,24 +593,35 @@
         say('wl-net-result', text, 'ok');
       } else {
         outcome.network = { kind: 'notConnected' };
-        say('wl-net-result', await whyNoAddress(), 'error');
+        const why = await whyNoAddress(epoch, mySeq);
+        if (epoch === epochNow() && mySeq === wlSeq && why) {
+          say('wl-net-result', why, 'error');
+        }
       }
     } catch (e) {
-      say('wl-net-result', t('wl.net.enableFailed', { err: e }, 'Could not turn it on: ' + e), 'error');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      say('wl-net-result', formatErr(e, 'enable_network'), 'error');
     } finally {
       busy = false;
-      await loadEntries();
-      paintNetwork();
-      paintProgress();
-      void refreshStatus();
+      if (epoch === epochNow() && mySeq === wlSeq) {
+        await loadEntries();
+        if (epoch === epochNow() && mySeq === wlSeq) {
+          paintNetwork();
+          paintProgress();
+          void refreshStatus();
+        }
+      }
     }
   }
 
   /* ── consent ─────────────────────────────────────────────────────── */
 
   async function setConsent(ask) {
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     try {
       const entry = await setKey('auto_grant_session', ask ? 'false' : 'true');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
       outcome.consent = ask ? 'ask' : 'auto';
       say(
         'wl-consent-result',
@@ -577,7 +634,8 @@
           : t('wl.consent.saved', null, 'Saved.'),
       );
     } catch (e) {
-      say('wl-consent-result', t('wl.consent.saveFailed', { err: e }, 'Could not save: ' + e), 'error');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      say('wl-consent-result', formatErr(e, 'consent_config'), 'error');
       paintConsent();
     }
   }
@@ -596,10 +654,15 @@
   async function paintAutostart(toggleId, noteId, labelId) {
     const toggle = el(toggleId);
     if (!toggle) return;
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     try {
-      autostartState = await invoke('cmd_autostart_get');
+      const res = await invoke('cmd_autostart_get');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      autostartState = res;
     } catch (e) {
-      autostartState = { supported: false, enabled: false, note: t('wl.login.unavailable', { err: e }, 'Unavailable: ' + e) };
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      autostartState = { supported: false, enabled: false, note: formatErr(e, 'autostart_get') };
     }
     toggle.checked = !!autostartState.enabled;
     toggle.disabled = !autostartState.supported;
@@ -609,8 +672,12 @@
   }
 
   async function setAutostart(enabled, resultId, toggleId, noteId, labelId) {
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     try {
-      autostartState = await invoke('cmd_autostart_set', { enabled });
+      const res = await invoke('cmd_autostart_set', { enabled });
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      autostartState = res;
       outcome.login = !!autostartState.enabled;
       say(
         resultId,
@@ -619,41 +686,56 @@
           : t('wl.login.disabledMsg', null, 'MeshHarbor no longer starts when you sign in.'),
       );
     } catch (e) {
-      say(resultId, t('wl.login.changeFailed', { err: e }, 'Could not change it: ' + e), 'error');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      say(resultId, formatErr(e, 'autostart_set'), 'error');
     }
-    await paintAutostart(toggleId, noteId, labelId);
+    if (epoch === epochNow() && mySeq === wlSeq) {
+      await paintAutostart(toggleId, noteId, labelId);
+    }
   }
 
   /* ── pending restart from the last step ──────────────────────────── */
 
   async function applyPending() {
     const btn = el('wl-btn-apply');
+    if (!btn) return;
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     btn.disabled = true;
-    const r = await restartService(
-      'welcome: ' + pending.keys().join(', '),
-      (text) => say('wl-pending-result', text),
-    );
-    if (r.manual) {
-      say('wl-pending-result', r.message ? t('wl.savedPrefix', { msg: r.message }, 'Saved. ' + r.message) : manualRestartHint());
-    } else if (r.ok) {
-      pending.clear();
-      say('wl-pending-result', t('wl.done.applied', null, 'Done — your choices are in effect.'), 'ok');
-      await loadEntries();
-      paintDone();
-    } else {
-      say('wl-pending-result', r.message || t('wl.net.notRestarted', null, 'The service was not restarted.'), 'error');
+    try {
+      const r = await restartService(
+        'welcome: ' + pending.keys().join(', '),
+        (text) => {
+          if (epoch === epochNow() && mySeq === wlSeq) say('wl-pending-result', text);
+        },
+      );
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
+      if (r.manual) {
+        say('wl-pending-result', r.message ? t('wl.savedPrefix', { msg: r.message }, 'Saved. ' + r.message) : manualRestartHint());
+      } else if (r.ok) {
+        pending.clear();
+        say('wl-pending-result', t('wl.done.applied', null, 'Done — your choices are in effect.'), 'ok');
+        await loadEntries();
+        if (epoch === epochNow() && mySeq === wlSeq) paintDone();
+      } else {
+        say('wl-pending-result', r.message || t('wl.net.notRestarted', null, 'The service was not restarted.'), 'error');
+      }
+    } finally {
+      btn.disabled = false;
     }
-    btn.disabled = false;
   }
 
   /* ── navigation ──────────────────────────────────────────────────── */
 
   async function finish() {
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     try {
       await invoke('cmd_first_run_done');
     } catch (e) {
       console.warn('welcome: could not record the finished tour', e);
     }
+    if (epoch !== epochNow() || mySeq !== wlSeq) return;
     window.MeshHarbor.welcomePending = false;
     navigate('overview');
   }
@@ -676,12 +758,16 @@
   }
 
   async function refreshWelcomePending() {
+    const epoch = epochNow();
+    const mySeq = wlSeq;
     try {
       const st = await invoke('cmd_desktop_state');
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
       window.MeshHarbor.welcomePending = !st.first_run_done;
       platform.name = st.platform || null;
       platform.macosPrivilegedHalf = !!st.macos_privileged_half;
     } catch (e) {
+      if (epoch !== epochNow() || mySeq !== wlSeq) return;
       window.MeshHarbor.welcomePending = false;
     }
   }
@@ -699,18 +785,37 @@
     // Live state keeps the visible step honest (an enrollment that lands, an
     // address that arrives while the person reads).
     const repaintActiveWelcome = () => {
-      if (window.MeshHarbor.currentView() !== 'welcome') return;
+      if (!isOnWelcome()) return;
       if (STEPS[step] === 'device') paintDevice();
       if (STEPS[step] === 'network' && !busy) paintNetwork();
     };
     on('status', repaintActiveWelcome);
     on('auth', repaintActiveWelcome);
     on('identityReset', () => {
+      wlSeq += 1;
       entries = new Map();
+      filesView = null;
+      autostartState = null;
+      outcome.network = null;
+      outcome.consent = null;
+      outcome.login = null;
+      busy = false;
+      filesBusy = false;
+      step = 0;
+      for (const slotId of [
+        'wl-net-result',
+        'wl-consent-result',
+        'wl-files-result',
+        'wl-login-result',
+        'wl-pending-result',
+        'st-autostart-result',
+      ]) {
+        say(slotId, '');
+      }
       repaintActiveWelcome();
     });
     on('deviceView', (dv) => {
-      if (window.MeshHarbor.currentView() !== 'welcome') return;
+      if (!isOnWelcome()) return;
       if (STEPS[step] === 'device') paintDevice();
       if (STEPS[step] === 'network' && !busy) setText('wl-net-state', networkState());
       // The daemon's effective folder moved (a change made elsewhere, a
@@ -729,31 +834,39 @@
       }
     });
 
-    el('wl-btn-next').addEventListener('click', () => void go(1));
-    el('wl-btn-back').addEventListener('click', () => void go(-1));
-    el('wl-btn-skip').addEventListener('click', () => void finish());
-    el('wl-btn-enroll').addEventListener('click', () => navigate('onboarding'));
-    el('wl-btn-net-enable').addEventListener('click', () => void enableNetwork());
-    el('wl-consent-ask').addEventListener('change', (ev) => void setConsent(ev.target.checked));
-    el('wl-btn-apply').addEventListener('click', () => void applyPending());
-    el('wl-login-toggle').addEventListener('change', (ev) =>
-      void setAutostart(ev.target.checked, 'wl-login-result', 'wl-login-toggle', 'wl-login-note', 'wl-login-label'),
-    );
+    const wireClick = (id, fn) => {
+      const node = el(id);
+      if (node) node.addEventListener('click', fn);
+    };
+    wireClick('wl-btn-next', () => void go(1));
+    wireClick('wl-btn-back', () => void go(-1));
+    wireClick('wl-btn-skip', () => void finish());
+    wireClick('wl-btn-enroll', () => navigate('onboarding'));
+    wireClick('wl-btn-net-enable', () => void enableNetwork());
+    const consentAsk = el('wl-consent-ask');
+    if (consentAsk) consentAsk.addEventListener('change', (ev) => void setConsent(ev.target.checked));
+    wireClick('wl-btn-apply', () => void applyPending());
+    const loginToggle = el('wl-login-toggle');
+    if (loginToggle) {
+      loginToggle.addEventListener('change', (ev) =>
+        void setAutostart(ev.target.checked, 'wl-login-result', 'wl-login-toggle', 'wl-login-note', 'wl-login-label'),
+      );
+    }
 
     // FR-84 D4's folder commands; the service's refusals shown verbatim.
-    el('wl-btn-files-open').addEventListener('click', () =>
+    wireClick('wl-btn-files-open', () =>
       filesAction(async () => {
         await invoke('cmd_open_files_dir');
         return '';
       }),
     );
-    el('wl-btn-files-change').addEventListener('click', () =>
+    wireClick('wl-btn-files-change', () =>
       filesAction(async () => {
         const r = await invoke('cmd_pick_files_dir');
         return r.cancelled ? '' : filesSavedText(r.entry, r.value);
       }),
     );
-    el('wl-btn-files-default').addEventListener('click', () =>
+    wireClick('wl-btn-files-default', () =>
       filesAction(async () => {
         const entry = await invoke('cmd_files_dir_default');
         return entry.restart_required

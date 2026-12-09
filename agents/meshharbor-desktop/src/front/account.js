@@ -11,6 +11,7 @@
     ['account-sent', 'sent'],
   ];
   let busy = false;
+  let opEpoch = 0;
 
   function clearError() {
     const error = R.$('account-error');
@@ -20,8 +21,28 @@
     }
   }
 
+  function epochNow() {
+    return R.get ? (R.get('authEpoch') || 0) : 0;
+  }
+
+  function isSignedInNow() {
+    if (typeof R.appMode === 'function') return R.appMode() === 'signedIn';
+    if (typeof R.isPersonalSignedIn === 'function') return !!R.isPersonalSignedIn();
+    return true;
+  }
+
+  function resetAccountView() {
+    opEpoch += 1;
+    busy = false;
+    choices.forEach(([key]) => {
+      const el = R.$(key);
+      if (el) el.disabled = false;
+    });
+    clearError();
+  }
+
   if (R.on) {
-    R.on('identityReset', clearError);
+    R.on('identityReset', resetAccountView);
   }
   document.addEventListener('meshharbor:view', clearError);
 
@@ -29,8 +50,9 @@
     const button = R.$(id);
     if (!button) return;
     button.addEventListener('click', async () => {
-      if (busy) return;
-      if (R.isPersonalSignedIn && !R.isPersonalSignedIn()) return;
+      if (busy || !isSignedInNow()) return;
+      const epoch = epochNow();
+      const myOp = ++opEpoch;
       busy = true;
       choices.forEach(([key]) => {
         const el = R.$(key);
@@ -40,26 +62,36 @@
       try {
         await R.invoke('cmd_open_account', { section });
       } catch (e) {
+        if (!isSignedInNow() || epoch !== epochNow() || myOp !== opEpoch) return;
         const error = R.$('account-error');
         if (error) {
           const detail =
             e && typeof e === 'object' && 'message' in e
               ? String(e.message || '').trim()
               : String(e || '').trim();
-          error.textContent = detail
-            ? t(
-                'acc.openErrorDetail',
-                { err: detail },
-                'Cannot open the account centre: ' + detail,
-              )
-            : t(
-                'acc.openError',
-                null,
-                'Cannot open the account centre. Check this device’s server URL and try again.',
-              );
+          const useNormalized =
+            typeof R.formatGuiError === 'function' &&
+            ((typeof R.parseGuiError === 'function' && !!R.parseGuiError(e)) ||
+              (typeof R.hasLeakyRawError === 'function' && R.hasLeakyRawError(detail)));
+          if (useNormalized) {
+            error.textContent = R.formatGuiError(e, 'open_account');
+          } else {
+            error.textContent = detail
+              ? t(
+                  'acc.openErrorDetail',
+                  { err: detail },
+                  'Cannot open the account centre: ' + detail,
+                )
+              : t(
+                  'acc.openError',
+                  null,
+                  'Cannot open the account centre. Check this device’s server URL and try again.',
+                );
+          }
           error.hidden = false;
         }
       } finally {
+        if (epoch !== epochNow() || myOp !== opEpoch) return;
         busy = false;
         choices.forEach(([key]) => {
           const el = R.$(key);

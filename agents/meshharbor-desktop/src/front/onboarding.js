@@ -14,11 +14,72 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, on, get, isPersonalSignedIn, navigate, currentQuery, refreshStatus } = window.MeshHarbor;
+  const {
+    $,
+    invoke,
+    on,
+    get,
+    appMode,
+    isPersonalSignedIn,
+    navigate,
+    currentView,
+    currentQuery,
+    refreshStatus,
+    formatGuiError,
+    getDefaultServerUrl,
+  } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
 
+  function epochNow() {
+    return typeof get === 'function' ? (get('authEpoch') || 0) : 0;
+  }
+
+  function formatErr(e, op) {
+    if (typeof formatGuiError === 'function') return formatGuiError(e, op || 'onboarding');
+    return String(e && e.message ? e.message : e);
+  }
+
+  function fmtLocaleDateTime(epochMs) {
+    if (!epochMs) return '';
+    if (window.MeshHarbor && typeof window.MeshHarbor.fmtLocaleDateTime === 'function') {
+      return window.MeshHarbor.fmtLocaleDateTime(epochMs);
+    }
+    const locale =
+      window.MeshHarborI18n && window.MeshHarborI18n.getLang() === 'zh-CN' ? 'zh-CN' : 'en-US';
+    try {
+      return new Date(epochMs).toLocaleString(locale);
+    } catch (_) {
+      return new Date(epochMs).toLocaleString();
+    }
+  }
+
+  function scrollBehavior() {
+    try {
+      return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'auto'
+        : 'smooth';
+    } catch (_) {
+      return 'smooth';
+    }
+  }
+
+  function shouldRefreshInvitationsNow() {
+    const view = typeof currentView === 'function' ? currentView() : 'onboarding';
+    if (view === 'onboarding') return true;
+    const mode = typeof appMode === 'function' ? appMode() : null;
+    if (mode === 'guest' || mode === 'signedIn') return true;
+    const auth = get ? get('auth') : null;
+    if (!mode && auth && (auth.phase === 'invitedOnly' || auth.phase === 'enrolled' || auth.has_invitations)) {
+      return true;
+    }
+    return false;
+  }
+
   function isPersonalNow(s) {
+    if (typeof appMode === 'function' && s === undefined) {
+      return appMode() === 'signedIn';
+    }
     if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
     const st = s !== undefined ? s : (get ? get('status') : null);
     return !!(st && (typeof st.personal_enrolled === 'boolean' ? st.personal_enrolled : st.enrolled));
@@ -267,6 +328,7 @@
   }
 
   let invitesSeq = 0;
+  let invitesInFlight = 0;
   let pendingLeaveHighlight = null;
   let progressPollTimer = null;
   let progressPollGen = 0;
@@ -288,6 +350,9 @@
   let activeLoginOpId = null;
   let switchOpSeq = 0;
   let activeSwitchOpId = null;
+  let joinOpSeq = 0;
+  let targetLoginServer = '';
+  let repaintAuthFromIntent = null;
 
   function stopProgressPoll() {
     progressPollGen += 1;
@@ -546,7 +611,7 @@
 
       const meta = document.createElement('p');
       meta.className = 'muted small inv-held-meta';
-      const when = new Date(grant.access_until_ms).toLocaleString();
+      const when = fmtLocaleDateTime(grant.access_until_ms);
       const left = fmtRemaining(grant.access_until_ms);
       meta.textContent = t(
         'ob.held.untilMeta',
@@ -692,6 +757,7 @@
       paintHeldCardResult(result, heldCardResults.get(cardKey) || null);
 
       async function runLeave() {
+        const epoch = epochNow();
         saveBtn.disabled = true;
         leave.disabled = true;
         confirmYes.disabled = true;
@@ -700,6 +766,7 @@
         result.textContent = t('ob.held.leaving', null, 'Leaving invitation…');
         try {
           const leaveRes = await invoke('cmd_leave', { inviteId: grant.invite_id || null });
+          if (epoch !== epochNow()) return;
           if (
             leaveRes &&
             typeof leaveRes === 'object' &&
@@ -763,6 +830,7 @@
           } finally {
             preserveReloadNoticeAcrossReset = false;
           }
+          if (epoch !== epochNow()) return;
           if (leaveReloadPending) {
             const curAuth = get ? get('auth') : null;
             heldReloadPendingRef = curAuth
@@ -773,6 +841,7 @@
           if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
           await refreshInvitations();
         } catch (e) {
+          if (epoch !== epochNow()) return;
           const entry = isElevationCancelledError(e)
             ? {
                 key: 'ob.invite.elevationCancelled',
@@ -781,9 +850,8 @@
                   'Administrator approval was cancelled. Approve the system prompt to grant access on this device.',
               }
             : {
-                key: 'ob.held.leaveFailed',
-                params: { err: e },
-                fallback: 'Could not leave invitation: ' + e,
+                key: null,
+                text: formatErr(e, 'leave_invite'),
               };
           heldCardResults.set(cardKey, entry);
           paintHeldCardResult(result, entry);
@@ -795,6 +863,7 @@
       }
 
       saveBtn.addEventListener('click', async () => {
+        const epoch = epochNow();
         saveBtn.disabled = true;
         leave.disabled = true;
         heldCardResults.delete(cardKey);
@@ -809,6 +878,7 @@
             features: selection(),
             expectedRevision: grant.features_revision || 0,
           });
+          if (epoch !== epochNow()) return;
           if (
             res &&
             typeof res === 'object' &&
@@ -868,6 +938,7 @@
             } finally {
               preserveReloadNoticeAcrossReset = false;
             }
+            if (epoch !== epochNow()) return;
             if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
           }
           if (featReloadPending) {
@@ -879,6 +950,7 @@
           }
           await refreshInvitations();
         } catch (e) {
+          if (epoch !== epochNow()) return;
           const entry = isElevationCancelledError(e)
             ? {
                 key: 'ob.invite.elevationCancelled',
@@ -887,9 +959,8 @@
                   'Administrator approval was cancelled. Approve the system prompt to grant access on this device.',
               }
             : {
-                key: 'ob.held.notCompleted',
-                params: { err: e },
-                fallback: 'Not fully completed: ' + e,
+                key: null,
+                text: formatErr(e, 'invite_features'),
               };
           heldCardResults.set(cardKey, entry);
           paintHeldCardResult(result, entry);
@@ -921,7 +992,7 @@
         ? target.querySelector('[data-invite-id="' + pendingLeaveHighlight + '"]')
         : null;
       if (el && typeof el.scrollIntoView === 'function') {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
       }
     }
   }
@@ -930,9 +1001,11 @@
     const target = $('held-invitations');
     if (!target) return;
     const seq = ++invitesSeq;
+    const epoch = epochNow();
+    invitesInFlight += 1;
     try {
       const held = await invoke('cmd_invitations');
-      if (seq !== invitesSeq) return;
+      if (seq !== invitesSeq || epoch !== epochNow()) return;
       lastGoodHeld = held;
       if (cleanupPendingInvites.size > 0 || heldReloadPendingState) {
         syncHeldWarnBanner();
@@ -941,14 +1014,15 @@
       }
       renderHeldList(held);
     } catch (e) {
-      if (seq !== invitesSeq) return;
+      if (seq !== invitesSeq || epoch !== epochNow()) return;
+      const errMsg = formatErr(e, 'invitations');
       // Preserve last-good invitation cards on transient refresh failure with a
       // non-destructive inline warning instead of wiping active cards.
       if (lastGoodHeld && target.children && target.children.length > 0) {
         setHeldWarn(
           'ob.held.refreshWarn',
-          { err: e },
-          'Could not refresh invitations right now (' + e + '). Showing the last loaded list.',
+          { err: errMsg },
+          'Could not refresh invitations right now (' + errMsg + '). Showing the last loaded list.',
           'refresh',
         );
         return;
@@ -957,8 +1031,10 @@
       target.replaceChildren();
       const errEl = document.createElement('p');
       errEl.className = 'error small';
-      errEl.textContent = t('ob.held.readFailed', { err: e }, 'Could not read invitations: ' + e);
+      errEl.textContent = errMsg;
       target.appendChild(errEl);
+    } finally {
+      invitesInFlight = Math.max(0, invitesInFlight - 1);
     }
   }
 
@@ -986,7 +1062,7 @@
       (previewInfo && previewInfo.from) ||
       t('ob.held.fallbackTitle', null, 'Invitation');
     const untilMs = outcome.access_until_ms || (previewInfo && previewInfo.access_until_ms) || 0;
-    const untilStr = untilMs ? new Date(untilMs).toLocaleString() : '';
+    const untilStr = untilMs ? fmtLocaleDateTime(untilMs) : '';
 
     let serviceStarted = outcome.service_started !== false;
     let serviceError = outcome.service_error || '';
@@ -1105,12 +1181,14 @@
         fixBtn.textContent = t('ob.prog.fixServiceBtn', null, 'Install & start service');
         fixBtn.addEventListener('click', async () => {
           const clickGen = progressPollGen;
+          const epoch = epochNow();
           fixBtn.disabled = true;
           fixBtn.textContent = t('ob.prog.startingService', null, 'Starting service…');
           try {
             await invoke('cmd_service_start');
             if (
               clickGen !== progressPollGen ||
+              epoch !== epochNow() ||
               box.hidden ||
               (document.body && typeof document.body.contains === 'function' && !document.body.contains(box))
             ) {
@@ -1123,12 +1201,13 @@
           } catch (e) {
             if (
               clickGen !== progressPollGen ||
+              epoch !== epochNow() ||
               box.hidden ||
               (document.body && typeof document.body.contains === 'function' && !document.body.contains(box))
             ) {
               return;
             }
-            serviceError = String(e);
+            serviceError = formatErr(e, 'service_start');
             render({ phase: 'service_error', serviceOk: false, serverOk: false, overlayOk: false });
           }
         });
@@ -1163,11 +1242,12 @@
         render({ phase: 'service_error', serviceOk: false, serverOk: false, overlayOk: false });
         return;
       }
+      const epoch = epochNow();
       let dv = null;
       try {
         dv = await invoke('cmd_device_view');
       } catch (_) {}
-      if (gen !== progressPollGen) return;
+      if (gen !== progressPollGen || epoch !== epochNow()) return;
       const serviceOk = Boolean(dv && dv.available);
       const st = serviceOk ? (dv.status || {}) : null;
       const orgs = (st && Array.isArray(st.orgs)) ? st.orgs : [];
@@ -1221,8 +1301,10 @@
   }
 
   async function prefillDeviceName() {
+    const epoch = epochNow();
     try {
       const name = await invoke('cmd_default_device_name');
+      if (epoch !== epochNow()) return;
       const el = $('device-name');
       if (el && !el.value) el.value = name;
       const joinName = $('join-device-name');
@@ -1334,7 +1416,7 @@
         await invoke('cmd_service_install', { asService: false });
         install.textContent = t('ob.form.autostartInstalled', null, 'Auto-start installed');
       } catch (e) {
-        install.textContent = t('ob.form.installFailed', { err: e }, 'Install failed: ' + e);
+        install.textContent = formatErr(e, 'service_install');
         install.disabled = false;
       }
     });
@@ -1424,6 +1506,36 @@
       box.appendChild(p2);
     }
 
+    const isApprovalStillActive = (expectedEpoch, expectedOpId, expectedKind) => {
+      if (expectedEpoch !== epochNow()) return false;
+      if (expectedKind === 'sign_in') {
+        const curOp =
+          normalizeOpId(activeLoginOpId) ??
+          normalizeOpId(localLoginApproval && localLoginApproval.opId);
+        const shared =
+          typeof window.MeshHarbor.getPendingApproval === 'function'
+            ? window.MeshHarbor.getPendingApproval()
+            : null;
+        const activeApproval =
+          localLoginApproval || (shared && shared.kind === 'sign_in' ? shared : null);
+        if (!activeApproval) return false;
+        const activeId = normalizeOpId(activeApproval.opId) ?? curOp;
+        return expectedOpId === null || activeId === expectedOpId;
+      }
+      const curOp =
+        normalizeOpId(activeSwitchOpId) ??
+        normalizeOpId(localSwitchApproval && localSwitchApproval.opId);
+      const shared =
+        typeof window.MeshHarbor.getPendingApproval === 'function'
+          ? window.MeshHarbor.getPendingApproval()
+          : null;
+      const activeApproval =
+        localSwitchApproval || (shared && shared.kind === 'switch' ? shared : null);
+      if (!activeApproval) return false;
+      const activeId = normalizeOpId(activeApproval.opId) ?? curOp;
+      return expectedOpId === null || activeId === expectedOpId;
+    };
+
     const actions = document.createElement('div');
     actions.className = 'actions';
     actions.style.marginTop = '6px';
@@ -1433,9 +1545,13 @@
       copyUrlBtn.className = 'sm';
       copyUrlBtn.textContent = t('ob.login.copyUrl', null, 'Copy link');
       copyUrlBtn.addEventListener('click', async () => {
+        const epochBefore = epochNow();
+        const opIdBefore = normalizeOpId(approval.opId);
+        const kindBefore = approval.kind;
         const ok = window.MeshHarbor.copyText
           ? await window.MeshHarbor.copyText(approval.verificationUrl)
           : false;
+        if (!isApprovalStillActive(epochBefore, opIdBefore, kindBefore)) return;
         approval.copyFeedback = ok
           ? { key: 'ob.login.copiedUrl', fallback: 'Link copied.' }
           : { key: 'ob.login.copyFailed', fallback: 'Could not copy to clipboard.' };
@@ -1449,9 +1565,13 @@
       copyCodeBtn.className = 'sm';
       copyCodeBtn.textContent = t('ob.login.copyCode', null, 'Copy code');
       copyCodeBtn.addEventListener('click', async () => {
+        const epochBefore = epochNow();
+        const opIdBefore = normalizeOpId(approval.opId);
+        const kindBefore = approval.kind;
         const ok = window.MeshHarbor.copyText
           ? await window.MeshHarbor.copyText(approval.userCode)
           : false;
+        if (!isApprovalStillActive(epochBefore, opIdBefore, kindBefore)) return;
         approval.copyFeedback = ok
           ? { key: 'ob.login.copiedCode', fallback: 'Code copied.' }
           : { key: 'ob.login.copyFailed', fallback: 'Could not copy to clipboard.' };
@@ -1488,6 +1608,9 @@
   function applyOnboardingIntent() {
     if (typeof currentQuery !== 'function') return;
     const q = currentQuery();
+    const srv = q.get('server');
+    targetLoginServer = srv !== null ? srv.trim() : '';
+    if (repaintAuthFromIntent) repaintAuthFromIntent();
     const leaveId = q.get('leave');
     const focus = q.get('focus');
     if (leaveId) {
@@ -1495,10 +1618,11 @@
       void refreshInvitations();
       return;
     }
+    const behavior = scrollBehavior();
     if (focus === 'login') {
       const card = $('login-card');
       if (card && !card.hidden && typeof card.scrollIntoView === 'function') {
-        card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        card.scrollIntoView({ behavior, block: 'start' });
       }
       const btn = $('btn-login');
       if (btn && typeof btn.focus === 'function') btn.focus();
@@ -1506,21 +1630,22 @@
       const input = $('join-code');
       if (input && typeof input.focus === 'function') input.focus();
       const card = $('join-card');
-      if (card && typeof card.scrollIntoView === 'function') {
-        card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (card && !card.hidden && typeof card.scrollIntoView === 'function') {
+        card.scrollIntoView({ behavior, block: 'start' });
       }
     } else if (focus === 'held') {
       const card = $('held-card') || $('held-invitations');
       if (card && typeof card.scrollIntoView === 'function') {
-        card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        card.scrollIntoView({ behavior, block: 'start' });
       }
     }
   }
 
   document.addEventListener('DOMContentLoaded', () => {
     void prefillDeviceName();
-    void refreshInvitations();
-    $('refresh-invitations').addEventListener('click', refreshInvitations);
+    if (shouldRefreshInvitationsNow()) void refreshInvitations();
+    const refreshInvBtn = $('refresh-invitations');
+    if (refreshInvBtn) refreshInvBtn.addEventListener('click', refreshInvitations);
 
     const loginBtn = $('btn-login');
     const switchBtn = $('btn-switch-account');
@@ -1577,7 +1702,7 @@
       reauthMode = hasPersonalEnrollment && needsReauth;
 
       const loginCard = $('login-card');
-      if (loginCard) loginCard.hidden = personal && !needsReauth;
+      if (loginCard) loginCard.hidden = personal && !needsReauth && !targetLoginServer;
       const note = $('login-reenroll-note');
       if (note) note.hidden = !reauthMode;
       const nameField = $('login-device-name-field');
@@ -1597,6 +1722,7 @@
         joinName.value = st.device_name;
       }
     }
+    repaintAuthFromIntent = () => paintAuthAndStatus();
 
     on('identityReset', () => {
       stopProgressPoll();
@@ -1604,14 +1730,20 @@
       activeLoginOpId = null;
       switchOpSeq += 1;
       activeSwitchOpId = null;
+      joinOpSeq += 1;
+      invitesSeq += 1;
       loginWaiting = false;
       switchWaiting = false;
+      targetLoginServer = '';
       if (loginBtn) loginBtn.disabled = false;
       if (switchBtn) switchBtn.disabled = false;
       enrollResultState = null;
+      joinFeedbackState = null;
       lastJoinProgressRepaint = null;
       localLoginApproval = null;
       localSwitchApproval = null;
+      lastGoodHeld = null;
+      pendingLeaveHighlight = null;
       heldCardResults.clear();
       if (!preserveReloadNoticeAcrossReset) {
         heldReloadPendingState = null;
@@ -1622,10 +1754,52 @@
       if (res) { res.hidden = true; res.replaceChildren(); }
       const prog = $('join-progress');
       if (prog) { prog.hidden = true; prog.replaceChildren(); }
+      const jp = $('join-pending');
+      if (jp) { jp.hidden = true; jp.replaceChildren(); }
+      paintJoinFeedback();
+      const jc = $('join-code');
+      if (jc) jc.value = '';
+      const dn = $('device-name');
+      if (dn) dn.value = '';
+      const jb = $('btn-join');
+      if (jb) {
+        jb.disabled = false;
+        jb.textContent = t('ob.join.checkBtn', null, 'Review invitation');
+      }
       paintPendingApprovals();
       paintAuthAndStatus();
-      void refreshInvitations();
+      if (shouldRefreshInvitationsNow()) {
+        void refreshInvitations();
+      } else {
+        setHeldWarn('');
+        const heldEl = $('held-invitations');
+        if (heldEl) heldEl.replaceChildren();
+      }
     });
+
+    function maybeAutoRefreshInvitations(snap) {
+      const modeNow = typeof appMode === 'function' ? appMode() : null;
+      const st = get ? get('status') : null;
+      const guestLegacy =
+        !modeNow && st && st.personal_enrolled === false && (st.enrolled || st.has_invitations);
+      const invCount = snap
+        ? snap.invitations_count !== undefined && snap.invitations_count !== null
+          ? snap.invitations_count
+          : snap.guest_invite_count
+        : null;
+      const hasInvitesHint =
+        modeNow === 'guest' ||
+        guestLegacy ||
+        (!modeNow && snap && (snap.phase === 'invitedOnly' || snap.has_invitations)) ||
+        Boolean(
+          snap &&
+            (snap.has_invitations ||
+              (typeof invCount === 'number' && invCount > 0)),
+        );
+      if (hasInvitesHint && !lastGoodHeld && invitesInFlight === 0) {
+        void refreshInvitations();
+      }
+    }
 
     on('auth', (snap) => {
       const snapOpId =
@@ -1664,8 +1838,12 @@
       }
       paintAuthAndStatus();
       paintPendingApprovals();
+      maybeAutoRefreshInvitations(snap);
     });
-    on('status', (s) => paintAuthAndStatus(s));
+    on('status', (s) => {
+      paintAuthAndStatus(s);
+      maybeAutoRefreshInvitations(null);
+    });
 
     on('deviceView', () => {
       // Keep live status pills on held cards fresh without rebuilding open editors.
@@ -1693,6 +1871,7 @@
         const s = get ? get('status') : null;
         const deviceName = (s && s.device_name) || '';
         const mySeq = ++switchOpSeq;
+        const epoch = epochNow();
         activeSwitchOpId = null;
         let opId = null;
         switchBtn.disabled = true;
@@ -1700,7 +1879,7 @@
         try {
           const started = await invoke('cmd_switch_account_start', { deviceName });
           opId = normalizeOpId(started && started.op_id);
-          if (mySeq !== switchOpSeq) {
+          if (mySeq !== switchOpSeq || epoch !== epochNow()) {
             if (opId !== null) void invoke('cmd_login_cancel', { opId }).catch(() => {});
             return;
           }
@@ -1721,7 +1900,7 @@
           paintSwitchCard();
           const waitPayload = opId !== null ? { deviceName, opId } : { deviceName };
           const snap = await invoke('cmd_switch_account_wait', waitPayload);
-          if (mySeq !== switchOpSeq || (opId !== null && activeSwitchOpId !== opId)) {
+          if (mySeq !== switchOpSeq || epoch !== epochNow() || (opId !== null && activeSwitchOpId !== opId)) {
             return;
           }
           localSwitchApproval = null;
@@ -1750,18 +1929,14 @@
             '';
           showSwitched(who);
         } catch (e) {
-          if (mySeq !== switchOpSeq || (opId !== null && activeSwitchOpId !== opId)) {
+          if (mySeq !== switchOpSeq || epoch !== epochNow() || (opId !== null && activeSwitchOpId !== opId)) {
             return;
           }
           localSwitchApproval = null;
           activeSwitchOpId = null;
           paintPendingApprovals();
           if (!String(e || '').toLowerCase().includes('cancel')) {
-            showErrorKey(
-              'sb.account.switchFailed',
-              { err: e },
-              'Could not switch account: ' + e,
-            );
+            showError(formatErr(e, 'switch'));
           }
         } finally {
           if (mySeq === switchOpSeq) {
@@ -1781,6 +1956,9 @@
         stopProgressPoll();
       }
     });
+    if (typeof currentView === 'function' && currentView() === 'onboarding') {
+      applyOnboardingIntent();
+    }
 
     // Keep countdowns fresh every 60s when viewing onboarding.
     setInterval(() => {
@@ -1803,21 +1981,48 @@
         return;
       }
       const nameEl = $('device-name');
-      const deviceName = ((nameEl && nameEl.value) || '').trim();
-      if (!reauthMode && !deviceName) {
+      let deviceName = ((nameEl && nameEl.value) || '').trim();
+      if (!reauthMode && !targetLoginServer && !deviceName) {
         showErrorKey('ob.login.fillDeviceName', null, 'Fill in the device name first.');
         return;
       }
       const wasReauth = reauthMode;
       const mySeq = ++loginOpSeq;
+      const epoch = epochNow();
       activeLoginOpId = null;
       let opId = null;
+      const q = typeof currentQuery === 'function' ? currentQuery() : null;
+      const qServer = q && typeof q.get === 'function' ? String(q.get('server') || '').trim() : '';
+      const defaultSrv = typeof getDefaultServerUrl === 'function' ? getDefaultServerUrl() : '';
+      const profiles =
+        typeof window.MeshHarbor.savedProfiles === 'function' ? window.MeshHarbor.savedProfiles() : [];
+      const activeProf =
+        profiles.find((p) => p && (p.active || p.is_active)) ||
+        profiles.find((p) => p && p.credential_state === 'reauthRequired') ||
+        null;
+      const stNow = get ? get('status') : null;
+      const authNow = get ? get('auth') : null;
+      const reauthServer =
+        (activeProf && typeof activeProf.server_url === 'string' && activeProf.server_url.trim()) ||
+        (authNow && typeof authNow.server_url === 'string' && authNow.server_url.trim()) ||
+        (authNow && authNow.account && typeof authNow.account.server_url === 'string' && authNow.account.server_url.trim()) ||
+        (stNow && typeof stNow.server_url === 'string' && stNow.server_url.trim()) ||
+        '';
+      const server = targetLoginServer || qServer || (wasReauth ? reauthServer : defaultSrv) || '';
       loginBtn.disabled = true;
       loginBtn.textContent = t('ob.login.starting', null, 'Starting…');
+      if (!deviceName) {
+        const preferredName = (activeProf && activeProf.device_name) || (stNow && stNow.device_name) || '';
+        deviceName =
+          typeof window.MeshHarbor.resolveDeviceName === 'function'
+            ? await window.MeshHarbor.resolveDeviceName(preferredName, { reauth: wasReauth })
+            : preferredName || (await invoke('cmd_default_device_name').catch(() => '')) || 'this-device';
+        if (mySeq !== loginOpSeq || epoch !== epochNow()) return;
+      }
       try {
-        const started = await invoke('cmd_login_start', { server: '', deviceName });
+        const started = await invoke('cmd_login_start', { server, deviceName });
         opId = normalizeOpId(started && started.op_id);
-        if (mySeq !== loginOpSeq) {
+        if (mySeq !== loginOpSeq || epoch !== epochNow()) {
           if (opId !== null) void invoke('cmd_login_cancel', { opId }).catch(() => {});
           return;
         }
@@ -1838,7 +2043,7 @@
         paintLoginBtn();
         const waitPayload = opId !== null ? { deviceName, opId } : { deviceName };
         const s = await invoke('cmd_login_wait', waitPayload);
-        if (mySeq !== loginOpSeq || (opId !== null && activeLoginOpId !== opId)) {
+        if (mySeq !== loginOpSeq || epoch !== epochNow() || (opId !== null && activeLoginOpId !== opId)) {
           return;
         }
         localLoginApproval = null;
@@ -1854,14 +2059,14 @@
         if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
         void refreshInvitations();
       } catch (e) {
-        if (mySeq !== loginOpSeq || (opId !== null && activeLoginOpId !== opId)) {
+        if (mySeq !== loginOpSeq || epoch !== epochNow() || (opId !== null && activeLoginOpId !== opId)) {
           return;
         }
         localLoginApproval = null;
         activeLoginOpId = null;
         paintPendingApprovals();
         if (!String(e).includes('sign-in cancelled')) {
-          showErrorKey('ob.login.failed', { err: e }, 'Sign-in failed: ' + e);
+          showError(formatErr(e, 'login'));
         }
       } finally {
         if (mySeq === loginOpSeq) {
@@ -1928,11 +2133,14 @@
       ).trim();
 
       const box = $('join-pending');
+      const myJoinSeq = ++joinOpSeq;
+      const epoch = epochNow();
       joinBtn.disabled = true;
       joinBtn.textContent = t('ob.join.checking', null, 'Checking…');
       let p;
       try {
         p = await invoke('cmd_join_preview', { code });
+        if (myJoinSeq !== joinOpSeq || epoch !== epochNow()) return;
         if (!p.features_supported) {
           showJoinFeedback(
             'error',
@@ -1945,12 +2153,8 @@
           return;
         }
       } catch (e) {
-        showJoinFeedback(
-          'error',
-          'ob.join.checkFailed',
-          { err: e },
-          'Could not check the code: ' + e,
-        );
+        if (myJoinSeq !== joinOpSeq || epoch !== epochNow()) return;
+        showJoinFeedback('error', formatErr(e, 'join_preview'));
         joinBtn.disabled = false;
         joinBtn.textContent = t('ob.join.checkBtn', null, 'Review invitation');
         return;
@@ -1983,7 +2187,7 @@
       addKv(t('ob.join.kvInviter', null, 'Invited by'), p.inviter || p.from || '—', false);
       if (p.org) addKv(t('ob.join.kvOrg', null, 'Organization'), p.org, false);
       if (p.server) addKv(t('ob.join.kvServer', null, 'Server'), p.server, true);
-      const until = new Date(p.access_until_ms).toLocaleString();
+      const until = fmtLocaleDateTime(p.access_until_ms);
       const left = fmtRemaining(p.access_until_ms);
       addKv(
         t('ob.join.kvUntil', null, 'Valid for'),
@@ -2040,6 +2244,7 @@
       };
       cancel.addEventListener('click', reset);
       accept.addEventListener('click', async () => {
+        const acceptEpoch = epochNow();
         accept.disabled = true;
         cancel.disabled = true;
         accept.textContent = t('ob.join.joining', null, 'Joining…');
@@ -2050,6 +2255,7 @@
             features: selection(),
             server: p.server || null,
           });
+          if (myJoinSeq !== joinOpSeq || acceptEpoch !== epochNow()) return;
           reset();
           if (joinInput) joinInput.value = '';
           if (!window.MeshHarbor.currentView || window.MeshHarbor.currentView() === 'onboarding') {
@@ -2060,6 +2266,7 @@
           if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
           void refreshInvitations();
         } catch (e) {
+          if (myJoinSeq !== joinOpSeq || acceptEpoch !== epochNow()) return;
           reset();
           if (isElevationCancelledError(e)) {
             showJoinFeedback(
@@ -2069,7 +2276,7 @@
               'Administrator approval was cancelled. Approve the system prompt to grant access on this device.',
             );
           } else {
-            showJoinFeedback('error', 'ob.join.failed', { err: e }, 'Could not join: ' + e);
+            showJoinFeedback('error', formatErr(e, 'join'));
           }
         }
       });

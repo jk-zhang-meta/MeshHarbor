@@ -17,7 +17,21 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, fmtBytes } = window.MeshHarbor;
+  const {
+    $,
+    invoke,
+    show,
+    hide,
+    setText,
+    fmtBytes,
+    on,
+    get,
+    appMode,
+    isPersonalSignedIn,
+    formatGuiError,
+    hasLeakyRawError,
+    parseGuiError,
+  } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
 
@@ -77,18 +91,59 @@
         )
       : t('rec.last.didNotStart', null, 'The last recording did not start');
     const why = last.reason === 'requested' ? '' : ' — ' + describeEnding(last.reason);
-    const detail = last.detail ? ' (' + last.detail + ')' : '';
+    const rawDetail = last.detail ? String(last.detail).trim() : '';
+    let detail = '';
+    if (rawDetail) {
+      const isStructured = typeof parseGuiError === 'function' && !!parseGuiError(rawDetail);
+      const isLeaky =
+        (typeof hasLeakyRawError === 'function' && hasLeakyRawError(rawDetail)) ||
+        /[\\/]|\bos error\b|\berror\b|failed|denied|errno/i.test(rawDetail);
+      if (isStructured) {
+        detail = ' (' + errorText(rawDetail, 'recordings') + ')';
+      } else if (!isLeaky && (last.reason === 'requested' || last.reason === 'host_stopped')) {
+        detail = ' (' + rawDetail + ')';
+      }
+    }
     return head + why + detail + '.';
   }
 
   function fmtWhen(rfc3339) {
     if (!rfc3339) return '—';
     const d = new Date(rfc3339);
-    return Number.isNaN(d.getTime()) ? String(rfc3339) : d.toLocaleString();
+    if (Number.isNaN(d.getTime())) return String(rfc3339);
+    if (window.MeshHarbor && typeof window.MeshHarbor.fmtLocaleDateTime === 'function') {
+      return window.MeshHarbor.fmtLocaleDateTime(d);
+    }
+    const locale =
+      window.MeshHarborI18n && window.MeshHarborI18n.getLang() === 'zh-CN' ? 'zh-CN' : 'en-US';
+    return d.toLocaleString(locale);
   }
 
-  function errorText(e) {
+  function errorText(e, op) {
+    if (typeof formatGuiError === 'function') return formatGuiError(e, op || 'recordings');
     return String(e && e.message ? e.message : e);
+  }
+
+  function safeReasonText(reason, op) {
+    if (!reason) return '';
+    const s = String(reason).trim();
+    if (
+      (typeof parseGuiError === 'function' && parseGuiError(s)) ||
+      (typeof hasLeakyRawError === 'function' && hasLeakyRawError(s))
+    ) {
+      return errorText(s, op);
+    }
+    return s;
+  }
+
+  function isSignedInNow() {
+    if (typeof appMode === 'function') return appMode() === 'signedIn';
+    if (typeof isPersonalSignedIn === 'function') return !!isPersonalSignedIn();
+    return true;
+  }
+
+  function epochNow() {
+    return typeof get === 'function' ? (get('authEpoch') || 0) : 0;
   }
 
   /* ── state ──────────────────────────────────────────────────────── */
@@ -97,12 +152,62 @@
   let inFlight = 0; // refreshes outstanding — a count, not a flag (FR-84 D1)
   let lastRefreshAt = 0;
   let busy = false; // a start / stop / folder change in flight
+  let busyOpSeq = 0;
+  let remoteOpSeq = 0;
+  let refreshOpSeq = 0;
   let pendingDelete = null; // the name whose Delete was clicked once
   const rows = new Map(); // name → { tr, cells, del }
 
   function visible() {
     const s = $('view-recordings');
     return !!s && !s.hidden;
+  }
+
+  function resetRecordingsState() {
+    busyOpSeq += 1;
+    remoteOpSeq += 1;
+    refreshOpSeq += 1;
+    inFlight = 0;
+    lastGood = null;
+    lastRefreshAt = 0;
+    busy = false;
+    remoteBusy = false;
+    pendingDelete = null;
+    canEdit = false;
+    for (const row of rows.values()) {
+      if (row.tr && typeof row.tr.remove === 'function') row.tr.remove();
+    }
+    rows.clear();
+    const body = $('rec-body');
+    if (body) body.replaceChildren();
+    const table = $('rec-table');
+    if (table) table.hidden = true;
+    const empty = $('rec-empty');
+    if (empty) empty.hidden = false;
+    const en = $('rec-remote-enabled');
+    if (en) { en.checked = false; en.disabled = true; }
+    const au = $('rec-remote-audio');
+    if (au) { au.checked = false; au.disabled = true; }
+    for (const id of [
+      'rec-remote',
+      'rec-banner',
+      'rec-live',
+      'rec-unavailable',
+      'rec-system-audio-unavailable',
+      'rec-last',
+      'rec-folder-note',
+      'rec-folder-reason',
+      'rec-remote-audio-unavailable',
+      'rec-remote-error',
+      'rec-error',
+      'rec-folder-error',
+      'rec-list-error',
+    ]) {
+      const el = $(id);
+      if (el) hide(el);
+    }
+    setText('rec-folder', '—');
+    setControlsEnabled(false);
   }
 
   function isActive(view) {
@@ -161,10 +266,11 @@
     const why = $('rec-unavailable');
     if (!can && !rec) {
       const noReason = t('rec.noReasonGiven', null, 'no reason given');
+      const safeWhy = safeReasonText(st.unavailable_reason, 'recordings') || noReason;
       why.textContent = t(
         'rec.unavailable',
-        { reason: st.unavailable_reason || noReason },
-        'Recording is not available here: ' + (st.unavailable_reason || 'no reason given') + '.',
+        { reason: safeWhy },
+        'Recording is not available here: ' + safeWhy + '.',
       );
       show(why);
     } else {
@@ -221,10 +327,11 @@
     $('rec-folder-open').disabled = false;
     const reason = $('rec-folder-reason');
     if (listing.folder_reason) {
+      const safeReason = safeReasonText(listing.folder_reason, 'recordings');
       reason.textContent = t(
         'rec.folderReason',
-        { reason: listing.folder_reason },
-        'Not the usual folder: ' + listing.folder_reason + '.',
+        { reason: safeReason },
+        'Not the usual folder: ' + safeReason + '.',
       );
       show(reason);
     } else {
@@ -239,7 +346,7 @@
   function renderRemote(view) {
     const card = $('rec-remote');
     const g = view.remote;
-    if (!g) {
+    if (!isSignedInNow() || !g) {
       hide(card);
       return;
     }
@@ -272,18 +379,25 @@
     }
   }
 
-  async function setRemote(key, on) {
+  async function setRemote(key, onVal) {
+    if (!isSignedInNow()) return;
+    const epoch = epochNow();
+    const myOp = ++remoteOpSeq;
     remoteBusy = true;
     hide($('rec-remote-error'));
     try {
-      await invoke('cmd_config_set', { key, value: on ? 'true' : 'false' });
+      await invoke('cmd_config_set', { key, value: onVal ? 'true' : 'false' });
     } catch (e) {
+      if (!isSignedInNow() || epoch !== epochNow() || myOp !== remoteOpSeq) return;
       const el = $('rec-remote-error');
-      el.textContent = errorText(e);
-      show(el);
+      if (el) {
+        el.textContent = errorText(e, 'recordings_remote');
+        show(el);
+      }
     } finally {
+      if (epoch !== epochNow() || myOp !== remoteOpSeq) return;
       remoteBusy = false;
-      await refresh({ force: true });
+      if (isSignedInNow()) await refresh({ force: true });
     }
   }
 
@@ -329,21 +443,28 @@
 
   function askEngine() {
     const editor = window.MeshHarborEditor;
-    if (!editor) return;
+    if (!editor || !isSignedInNow()) return;
+    const epoch = epochNow();
     void editor.engineAvailable().then((ok) => {
+      if (!isSignedInNow() || epoch !== epochNow()) return;
       canEdit = ok;
       for (const row of rows.values()) row.edit.hidden = !ok;
     });
   }
 
   async function editRecording(name) {
+    if (!isSignedInNow()) return;
+    const epoch = epochNow();
     hide($('rec-list-error'));
     try {
       await window.MeshHarborEditor.open(name);
     } catch (e) {
+      if (!isSignedInNow() || epoch !== epochNow()) return;
       const el = $('rec-list-error');
-      el.textContent = errorText(e);
-      show(el);
+      if (el) {
+        el.textContent = errorText(e, 'recording_edit');
+        show(el);
+      }
     }
   }
 
@@ -399,6 +520,10 @@
   }
 
   function render(view) {
+    if (!isSignedInNow()) {
+      resetRecordingsState();
+      return;
+    }
     const banner = $('rec-banner');
     if (!view || !view.available) {
       const why = view && view.reason ? view.reason : t('rec.bannerNoAnswer', null, 'the device service did not answer');
@@ -431,21 +556,29 @@
   /* ── refresh ────────────────────────────────────────────────────── */
 
   async function refresh(opts) {
+    if (!isSignedInNow()) return;
     const force = !!(opts && opts.force);
     if (!force && (!visible() || inFlight > 0)) return;
+    const epoch = epochNow();
+    const myRefresh = refreshOpSeq;
     inFlight += 1;
     lastRefreshAt = Date.now();
     try {
-      render(await invoke('cmd_recordings_view'));
+      const view = await invoke('cmd_recordings_view');
+      if (!isSignedInNow() || epoch !== epochNow() || myRefresh !== refreshOpSeq) return;
+      render(view);
     } catch (e) {
-      render({ available: false, reason: errorText(e) });
+      if (!isSignedInNow() || epoch !== epochNow() || myRefresh !== refreshOpSeq) return;
+      render({ available: false, reason: errorText(e, 'recordings_view') });
     } finally {
-      inFlight -= 1;
+      if (epoch === epochNow() && myRefresh === refreshOpSeq) {
+        inFlight = Math.max(0, inFlight - 1);
+      }
     }
   }
 
   function tick() {
-    if (!visible() || inFlight > 0) return;
+    if (!isSignedInNow() || !visible() || inFlight > 0) return;
     const period = isActive(lastGood) ? 1000 : 5000;
     if (Date.now() - lastRefreshAt >= period) void refresh();
   }
@@ -453,7 +586,9 @@
   /* ── actions ────────────────────────────────────────────────────── */
 
   async function withBusy(errorId, label, fn) {
-    if (busy) return;
+    if (busy || !isSignedInNow()) return;
+    const epoch = epochNow();
+    const myOp = ++busyOpSeq;
     busy = true;
     hide($(errorId));
     const btn = label && $(label.id);
@@ -463,13 +598,18 @@
     try {
       await fn();
     } catch (e) {
-      const el = $(errorId);
-      el.textContent = errorText(e);
-      show(el);
+      if (isSignedInNow() && epoch === epochNow() && myOp === busyOpSeq) {
+        const el = $(errorId);
+        if (el) {
+          el.textContent = errorText(e, 'recordings');
+          show(el);
+        }
+      }
     } finally {
+      if (epoch !== epochNow() || myOp !== busyOpSeq) return;
       if (btn) btn.textContent = before;
       busy = false;
-      await refresh({ force: true });
+      if (isSignedInNow()) await refresh({ force: true });
     }
   }
 
@@ -508,75 +648,119 @@
   }
 
   async function openRecording(name, reveal) {
+    if (!isSignedInNow()) return;
+    const epoch = epochNow();
     hide($('rec-list-error'));
     try {
       await invoke('cmd_recording_open', { name, reveal });
     } catch (e) {
+      if (!isSignedInNow() || epoch !== epochNow()) return;
       const el = $('rec-list-error');
-      el.textContent = errorText(e);
-      show(el);
+      if (el) {
+        el.textContent = errorText(e, 'recording_open');
+        show(el);
+      }
     }
   }
 
   async function openFolder() {
+    if (!isSignedInNow()) return;
+    const epoch = epochNow();
     hide($('rec-folder-error'));
     try {
       await invoke('cmd_recording_open', { name: null, reveal: false });
     } catch (e) {
+      if (!isSignedInNow() || epoch !== epochNow()) return;
       const el = $('rec-folder-error');
-      el.textContent = errorText(e);
-      show(el);
+      if (el) {
+        el.textContent = errorText(e, 'recording_open');
+        show(el);
+      }
     }
   }
 
   // Two clicks, no modal: the first arms the button for 4 s.
   async function deleteRecording(name) {
+    if (!isSignedInNow()) return;
     if (pendingDelete !== name) {
       pendingDelete = name;
       if (lastGood) renderList(lastGood);
+      const epoch = epochNow();
       setTimeout(() => {
-        if (pendingDelete === name) {
+        if (pendingDelete === name && epoch === epochNow()) {
           pendingDelete = null;
-          if (lastGood) renderList(lastGood);
+          if (lastGood && isSignedInNow()) renderList(lastGood);
         }
       }, 4000);
       return;
     }
+    const epoch = epochNow();
     pendingDelete = null;
     hide($('rec-list-error'));
     try {
       await invoke('cmd_recording_delete', { name });
     } catch (e) {
+      if (!isSignedInNow() || epoch !== epochNow()) return;
       const el = $('rec-list-error');
-      el.textContent = errorText(e);
-      show(el);
+      if (el) {
+        el.textContent = errorText(e, 'recording_delete');
+        show(el);
+      }
     }
-    await refresh({ force: true });
+    if (isSignedInNow() && epoch === epochNow()) await refresh({ force: true });
   }
 
   /* ── boot ───────────────────────────────────────────────────────── */
 
   function boot() {
-    $('rec-start').addEventListener('click', () => void start());
-    $('rec-stop').addEventListener('click', () => void stop());
-    $('rec-folder-change').addEventListener('click', () => void changeFolder());
-    $('rec-folder-default').addEventListener('click', () => void useDefaultFolder());
-    $('rec-folder-open').addEventListener('click', () => void openFolder());
-    $('rec-remote-enabled').addEventListener('change', (ev) => {
-      void setRemote('record_remote_enabled', ev.target.checked);
-    });
-    $('rec-remote-audio').addEventListener('change', (ev) => {
-      void setRemote('record_remote_audio', ev.target.checked);
-    });
+    const startBtn = $('rec-start');
+    if (startBtn) startBtn.addEventListener('click', () => void start());
+    const stopBtn = $('rec-stop');
+    if (stopBtn) stopBtn.addEventListener('click', () => void stop());
+    const changeBtn = $('rec-folder-change');
+    if (changeBtn) changeBtn.addEventListener('click', () => void changeFolder());
+    const defaultBtn = $('rec-folder-default');
+    if (defaultBtn) defaultBtn.addEventListener('click', () => void useDefaultFolder());
+    const openBtn = $('rec-folder-open');
+    if (openBtn) openBtn.addEventListener('click', () => void openFolder());
+    const remoteEnabled = $('rec-remote-enabled');
+    if (remoteEnabled) {
+      remoteEnabled.addEventListener('change', (ev) => {
+        void setRemote('record_remote_enabled', ev.target.checked);
+      });
+    }
+    const remoteAudio = $('rec-remote-audio');
+    if (remoteAudio) {
+      remoteAudio.addEventListener('change', (ev) => {
+        void setRemote('record_remote_audio', ev.target.checked);
+      });
+    }
+    if (typeof on === 'function') {
+      on('identityReset', resetRecordingsState);
+      on('auth', () => {
+        if (!isSignedInNow()) {
+          resetRecordingsState();
+          return;
+        }
+        askEngine();
+        if (visible()) void refresh({ force: true });
+      });
+    }
     document.addEventListener('meshharbor:view', (ev) => {
-      if (ev.detail === 'recordings') void refresh({ force: true });
+      if (ev.detail === 'recordings' && isSignedInNow()) void refresh({ force: true });
     });
     // An export lands in the folder: the list shows it on the way back.
-    document.addEventListener('meshharbor:editor-closed', () => void refresh({ force: true }));
-    document.addEventListener('meshharbor:lang', () => {
-      if (lastGood) render(lastGood);
+    document.addEventListener('meshharbor:editor-closed', () => {
+      if (isSignedInNow()) void refresh({ force: true });
     });
-    askEngine();
+    document.addEventListener('meshharbor:lang', () => {
+      if (isSignedInNow() && lastGood) render(lastGood);
+    });
+    if (!isSignedInNow()) {
+      resetRecordingsState();
+    } else {
+      askEngine();
+    }
     setInterval(tick, 1000);
   }
 
@@ -586,9 +770,16 @@
   // The tray's Start/Stop reports a refusal here — it has nowhere else to
   // put a sentence (tray.rs `toggle_recording`).
   function showError(message) {
+    if (!isSignedInNow()) return;
     const el = $('rec-error');
-    el.textContent = String(message || '');
-    show(el);
+    if (el) {
+      const raw = String(message || '');
+      const needsNorm =
+        (typeof parseGuiError === 'function' && !!parseGuiError(raw)) ||
+        (typeof hasLeakyRawError === 'function' && hasLeakyRawError(raw));
+      el.textContent = needsNorm ? errorText(raw, 'record') : raw;
+      show(el);
+    }
     void refresh({ force: true });
   }
 

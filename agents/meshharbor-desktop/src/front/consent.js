@@ -18,45 +18,142 @@
   let activeSession = null // session id currently shown in the modal
   let currentPrompt = null
   let busy = false // an approve/deny call is in flight
+  let previouslyFocused = null
+
+  function authEpochNow() {
+    const mh = window.MeshHarbor
+    return mh && typeof mh.get === 'function' ? (mh.get('authEpoch') || 0) : 0
+  }
+
+  function canPollConsents() {
+    const mh = window.MeshHarbor
+    if (!mh || typeof mh.appMode !== 'function') return true
+    const mode = mh.appMode()
+    return mode === 'signedIn' || mode === 'guest'
+  }
+
+  function makeEl(tag, opts) {
+    const node = document.createElement(tag)
+    if (!opts) return node
+    if (opts.id) node.id = opts.id
+    if (opts.className) node.className = opts.className
+    if (opts.text != null) node.textContent = opts.text
+    if (opts.hidden) node.hidden = true
+    if (opts.attrs) {
+      for (const [k, v] of Object.entries(opts.attrs)) node.setAttribute(k, v)
+    }
+    return node
+  }
 
   function ensureModal() {
     let el = document.getElementById('consent-modal')
     if (el) return el
-    el = document.createElement('div')
-    el.id = 'consent-modal'
-    el.hidden = true
-    el.innerHTML = [
-      '<div class="consent-backdrop"></div>',
-      '<div class="consent-card" role="dialog" aria-modal="true" aria-labelledby="consent-title">',
-      '  <h2 id="consent-title" data-i18n="consent.rc.title">Remote control request</h2>',
-      '  <p class="consent-lead"><strong id="consent-who"></strong> <span id="consent-verb">is requesting to control this device</span>.</p>',
-      // Multi-org: on a device enrolled in more than one organization, WHO is
-      // asking is only half the question — the same person can be a colleague
-      // in one org and an outside contractor in another. Hidden entirely when
-      // the daemon sends no org (single-org device, or an older daemon).
-      '  <p class="consent-org" id="consent-org-row" hidden><span data-i18n="consent.orgPrefix">On behalf of </span><strong id="consent-org"></strong></p>',
-      // FR-27 — WHAT is being asked for, when that is not implied by the
-      // request type: the command an `exec` would run, the activity an SSH
-      // session wants. Rendered with textContent (never innerHTML): this
-      // string originates off-device and is redacted, not sanitised.
-      '  <p class="consent-detail" id="consent-detail-row" hidden><span id="consent-detail" class="mono"></span></p>',
-      '  <p class="consent-perms" id="consent-perms-row"><span data-i18n="consent.permsPrefix">Permissions: </span><span id="consent-perms" class="mono"></span></p>',
-      '  <div class="consent-actions">',
-      '    <button type="button" id="consent-deny" class="consent-btn consent-deny" data-i18n="consent.deny">Deny</button>',
-      '    <button type="button" id="consent-approve" class="consent-btn consent-approve" data-i18n="consent.approve">Approve</button>',
-      '  </div>',
-      '  <p class="consent-hint muted small" id="consent-hint"></p>',
-      '</div>',
-    ].join('\n')
+    el = makeEl('div', { id: 'consent-modal', hidden: true })
+
+    const backdrop = makeEl('div', { className: 'consent-backdrop' })
+    const card = makeEl('div', {
+      className: 'consent-card',
+      attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'consent-title' },
+    })
+
+    const title = makeEl('h2', {
+      id: 'consent-title',
+      text: 'Remote control request',
+      attrs: { 'data-i18n': 'consent.rc.title' },
+    })
+
+    const lead = makeEl('p', { className: 'consent-lead' })
+    const who = makeEl('strong', { id: 'consent-who' })
+    const verb = makeEl('span', {
+      id: 'consent-verb',
+      text: 'is requesting to control this device',
+    })
+    lead.append(who, document.createTextNode(' '), verb, document.createTextNode('.'))
+
+    // Multi-org: on a device enrolled in more than one organization, WHO is
+    // asking is only half the question — hidden when the daemon sends no org.
+    const orgRow = makeEl('p', { id: 'consent-org-row', className: 'consent-org', hidden: true })
+    const orgPrefix = makeEl('span', {
+      text: 'On behalf of ',
+      attrs: { 'data-i18n': 'consent.orgPrefix' },
+    })
+    const org = makeEl('strong', { id: 'consent-org' })
+    orgRow.append(orgPrefix, org)
+
+    // FR-27 — redacted detail rendered via textContent only.
+    const detailRow = makeEl('p', { id: 'consent-detail-row', className: 'consent-detail', hidden: true })
+    const detail = makeEl('span', { id: 'consent-detail', className: 'mono' })
+    detailRow.append(detail)
+
+    const permsRow = makeEl('p', { id: 'consent-perms-row', className: 'consent-perms' })
+    const permsPrefix = makeEl('span', {
+      text: 'Permissions: ',
+      attrs: { 'data-i18n': 'consent.permsPrefix' },
+    })
+    const perms = makeEl('span', { id: 'consent-perms', className: 'mono' })
+    permsRow.append(permsPrefix, perms)
+
+    const actions = makeEl('div', { className: 'consent-actions' })
+    const denyBtn = makeEl('button', {
+      id: 'consent-deny',
+      className: 'consent-btn consent-deny',
+      text: 'Deny',
+      attrs: { type: 'button', 'data-i18n': 'consent.deny' },
+    })
+    const approveBtn = makeEl('button', {
+      id: 'consent-approve',
+      className: 'consent-btn consent-approve',
+      text: 'Approve',
+      attrs: { type: 'button', 'data-i18n': 'consent.approve' },
+    })
+    actions.append(denyBtn, approveBtn)
+
+    const hint = makeEl('p', { id: 'consent-hint', className: 'consent-hint muted small' })
+
+    card.append(title, lead, orgRow, detailRow, permsRow, actions, hint)
+    el.append(backdrop, card)
     document.body.appendChild(el)
+
     if (window.MeshHarborI18n) window.MeshHarborI18n.applyI18n(el)
-    el.querySelector('#consent-approve').addEventListener('click', () => decide(true))
-    el.querySelector('#consent-deny').addEventListener('click', () => decide(false))
+    approveBtn.addEventListener('click', () => decide(true))
+    denyBtn.addEventListener('click', () => decide(false))
+
+    el.addEventListener('keydown', (ev) => {
+      if (el.hidden) return
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        if (activeSession) {
+          void decide(false)
+        } else {
+          hide()
+        }
+        return
+      }
+      if (ev.key === 'Tab') {
+        const focusables = [denyBtn, approveBtn].filter((btn) => !btn.disabled && !btn.hidden)
+        if (focusables.length === 0) return
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        const active = document.activeElement
+        if (ev.shiftKey) {
+          if (active === first || !card.contains(active)) {
+            ev.preventDefault()
+            last.focus()
+          }
+        } else if (active === last || !card.contains(active)) {
+          ev.preventDefault()
+          first.focus()
+        }
+      }
+    })
     return el
   }
 
   async function decide(approve) {
     if (!activeSession || busy) return
+    const session = activeSession
+    const epoch = authEpochNow()
     busy = true
     const hint = document.getElementById('consent-hint')
     if (hint) {
@@ -65,10 +162,16 @@
         : t('consent.denying', null, 'Denying…')
     }
     try {
-      await invoke(approve ? 'cmd_consent_approve' : 'cmd_consent_deny', { session: activeSession })
+      await invoke(approve ? 'cmd_consent_approve' : 'cmd_consent_deny', { session })
+      if (authEpochNow() !== epoch) return
       hide()
     } catch (e) {
-      if (hint) hint.textContent = t('common.failedPrefix', { err: e }, 'Failed: ' + e)
+      if (authEpochNow() !== epoch) return
+      const mh = window.MeshHarbor
+      const msg = mh && typeof mh.formatGuiError === 'function'
+        ? mh.formatGuiError(e, approve ? 'consent_approve' : 'consent_deny')
+        : t('common.failedPrefix', { err: e }, 'Failed: ' + e)
+      if (hint) hint.textContent = msg
     } finally {
       busy = false
     }
@@ -136,7 +239,15 @@
     if (permsRow) permsRow.hidden = !pc.permissions
     document.getElementById('consent-perms').textContent = pc.permissions || '—'
     document.getElementById('consent-hint').textContent = ''
+    const wasHidden = el.hidden
+    if (wasHidden) {
+      previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    }
     el.hidden = false
+    if (wasHidden) {
+      const denyBtn = document.getElementById('consent-deny')
+      if (denyBtn && typeof denyBtn.focus === 'function') denyBtn.focus()
+    }
   }
 
   function hide() {
@@ -144,15 +255,28 @@
     if (el) el.hidden = true
     activeSession = null
     currentPrompt = null
+    const prev = previouslyFocused
+    previouslyFocused = null
+    if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
+      try {
+        prev.focus()
+      } catch (_) {}
+    }
   }
 
   async function poll() {
+    if (!canPollConsents()) {
+      if (activeSession && !busy) hide()
+      return
+    }
+    const epoch = authEpochNow()
     let pending
     try {
       pending = await invoke('cmd_get_pending_consents')
     } catch (_) {
       return // backend not ready / dir absent — stay quiet
     }
+    if (!canPollConsents() || authEpochNow() !== epoch) return
     // FR-27 — skip anything the daemon already shows natively; see
     // panel-consent.js. Two Approve buttons for one decision is how someone
     // approves the wrong thing.
@@ -168,10 +292,32 @@
     }
   }
 
+  function wireShellHooks() {
+    const mh = window.MeshHarbor
+    if (!mh || typeof mh.on !== 'function') return
+    mh.on('identityReset', () => {
+      busy = false
+      hide()
+    })
+    mh.on('auth', () => {
+      if (!canPollConsents()) {
+        if (!busy) hide()
+      } else {
+        void poll()
+      }
+    })
+  }
+
   document.addEventListener('meshharbor:lang', () => {
-    if (currentPrompt) show(currentPrompt)
+    if (currentPrompt && canPollConsents()) show(currentPrompt)
   })
 
+  if (window.MeshHarbor && typeof window.MeshHarbor.on === 'function') {
+    wireShellHooks()
+  } else {
+    document.addEventListener('DOMContentLoaded', wireShellHooks)
+  }
+
   setInterval(poll, 1500)
-  poll()
+  if (canPollConsents()) void poll()
 })()
