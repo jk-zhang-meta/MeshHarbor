@@ -1730,5 +1730,197 @@ function makeSnapshot(overrides) {
     assert.equal(h.byId.get('sb-account-notice').hidden, true, 'sidebar reload_pending notice must clear when reload finishes');
   }
 
-  console.log('auth-lifecycle.cjs: all 4 states, 6 transitions, epoch guards, opId binding, expectedServerUrl/expectedGeneration, reload_pending, standby/invited-only, stale sign-out, browser-open fallback, cleanup_pending, and live EN/zh-CN checks passed');
+  // 10. Bottom-left status indicator for reauthRequired (authoritative snapshot + fallback cmd_status) with live EN <-> zh-CN switching.
+  {
+    const reauthStatus = makeStatus({
+      enrolled: true,
+      personal_enrolled: true,
+      has_invitations: false,
+      attention: '/etc/meshharbor/re-enroll.required',
+      attention_reason: 'auth_rejected',
+    });
+    const reauthSnap = makeSnapshot({
+      revision: 30,
+      auth_epoch: 7,
+      phase: 'reauthRequired',
+      signed_in: false,
+      status: reauthStatus,
+    });
+    const disconnectedDv = {
+      available: true,
+      status: {
+        node_id: 'aaaa11111111111111111111',
+        name: 'alice-laptop',
+        version: '0.6.0',
+        connected: false,
+        personal_enrolled: true,
+        orgs: [{ label: 'primary', agent_id: 'aaaa11111111111111111111', primary: true, enabled: true, connected: false, temporary: false }],
+      },
+      peers: [],
+    };
+    const h = createHarness(async (cmd) => {
+      switch (cmd) {
+        case 'cmd_launch_intent': return null;
+        case 'cmd_account_state': return reauthSnap;
+        case 'cmd_status': return reauthStatus;
+        case 'cmd_device_view': return disconnectedDv;
+        case 'cmd_invitations': return { own_account: false, grants: [] };
+        default: return null;
+      }
+    }, '#/overview');
+    h.fireDomReady();
+    await flush();
+
+    assert.equal(h.byId.get('conn-dot').className, 'dot dot-warn', 'reauthRequired must use warning dot');
+    assert.equal(h.byId.get('conn-label').textContent, 'Sign in again', 'reauthRequired must show Sign in again (EN)');
+    assert.notEqual(h.byId.get('conn-label').textContent, 'Server unreachable', 'reauthRequired must never show Server unreachable');
+    assert.notEqual(h.byId.get('conn-label').textContent, 'Not signed in', 'reauthRequired must not fall into Not signed in');
+
+    // Live EN -> zh-CN re-translation!
+    h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+    await flush();
+    assert.equal(h.byId.get('conn-label').textContent, '需要重新登录', 'reauthRequired must live-translate to zh-CN');
+    assert.notEqual(h.byId.get('conn-label').textContent, '无法连接服务器', 'reauthRequired must never show 无法连接服务器');
+
+    h.win.MeshHarborI18n.setLang('en', { syncNative: false });
+    await flush();
+    assert.equal(h.byId.get('conn-label').textContent, 'Sign in again', 'reauthRequired must live-translate back to EN');
+
+    // Fallback path: cmd_account_state unavailable (state.accountState === null), status has attention_reason: 'revoked'.
+    const fallbackStatus = makeStatus({
+      enrolled: true,
+      personal_enrolled: true,
+      has_invitations: false,
+      attention: '/etc/meshharbor/re-enroll.required',
+      attention_reason: 'revoked',
+    });
+    const hFallback = createHarness(async (cmd) => {
+      switch (cmd) {
+        case 'cmd_launch_intent': return null;
+        case 'cmd_account_state': return null;
+        case 'cmd_status': return fallbackStatus;
+        case 'cmd_device_view': return disconnectedDv;
+        case 'cmd_invitations': return { own_account: false, grants: [] };
+        default: return null;
+      }
+    }, '#/overview');
+    hFallback.fireDomReady();
+    await flush();
+
+    assert.equal(hFallback.win.MeshHarbor.isPersonalSignedIn(), false, 'Fallback status with reauth attention_reason must not report personally signed in');
+    assert.equal(hFallback.byId.get('conn-dot').className, 'dot dot-warn');
+    assert.equal(hFallback.byId.get('conn-label').textContent, 'Sign in again', 'Fallback reauth status must show Sign in again, never Server unreachable');
+    hFallback.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+    await flush();
+    assert.equal(hFallback.byId.get('conn-label').textContent, '需要重新登录');
+    hFallback.win.MeshHarborI18n.setLang('en', { syncNative: false });
+    await flush();
+  }
+
+  // 11. Friendly bilingual elevation-cancelled error mapping for cmd_join and cmd_invite_features with live meshharbor:lang switching.
+  {
+    const grants = [
+      ['temp-aid-1', {
+        invite_id: 'cccccccccccccccccccccccc',
+        inviter: 'Grace',
+        org: 'Lab Q',
+        access_until_ms: Date.now() + 7200_000,
+        features: { desktop_view: true, files: true },
+        features_revision: 1,
+      }],
+    ];
+    const snap = makeSnapshot({
+      revision: 1,
+      auth_epoch: 1,
+      signed_in: false,
+      has_invitations: true,
+      invitations_count: 1,
+      status: makeStatus({ enrolled: true, personal_enrolled: false, has_invitations: true }),
+    });
+    const h = createHarness(async (cmd) => {
+      switch (cmd) {
+        case 'cmd_launch_intent': return null;
+        case 'cmd_account_state': return snap;
+        case 'cmd_status': return snap.status;
+        case 'cmd_device_view':
+          return {
+            available: true,
+            status: {
+              node_id: 'temp-aid-1',
+              connected: true,
+              personal_enrolled: false,
+              orgs: [{ label: 'primary', agent_id: 'temp-aid-1', primary: true, enabled: true, connected: true, temporary: true }],
+            },
+            peers: [],
+          };
+        case 'cmd_invitations': return { own_account: false, grants };
+        case 'cmd_join_preview':
+          return {
+            inviter: 'Hank',
+            org: 'Lab R',
+            server: 'https://mesh.example',
+            access_until_ms: Date.now() + 7200_000,
+            features_supported: true,
+            allow_role_count: 0,
+          };
+        case 'cmd_join':
+          throw 'Administrator approval (UAC) was cancelled; personal device promotion aborted.';
+        case 'cmd_invite_features':
+          throw 'osascript: execution error: User canceled. (-128)';
+        default: return null;
+      }
+    }, '#/onboarding');
+    h.fireDomReady();
+    await flush();
+
+    function findButtons(node, out = []) {
+      if (!node || typeof node !== 'object') return out;
+      if (node.tagName === 'BUTTON') out.push(node);
+      for (const ch of node.children || []) findButtons(ch, out);
+      return out;
+    }
+
+    const expectedEn =
+      'Administrator approval was cancelled. Approve the system prompt to grant access on this device.';
+    const expectedZh =
+      '已取消管理员授权。如需在本机授予访问权限，请同意系统弹出的管理员确认框。';
+
+    // A) cmd_join elevation cancelled -> localized EN/zh-CN message in #join-feedback, live re-translation on meshharbor:lang!
+    h.byId.get('join-code').value = '1234-5678';
+    h.byId.get('btn-join').click();
+    await flush();
+    const acceptBtn = findButtons(h.byId.get('join-pending')).find((b) => b.className === 'primary');
+    assert.ok(acceptBtn, 'join preview must render Accept button');
+    acceptBtn.click();
+    await flush();
+
+    assert.equal(h.byId.get('join-feedback').hidden, false, 'elevation-cancelled join must surface #join-feedback');
+    assert.equal(h.byId.get('join-feedback').textContent, expectedEn);
+
+    h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+    await flush();
+    assert.equal(h.byId.get('join-feedback').textContent, expectedZh, 'join elevation-cancelled message must live-translate to zh-CN');
+
+    h.win.MeshHarborI18n.setLang('en', { syncNative: false });
+    await flush();
+    assert.equal(h.byId.get('join-feedback').textContent, expectedEn, 'join elevation-cancelled message must live-translate back to EN');
+
+    // B) cmd_invite_features elevation cancelled -> localized EN/zh-CN message on held card result, live re-translation on meshharbor:lang!
+    const card = h.byId.get('held-invitations').children[0];
+    const saveBtn = findButtons(card).find((b) => b.textContent.includes('Save features'));
+    assert.ok(saveBtn, 'held invitation card must render Save features button');
+    saveBtn.click();
+    await flush();
+    assert.ok(collectText(h.byId.get('held-invitations')).includes(expectedEn), 'cmd_invite_features elevation-cancelled must render EN message');
+
+    h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+    await flush();
+    assert.ok(collectText(h.byId.get('held-invitations')).includes(expectedZh), 'cmd_invite_features elevation-cancelled must live-translate to zh-CN');
+
+    h.win.MeshHarborI18n.setLang('en', { syncNative: false });
+    await flush();
+    assert.ok(collectText(h.byId.get('held-invitations')).includes(expectedEn), 'cmd_invite_features elevation-cancelled must live-translate back to EN');
+  }
+
+  console.log('auth-lifecycle.cjs: all 4 states, 6 transitions, epoch guards, opId binding, expectedServerUrl/expectedGeneration, reload_pending, reauthRequired status, elevation cancellation, standby/invited-only, stale sign-out, browser-open fallback, cleanup_pending, and live EN/zh-CN checks passed');
 })();

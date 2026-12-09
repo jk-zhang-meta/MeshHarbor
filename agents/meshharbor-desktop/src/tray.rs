@@ -2119,6 +2119,8 @@ struct ObservedTrayState {
     agent_id: Option<String>,
     invitations_count: usize,
     invite_ids: Vec<String>,
+    attention_reason: Option<String>,
+    needs_reauth: bool,
 }
 
 fn observed_tray_state(
@@ -2135,6 +2137,8 @@ fn observed_tray_state(
     };
     let invite_ids: Vec<String> = view.invitations.iter().map(|(id, _)| id.clone()).collect();
     let invitations_count = invite_ids.len();
+    let attention_reason = node.and_then(|n| n.attention_reason.clone());
+    let needs_reauth = node.is_some_and(crate::commands::daemon_needs_reauth);
     if mode == ObservedAccountMode::Standby {
         return ObservedTrayState {
             mode,
@@ -2143,6 +2147,8 @@ fn observed_tray_state(
             agent_id: None,
             invitations_count,
             invite_ids,
+            attention_reason,
+            needs_reauth,
         };
     }
     let primary = node.and_then(|n| n.orgs.iter().find(|o| o.primary));
@@ -2168,16 +2174,19 @@ fn observed_tray_state(
         agent_id,
         invitations_count,
         invite_ids,
+        attention_reason,
+        needs_reauth,
     }
 }
 
 /// Returns `true` when the transition changes the active account mode
-/// (e.g. Standby <-> InvitedOnly, Personal <-> Standby/InvitedOnly) or changes
-/// the personal identity (server/tenant/agent). Adding/removing a secondary
-/// invitation while the SAME personal account remains signed in returns `false`
-/// so we emit a fresh snapshot without tearing down the user's auth windows.
+/// (e.g. Standby <-> InvitedOnly, Personal <-> Standby/InvitedOnly), changes
+/// re-authentication attention status, or changes the personal identity
+/// (server/tenant/agent). Adding/removing a secondary invitation while the SAME
+/// personal account remains signed in returns `false` so we emit a fresh
+/// snapshot without tearing down the user's auth windows.
 fn observed_state_changed_identity(prev: &ObservedTrayState, next: &ObservedTrayState) -> bool {
-    if prev.mode != next.mode {
+    if prev.mode != next.mode || prev.needs_reauth != next.needs_reauth {
         return true;
     }
     if next.mode == ObservedAccountMode::Personal {
@@ -2276,10 +2285,13 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 )
                 .await;
                 if !busy_now {
+                    let daemon_needs_reauth = node
+                        .as_ref()
+                        .is_some_and(crate::commands::daemon_needs_reauth);
                     let (label, enabled) = crate::user_account::label_in(
                         &server,
                         active_device_id.as_deref(),
-                        node.as_ref().is_some_and(|n| n.connected),
+                        node.as_ref().is_some_and(|n| n.connected) && !daemon_needs_reauth,
                         lang,
                     );
                     view.login_text = label;
@@ -3007,6 +3019,25 @@ mod account_tests {
         // personal identity changed (so auth webviews stay intact).
         assert_ne!(s_personal_0, s_personal_1);
         assert!(!observed_state_changed_identity(&s_personal_0, &s_personal_1));
+
+        // Transitioning into daemon-reported auth_rejected triggers an identity/auth
+        // change notification so the UI immediately enters reauthRequired.
+        let mut rejected_node = personal_node.clone();
+        rejected_node.connected = false;
+        rejected_node.attention_reason = Some("auth_rejected".into());
+        let rejected_view = account_view_at(true, Some(&rejected_node), &[], None, 0);
+        let s_rejected = observed_tray_state(
+            Some(&rejected_node),
+            "https://mesh.example",
+            &rejected_view,
+        );
+        assert!(s_rejected.needs_reauth);
+        assert_eq!(
+            s_rejected.attention_reason.as_deref(),
+            Some("auth_rejected")
+        );
+        assert_ne!(s_personal_0, s_rejected);
+        assert!(observed_state_changed_identity(&s_personal_0, &s_rejected));
     }
 
     #[test]

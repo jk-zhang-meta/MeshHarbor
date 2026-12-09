@@ -255,12 +255,25 @@
       ALL_FEATURES.filter((name) => inputs[name] && inputs[name].checked).join(',') || 'none';
   }
 
+  function isElevationCancelledError(err) {
+    const msg = String(err || '').toLowerCase();
+    if (!msg) return false;
+    return (
+      /administrator\s+(?:approval|authentication|elevation)[^.\n]*(?:cancel+ed|denied|declined)/.test(msg) ||
+      /\buac\b[^.\n]*(?:cancel+ed|denied|declined)/.test(msg) ||
+      /\buser\s+cancel+ed\b/.test(msg) ||
+      /\belevation\b[^.\n]*(?:cancel+ed|denied|declined)/.test(msg)
+    );
+  }
+
   let invitesSeq = 0;
   let pendingLeaveHighlight = null;
   let progressPollTimer = null;
   let progressPollGen = 0;
   let lastGoodHeld = null;
   let heldBadgeRefs = [];
+  let heldResultRefs = [];
+  let heldCardResults = new Map();
   let cleanupPendingInvites = new Map();
   let heldReloadPendingState = null;
   let heldReloadPendingRef = null;
@@ -481,10 +494,28 @@
     }
   }
 
+  function paintHeldCardResult(el, entry) {
+    if (!el) return;
+    if (!entry) {
+      el.textContent = '';
+      return;
+    }
+    el.textContent = entry.key
+      ? t(entry.key, entry.params, entry.fallback)
+      : entry.text || '';
+  }
+
+  function refreshHeldCardResults() {
+    for (const ref of heldResultRefs) {
+      paintHeldCardResult(ref.el, heldCardResults.get(ref.cardKey) || null);
+    }
+  }
+
   function renderHeldList(held) {
     const target = $('held-invitations');
     if (!target) return;
     heldBadgeRefs = [];
+    heldResultRefs = [];
     target.replaceChildren();
     if (!held || !held.grants.length) {
       const empty = document.createElement('p');
@@ -654,14 +685,18 @@
       confirmRow.append(confirmYes, confirmCancel);
       confirmBox.append(confirmText, confirmRow);
 
+      const cardKey = grant.invite_id || grantAgentId || '';
       const result = document.createElement('p');
       result.className = 'small inv-held-result';
+      heldResultRefs.push({ cardKey, el: result });
+      paintHeldCardResult(result, heldCardResults.get(cardKey) || null);
 
       async function runLeave() {
         saveBtn.disabled = true;
         leave.disabled = true;
         confirmYes.disabled = true;
         confirmCancel.disabled = true;
+        heldCardResults.delete(cardKey);
         result.textContent = t('ob.held.leaving', null, 'Leaving invitation…');
         try {
           const leaveRes = await invoke('cmd_leave', { inviteId: grant.invite_id || null });
@@ -738,7 +773,20 @@
           if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
           await refreshInvitations();
         } catch (e) {
-          result.textContent = t('ob.held.leaveFailed', { err: e }, 'Could not leave invitation: ' + e);
+          const entry = isElevationCancelledError(e)
+            ? {
+                key: 'ob.invite.elevationCancelled',
+                params: null,
+                fallback:
+                  'Administrator approval was cancelled. Approve the system prompt to grant access on this device.',
+              }
+            : {
+                key: 'ob.held.leaveFailed',
+                params: { err: e },
+                fallback: 'Could not leave invitation: ' + e,
+              };
+          heldCardResults.set(cardKey, entry);
+          paintHeldCardResult(result, entry);
           saveBtn.disabled = !grant.invite_id;
           leave.disabled = false;
           confirmYes.disabled = false;
@@ -749,6 +797,7 @@
       saveBtn.addEventListener('click', async () => {
         saveBtn.disabled = true;
         leave.disabled = true;
+        heldCardResults.delete(cardKey);
         result.textContent = t(
           'ob.held.saving',
           null,
@@ -830,7 +879,20 @@
           }
           await refreshInvitations();
         } catch (e) {
-          result.textContent = t('ob.held.notCompleted', { err: e }, 'Not fully completed: ' + e);
+          const entry = isElevationCancelledError(e)
+            ? {
+                key: 'ob.invite.elevationCancelled',
+                params: null,
+                fallback:
+                  'Administrator approval was cancelled. Approve the system prompt to grant access on this device.',
+              }
+            : {
+                key: 'ob.held.notCompleted',
+                params: { err: e },
+                fallback: 'Not fully completed: ' + e,
+              };
+          heldCardResults.set(cardKey, entry);
+          paintHeldCardResult(result, entry);
         } finally {
           saveBtn.disabled = !grant.invite_id;
           leave.disabled = false;
@@ -1502,9 +1564,17 @@
 
     function paintAuthAndStatus(s) {
       const st = s || (get ? get('status') : null);
+      const auth = get ? get('auth') : null;
       const personal = isPersonalNow(st);
-      const needsReauth = !!(st && st.attention && st.attention_reason !== 'rollback_failed');
-      reauthMode = personal && needsReauth;
+      const reauthPhase = Boolean(auth && auth.phase === 'reauthRequired');
+      const hasPersonalEnrollment =
+        personal ||
+        reauthPhase ||
+        Boolean(st && st.personal_enrolled === true);
+      const needsReauth =
+        reauthPhase ||
+        Boolean(st && st.attention && st.attention_reason !== 'rollback_failed');
+      reauthMode = hasPersonalEnrollment && needsReauth;
 
       const loginCard = $('login-card');
       if (loginCard) loginCard.hidden = personal && !needsReauth;
@@ -1515,7 +1585,7 @@
       const name = $('device-name');
       if (name) {
         name.disabled = reauthMode;
-        if (personal && st && st.device_name && !name.matches(':focus')) {
+        if (hasPersonalEnrollment && st && st.device_name && !name.matches(':focus')) {
           name.value = st.device_name;
         }
       }
@@ -1542,6 +1612,7 @@
       lastJoinProgressRepaint = null;
       localLoginApproval = null;
       localSwitchApproval = null;
+      heldCardResults.clear();
       if (!preserveReloadNoticeAcrossReset) {
         heldReloadPendingState = null;
         heldReloadPendingRef = null;
@@ -1990,7 +2061,16 @@
           void refreshInvitations();
         } catch (e) {
           reset();
-          showJoinFeedback('error', 'ob.join.failed', { err: e }, 'Could not join: ' + e);
+          if (isElevationCancelledError(e)) {
+            showJoinFeedback(
+              'warn',
+              'ob.invite.elevationCancelled',
+              null,
+              'Administrator approval was cancelled. Approve the system prompt to grant access on this device.',
+            );
+          } else {
+            showJoinFeedback('error', 'ob.join.failed', { err: e }, 'Could not join: ' + e);
+          }
         }
       });
     });
@@ -2015,6 +2095,7 @@
         }
       }
       refreshHeldLiveBadges();
+      refreshHeldCardResults();
       void refreshInvitations();
     });
 

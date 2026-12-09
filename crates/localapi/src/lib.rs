@@ -194,6 +194,16 @@ pub struct NodeStatus {
     /// across processes (even if B re-enrolled the same `agent_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_generation: Option<String>,
+    /// Daemon-reported attention sentinel reason (e.g. `"auth_rejected"`,
+    /// `"revoked"`, `"rollback_failed"`). Additive and preserved on
+    /// `Scope::Person` so unprivileged Desktop companions on macOS/Linux system
+    /// installs can distinguish re-authentication required from a transient
+    /// server disconnect even when root's `ATTENTION` file is not readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
+    /// Human-readable message accompanying [`Self::attention_reason`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6490,6 +6500,8 @@ mod tests {
                 personal_enrolled: None,
                 system_privileged: None,
                 config_generation: None,
+                attention_reason: None,
+                attention_message: None,
                 tenant_id: Some("t1".into()),
                 overlay_ip: Some("100.64.0.2".into()),
                 overlay_ip6: None,

@@ -1470,6 +1470,18 @@ impl LocalApiState for DaemonState {
         // `send_replace` from `OverlayRuntime` between two field borrows
         // self-deadlocks this thread (and starves the Tokio runtime driver).
         let overlay = self.overlay.borrow().clone();
+        let attention_info = self
+            .config_persist
+            .as_ref()
+            .and_then(|(p, _)| p.parent())
+            .and_then(|dir| {
+                meshharbor_node_core::notify::read_attention_at(
+                    &dir.join(meshharbor_node_core::notify::ATTENTION_FILENAME),
+                )
+            })
+            .or_else(meshharbor_node_core::notify::read_any_attention);
+        let attention_message = attention_info.as_ref().map(|i| i.message.clone());
+        let attention_reason = attention_info.and_then(|i| i.reason);
         NodeStatus {
             name_sync: self
                 .remote_config
@@ -1489,6 +1501,8 @@ impl LocalApiState for DaemonState {
             privileged: Some(self.privileged),
             personal_enrolled,
             system_privileged,
+            attention_reason,
+            attention_message,
             tenant_id: self.tenant_id.clone(),
             // The overlay IP the runtime last assigned us — a stable identity,
             // so it's kept even across a brief disconnect (but hidden once the
@@ -10264,5 +10278,74 @@ mod tests {
             outcome.error.is_none() && outcome.exit_code == Some(0),
             "global exec admission must NOT remain frozen after overlay-off feature edit: {outcome:?}"
         );
+    }
+
+    #[test]
+    fn status_exposes_sibling_attention_sentinel_and_person_view_preserves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let cfg = crate::config::test_fixture();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            "attn-box".into(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(false)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        let sentinel = meshharbor_node_core::notify::raise_attention_at_with_reason(
+            dir.path(),
+            meshharbor_node_core::notify::REASON_AUTH,
+            "Device token revoked — sign in again",
+        )
+        .unwrap();
+
+        let status = state.status();
+        assert_eq!(
+            status.attention_reason.as_deref(),
+            Some(meshharbor_node_core::notify::REASON_AUTH)
+        );
+        assert_eq!(
+            status.attention_message.as_deref(),
+            Some("Device token revoked — sign in again")
+        );
+
+        let filtered = tunnel_core::localapi::person_view(Response::Status(Box::new(status)));
+        match filtered {
+            Response::Status(s) => {
+                assert_eq!(
+                    s.attention_reason.as_deref(),
+                    Some(meshharbor_node_core::notify::REASON_AUTH)
+                );
+                assert_eq!(
+                    s.attention_message.as_deref(),
+                    Some("Device token revoked — sign in again")
+                );
+            }
+            other => panic!("expected Response::Status from person_view, got {other:?}"),
+        }
+
+        // Removing the sibling sentinel clears the daemon-reported fields when no
+        // host-level sentinel exists.
+        std::fs::remove_file(&sentinel).unwrap();
+        if meshharbor_node_core::notify::read_any_attention().is_none() {
+            let cleared = state.status();
+            assert_eq!(cleared.attention_reason, None);
+            assert_eq!(cleared.attention_message, None);
+        }
     }
 }

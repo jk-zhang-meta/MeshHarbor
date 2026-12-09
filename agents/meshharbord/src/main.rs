@@ -178,6 +178,15 @@ enum Command {
         #[arg(long)]
         status_file: PathBuf,
     },
+    /// Internal elevated helper for invitation join / capability widening over
+    /// the running daemon's full admin LocalAPI.
+    #[command(hide = true, name = "invite-elevated-op")]
+    InviteElevatedOp {
+        #[arg(long)]
+        request_file: PathBuf,
+        #[arg(long)]
+        status_file: PathBuf,
+    },
     /// Accept an invitation with its invite code, no account needed: only
     /// the person who invited this machine can reach or control it there, it
     /// can reach no one, and that access ends when the invitation's time is
@@ -2431,6 +2440,68 @@ async fn invite_features_cmd(
     bail!("this machine holds no invitation {invite:?}")
 }
 
+/// Internal elevated helper for `meshharbord invite-elevated-op`: consumes the
+/// single-use JSON request file, connects over the daemon's full admin LocalAPI
+/// (running as root / elevated Administrator), relays the invitation join or
+/// capability-widening request, and writes either the structured JSON result or
+/// the error string back into `status_file`.
+async fn invite_elevated_op_cmd(request_file: &Path, status_file: &Path) -> Result<()> {
+    let res = execute_invite_elevated_op(request_file).await;
+    match &res {
+        Ok(val) => {
+            meshharbor_node_core::personal_system::write_status_json(status_file, val);
+        }
+        Err(err) => {
+            meshharbor_node_core::personal_system::write_status_error(
+                status_file,
+                &format!("{err:#}"),
+            );
+        }
+    }
+    res.map(|_| ())
+}
+
+async fn execute_invite_elevated_op(request_file: &Path) -> Result<serde_json::Value> {
+    use meshharbor_node_core::personal_system::{self, ElevatedInviteOpRequest};
+
+    if !personal_system::is_process_elevated() {
+        bail!("invite-elevated-op must run with Administrator / root privileges");
+    }
+
+    let req = personal_system::read_and_unlink_invite_op_request(request_file)
+        .map_err(anyhow::Error::msg)?;
+
+    let mut client = tunnel_core::localapi::connect()
+        .await
+        .context("connecting to the running MeshHarbor daemon")?;
+
+    match req {
+        ElevatedInviteOpRequest::Join {
+            code,
+            device_name,
+            features,
+            server,
+        } => {
+            let res = client
+                .join_invite(&code, device_name.as_deref(), features, server.as_deref())
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            serde_json::to_value(res).context("serializing join invite result")
+        }
+        ElevatedInviteOpRequest::EditFeatures {
+            invite_id,
+            features,
+            expected_revision,
+        } => {
+            let res = client
+                .edit_invite_features(&invite_id, features, expected_revision)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            serde_json::to_value(res).context("serializing edit invite features result")
+        }
+    }
+}
+
 /// `meshharbord leave` / `mh leave`: end invitations' access from the machine.
 /// Routes through the running daemon's LocalAPI when `--config` is not
 /// explicitly passed; falls back to direct local config when no daemon runs.
@@ -3202,6 +3273,10 @@ async fn daemon_main() -> Result<()> {
             request_file,
             status_file,
         } => meshharbord::personal_system_exec::run_cli(&request_file, &status_file).await,
+        Command::InviteElevatedOp {
+            request_file,
+            status_file,
+        } => invite_elevated_op_cmd(&request_file, &status_file).await,
         Command::Join {
             code,
             yes,
@@ -9551,6 +9626,23 @@ mod tests {
         assert!(matches!(
             sys_cli.command,
             Some(Command::EnrollPersonalSystem { .. })
+        ));
+
+        let inv_cli = parse_cli_before_startup(
+            os(&[
+                "meshharbord",
+                "invite-elevated-op",
+                "--request-file",
+                "/tmp/inv-req.json",
+                "--status-file",
+                "/tmp/inv-status.txt",
+            ]),
+            || {},
+        )
+        .unwrap();
+        assert!(matches!(
+            inv_cli.command,
+            Some(Command::InviteElevatedOp { .. })
         ));
     }
 

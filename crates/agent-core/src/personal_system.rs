@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 /// helper (512 KiB — ~60x headroom for `seed_config_toml` + invitation state).
 pub const MAX_REQUEST_BYTES: u64 = 512 * 1024;
 
-/// Maximum diagnostic message written back to the pre-created status file.
-const MAX_STATUS_BYTES: usize = 8 * 1024;
+/// Maximum diagnostic message or JSON result written back to the pre-created
+/// status file.
+const MAX_STATUS_BYTES: usize = 32 * 1024;
 
 /// Unix canonical root config path.
 pub const UNIX_SYSTEM_CONFIG_PATH: &str = "/etc/meshharbor/config.toml";
@@ -60,6 +61,28 @@ pub struct SystemEnrollRequest {
     pub seed_temporary_json: Option<String>,
     #[serde(default)]
     pub seed_history_json: Option<String>,
+}
+
+/// One-shot elevated invitation operation passed from an unprivileged
+/// `meshharbor-desktop` (or CLI) session to `meshharbord invite-elevated-op`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ElevatedInviteOpRequest {
+    Join {
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        features: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
+    },
+    EditFeatures {
+        invite_id: String,
+        features: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u32>,
+    },
 }
 
 fn read_optional_utf8(path: &Path) -> std::io::Result<Option<String>> {
@@ -667,6 +690,10 @@ pub struct TempPromotionFiles {
 
 impl TempPromotionFiles {
     pub fn create_in(dir: &Path, req: &SystemEnrollRequest) -> std::io::Result<Self> {
+        Self::create_json_in(dir, req)
+    }
+
+    pub fn create_json_in<T: Serialize>(dir: &Path, req: &T) -> std::io::Result<Self> {
         if let Some(link) = untrusted_promotion_link_component(dir) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -830,6 +857,19 @@ fn scrub_request_writer<W: Write + Seek>(
 /// points or unlinking paths in user-controlled directories. Any scrub or sync
 /// error fails closed before parsing or network I/O.
 pub fn consume_request_file(path: &Path) -> anyhow::Result<SystemEnrollRequest> {
+    consume_json_request_file(path)
+}
+
+/// Read and immediately scrub a single-use [`ElevatedInviteOpRequest`] file
+/// using the same hardened single-link non-symlink rules as
+/// [`consume_request_file`].
+pub fn read_and_unlink_invite_op_request(
+    request_file: &Path,
+) -> Result<ElevatedInviteOpRequest, String> {
+    consume_json_request_file(request_file).map_err(|e| format!("{e:#}"))
+}
+
+fn consume_json_request_file<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     if let Some(link) = untrusted_promotion_link_component(path) {
         anyhow::bail!(
             "promotion request path {} contains symbolic link or junction {}",
@@ -1036,7 +1076,23 @@ fn temp_base_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "local config path has no parent directory".to_string())
 }
 
-fn run_direct_elevated(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<(), String> {
+const SUBCMD_ENROLL_PERSONAL_SYSTEM: &str = "enroll-personal-system";
+const SUBCMD_INVITE_ELEVATED_OP: &str = "invite-elevated-op";
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn cancelled_error(subcommand: &str) -> String {
+    if subcommand == SUBCMD_ENROLL_PERSONAL_SYSTEM {
+        "Administrator approval was cancelled; device promotion aborted.".to_string()
+    } else {
+        "Administrator approval was cancelled.".to_string()
+    }
+}
+
+fn run_direct_elevated(
+    daemon_exe: &Path,
+    subcommand: &str,
+    temp: &TempPromotionFiles,
+) -> Result<(), String> {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = std::process::Command::new(daemon_exe);
     #[cfg(windows)]
@@ -1045,7 +1101,7 @@ fn run_direct_elevated(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let out = cmd
-        .arg("enroll-personal-system")
+        .arg(subcommand)
         .arg("--request-file")
         .arg(&temp.request_path)
         .arg("--status-file")
@@ -1063,10 +1119,17 @@ fn run_direct_elevated(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<(
     if !stderr.is_empty() {
         return Err(stderr);
     }
-    Err(format!(
-        "system device promotion exited with status {}",
-        out.status
-    ))
+    if subcommand == SUBCMD_ENROLL_PERSONAL_SYSTEM {
+        Err(format!(
+            "system device promotion exited with status {}",
+            out.status
+        ))
+    } else {
+        Err(format!(
+            "elevated helper `{subcommand}` exited with status {}",
+            out.status
+        ))
+    }
 }
 
 /// Execute `meshharbord enroll-personal-system` with Administrator (`SYSTEM`)
@@ -1093,7 +1156,28 @@ pub fn invoke_elevated_enroll_system_noticed(
     let dir = temp_base_dir()?;
     let temp = TempPromotionFiles::create_in(&dir, req)
         .map_err(|e| format!("preparing secure promotion files: {e}"))?;
-    elevated_run(daemon_exe, &temp, interactive_tty).map(|()| read_status_notice(&temp.status_path))
+    elevated_run_subcommand(daemon_exe, SUBCMD_ENROLL_PERSONAL_SYSTEM, &temp, interactive_tty)
+        .map(|()| read_status_notice(&temp.status_path))
+}
+
+/// Execute `meshharbord invite-elevated-op` with Administrator / `root`
+/// privileges across Windows (UAC `runas`), Linux (`sudo -n`, TTY `sudo`, or
+/// `pkexec`), and macOS (`sudo -n`, TTY `sudo`, or `osascript` `with
+/// administrator privileges`), returning the JSON result payload written by the
+/// helper.
+pub fn invoke_elevated_invite_op(
+    daemon_exe: &Path,
+    req: &ElevatedInviteOpRequest,
+    interactive_tty: bool,
+) -> Result<serde_json::Value, String> {
+    let dir = temp_base_dir()?;
+    let temp = TempPromotionFiles::create_json_in(&dir, req)
+        .map_err(|e| format!("preparing secure elevated operation files: {e}"))?;
+    elevated_run_subcommand(daemon_exe, SUBCMD_INVITE_ELEVATED_OP, &temp, interactive_tty)?;
+    read_status_json(&temp.status_path).ok_or_else(|| {
+        read_status_error(&temp.status_path)
+            .unwrap_or_else(|| "elevated invitation helper exited without a result".to_string())
+    })
 }
 
 /// What marks a status-file message as a success NOTICE rather than an error
@@ -1114,35 +1198,62 @@ pub fn read_status_notice(status_file: &Path) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
-fn elevated_run(
+/// What marks a status-file message as a structured JSON result payload rather
+/// than an error left by a failed attempt.
+pub const STATUS_JSON_PREFIX: &str = "json: ";
+
+/// Leave a structured JSON result for the caller (see [`invoke_elevated_invite_op`]).
+pub fn write_status_json(status_file: &Path, value: &serde_json::Value) {
+    if let Ok(encoded) = serde_json::to_string(value) {
+        write_status_error(status_file, &format!("{STATUS_JSON_PREFIX}{encoded}"));
+    }
+}
+
+/// The structured JSON result a successful helper left, if any. An unmarked
+/// message is an error string, never parsed as a success result.
+pub fn read_status_json(status_file: &Path) -> Option<serde_json::Value> {
+    let raw = read_status_error(status_file)?;
+    let json_str = raw.strip_prefix(STATUS_JSON_PREFIX)?.trim();
+    if json_str.is_empty() {
+        return None;
+    }
+    serde_json::from_str(json_str).ok()
+}
+
+fn elevated_run_subcommand(
     daemon_exe: &Path,
+    subcommand: &str,
     temp: &TempPromotionFiles,
     interactive_tty: bool,
 ) -> Result<(), String> {
     if is_process_elevated() {
         let _ = interactive_tty;
-        return run_direct_elevated(daemon_exe, temp);
+        return run_direct_elevated(daemon_exe, subcommand, temp);
     }
 
     #[cfg(windows)]
     {
         let _ = interactive_tty;
-        invoke_windows_runas(daemon_exe, temp)
+        invoke_windows_runas(daemon_exe, subcommand, temp)
     }
 
     #[cfg(target_os = "linux")]
     {
-        invoke_linux_elevated(daemon_exe, temp, interactive_tty)
+        invoke_linux_elevated(daemon_exe, subcommand, temp, interactive_tty)
     }
 
     #[cfg(target_os = "macos")]
     {
-        invoke_macos_elevated(daemon_exe, temp, interactive_tty)
+        invoke_macos_elevated(daemon_exe, subcommand, temp, interactive_tty)
     }
 }
 
 #[cfg(windows)]
-fn invoke_windows_runas(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<(), String> {
+fn invoke_windows_runas(
+    daemon_exe: &Path,
+    subcommand: &str,
+    temp: &TempPromotionFiles,
+) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0,
@@ -1159,7 +1270,7 @@ fn invoke_windows_runas(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<
     let verb = wide_nul(std::ffi::OsStr::new("runas"));
     let file = wide_nul(daemon_exe.as_os_str());
     let params_str = [
-        quote_windows_arg("enroll-personal-system"),
+        quote_windows_arg(subcommand),
         quote_windows_arg("--request-file"),
         quote_windows_arg(&temp.request_path.to_string_lossy()),
         quote_windows_arg("--status-file"),
@@ -1180,13 +1291,10 @@ fn invoke_windows_runas(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<
         if ShellExecuteExW(&mut sei) == 0 {
             let code = GetLastError();
             if code == ERROR_CANCELLED {
-                return Err(
-                    "Administrator approval (UAC) was cancelled; personal device promotion aborted."
-                        .to_string(),
-                );
+                return Err(cancelled_error(subcommand));
             }
             return Err(format!(
-                "Could not elevate {} for Administrator setup (Win32 error {code}).",
+                "Could not elevate {} for Administrator operation (Win32 error {code}).",
                 daemon_exe.display()
             ));
         }
@@ -1197,7 +1305,7 @@ fn invoke_windows_runas(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<
         if wait != WAIT_OBJECT_0 {
             let _ = CloseHandle(sei.hProcess);
             return Err(
-                "Timed out waiting for elevated MeshHarbor system service setup.".to_string(),
+                "Timed out waiting for elevated MeshHarbor helper to complete.".to_string(),
             );
         }
         let mut exit_code: u32 = 1;
@@ -1210,7 +1318,7 @@ fn invoke_windows_runas(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<
             return Err(err);
         }
         Err(format!(
-            "Elevated MeshHarbor setup failed with exit code {exit_code}."
+            "Elevated MeshHarbor helper `{subcommand}` failed with exit code {exit_code}."
         ))
     }
 }
@@ -1218,6 +1326,7 @@ fn invoke_windows_runas(daemon_exe: &Path, temp: &TempPromotionFiles) -> Result<
 #[cfg(target_os = "linux")]
 fn invoke_linux_elevated(
     daemon_exe: &Path,
+    subcommand: &str,
     temp: &TempPromotionFiles,
     interactive_tty: bool,
 ) -> Result<(), String> {
@@ -1225,7 +1334,7 @@ fn invoke_linux_elevated(
         .arg("-n")
         .arg("--")
         .arg(daemon_exe)
-        .arg("enroll-personal-system")
+        .arg(subcommand)
         .arg("--request-file")
         .arg(&temp.request_path)
         .arg("--status-file")
@@ -1246,7 +1355,7 @@ fn invoke_linux_elevated(
         && let Ok(status) = std::process::Command::new("sudo")
             .arg("--")
             .arg(daemon_exe)
-            .arg("enroll-personal-system")
+            .arg(subcommand)
             .arg("--request-file")
             .arg(&temp.request_path)
             .arg("--status-file")
@@ -1258,7 +1367,7 @@ fn invoke_linux_elevated(
         }
         if !temp.has_unconsumed_request() {
             return Err(read_status_error(&temp.status_path)
-                .unwrap_or_else(|| format!("elevated setup exited with {status}")));
+                .unwrap_or_else(|| format!("elevated helper `{subcommand}` exited with {status}")));
         }
     }
 
@@ -1267,7 +1376,7 @@ fn invoke_linux_elevated(
     if has_gui
         && let Ok(out) = std::process::Command::new("pkexec")
             .arg(daemon_exe)
-            .arg("enroll-personal-system")
+            .arg(subcommand)
             .arg("--request-file")
             .arg(&temp.request_path)
             .arg("--status-file")
@@ -1281,27 +1390,36 @@ fn invoke_linux_elevated(
         if let Some(err) = read_status_error(&temp.status_path) {
             return Err(err);
         }
-        if matches!(out.status.code(), Some(126 | 127)) {
-            return Err(
-                "Administrator authentication was cancelled; device promotion aborted.".to_string(),
-            );
+        if out.status.code() == Some(126) {
+            return Err(cancelled_error(subcommand));
         }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if !stderr.is_empty() {
             return Err(stderr);
         }
+        if out.status.code() == Some(127) {
+            return Err(cancelled_error(subcommand));
+        }
     }
 
-    Err(
-        "Root privileges are required to register this device with full root access. \
-         Re-run with `sudo mh login` (or pass `mh login --user` for unprivileged user mode)."
-            .to_string(),
-    )
+    if subcommand == SUBCMD_ENROLL_PERSONAL_SYSTEM {
+        Err(
+            "Root privileges are required to register this device with full root access. \
+             Re-run with `sudo mh login` (or pass `mh login --user` for unprivileged user mode)."
+                .to_string(),
+        )
+    } else {
+        Err(
+            "Administrator / root privileges are required for this invitation operation."
+                .to_string(),
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn invoke_macos_elevated(
     daemon_exe: &Path,
+    subcommand: &str,
     temp: &TempPromotionFiles,
     interactive_tty: bool,
 ) -> Result<(), String> {
@@ -1309,7 +1427,7 @@ fn invoke_macos_elevated(
         .arg("-n")
         .arg("--")
         .arg(daemon_exe)
-        .arg("enroll-personal-system")
+        .arg(subcommand)
         .arg("--request-file")
         .arg(&temp.request_path)
         .arg("--status-file")
@@ -1330,7 +1448,7 @@ fn invoke_macos_elevated(
         && let Ok(status) = std::process::Command::new("sudo")
             .arg("--")
             .arg(daemon_exe)
-            .arg("enroll-personal-system")
+            .arg(subcommand)
             .arg("--request-file")
             .arg(&temp.request_path)
             .arg("--status-file")
@@ -1342,15 +1460,16 @@ fn invoke_macos_elevated(
         }
         if !temp.has_unconsumed_request() {
             return Err(read_status_error(&temp.status_path)
-                .unwrap_or_else(|| format!("elevated setup exited with {status}")));
+                .unwrap_or_else(|| format!("elevated helper `{subcommand}` exited with {status}")));
         }
     }
 
     const SCRIPT: &str = r#"on run argv
     set exePath to item 1 of argv
-    set reqPath to item 2 of argv
-    set statusPath to item 3 of argv
-    do shell script (quoted form of exePath) & " enroll-personal-system --request-file " & (quoted form of reqPath) & " --status-file " & (quoted form of statusPath) with administrator privileges
+    set subCmd to item 2 of argv
+    set reqPath to item 3 of argv
+    set statusPath to item 4 of argv
+    do shell script (quoted form of exePath) & " " & (quoted form of subCmd) & " --request-file " & (quoted form of reqPath) & " --status-file " & (quoted form of statusPath) with administrator privileges
 end run"#;
 
     let out = std::process::Command::new("/usr/bin/osascript")
@@ -1358,6 +1477,7 @@ end run"#;
         .arg(SCRIPT)
         .arg("--")
         .arg(daemon_exe)
+        .arg(subcommand)
         .arg(&temp.request_path)
         .arg(&temp.status_path)
         .stdin(std::process::Stdio::null())
@@ -1371,12 +1491,12 @@ end run"#;
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("user canceled") {
-        return Err("Administrator approval was cancelled; device promotion aborted.".to_string());
+        return Err(cancelled_error(subcommand));
     }
     if !stderr.is_empty() {
         return Err(stderr);
     }
-    Err("macOS administrator setup failed.".to_string())
+    Err("macOS administrator operation failed.".to_string())
 }
 
 #[cfg(test)]
@@ -1825,5 +1945,97 @@ mod tests {
         if is_process_elevated() {
             assert!(can_current_user_elevate());
         }
+    }
+
+    #[test]
+    fn elevated_invite_op_request_roundtrip_and_status_json_contract() {
+        let join_req = ElevatedInviteOpRequest::Join {
+            code: "1234-5678".to_string(),
+            device_name: Some("lab-mac".to_string()),
+            features: Some(serde_json::json!({ "desktop_view": true, "ssh": true })),
+            server: Some("https://mh.example".to_string()),
+        };
+        let join_json = serde_json::to_value(&join_req).unwrap();
+        assert_eq!(join_json["op"], "join");
+        assert_eq!(
+            serde_json::from_value::<ElevatedInviteOpRequest>(join_json).unwrap(),
+            join_req
+        );
+
+        let edit_req = ElevatedInviteOpRequest::EditFeatures {
+            invite_id: "inv-abc123".to_string(),
+            features: serde_json::json!({ "desktop_view": true, "exec": true }),
+            expected_revision: Some(3),
+        };
+        let edit_json = serde_json::to_value(&edit_req).unwrap();
+        assert_eq!(edit_json["op"], "edit_features");
+        assert_eq!(
+            serde_json::from_value::<ElevatedInviteOpRequest>(edit_json).unwrap(),
+            edit_req
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "mh-ps-invite-op-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let req_path;
+        let st_path;
+        {
+            let temp = TempPromotionFiles::create_json_in(&dir, &join_req).unwrap();
+            req_path = temp.request_path.clone();
+            st_path = temp.status_path.clone();
+            assert!(temp.has_unconsumed_request());
+
+            let parsed = read_and_unlink_invite_op_request(&req_path).unwrap();
+            assert_eq!(parsed, join_req);
+            assert!(!temp.has_unconsumed_request());
+            assert_eq!(std::fs::metadata(&req_path).unwrap().len(), 0);
+            assert!(
+                read_and_unlink_invite_op_request(&req_path).is_err(),
+                "second consume must fail closed"
+            );
+
+            // Plain error message must NOT parse as JSON result.
+            write_status_error(&st_path, "permission denied");
+            assert_eq!(read_status_json(&st_path), None);
+            assert_eq!(
+                read_status_error(&st_path).as_deref(),
+                Some("permission denied")
+            );
+
+            // Structured JSON result round-trips through STATUS_JSON_PREFIX.
+            let payload = serde_json::json!({
+                "agent_id": "aid-1",
+                "invite_id": "inv-1",
+                "attached": false,
+                "restart_triggered": true,
+            });
+            write_status_json(&st_path, &payload);
+            assert_eq!(read_status_json(&st_path), Some(payload));
+            // Must not be misread as a notice.
+            assert_eq!(read_status_notice(&st_path), None);
+        }
+        assert!(!req_path.exists(), "Drop must remove request file");
+        assert!(!st_path.exists(), "Drop must remove status file");
+
+        // Also round-trip EditFeatures through secure temp files.
+        {
+            let temp = TempPromotionFiles::create_json_in(&dir, &edit_req).unwrap();
+            let parsed = read_and_unlink_invite_op_request(&temp.request_path).unwrap();
+            assert_eq!(parsed, edit_req);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_error_contains_stable_phrase() {
+        assert!(
+            cancelled_error(SUBCMD_ENROLL_PERSONAL_SYSTEM)
+                .contains("Administrator approval was cancelled")
+        );
+        assert!(
+            cancelled_error(SUBCMD_INVITE_ELEVATED_OP)
+                .contains("Administrator approval was cancelled")
+        );
     }
 }

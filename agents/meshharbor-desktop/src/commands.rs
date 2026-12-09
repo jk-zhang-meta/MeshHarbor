@@ -356,6 +356,24 @@ pub(crate) fn status_personal_device_id(status: &StatusReport) -> Option<String>
         .map(str::to_string)
 }
 
+fn reconcile_attention_with_daemon(report: &mut StatusReport, status: &NodeStatus) {
+    let daemon_has_attention =
+        status.attention_reason.is_some() || status.attention_message.is_some();
+    if daemon_has_attention {
+        report.attention_reason = status.attention_reason.clone();
+        report.attention_message = status.attention_message.clone();
+        if report.attention.is_none() {
+            report.attention = Some("daemon-attention".to_string());
+        }
+    } else if (status.connected || is_daemon_standby(status))
+        && report.attention_reason.as_deref() != Some("rollback_failed")
+    {
+        report.attention = None;
+        report.attention_reason = None;
+        report.attention_message = None;
+    }
+}
+
 /// Reconcile a file-probed [`StatusReport`] against an authoritative live
 /// daemon [`NodeStatus`] and optional [`localapi::InvitationsInfo`].
 ///
@@ -371,6 +389,7 @@ fn reconcile_status_with_daemon(
 ) {
     let _ = reconcile_reload_pending_with_daemon_and_invites(Some(status), invites_info);
     report.service_running = true;
+    reconcile_attention_with_daemon(report, status);
     let daemon_is_system = status.system_privileged.or(status.privileged) == Some(true);
     if report.service_kind == "none" && daemon_is_system {
         report.service_kind = "scmService".to_string();
@@ -1562,13 +1581,87 @@ fn format_localapi_error(e: &impl std::fmt::Display) -> String {
         .to_string()
 }
 
+pub(crate) fn is_invite_elevation_required_error(err_msg: &str) -> bool {
+    let msg = err_msg.to_ascii_lowercase();
+    msg.contains("person-at-the-device socket")
+        || msg.contains("only the person at this device's console (or an administrator)")
+        || msg.contains("administrator privileges")
+        || msg.contains("requires administrator")
+        || msg.contains("elevated administrator")
+}
+
+fn is_elevation_cancelled_error(err_msg: &str) -> bool {
+    let msg = err_msg.to_ascii_lowercase();
+    msg.contains("cancelled") || msg.contains("canceled")
+}
+
+fn is_elevation_launcher_error(err_msg: &str) -> bool {
+    let msg = err_msg.to_ascii_lowercase();
+    is_invite_elevation_required_error(&msg)
+        || msg.contains("could not elevate")
+        || msg.contains("root privileges are required")
+        || msg.contains("launching macos administrator prompt")
+        || msg.contains("macos administrator")
+        || msg.contains("process handle")
+        || msg.contains("not authorized")
+        || msg.contains("authentication agent")
+        || msg.contains("pkexec")
+        || msg.contains("permission denied")
+        || msg.contains("access is denied")
+}
+
+fn format_elevated_invite_error(err_msg: &str, fallback: impl FnOnce() -> String) -> String {
+    if is_elevation_cancelled_error(err_msg) {
+        return "Administrator approval was cancelled.".to_string();
+    }
+    let trimmed = err_msg.trim();
+    if trimmed.is_empty() || is_elevation_launcher_error(trimmed) {
+        return fallback();
+    }
+    trimmed.to_string()
+}
+
+fn format_join_elevation_fallback_for_os(code: &str, is_windows: bool) -> String {
+    let clean_code = code.trim();
+    if is_windows {
+        format!(
+            "Administrator rights are required to accept an invitation on a system-installed device. Please approve the Windows Administrator (UAC) prompt, or run `mh join {clean_code}` in an Administrator terminal."
+        )
+    } else {
+        format!(
+            "Administrator rights are required to accept an invitation on a system-installed device. Run `sudo mh join {clean_code}` in a terminal."
+        )
+    }
+}
+
+fn format_join_elevation_fallback(code: &str) -> String {
+    format_join_elevation_fallback_for_os(code, cfg!(windows))
+}
+
+fn format_invite_features_elevation_fallback_for_os(
+    invite_id: &str,
+    features: &str,
+    is_windows: bool,
+) -> String {
+    if is_windows {
+        format!(
+            "Administrator rights are required to expand invitation permissions on a system-installed device. Please approve the Windows Administrator (UAC) prompt, or run `mh invite-features --invite {invite_id} --features {features}` in an Administrator terminal."
+        )
+    } else {
+        format!(
+            "Administrator rights are required to expand invitation permissions on a system-installed device. Run `sudo mh invite-features --invite {invite_id} --features {features}` in a terminal."
+        )
+    }
+}
+
+fn format_invite_features_elevation_fallback(invite_id: &str, features: &str) -> String {
+    format_invite_features_elevation_fallback_for_os(invite_id, features, cfg!(windows))
+}
+
 fn format_join_localapi_error(e: &impl std::fmt::Display, code: &str) -> String {
     let msg = format_localapi_error(e);
-    if msg.contains("person-at-the-device socket") {
-        let clean_code = code.trim();
-        return format!(
-            "Administrator rights are required to accept an invitation on a system-installed device. Run `sudo mh join {clean_code}` in a terminal."
-        );
+    if is_invite_elevation_required_error(&msg) {
+        return format_join_elevation_fallback(code);
     }
     msg
 }
@@ -1656,6 +1749,7 @@ pub async fn cmd_invite_features(
     }
     let selection = meshharbor_node_core::device_invite::parse_features(&features)
         .map_err(|e| e.to_string())?;
+    let selection_str = meshharbor_node_core::device_invite::feature_names(&selection);
     let features_val = serde_json::to_value(&selection).map_err(|e| e.to_string())?;
     if let Ok(mut client) = localapi::connect().await {
         let old_instance = client
@@ -1663,90 +1757,126 @@ pub async fn cmd_invite_features(
             .await
             .ok()
             .and_then(|st| st.pid.map(|p| (p, st.started_at_ms)));
-        match client
-            .edit_invite_features(&invite_id, features_val, Some(expected_revision))
+        let edit_res: Option<localapi::EditInviteFeaturesResult> = match client
+            .edit_invite_features(&invite_id, features_val.clone(), Some(expected_revision))
             .await
         {
             Ok(res) => {
                 drop(client);
-                let mut reload_pending = false;
-                let mut reload_error = None;
-                let mut restart_triggered = res.restart_triggered;
-                let reload_exp = PendingReloadExpectation {
-                    old_pid: old_instance.map(|(p, _)| p),
-                    old_started_at_ms: old_instance.and_then(|(_, s)| s),
-                    absent_invite_id: res.enrollment_removed.then(|| res.invite_id.clone()),
-                    expected_invite_revision: (!res.enrollment_removed)
-                        .then(|| (res.invite_id.clone(), res.features_revision)),
-                    ..PendingReloadExpectation::default()
-                };
-                if res.restart_needed {
-                    set_reload_pending(reload_exp.clone());
-                    match reload_running_daemon("applying invitation feature changes").await {
-                        Ok(()) => {
-                            restart_triggered = true;
-                            if let Err(err) =
-                                wait_after_leave_invite_verified(false, true, &reload_exp).await
-                            {
-                                reload_pending = true;
-                                reload_error = Some(err);
-                            } else {
-                                clear_reload_pending();
-                            }
-                        }
-                        Err(err) => {
-                            reload_pending = true;
-                            reload_error = Some(err);
-                        }
-                    }
-                } else if res.restart_triggered {
-                    set_reload_pending(reload_exp.clone());
-                    if let Err(err) =
-                        wait_after_leave_invite_verified(false, true, &reload_exp).await
-                    {
-                        reload_pending = true;
-                        reload_error = Some(err);
-                    } else {
-                        clear_reload_pending();
-                    }
-                } else {
-                    clear_reload_pending();
-                }
-                if res.enrollment_removed || res.restart_triggered || res.restart_needed {
-                    bump_auth_epoch();
-                }
-                bump_auth_revision();
-                crate::tray::wake_account_watch();
-                let snap = build_account_state_snapshot().await;
-                emit_auth_changed(&app, &snap);
-                let message = if !res.message.is_empty() {
-                    res.message
-                } else {
-                    res.features.clone()
-                };
-                return Ok(InviteFeaturesOutcome {
-                    invite_id: res.invite_id,
-                    features: res.features,
-                    features_revision: res.features_revision,
-                    revocation_pending: res.revocation_pending,
-                    enrollment_removed: res.enrollment_removed,
-                    cleanup_pending: res.cleanup_pending,
-                    restart_triggered,
-                    reload_pending,
-                    reload_error,
-                    message,
-                });
+                Some(res)
             }
             Err(e) if is_unknown_variant_error(&e) => {
+                drop(client);
                 tracing::debug!(
                     error = %e,
                     "daemon predates LocalAPI EditInviteFeatures; falling back to CLI"
                 );
+                None
             }
-            Err(e) => return Err(format_localapi_error(&e)),
+            Err(e) => {
+                drop(client);
+                let msg = format_localapi_error(&e);
+                if is_invite_elevation_required_error(&msg) {
+                    let req =
+                        meshharbor_node_core::personal_system::ElevatedInviteOpRequest::EditFeatures {
+                            invite_id: invite_id.clone(),
+                            features: features_val,
+                            expected_revision: Some(expected_revision),
+                        };
+                    let val = tokio::task::spawn_blocking(move || {
+                        let daemon_exe = agent_exe_path()?;
+                        meshharbor_node_core::personal_system::invoke_elevated_invite_op(
+                            &daemon_exe,
+                            &req,
+                            false,
+                        )
+                    })
+                    .await
+                    .map_err(|err| format!("Elevated permission update task failed: {err}"))?
+                    .map_err(|err| {
+                        format_elevated_invite_error(&err, || {
+                            format_invite_features_elevation_fallback(&invite_id, &selection_str)
+                        })
+                    })?;
+                    let res: localapi::EditInviteFeaturesResult = serde_json::from_value(val)
+                        .map_err(|err| {
+                            format!("invalid elevated invite-features response: {err}")
+                        })?;
+                    Some(res)
+                } else {
+                    return Err(msg);
+                }
+            }
+        };
+
+        if let Some(res) = edit_res {
+            let mut reload_pending = false;
+            let mut reload_error = None;
+            let mut restart_triggered = res.restart_triggered;
+            let reload_exp = PendingReloadExpectation {
+                old_pid: old_instance.map(|(p, _)| p),
+                old_started_at_ms: old_instance.and_then(|(_, s)| s),
+                absent_invite_id: res.enrollment_removed.then(|| res.invite_id.clone()),
+                expected_invite_revision: (!res.enrollment_removed)
+                    .then(|| (res.invite_id.clone(), res.features_revision)),
+                ..PendingReloadExpectation::default()
+            };
+            if res.restart_needed {
+                set_reload_pending(reload_exp.clone());
+                match reload_running_daemon("applying invitation feature changes").await {
+                    Ok(()) => {
+                        restart_triggered = true;
+                        if let Err(err) =
+                            wait_after_leave_invite_verified(false, true, &reload_exp).await
+                        {
+                            reload_pending = true;
+                            reload_error = Some(err);
+                        } else {
+                            clear_reload_pending();
+                        }
+                    }
+                    Err(err) => {
+                        reload_pending = true;
+                        reload_error = Some(err);
+                    }
+                }
+            } else if res.restart_triggered {
+                set_reload_pending(reload_exp.clone());
+                if let Err(err) = wait_after_leave_invite_verified(false, true, &reload_exp).await {
+                    reload_pending = true;
+                    reload_error = Some(err);
+                } else {
+                    clear_reload_pending();
+                }
+            } else {
+                clear_reload_pending();
+            }
+            if res.enrollment_removed || res.restart_triggered || res.restart_needed {
+                bump_auth_epoch();
+            }
+            bump_auth_revision();
+            crate::tray::wake_account_watch();
+            let snap = build_account_state_snapshot().await;
+            emit_auth_changed(&app, &snap);
+            let message = if !res.message.is_empty() {
+                res.message
+            } else {
+                res.features.clone()
+            };
+            return Ok(InviteFeaturesOutcome {
+                invite_id: res.invite_id,
+                features: res.features,
+                features_revision: res.features_revision,
+                revocation_pending: res.revocation_pending,
+                enrollment_removed: res.enrollment_removed,
+                cleanup_pending: res.cleanup_pending,
+                restart_triggered,
+                reload_pending,
+                reload_error,
+                message,
+            });
         }
     }
-    let selection_str = meshharbor_node_core::device_invite::feature_names(&selection);
     let invite_id_for_cli = invite_id.clone();
     let selection_for_cli = selection_str.clone();
     let stdout = tokio::task::spawn_blocking(move || {
@@ -1918,60 +2048,95 @@ pub async fn cmd_join(
     if let Ok(mut client) = localapi::connect().await {
         let features_val = serde_json::to_value(&parsed_features).map_err(|e| e.to_string())?;
         let name_opt = (!name.is_empty()).then_some(name.as_str());
-        match client
+        let join_res: Option<localapi::JoinInviteResult> = match client
             .join_invite(
                 &code,
                 name_opt,
-                Some(features_val),
+                Some(features_val.clone()),
                 server_trimmed.as_deref(),
             )
             .await
         {
             Ok(res) => {
                 drop(client);
-                let mut service_started = true;
-                let mut service_error: Option<String> = None;
-                let mut restart_triggered = res.restart_triggered;
-                if res.restart_needed {
-                    match reload_running_daemon("applying new invitation enrollment").await {
-                        Ok(_) => restart_triggered = true,
-                        Err(err) => {
-                            service_started = false;
-                            service_error = Some(err);
-                        }
-                    }
-                }
-                bump_auth_epoch();
-                bump_auth_revision();
-                crate::tray::wake_account_watch();
-                let mut snap = build_account_state_snapshot().await;
-                snap.status.enrolled = true;
-                snap.status.has_invitations = true;
-                if snap.status.agent_id.is_none() && !res.agent_id.is_empty() {
-                    snap.status.agent_id = Some(res.agent_id.clone());
-                }
-                emit_auth_changed(&app, &snap);
-                return Ok(JoinOutcome {
-                    status: snap.status,
-                    saved: true,
-                    service_started,
-                    service_error,
-                    restart_triggered,
-                    attached: res.attached,
-                    invite_id: (!res.invite_id.is_empty()).then_some(res.invite_id),
-                    joined_agent_id: (!res.agent_id.is_empty()).then_some(res.agent_id),
-                    inviter: (!res.inviter.is_empty()).then_some(res.inviter),
-                    org: (!res.org.is_empty()).then_some(res.org),
-                    access_until_ms: Some(res.access_until_ms),
-                });
+                Some(res)
             }
             Err(e) if is_unknown_variant_error(&e) => {
+                drop(client);
                 tracing::debug!(
                     error = %e,
                     "daemon predates LocalAPI JoinInvite; falling back to CLI"
                 );
+                None
             }
-            Err(e) => return Err(format_join_localapi_error(&e, &code)),
+            Err(e) => {
+                drop(client);
+                let msg = format_localapi_error(&e);
+                if is_invite_elevation_required_error(&msg) {
+                    let req = meshharbor_node_core::personal_system::ElevatedInviteOpRequest::Join {
+                        code: code.clone(),
+                        device_name: (!name.is_empty()).then(|| name.clone()),
+                        features: Some(features_val),
+                        server: server_trimmed.clone(),
+                    };
+                    let val = tokio::task::spawn_blocking(move || {
+                        let daemon_exe = agent_exe_path()?;
+                        meshharbor_node_core::personal_system::invoke_elevated_invite_op(
+                            &daemon_exe,
+                            &req,
+                            false,
+                        )
+                    })
+                    .await
+                    .map_err(|err| format!("Elevated join task failed: {err}"))?
+                    .map_err(|err| {
+                        format_elevated_invite_error(&err, || format_join_elevation_fallback(&code))
+                    })?;
+                    let res: localapi::JoinInviteResult = serde_json::from_value(val)
+                        .map_err(|err| format!("invalid elevated join response: {err}"))?;
+                    Some(res)
+                } else {
+                    return Err(format_join_localapi_error(&e, &code));
+                }
+            }
+        };
+
+        if let Some(res) = join_res {
+            let mut service_started = true;
+            let mut service_error: Option<String> = None;
+            let mut restart_triggered = res.restart_triggered;
+            if res.restart_needed {
+                match reload_running_daemon("applying new invitation enrollment").await {
+                    Ok(_) => restart_triggered = true,
+                    Err(err) => {
+                        service_started = false;
+                        service_error = Some(err);
+                    }
+                }
+            }
+            bump_auth_epoch();
+            bump_auth_revision();
+            crate::tray::wake_account_watch();
+            let mut snap = build_account_state_snapshot().await;
+            snap.status.enrolled = true;
+            snap.status.has_invitations = true;
+            if snap.status.agent_id.is_none() && !res.agent_id.is_empty() {
+                snap.status.agent_id = Some(res.agent_id.clone());
+            }
+            emit_auth_changed(&app, &snap);
+            return Ok(JoinOutcome {
+                status: snap.status,
+                saved: true,
+                service_started,
+                service_error,
+                restart_triggered,
+                attached: res.attached,
+                invite_id: (!res.invite_id.is_empty()).then_some(res.invite_id),
+                joined_agent_id: (!res.agent_id.is_empty()).then_some(res.agent_id),
+                inviter: (!res.inviter.is_empty()).then_some(res.inviter),
+                org: (!res.org.is_empty()).then_some(res.org),
+                access_until_ms: Some(res.access_until_ms),
+            });
         }
     }
 
@@ -3042,7 +3207,7 @@ async fn start_browser_auth_impl<R: tauri::Runtime>(
     // Resolve the active service flavour once on the blocking pool so neither
     // a stale cross-flavour Windows config nor an invitation-only (SIAT) active
     // config can misclassify `purpose` as `UserSession` and skip conversion.
-    let (file_server, file_personal, file_has_invitations, can_elevate, needs_reauth) =
+    let (file_server, file_personal, file_has_invitations, can_elevate, file_needs_reauth) =
         tokio::task::spawn_blocking(move || {
             let is_scm = probe_service_state().0 == "scmService";
             let active_path = active_config_path(is_scm).ok();
@@ -3073,6 +3238,15 @@ async fn start_browser_auth_impl<R: tauri::Runtime>(
         })
         .await
         .map_err(|e| format!("task join: {e}"))?;
+
+    let daemon_reports_reauth = live_node.as_ref().is_some_and(daemon_needs_reauth);
+    let daemon_healthy_clears_file_attention = live_node.as_ref().is_some_and(|n| {
+        (n.connected || is_daemon_standby(n))
+            && n.attention_reason.is_none()
+            && n.attention_message.is_none()
+    });
+    let needs_reauth =
+        daemon_reports_reauth || (file_needs_reauth && !daemon_healthy_clears_file_attention);
 
     let (resolved_server, personally_enrolled) = resolve_login_server_and_personal(
         &server,
@@ -3884,6 +4058,17 @@ pub(crate) fn needs_reauth_from_attention(
     attention_reason: Option<&str>,
 ) -> bool {
     attention.is_some() && attention_reason != Some("rollback_failed")
+}
+
+/// Whether a live daemon's reported `attention_reason` / `attention_message`
+/// indicates that device credentials need re-authentication.
+pub(crate) fn daemon_needs_reauth(node: &NodeStatus) -> bool {
+    needs_reauth_from_attention(
+        node.attention_reason
+            .as_deref()
+            .or(node.attention_message.as_deref()),
+        node.attention_reason.as_deref(),
+    )
 }
 
 /// Personal desktop sign-in requires full Administrator (`SYSTEM`) / `root`
@@ -12293,5 +12478,222 @@ mod system_login_purpose_tests {
         ));
         assert!(is_reload_pending());
         clear_reload_pending();
+    }
+
+    #[test]
+    fn invite_elevation_required_error_matches_privilege_boundaries_only() {
+        assert!(is_invite_elevation_required_error(
+            "this operation is only allowed over the person-at-the-device socket"
+        ));
+        assert!(is_invite_elevation_required_error(
+            "only the person at this device's console (or an administrator) may accept invitations"
+        ));
+        assert!(is_invite_elevation_required_error(
+            "widening invitation capabilities requires Administrator privileges on a system install"
+        ));
+        assert!(is_invite_elevation_required_error(
+            "adding terminal access requires administrator approval"
+        ));
+        assert!(is_invite_elevation_required_error(
+            "please retry from an elevated administrator session"
+        ));
+
+        // Ordinary network, validation, and conflict errors must NOT trigger elevation.
+        assert!(!is_invite_elevation_required_error(
+            "invitation code expired"
+        ));
+        assert!(!is_invite_elevation_required_error(
+            "connection refused connecting to server"
+        ));
+        assert!(!is_invite_elevation_required_error(
+            "expected revision 2, current revision is 3"
+        ));
+        assert!(!is_invite_elevation_required_error(
+            "not an invitation id"
+        ));
+    }
+
+    #[test]
+    fn format_join_localapi_error_is_os_appropriate_and_never_suggests_sudo_on_windows() {
+        let win_join = format_join_elevation_fallback_for_os("1234-5678", true);
+        assert!(!win_join.contains("sudo"));
+        assert!(win_join.contains("UAC"));
+        assert!(win_join.contains("mh join 1234-5678"));
+
+        let unix_join = format_join_elevation_fallback_for_os("1234-5678", false);
+        assert!(unix_join.contains("sudo mh join 1234-5678"));
+
+        let win_edit = format_invite_features_elevation_fallback_for_os(
+            "65f0000000000000000000ab",
+            "shell,files",
+            true,
+        );
+        assert!(!win_edit.contains("sudo"));
+        assert!(win_edit.contains("UAC"));
+        assert!(win_edit.contains("mh invite-features"));
+
+        let unix_edit = format_invite_features_elevation_fallback_for_os(
+            "65f0000000000000000000ab",
+            "shell,files",
+            false,
+        );
+        assert!(unix_edit.contains("sudo mh invite-features"));
+
+        let localapi_err =
+            "localapi error: only the person at this device's console (or an administrator) may join";
+        let formatted = format_join_localapi_error(&localapi_err, "1234-5678");
+        #[cfg(windows)]
+        {
+            assert!(!formatted.contains("sudo"));
+            assert!(formatted.contains("UAC"));
+            assert!(formatted.contains("mh join 1234-5678"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(formatted.contains("sudo mh join 1234-5678"));
+        }
+
+        // Cancellation and domain-error handling after elevation attempt.
+        assert_eq!(
+            format_elevated_invite_error("Administrator approval (UAC) was cancelled.", || {
+                "fallback".into()
+            }),
+            "Administrator approval was cancelled."
+        );
+        assert_eq!(
+            format_elevated_invite_error("User canceled.", || "fallback".into()),
+            "Administrator approval was cancelled."
+        );
+        assert_eq!(
+            format_elevated_invite_error("Could not elevate meshharbord.exe (Win32 error 5).", || {
+                win_join.clone()
+            }),
+            win_join
+        );
+        assert_eq!(
+            format_elevated_invite_error("This invitation code has expired.", || {
+                win_join.clone()
+            }),
+            "This invitation code has expired."
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_status_with_daemon_propagates_attention_reason_to_reauth_required() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        clear_retired_personal_guard();
+        clear_reload_pending();
+
+        // System daemon reports auth_rejected while GUI user cannot read root's
+        // ATTENTION file on disk (report.attention starts as None).
+        let rejected: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000099",
+            "name": "mac-mini",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "system_privileged": true,
+            "personal_enrolled": true,
+            "tenant_id": "65f000000000000000000001",
+            "connected": false,
+            "attention_reason": "auth_rejected",
+            "attention_message": "Device credentials were revoked by the server.",
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f000000000000000000001",
+                "agent_id": "65f000000000000000000099",
+                "primary": true,
+                "temporary": false,
+                "enabled": true,
+                "connected": false
+            }]
+        }))
+        .unwrap();
+
+        let mut report = StatusReport {
+            enrolled: false,
+            personal_enrolled: false,
+            has_invitations: false,
+            agent_id: None,
+            tenant_id: None,
+            server_url: None,
+            config_generation: None,
+            device_name: None,
+            name_sync: None,
+            agent_version: "0.5.7".into(),
+            config_schema_version: None,
+            service_running: false,
+            service_kind: "none".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        };
+
+        reconcile_status_with_daemon(&mut report, &rejected, None);
+        assert!(report.enrolled);
+        assert!(report.personal_enrolled);
+        assert_eq!(report.attention.as_deref(), Some("daemon-attention"));
+        assert_eq!(report.attention_reason.as_deref(), Some("auth_rejected"));
+        assert_eq!(
+            report.attention_message.as_deref(),
+            Some("Device credentials were revoked by the server.")
+        );
+
+        let snap = build_account_state_snapshot_from(report.clone(), None, 11, 6, None);
+        assert_eq!(snap.phase, "reauthRequired");
+        assert!(!snap.signed_in);
+        assert!(snap.account.is_none());
+        assert!(snap.identity_key.is_none());
+
+        // Healthy connected system daemon with no attention clears stale per-user attention!
+        let healthy: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000099",
+            "name": "mac-mini",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "system_privileged": true,
+            "personal_enrolled": true,
+            "tenant_id": "65f000000000000000000001",
+            "connected": true,
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f000000000000000000001",
+                "agent_id": "65f000000000000000000099",
+                "primary": true,
+                "temporary": false,
+                "enabled": true,
+                "connected": true
+            }]
+        }))
+        .unwrap();
+        let mut stale_report = report.clone();
+        stale_report.attention = Some("/home/user/.config/meshharbor/ATTENTION".into());
+        stale_report.attention_reason = Some("auth_rejected".into());
+        stale_report.attention_message = Some("stale user sentinel".into());
+        reconcile_status_with_daemon(&mut stale_report, &healthy, None);
+        assert_eq!(stale_report.attention, None);
+        assert_eq!(stale_report.attention_reason, None);
+        assert_eq!(stale_report.attention_message, None);
+        let ready = build_account_state_snapshot_from(stale_report, None, 12, 6, None);
+        assert_eq!(ready.phase, "ready");
+        assert!(ready.signed_in);
+
+        // rollback_failed is preserved even while connected.
+        let mut rollback_report = report;
+        rollback_report.attention = Some("/var/lib/meshharbor/ATTENTION".into());
+        rollback_report.attention_reason = Some("rollback_failed".into());
+        rollback_report.attention_message = Some("rollback failed".into());
+        reconcile_status_with_daemon(&mut rollback_report, &healthy, None);
+        assert_eq!(
+            rollback_report.attention_reason.as_deref(),
+            Some("rollback_failed")
+        );
+        assert!(rollback_report.attention.is_some());
     }
 }

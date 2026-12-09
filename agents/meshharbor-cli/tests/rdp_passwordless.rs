@@ -521,6 +521,8 @@ fn resolve_peer_scope_enforces_real_tenant_id_and_node_id_and_fails_closed() {
         personal_enrolled: None,
         system_privileged: None,
         config_generation: None,
+        attention_reason: None,
+        attention_message: None,
         tenant_id: Some("65f000000000000000000001".to_string()),
         overlay_ip: Some("100.64.0.1".to_string()),
         overlay_ip6: None,

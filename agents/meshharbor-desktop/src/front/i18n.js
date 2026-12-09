@@ -47,6 +47,7 @@
       'conn.inviteActive': 'Invite active',
       'conn.inviteConnecting': 'Invite connecting…',
       'conn.applying': 'Updating account…',
+      'conn.reauthRequired': 'Sign in again',
       'conn.inviteConnectedPrimaryOff': 'Invite active · account offline',
       'conn.partialConnected': 'Partially connected',
       'conn.serverUnreachable': 'Server unreachable',
@@ -890,6 +891,8 @@
         'Changes were saved, but the background service is still finishing reload. Wait a moment or check Background service in Settings.',
       'ob.invite.reloadPendingDetail':
         'Changes were saved, but the background service is still finishing reload ({detail}). Wait a moment or check Background service in Settings.',
+      'ob.invite.elevationCancelled':
+        'Administrator approval was cancelled. Approve the system prompt to grant access on this device.',
       'ob.held.readFailed': 'Could not read invitations: {err}',
       'ob.held.refreshWarn': 'Could not refresh invitations right now ({err}). Showing the last loaded list.',
       'ob.feat.legend': 'Features this invitation may use',
@@ -1193,6 +1196,7 @@
       'conn.inviteActive': '临时邀请在线',
       'conn.inviteConnecting': '临时邀请连接中…',
       'conn.applying': '正在切换账号状态…',
+      'conn.reauthRequired': '需要重新登录',
       'conn.inviteConnectedPrimaryOff': '临时邀请在线 · 主账号离线',
       'conn.partialConnected': '部分已连接',
       'conn.serverUnreachable': '无法连接服务器',
@@ -2009,6 +2013,8 @@
         '更改已保存，但后台服务仍在完成重载。请稍候片刻，或在「设置 → 后台服务」中检查状态。',
       'ob.invite.reloadPendingDetail':
         '更改已保存，但后台服务仍在完成重载（{detail}）。请稍候片刻，或在「设置 → 后台服务」中检查状态。',
+      'ob.invite.elevationCancelled':
+        '已取消管理员授权。如需在本机授予访问权限，请同意系统弹出的管理员确认框。',
       'ob.held.readFailed': '无法读取邀请：{err}',
       'ob.held.refreshWarn': '暂时无法刷新邀请列表（{err}），当前仍显示上次加载的结果。',
       'ob.feat.legend': '此邀请可使用的功能',

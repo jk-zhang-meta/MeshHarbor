@@ -132,6 +132,21 @@ window.MeshHarbor = (function () {
     }
   }
 
+  const REAUTH_ATTENTION_REASONS = new Set([
+    'auth_rejected',
+    'revoked',
+    're_enroll',
+    'token_expired',
+    'token_rejected',
+  ]);
+
+  function isStatusReauthRequired(st) {
+    if (!st || typeof st !== 'object') return false;
+    const reason =
+      typeof st.attention_reason === 'string' ? st.attention_reason.trim().toLowerCase() : '';
+    return REAUTH_ATTENTION_REASONS.has(reason);
+  }
+
   function isPersonalSignedIn(s, dv, auth) {
     const a = auth !== undefined ? auth : state.accountState;
     if (a && typeof a.signed_in === 'boolean') {
@@ -139,6 +154,9 @@ window.MeshHarbor = (function () {
     }
     const st = s !== undefined ? s : state.status;
     if (st) {
+      if (isStatusReauthRequired(st) && !st.has_invitations) {
+        return false;
+      }
       if (typeof st.personal_enrolled === 'boolean') return st.personal_enrolled;
       return Boolean(st.enrolled);
     }
@@ -240,11 +258,13 @@ window.MeshHarbor = (function () {
     const signedIn =
       typeof raw.signed_in === 'boolean'
         ? raw.signed_in
-        : typeof raw.personal_enrolled === 'boolean'
-          ? raw.personal_enrolled
-          : mode === 'standby' || mode === 'invited_only' || mode === 'invitedOnly' || mode === 'signed_out'
-            ? false
-            : Boolean(raw.account);
+        : raw.phase === 'reauthRequired'
+          ? false
+          : typeof raw.personal_enrolled === 'boolean'
+            ? raw.personal_enrolled
+            : mode === 'standby' || mode === 'invited_only' || mode === 'invitedOnly' || mode === 'signed_out'
+              ? false
+              : Boolean(raw.account);
     const rawKey =
       raw.identity_key !== undefined
         ? raw.identity_key
@@ -490,7 +510,11 @@ window.MeshHarbor = (function () {
       // Fallback identity reset detection when cmd_account_state is not used.
       if (state.accountState === null) {
         const signedIn =
-          typeof s.personal_enrolled === 'boolean' ? s.personal_enrolled : Boolean(s.enrolled);
+          isStatusReauthRequired(s) && !s.has_invitations
+            ? false
+            : typeof s.personal_enrolled === 'boolean'
+              ? s.personal_enrolled
+              : Boolean(s.enrolled);
         const idKey = signedIn
           ? [s.server_url || '', s.tenant_id || '', s.agent_id || ''].join('|')
           : null;
@@ -623,6 +647,15 @@ window.MeshHarbor = (function () {
       return;
     }
 
+    if (
+      (auth && auth.phase === 'reauthRequired') ||
+      (auth === null && isStatusReauthRequired(s) && !s.has_invitations)
+    ) {
+      dot.className = 'dot dot-warn';
+      label.textContent = t('conn.reauthRequired', null, 'Sign in again');
+      return;
+    }
+
     const signedIn = isPersonalSignedIn();
     const invitedOnly = isInvitedOnly();
 
@@ -689,6 +722,9 @@ window.MeshHarbor = (function () {
     } else if (anyOrgConnected) {
       dot.className = 'dot dot-warn';
       label.textContent = t('conn.partialConnected', null, 'Partially connected');
+    } else if (isStatusReauthRequired(s)) {
+      dot.className = 'dot dot-warn';
+      label.textContent = t('conn.reauthRequired', null, 'Sign in again');
     } else {
       dot.className = 'dot dot-warn';
       label.textContent = t('conn.serverUnreachable', null, 'Server unreachable');
