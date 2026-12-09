@@ -54,12 +54,20 @@
       if (card) card.hidden = !signedIn;
     }
     document.querySelectorAll('#view-settings [data-enrolled-only="true"]').forEach((el) => {
-      if (el.id === 'st-split-banner') return;
+      if (el.id === 'st-split-banner' || el.id === 'cfg-restart-bar') return;
       el.hidden = !signedIn;
     });
     const splitBanner = $('st-split-banner');
     if (splitBanner) {
       splitBanner.hidden = !(signedIn && st && st.config_split);
+    }
+    const restartBar = $('cfg-restart-bar');
+    if (restartBar) {
+      if (!signedIn) {
+        restartBar.hidden = true;
+      } else {
+        paintRestartBar();
+      }
     }
     if (!signedIn) {
       setLogFollow(false);
