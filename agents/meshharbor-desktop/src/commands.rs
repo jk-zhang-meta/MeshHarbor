@@ -1037,20 +1037,26 @@ pub async fn cmd_login_start(server: String, device_name: String) -> Result<Logi
     // Resolve the active service flavour once on the blocking pool so neither
     // a stale cross-flavour Windows config nor an invitation-only (SIAT) active
     // config can misclassify `purpose` as `UserSession` and skip conversion.
-    let (file_server, file_personal, can_elevate) = tokio::task::spawn_blocking(move || {
-        let is_scm = probe_service_state().0 == "scmService";
-        let active_path = active_config_path(is_scm).ok();
-        let disk_server = active_path
-            .as_ref()
-            .and_then(|path| config::load(path).ok())
-            .map(|cfg| cfg.server_url.trim().trim_end_matches('/').to_string())
-            .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
-        let personally_enrolled = has_personal_enrollment_for(is_scm);
-        let can_elevate = meshharbor_node_core::personal_system::can_current_user_elevate();
-        (disk_server, personally_enrolled, can_elevate)
-    })
-    .await
-    .map_err(|e| format!("task join: {e}"))?;
+    let (file_server, file_personal, can_elevate, needs_reauth) =
+        tokio::task::spawn_blocking(move || {
+            let is_scm = probe_service_state().0 == "scmService";
+            let active_path = active_config_path(is_scm).ok();
+            let disk_server = active_path
+                .as_ref()
+                .and_then(|path| config::load(path).ok())
+                .map(|cfg| cfg.server_url.trim().trim_end_matches('/').to_string())
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+            let personally_enrolled = has_personal_enrollment_for(is_scm);
+            let can_elevate = meshharbor_node_core::personal_system::can_current_user_elevate();
+            let attention_info = notify::read_any_attention();
+            let needs_reauth = needs_reauth_from_attention(
+                attention_info.as_ref().map(|_| "attention"),
+                attention_info.as_ref().and_then(|i| i.reason.as_deref()),
+            );
+            (disk_server, personally_enrolled, can_elevate, needs_reauth)
+        })
+        .await
+        .map_err(|e| format!("task join: {e}"))?;
 
     let resolved_server = if !server.trim().is_empty() {
         server
@@ -1077,7 +1083,7 @@ pub async fn cmd_login_start(server: String, device_name: String) -> Result<Logi
         .unwrap_or(false);
 
     let purpose = login_purpose_for_system_personal_state(
-        personally_enrolled,
+        personally_enrolled && !needs_reauth,
         system_privileged,
         can_elevate,
     );
@@ -1110,6 +1116,15 @@ pub(crate) fn login_purpose_for_personal_state(
     } else {
         meshharbor_node_core::device_login::Purpose::EnrollmentAndUserSession
     }
+}
+
+/// Whether an attention sentinel requires browser re-enrollment (refreshing
+/// revoked/removed device credentials) instead of a user-session-only login.
+pub(crate) fn needs_reauth_from_attention(
+    attention: Option<&str>,
+    attention_reason: Option<&str>,
+) -> bool {
+    attention.is_some() && attention_reason != Some("rollback_failed")
 }
 
 /// Personal desktop sign-in requires full Administrator (`SYSTEM`) / `root`
@@ -7189,6 +7204,29 @@ mod system_login_purpose_tests {
         assert_eq!(
             login_purpose_for_system_personal_state(true, true, false),
             Purpose::UserSession
+        );
+    }
+
+    #[test]
+    fn needs_reauth_from_attention_triggers_browser_reenroll() {
+        assert!(!needs_reauth_from_attention(None, None));
+        assert!(!needs_reauth_from_attention(
+            Some("/tmp/attn"),
+            Some("rollback_failed")
+        ));
+        assert!(needs_reauth_from_attention(
+            Some("/tmp/attn"),
+            Some("auth_rejected")
+        ));
+        assert!(needs_reauth_from_attention(Some("/tmp/attn"), None));
+        assert_eq!(
+            login_purpose_for_system_personal_state(
+                true && !needs_reauth_from_attention(Some("/tmp/attn"), Some("auth_rejected")),
+                true,
+                true
+            ),
+            Purpose::EnrollmentAndUserSession,
+            "revoked personal device must mint an enrollment token on browser sign-in"
         );
     }
 

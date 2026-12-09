@@ -1251,15 +1251,18 @@
           </div>
         </div>
         <p class="view-sub" data-i18n="ob.sub">
-          Enroll this device into a MeshHarbor network. Ask a tenant admin for an
-          enrollment token (Admin → Devices → Generate enrollment token) — it is
-          single-use and expires after 10 minutes.
+          Sign in with your MeshHarbor account to connect this device permanently,
+          or accept an 8-digit invite code for temporary access.
         </p>
 
-        <!-- Device login: the Tailscale-style way in. The token form below
-             stays for admins who hand out tokens. -->
+        <!-- Device login: handles both first-time enrollment and browser-based
+             recovery when device credentials were revoked/removed. -->
         <div class="card form-narrow" id="login-card">
           <h3 style="margin-top:0" data-i18n="ob.login.title">Sign in with your account</h3>
+          <div id="login-reenroll-note" class="banner banner-warn" hidden data-i18n="ob.login.reenrollNote">
+            This device's credentials were revoked or removed. Sign in again in
+            your browser to reconnect without losing existing settings.
+          </div>
           <p class="muted small" data-i18n="ob.login.body">
             Opens the MeshHarbor website in your browser. Approve this device
             there and it joins your organization; your devices then show under
@@ -1268,11 +1271,24 @@
             Existing local OFF choices and operating-system permissions are retained.
             Features also require their components in the installed package; choosing permission does not install support.
           </p>
+          <div id="login-device-name-field">
+            <label for="device-name" data-i18n="ob.form.deviceName">Device name</label>
+            <input
+              type="text"
+              id="device-name"
+              name="device-name"
+              placeholder="will default to this machine's hostname"
+              data-i18n-placeholder="ob.form.deviceNamePlaceholder"
+              spellcheck="false"
+              autocapitalize="off"
+            />
+          </div>
           <div class="actions">
             <button type="button" id="btn-login" class="primary" data-i18n="ob.login.btn">Sign in…</button>
           </div>
           <div id="login-pending" class="banner" hidden></div>
         </div>
+        <div id="enroll-result" class="banner form-narrow" hidden></div>
 
         <!-- Invitations: someone invited this machine for a while. No
              account needed: only the person who invited it can reach it. -->
@@ -1311,54 +1327,6 @@
             Every external invitation currently active on this computer. You can inspect live connection status, adjust allowed permissions, or leave at any time.
           </p>
           <div id="held-invitations"></div>
-        </div>
-
-        <div class="card form-narrow">
-          <!-- S1b: shown in re-enroll mode (device already enrolled). -->
-          <div id="onboard-reenroll-note" class="banner banner-warn" hidden data-i18n="ob.form.reenrollNote">
-            This device is already enrolled — submitting refreshes its token.
-            Server URL and device name are locked to the current enrollment.
-          </div>
-          <form id="enroll-form" autocomplete="off">
-            <label for="server" data-i18n="ob.form.serverUrl">Server URL</label>
-            <input
-              type="text"
-              id="server"
-              name="server"
-              value="https://meshharbor.itachi.fans"
-              spellcheck="false"
-              autocapitalize="off"
-              required
-            />
-
-            <label for="device-name" data-i18n="ob.form.deviceName">Device name</label>
-            <input
-              type="text"
-              id="device-name"
-              name="device-name"
-              placeholder="will default to this machine's hostname"
-              data-i18n-placeholder="ob.form.deviceNamePlaceholder"
-              spellcheck="false"
-              autocapitalize="off"
-              required
-            />
-
-            <label for="token" data-i18n="ob.form.token">Enrollment token</label>
-            <textarea
-              id="token"
-              name="token"
-              rows="5"
-              placeholder="eyJ…"
-              spellcheck="false"
-              autocapitalize="off"
-              required
-            ></textarea>
-
-            <div class="actions">
-              <button type="submit" id="btn-enroll" class="primary">Enroll this device</button>
-            </div>
-          </form>
-          <div id="enroll-result" class="banner" hidden></div>
         </div>
       </section>
 

@@ -103,7 +103,10 @@ pub struct AgentClaims {
     pub sub: String, // agent_id hex
     pub tenant_id: String,
     pub iat: i64,
-    pub exp: i64,
+    /// `None` for non-expiring credentials (`rc.agent_token_ttl_secs = 0`);
+    /// revoked by row removal / `token_gen` bump rather than calendar expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
     pub iss: String,
     pub token_type: TokenType,
     /// FR-103: the device row's token generation when this token was minted.
@@ -152,7 +155,9 @@ pub struct TunnelClientClaims {
     /// `tunnel_audit` rows alongside every forward decision.
     pub owner_user_id: String,
     pub iat: i64,
-    pub exp: i64,
+    /// `None` for non-expiring credentials (`rc.agent_token_ttl_secs = 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
     pub iss: String,
     pub token_type: TokenType,
     /// FR-103: the client row's token generation, as for [`AgentClaims::generation`].
@@ -615,9 +620,10 @@ impl AuthService {
     }
 
     /// Mint a long-lived agent token at the device row's token generation
-    /// `gen` (FR-103). The TTL is one year unless `override_ttl_secs` is
-    /// given; the server passes `rc.agent_token_ttl_secs`. A device renews its
-    /// token well before then (`POST /api/agent/self/renew`).
+    /// `gen` (FR-103). When `override_ttl_secs` is `None` or `Some(0)`, the
+    /// token carries no `exp` claim (non-expiring; revoked by device removal /
+    /// `token_gen` bump). A positive TTL mints a finite `exp` that renews via
+    /// `POST /api/agent/self/renew`.
     pub fn issue_agent_token(
         &self,
         agent_id: ObjectId,
@@ -626,12 +632,12 @@ impl AuthService {
         override_ttl_secs: Option<u64>,
     ) -> Result<String, AuthError> {
         let now = Utc::now();
-        let ttl = override_ttl_secs.unwrap_or(365 * 24 * 60 * 60); // 1 year default
+        let ttl = override_ttl_secs.unwrap_or(0);
         let claims = AgentClaims {
             sub: agent_id.to_hex(),
             tenant_id: tenant_id.to_hex(),
             iat: now.timestamp(),
-            exp: (now + Duration::seconds(ttl as i64)).timestamp(),
+            exp: (ttl > 0).then(|| (now + Duration::seconds(ttl as i64)).timestamp()),
             iss: self.jwt_settings.issuer.clone(),
             token_type: TokenType::Agent,
             generation,
@@ -640,8 +646,17 @@ impl AuthService {
             .map_err(|e| AuthError::InvalidToken(e.to_string()))
     }
 
+    /// Validation for agent / tunnel-client tokens whose `exp` is optional:
+    /// tokens without `exp` are accepted as non-expiring; tokens that carry an
+    /// `exp` are still checked for expiry.
+    fn optional_exp_validation(&self) -> Validation {
+        let mut validation = self.validation();
+        validation.required_spec_claims.remove("exp");
+        validation
+    }
+
     pub fn verify_agent_token(&self, token: &str) -> Result<AgentClaims, AuthError> {
-        let claims = self.decode_any::<AgentClaims>(token, &self.validation())?;
+        let claims = self.decode_any::<AgentClaims>(token, &self.optional_exp_validation())?;
         if claims.token_type != TokenType::Agent {
             return Err(AuthError::InvalidToken("Not an agent token".to_string()));
         }
@@ -649,24 +664,26 @@ impl AuthService {
     }
 
     /// FR-103: verify an agent token for the renew route ONLY. The signature,
-    /// issuer and audience are checked as everywhere, but `exp` may lie up to
-    /// [`RENEWAL_GRACE_SECS`] in the past, so a device that slept through its
-    /// anniversary can still buy a fresh token. Every other route uses
-    /// [`Self::verify_agent_token`], which enforces `exp`.
+    /// issuer and audience are checked as everywhere, but `exp` (when present)
+    /// may lie up to [`RENEWAL_GRACE_SECS`] in the past, so a device that slept
+    /// through its anniversary can still buy a fresh token. Every other route
+    /// uses [`Self::verify_agent_token`], which enforces `exp` when present.
     pub fn verify_agent_token_for_renewal(&self, token: &str) -> Result<AgentClaims, AuthError> {
         let claims = self.decode_any::<AgentClaims>(token, &self.renewal_validation())?;
         if claims.token_type != TokenType::Agent {
             return Err(AuthError::InvalidToken("Not an agent token".to_string()));
         }
-        Self::within_renewal_grace(claims.exp, Utc::now().timestamp())?;
+        if let Some(exp) = claims.exp {
+            Self::within_renewal_grace(exp, Utc::now().timestamp())?;
+        }
         Ok(claims)
     }
 
     /// The validation for the renew routes: [`Self::validation`] without the
     /// `exp` check, which [`Self::within_renewal_grace`] replaces with a
-    /// bounded one.
+    /// bounded one when `exp` is present.
     fn renewal_validation(&self) -> Validation {
-        let mut validation = self.validation();
+        let mut validation = self.optional_exp_validation();
         validation.validate_exp = false;
         validation
     }
@@ -762,8 +779,9 @@ impl AuthService {
     }
 
     /// Mint a long-lived tunnel-client token at the client row's token
-    /// generation `gen` (FR-103). Default TTL one year, override via
-    /// `override_ttl_secs`. Mirrors [`Self::issue_agent_token`].
+    /// generation `gen` (FR-103). When `override_ttl_secs` is `None` or
+    /// `Some(0)`, the token carries no `exp` claim (non-expiring). Mirrors
+    /// [`Self::issue_agent_token`].
     pub fn issue_tunnel_client_token(
         &self,
         tunnel_client_id: ObjectId,
@@ -773,13 +791,13 @@ impl AuthService {
         override_ttl_secs: Option<u64>,
     ) -> Result<String, AuthError> {
         let now = Utc::now();
-        let ttl = override_ttl_secs.unwrap_or(365 * 24 * 60 * 60);
+        let ttl = override_ttl_secs.unwrap_or(0);
         let claims = TunnelClientClaims {
             sub: tunnel_client_id.to_hex(),
             tenant_id: tenant_id.to_hex(),
             owner_user_id: owner_user_id.to_hex(),
             iat: now.timestamp(),
-            exp: (now + Duration::seconds(ttl as i64)).timestamp(),
+            exp: (ttl > 0).then(|| (now + Duration::seconds(ttl as i64)).timestamp()),
             iss: self.jwt_settings.issuer.clone(),
             token_type: TokenType::TunnelClient,
             generation,
@@ -801,12 +819,15 @@ impl AuthService {
                 "Not a tunnel-client token".to_string(),
             ));
         }
-        Self::within_renewal_grace(claims.exp, Utc::now().timestamp())?;
+        if let Some(exp) = claims.exp {
+            Self::within_renewal_grace(exp, Utc::now().timestamp())?;
+        }
         Ok(claims)
     }
 
     pub fn verify_tunnel_client_token(&self, token: &str) -> Result<TunnelClientClaims, AuthError> {
-        let claims = self.decode_any::<TunnelClientClaims>(token, &self.validation())?;
+        let claims =
+            self.decode_any::<TunnelClientClaims>(token, &self.optional_exp_validation())?;
         if claims.token_type != TokenType::TunnelClient {
             return Err(AuthError::InvalidToken(
                 "Not a tunnel-client token".to_string(),
@@ -1326,7 +1347,7 @@ mod tests {
             sub: ObjectId::new().to_hex(),
             tenant_id: ObjectId::new().to_hex(),
             iat: Utc::now().timestamp(),
-            exp: (Utc::now() + Duration::seconds(60)).timestamp(),
+            exp: Some((Utc::now() + Duration::seconds(60)).timestamp()),
             iss: "meshharbor-test".to_string(),
             token_type: TokenType::Agent,
             generation: 0,
@@ -1484,7 +1505,7 @@ mod tests {
             sub: ObjectId::new().to_hex(),
             tenant_id: ObjectId::new().to_hex(),
             iat: (Utc::now() - Duration::seconds(7200)).timestamp(),
-            exp: (Utc::now() - Duration::seconds(3600)).timestamp(),
+            exp: Some((Utc::now() - Duration::seconds(3600)).timestamp()),
             iss: "meshharbor-test".to_string(),
             token_type: TokenType::Agent,
             generation: 0,
@@ -1507,7 +1528,7 @@ mod tests {
                 sub: ObjectId::new().to_hex(),
                 tenant_id: ObjectId::new().to_hex(),
                 iat: Utc::now().timestamp() - 400 * 24 * 3600,
-                exp: Utc::now().timestamp() + exp_offset,
+                exp: Some(Utc::now().timestamp() + exp_offset),
                 iss: "meshharbor-test".to_string(),
                 token_type: TokenType::Agent,
                 generation: 3,
@@ -1608,5 +1629,80 @@ mod tests {
             b64(claims.to_string()),
         );
         assert!(s.verify_agent_token(&forged).is_err());
+    }
+
+    #[test]
+    fn non_expiring_agent_and_tunnel_tokens_verify_while_expired_and_user_exp_stay_enforced() {
+        use base64::Engine as _;
+        let s = svc();
+        let aid = ObjectId::new();
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+
+        // Default (None) and explicit Some(0) mint tokens with no `exp` claim.
+        let perm_agent = s.issue_agent_token(aid, tid, 2, None).unwrap();
+        let perm_agent_zero = s.issue_agent_token(aid, tid, 2, Some(0)).unwrap();
+        for tok in [&perm_agent, &perm_agent_zero] {
+            let payload_b64 = tok.split('.').nth(1).unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload_b64)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                payload.get("exp").is_none(),
+                "non-expiring token must omit exp claim: {payload}"
+            );
+            let verified = s.verify_agent_token(tok).unwrap();
+            assert_eq!(verified.exp, None);
+            assert_eq!(verified.generation, 2);
+            let renewed = s.verify_agent_token_for_renewal(tok).unwrap();
+            assert_eq!(renewed.exp, None);
+        }
+
+        let perm_tunnel = s.issue_tunnel_client_token(aid, tid, uid, 4, Some(0)).unwrap();
+        let verified_tunnel = s.verify_tunnel_client_token(&perm_tunnel).unwrap();
+        assert_eq!(verified_tunnel.exp, None);
+        assert_eq!(verified_tunnel.generation, 4);
+        assert!(s.verify_tunnel_client_token_for_renewal(&perm_tunnel).is_ok());
+        assert!(s.verify_agent_token(&perm_tunnel).is_err());
+
+        // Tokens that DO carry an expired `exp` are still strictly refused.
+        let expired_tunnel = encode(
+            &s.header(),
+            &TunnelClientClaims {
+                sub: aid.to_hex(),
+                tenant_id: tid.to_hex(),
+                owner_user_id: uid.to_hex(),
+                iat: (Utc::now() - Duration::seconds(7200)).timestamp(),
+                exp: Some((Utc::now() - Duration::seconds(3600)).timestamp()),
+                iss: "meshharbor-test".to_string(),
+                token_type: TokenType::TunnelClient,
+                generation: 0,
+            },
+            &s.signing.encoding,
+        )
+        .unwrap();
+        assert!(matches!(
+            s.verify_tunnel_client_token(&expired_tunnel),
+            Err(AuthError::TokenExpired)
+        ));
+
+        // User access tokens MUST still require `exp`.
+        let user_no_exp = encode(
+            &s.header(),
+            &serde_json::json!({
+                "sub": uid.to_hex(),
+                "email": "u@example.com",
+                "username": "u",
+                "iat": Utc::now().timestamp(),
+                "iss": "meshharbor-test",
+                "token_type": "access",
+            }),
+            &s.signing.encoding,
+        )
+        .unwrap();
+        assert!(s.verify_token(&user_no_exp).is_err());
     }
 }

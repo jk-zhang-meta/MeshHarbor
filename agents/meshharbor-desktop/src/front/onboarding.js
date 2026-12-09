@@ -9,7 +9,6 @@
  *   - Active invitations held by this device: live status pills, countdowns,
  *     compact permission summary chips, collapsible editor, and safe two-step
  *     leave confirmation (also targeted by tray deep-links).
- *   - Token enrollment / re-enrollment for scripted admin flows.
  *
  * All dynamic content is built with createElement/textContent (never innerHTML).
  */
@@ -885,13 +884,13 @@
     el.appendChild(box);
   }
 
-  let enrolledMode = false;
+  let reauthMode = false;
 
   function showReEnrolled() {
     const el = resultSlot();
     el.className = 'banner banner-ok';
     const head = document.createElement('strong');
-    head.textContent = t('ob.form.reenrolledHead', null, 'Re-enrolled — token refreshed.');
+    head.textContent = t('ob.form.reenrolledHead', null, 'Reconnected — credentials refreshed.');
     el.appendChild(head);
     const actions = document.createElement('div');
     actions.className = 'actions';
@@ -913,7 +912,14 @@
       void refreshInvitations();
       return;
     }
-    if (focus === 'join') {
+    if (focus === 'login') {
+      const card = $('login-card');
+      if (card && !card.hidden && typeof card.scrollIntoView === 'function') {
+        card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      const btn = $('btn-login');
+      if (btn && typeof btn.focus === 'function') btn.focus();
+    } else if (focus === 'join') {
       const input = $('join-code');
       if (input && typeof input.focus === 'function') input.focus();
       const card = $('join-card');
@@ -933,12 +939,17 @@
     void refreshInvitations();
     $('refresh-invitations').addEventListener('click', refreshInvitations);
 
-    function paintEnrollBtn() {
-      const btn = $('btn-enroll');
-      if (btn && !btn.disabled) {
-        btn.textContent = enrolledMode
-          ? t('ob.form.reenrollBtn', null, 'Re-enroll this device')
-          : t('ob.form.enrollBtn', null, 'Enroll this device');
+    const loginBtn = $('btn-login');
+    let loginWaiting = false;
+
+    function paintLoginBtn() {
+      if (!loginBtn || loginBtn.disabled) return;
+      if (loginWaiting) {
+        loginBtn.textContent = t('ob.login.cancel', null, 'Cancel sign-in');
+      } else if (reauthMode) {
+        loginBtn.textContent = t('ob.login.reenrollBtn', null, 'Sign in to reconnect…');
+      } else {
+        loginBtn.textContent = t('ob.login.btn', null, 'Sign in…');
       }
     }
 
@@ -946,24 +957,24 @@
       const personal = !!(
         s && (typeof s.personal_enrolled === 'boolean' ? s.personal_enrolled : s.enrolled)
       );
-      enrolledMode = personal;
+      const needsReauth = !!(s && s.attention && s.attention_reason !== 'rollback_failed');
+      reauthMode = personal && needsReauth;
+
       const loginCard = $('login-card');
-      if (loginCard) loginCard.hidden = personal;
-      paintEnrollBtn();
-      const note = $('onboard-reenroll-note');
-      if (note) note.hidden = !enrolledMode;
-      const server = $('server');
+      if (loginCard) loginCard.hidden = personal && !needsReauth;
+      const note = $('login-reenroll-note');
+      if (note) note.hidden = !reauthMode;
+      const nameField = $('login-device-name-field');
+      if (nameField) nameField.hidden = reauthMode;
       const name = $('device-name');
-      if (server) {
-        server.disabled = enrolledMode;
-        if (enrolledMode && s.server_url) server.value = s.server_url;
-      }
       if (name) {
-        name.disabled = enrolledMode;
-        if (enrolledMode && s.device_name && !name.matches(':focus')) {
+        name.disabled = reauthMode;
+        if (personal && s.device_name && !name.matches(':focus')) {
           name.value = s.device_name;
         }
       }
+      paintLoginBtn();
+
       const joinName = $('join-device-name');
       if (joinName && s && s.device_name && !joinName.value) {
         joinName.value = s.device_name;
@@ -995,20 +1006,20 @@
       }
     }, 60_000);
 
-    // Device login flow.
-    const loginBtn = $('btn-login');
-    let loginWaiting = false;
+    // Device login flow (first-time sign-in and browser-based re-auth recovery).
     if (loginBtn) loginBtn.addEventListener('click', async () => {
       if (loginWaiting) {
         loginBtn.disabled = true;
         try { await invoke('cmd_login_cancel'); } catch (_) {}
         return;
       }
-      const deviceName = ($('device-name').value || '').trim();
-      if (!deviceName) {
+      const nameEl = $('device-name');
+      const deviceName = ((nameEl && nameEl.value) || '').trim();
+      if (!reauthMode && !deviceName) {
         showError(t('ob.login.fillDeviceName', null, 'Fill in the device name first.'));
         return;
       }
+      const wasReauth = reauthMode;
       const box = $('login-pending');
       loginBtn.disabled = true;
       loginBtn.textContent = t('ob.login.starting', null, 'Starting…');
@@ -1035,10 +1046,14 @@
         box.appendChild(p2);
         loginWaiting = true;
         loginBtn.disabled = false;
-        loginBtn.textContent = t('ob.login.cancel', null, 'Cancel sign-in');
+        paintLoginBtn();
         const s = await invoke('cmd_login_wait', { deviceName });
         box.hidden = true;
-        showEnrolled(s);
+        if (wasReauth) {
+          showReEnrolled();
+        } else {
+          showEnrolled(s);
+        }
         void refreshStatus();
         if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
         void refreshInvitations();
@@ -1050,7 +1065,7 @@
       } finally {
         loginWaiting = false;
         loginBtn.disabled = false;
-        loginBtn.textContent = t('ob.login.btn', null, 'Sign in…');
+        paintLoginBtn();
       }
     });
 
@@ -1231,62 +1246,8 @@
       });
     });
 
-    $('enroll-form').addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      const token = $('token').value.trim();
-      const btn = $('btn-enroll');
-
-      if (enrolledMode) {
-        if (!token) {
-          showError(t('ob.form.pasteToken', null, 'Paste a fresh enrollment token.'));
-          return;
-        }
-        btn.disabled = true;
-        btn.textContent = t('ob.form.reenrolling', null, 'Re-enrolling…');
-        try {
-          await invoke('cmd_re_enroll', { token });
-          $('token').value = '';
-          showReEnrolled();
-          void refreshStatus();
-        } catch (e) {
-          showError(t('ob.form.reenrollFailed', { err: e }, 'Re-enrollment failed: ' + e));
-        } finally {
-          btn.disabled = false;
-          paintEnrollBtn();
-        }
-        return;
-      }
-
-      const server = $('server').value.trim();
-      const deviceName = $('device-name').value.trim();
-      if (!server || !deviceName || !token) {
-        showError(t('ob.form.fillAll', null, 'Fill all three fields.'));
-        return;
-      }
-      btn.disabled = true;
-      btn.textContent = t('ob.form.enrolling', null, 'Enrolling…');
-      try {
-        const s = await invoke('cmd_enroll', { server, token, deviceName });
-        $('token').value = '';
-        showEnrolled(s);
-        void refreshStatus();
-        if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
-        void refreshInvitations();
-      } catch (e) {
-        showError(t('ob.form.enrollFailed', { err: e }, 'Enrollment failed: ' + e));
-      } finally {
-        btn.disabled = false;
-        paintEnrollBtn();
-      }
-    });
-
     document.addEventListener('meshharbor:lang', () => {
-      paintEnrollBtn();
-      if (loginBtn && !loginBtn.disabled) {
-        loginBtn.textContent = loginWaiting
-          ? t('ob.login.cancel', null, 'Cancel sign-in')
-          : t('ob.login.btn', null, 'Sign in…');
-      }
+      paintLoginBtn();
       if (joinBtn && !joinBtn.disabled) {
         joinBtn.textContent = t('ob.join.checkBtn', null, 'Review invitation');
       }

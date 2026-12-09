@@ -324,8 +324,9 @@ async fn accepted_tunnel_client(
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RenewedTunnelClientToken {
     pub tunnel_client_token: String,
-    /// RFC 3339.
-    pub expires_at: String,
+    /// RFC 3339 (`None` when `rc.agent_token_ttl_secs == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// POST /api/tunnel-client/renew — FR-103: a `mh` client buys a fresh
@@ -362,15 +363,22 @@ pub async fn renew_tunnel_client(
         client.token_gen,
         Some(ttl),
     )?;
-    let expires_at = bson::DateTime::from_millis(
-        bson::DateTime::now()
-            .timestamp_millis()
-            .saturating_add((ttl as i64).saturating_mul(1000)),
-    )
-    .try_to_rfc3339_string()
-    .unwrap_or_default();
+    let expires_at = if ttl > 0 {
+        Some(
+            bson::DateTime::from_millis(
+                bson::DateTime::now()
+                    .timestamp_millis()
+                    .saturating_add((ttl as i64).saturating_mul(1000)),
+            )
+            .try_to_rfc3339_string()
+            .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
     tracing::info!(
-        tenant_id = %client.tenant_id, %client_id, token_gen = client.token_gen, %expires_at,
+        tenant_id = %client.tenant_id, %client_id, token_gen = client.token_gen,
+        expires_at = expires_at.as_deref().unwrap_or("never"),
         "fr-103: tunnel-client token renewed"
     );
     Ok(Json(RenewedTunnelClientToken {

@@ -153,11 +153,11 @@ function createHarness(invokeHandler, initialHash) {
   // Seed core IDs touched by app/onboarding/overview/devices/gpu.
   for (const id of [
     'brand-version', 'conn-dot', 'conn-label',
-    'login-card', 'join-card', 'join-code', 'join-device-name', 'join-feedback',
+    'login-card', 'login-reenroll-note', 'login-device-name-field', 'device-name',
+    'btn-login', 'login-pending', 'enroll-result',
+    'join-card', 'join-code', 'join-device-name', 'join-feedback',
     'btn-join', 'join-pending', 'join-preview', 'join-progress',
-    'held-card', 'held-invitations', 'refresh-invitations', 'onboard-reenroll-note',
-    'enroll-form', 'server', 'device-name', 'token', 'btn-enroll', 'enroll-result',
-    'btn-login', 'login-pending',
+    'held-card', 'held-invitations', 'refresh-invitations',
     'ov-not-enrolled', 'ov-invited-only', 'ov-btn-signin-own', 'ov-attention',
     'ov-attention-msg', 'ov-attention-path', 'ov-attention-reenroll', 'ov-attention-retire',
     'ov-invites-card', 'ov-invites-list', 'ov-invites-chip', 'ov-invites-manage',
@@ -394,11 +394,12 @@ async function flush() {
   assert.equal(h.byId.get('ov-counts').hidden, true, 'Overview peer counts must be hidden when invited-only');
   assert.equal(h.byId.get('ov-counts-label').hidden, true);
 
-  // 2. Onboarding assertions while invited-only.
+  // 2. Onboarding assertions while invited-only (manual token form removed).
   assert.equal(h.byId.get('login-card').hidden, false, '#login-card must stay visible when invited-only');
   assert.equal(h.byId.get('device-name').disabled, false, '#device-name must stay enabled when invited-only');
-  assert.equal(h.byId.get('onboard-reenroll-note').hidden, true, 'Re-enroll note must stay hidden when invited-only');
-  assert.equal(h.byId.get('btn-enroll').textContent, 'Enroll this device');
+  assert.equal(h.byId.get('login-reenroll-note').hidden, true, 'Re-auth note must stay hidden when invited-only');
+  assert.equal(h.byId.get('login-device-name-field').hidden, false);
+  assert.equal(h.byId.get('btn-login').textContent, 'Sign in…');
   assert.equal(h.byId.get('join-card').hidden, false, 'Join card must stay usable with active invitations');
   assert.equal(h.byId.get('join-code').disabled, false);
 
@@ -472,9 +473,32 @@ async function flush() {
 
   assert.equal(h.navLinks.devices.hidden, false, 'Devices nav must reappear once personally enrolled');
   assert.equal(h.navLinks.gpu.hidden, false, 'GPU Servers nav must reappear once personally enrolled');
-  assert.equal(h.byId.get('login-card').hidden, true, '#login-card must hide once personally enrolled');
-  assert.equal(h.byId.get('device-name').disabled, true);
+  assert.equal(h.byId.get('login-card').hidden, true, '#login-card must hide once personally enrolled and healthy');
+  assert.equal(h.byId.get('login-reenroll-note').hidden, true);
   assert.equal(h.byId.get('ov-enrolled-chip').textContent, 'Enrolled');
+
+  // 4b. Auth-rejected personal device re-surfaces #login-card in browser reconnect mode.
+  statusReply = {
+    ...statusReply,
+    attention: '/etc/meshharbor/re-enroll.required',
+    attention_reason: 'auth_rejected',
+  };
+  await h.win.MeshHarbor.refreshStatus();
+  await flush();
+  assert.equal(h.byId.get('login-card').hidden, false, '#login-card must reappear when credentials were rejected');
+  assert.equal(h.byId.get('login-reenroll-note').hidden, false, 'Re-auth note must appear in browser reconnect mode');
+  assert.equal(h.byId.get('login-device-name-field').hidden, true, 'Device name field must hide in reconnect mode');
+  assert.equal(h.byId.get('device-name').disabled, true);
+  assert.equal(h.byId.get('btn-login').textContent, 'Sign in to reconnect…');
+  // Restore healthy personal status for subsequent assertions.
+  statusReply = {
+    ...statusReply,
+    attention: null,
+    attention_reason: null,
+  };
+  await h.win.MeshHarbor.refreshStatus();
+  await flush();
+  assert.equal(h.byId.get('login-card').hidden, true);
   assert.equal(h.byId.get('ov-invited-only').hidden, true);
   assert.equal(h.byId.get('ov-btn-open-web').hidden, false);
   assert.equal(

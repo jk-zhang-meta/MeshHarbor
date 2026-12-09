@@ -1109,9 +1109,11 @@ pub struct RcSettings {
     #[serde(default = "default_true")]
     pub token_generation_check: bool,
     /// FR-103 — the lifetime of a freshly minted agent or tunnel-client
-    /// token, in seconds. Default one year. A test knob: the integration lane
-    /// and a throwaway stack shorten it to prove expiry and the renewal grace.
-    /// Never shortened on prod. Env: `MESHHARBOR__RC__AGENT_TOKEN_TTL_SECS`.
+    /// token, in seconds. Default `0` (non-expiring: credentials stay valid
+    /// until explicitly revoked by device removal or generation bump). Set a
+    /// positive value for a finite TTL (also used by integration tests that
+    /// exercise expiry and the renewal grace).
+    /// Env: `MESHHARBOR__RC__AGENT_TOKEN_TTL_SECS`.
     #[serde(default = "default_agent_token_ttl_secs")]
     pub agent_token_ttl_secs: u64,
     /// #2267 — a removal tells a CONNECTED device at once: the kick queues
@@ -1151,7 +1153,7 @@ pub struct RcSettings {
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
-    365 * 24 * 60 * 60
+    0
 }
 
 impl Default for RcSettings {
@@ -1816,11 +1818,12 @@ impl Settings {
             // hour which the auto-refresh flow doesn't always
             // recover from cleanly. 1-week access trades off some
             // exposure on a leaked token for substantially better
-            // session continuity. Refresh extended to 30 days so
-            // the refresh > access invariant still holds.
+            // session continuity. Refresh extended to 365 days so desktop
+            // native sessions and web logins remain signed in across long
+            // idle stretches while still revocable on logout / account action.
             .set_default("jwt.previous_secrets", "")?
             .set_default("jwt.access_token_ttl_secs", 604800)?
-            .set_default("jwt.refresh_token_ttl_secs", 2_592_000)?
+            .set_default("jwt.refresh_token_ttl_secs", 31_536_000)?
             .set_default("jwt.issuer", "meshharbor")?
             .set_default("redis.url", "redis://127.0.0.1:6379")?
             .set_default("rc.ws_rx_deadline_secs", 90)?

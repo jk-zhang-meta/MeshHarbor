@@ -146,12 +146,50 @@ fn forge_agent_token(
     .unwrap()
 }
 
+/// Spawn a test server with a finite 365-day agent token TTL for tests that
+/// specifically verify expiry display and pre-expiry renewal scheduling.
+async fn finite_ttl_app() -> TestApp {
+    TestApp::spawn_with_settings(|s| s.rc.agent_token_ttl_secs = 365 * 86_400).await
+}
+
+/// Default (`rc.agent_token_ttl_secs == 0`) mints non-expiring credentials that
+/// carry no `exp`, clear `token_expires_at`, and are still revoked immediately
+/// when the device is removed.
+#[tokio::test]
+async fn default_credentials_never_expire_and_still_revoke_on_removal() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr103perm").await;
+    let (agent_id, token) = enroll(&app, &seeded, "m-fr103-perm").await;
+
+    assert_eq!(
+        meshharbord::token_renewal::expires_at(&token),
+        None,
+        "default enrollment token omits exp"
+    );
+    assert_eq!(self_devices(&app, &token).await, 200);
+    assert_eq!(upgrade_status(&app, "/ws", &token).await, 101);
+
+    // Renewal also succeeds and returns a non-expiring token (no expires_at).
+    let resp = renew(&app, &token).await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert!(body.get("expires_at").is_none() || body["expires_at"].is_null());
+    let fresh = body["agent_token"].as_str().unwrap();
+    assert_eq!(meshharbord::token_renewal::expires_at(fresh), None);
+
+    // Removal still revokes both the initial and renewed permanent tokens.
+    remove(&app, &seeded, &agent_id).await;
+    assert_eq!(self_devices(&app, &token).await, 401);
+    assert_eq!(self_devices(&app, fresh).await, 401);
+    assert_eq!(renew(&app, &token).await.status(), 401);
+}
+
 /// A device renews its own token. The new one is accepted everywhere, and the
 /// old one keeps working until its own `exp`: renewal does not rotate, so a
 /// lost response costs nothing.
 #[tokio::test]
 async fn a_device_renews_its_own_token() {
-    let app = TestApp::spawn().await;
+    let app = finite_ttl_app().await;
     let seeded = app.seed_tenant("fr103renew").await;
     let (_agent_id, token) = enroll(&app, &seeded, "m-fr103-renew").await;
     // A JWT is deterministic: minted in the same second with the same claims,
@@ -394,7 +432,7 @@ async fn the_kill_switches() {
 /// The device list shows when the token a device connected with expires.
 #[tokio::test]
 async fn the_device_list_shows_when_a_credential_expires() {
-    let app = TestApp::spawn().await;
+    let app = finite_ttl_app().await;
     let seeded = app.seed_tenant("fr103exp").await;
     let (agent_id, token) = enroll(&app, &seeded, "m-fr103-exp").await;
 
@@ -458,7 +496,7 @@ async fn the_device_list_shows_when_a_credential_expires() {
 /// live socket can be weeks away, so the renewal itself records the expiry.
 #[tokio::test]
 async fn a_renewal_shows_in_the_device_list_without_a_reconnect() {
-    let app = TestApp::spawn().await;
+    let app = finite_ttl_app().await;
     let seeded = app.seed_tenant("fr103stamp").await;
     let (agent_id, token) = enroll(&app, &seeded, "m-fr103-stamp").await;
 
@@ -645,7 +683,7 @@ fn config_services(path: &std::path::Path) -> meshharbord::remote_config::Remote
 #[tokio::test]
 async fn a_device_renews_before_its_token_expires() {
     use meshharbord::token_renewal::{self, Settings};
-    let app = TestApp::spawn().await;
+    let app = finite_ttl_app().await;
     let seeded = app.seed_tenant("fr103due").await;
     let cfg = crate::agent_tests::enrol_via_agent_lib(&app, &seeded, "m-fr103-due", "due").await;
     let dir = tempfile::tempdir().unwrap();
@@ -786,8 +824,8 @@ async fn a_token_re_enrolled_on_disk_is_used_without_a_restart() {
 #[tokio::test]
 async fn a_secondary_org_renews_against_its_own_server() {
     use meshharbord::token_renewal::{self, Settings};
-    let primary = TestApp::spawn().await;
-    let secondary = TestApp::spawn().await;
+    let primary = finite_ttl_app().await;
+    let secondary = finite_ttl_app().await;
     let seeded_a = primary.seed_tenant("fr103orga").await;
     let seeded_b = secondary.seed_tenant("fr103orgb").await;
     let mut cfg =
@@ -869,7 +907,11 @@ async fn a_secondary_org_renews_against_its_own_server() {
 #[tokio::test]
 async fn an_old_server_answering_404_changes_nothing() {
     use meshharbord::token_renewal::{self, Settings};
-    let old = TestApp::spawn_with_settings(|s| s.rc.token_renewal = false).await;
+    let old = TestApp::spawn_with_settings(|s| {
+        s.rc.token_renewal = false;
+        s.rc.agent_token_ttl_secs = 365 * 86_400;
+    })
+    .await;
     let seeded = old.seed_tenant("fr103oldsrv").await;
     let cfg =
         crate::agent_tests::enrol_via_agent_lib(&old, &seeded, "m-fr103-oldsrv", "oldsrv").await;

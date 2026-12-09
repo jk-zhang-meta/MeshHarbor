@@ -110,7 +110,7 @@
       'ov.perms.openFailed': 'Could not open the permission pane: {err}',
       'ov.attention.title': 'Attention required',
       'ov.attention.noDetails': '(no details recorded)',
-      'ov.attention.reenroll': 'Re-enroll this device…',
+      'ov.attention.reenroll': 'Sign in again…',
       'ov.attention.retireStale': 'Clear expired credential & restore',
       'ov.attention.retiring': 'Clearing expired credential…',
       'ov.attention.retiredOk': 'Cleared expired credential. Reconnecting…',
@@ -731,11 +731,14 @@
       // Onboarding view
       'ob.title': 'Onboarding',
       'ob.sub':
-        'Enroll this device into a MeshHarbor network. Ask a tenant admin for an enrollment token (Admin → Devices → Generate enrollment token) — it is single-use and expires after 10 minutes.',
+        'Sign in with your MeshHarbor account to connect this device permanently, or accept an 8-digit invite code for temporary access.',
       'ob.login.title': 'Sign in with your account',
+      'ob.login.reenrollNote':
+        "This device's credentials were revoked or removed. Sign in again in your browser to reconnect without losing existing settings.",
       'ob.login.body':
         'Opens the MeshHarbor website in your browser. Approve this device there and it joins your organization; your devices then show under Devices. A new personal device enables supported owner services, including SSH and commands as its service account (possibly root / SYSTEM). Existing local OFF choices and operating-system permissions are retained. Features also require their components in the installed package; choosing permission does not install support.',
       'ob.login.btn': 'Sign in…',
+      'ob.login.reenrollBtn': 'Sign in to reconnect…',
       'ob.login.starting': 'Starting…',
       'ob.login.cancel': 'Cancel sign-in',
       'ob.login.fillDeviceName': 'Fill in the device name first.',
@@ -849,18 +852,8 @@
       'ob.feat.network': 'Network services',
       'ob.feat.warning':
         'SSH and commands may grant full system rights (root / SYSTEM); network access can reach OS services even when dedicated features are off. This controls authorization only and does not install missing capture/input/SSH build components. Local kill switches, admin policies, and OS permissions still apply.',
-      'ob.form.reenrollNote':
-        'This device is already enrolled — submitting refreshes its token. Server URL and device name are locked to the current enrollment.',
-      'ob.form.serverUrl': 'Server URL',
       'ob.form.deviceName': 'Device name',
       'ob.form.deviceNamePlaceholder': "will default to this machine's hostname",
-      'ob.form.token': 'Enrollment token',
-      'ob.form.enrollBtn': 'Enroll this device',
-      'ob.form.reenrollBtn': 'Re-enroll this device',
-      'ob.form.enrolling': 'Enrolling…',
-      'ob.form.reenrolling': 'Re-enrolling…',
-      'ob.form.pasteToken': 'Paste a fresh enrollment token.',
-      'ob.form.fillAll': 'Fill all three fields.',
       'ob.form.enrolledHead': 'Enrolled.',
       'ob.form.enrolledDetail': 'device {agentId} · tenant {tenantId}',
       'ob.form.installAutostart': 'Install auto-start',
@@ -869,9 +862,7 @@
       'ob.form.installFailed': 'Install failed: {err}',
       'ob.form.continueTour': 'Continue the Welcome tour',
       'ob.form.gotoOverview': 'Go to Overview',
-      'ob.form.reenrolledHead': 'Re-enrolled — token refreshed.',
-      'ob.form.reenrollFailed': 'Re-enrollment failed: {err}',
-      'ob.form.enrollFailed': 'Enrollment failed: {err}',
+      'ob.form.reenrolledHead': 'Reconnected — credentials refreshed.',
 
       // Welcome tour
       'wl.title': 'Welcome to MeshHarbor',
@@ -889,8 +880,8 @@
       'wl.dev.enrolledPost': '.',
       'wl.dev.notEnrolledTitle': 'Not enrolled yet',
       'wl.dev.notEnrolledBody':
-        'To join your organisation, this computer needs an enrollment token from an admin (Admin → Devices → Generate enrollment token). You can also do this later.',
-      'wl.dev.enrollBtn': 'Enroll this device…',
+        'Sign in with your MeshHarbor account to join your organization, or use an 8-digit invite code for temporary access. You can also do this later.',
+      'wl.dev.enrollBtn': 'Sign in…',
       'wl.dev.about':
         'MeshHarbor runs in the background as a service. This app is how that service talks to you: it shows what the device is doing, and it is where a request to view your screen appears.',
       'wl.dev.offline':
@@ -1200,7 +1191,7 @@
       'ov.perms.openFailed': '无法打开系统权限设置：{err}',
       'ov.attention.title': '需要注意',
       'ov.attention.noDetails': '（未记录详细信息）',
-      'ov.attention.reenroll': '重新接入此设备…',
+      'ov.attention.reenroll': '重新登录…',
       'ov.attention.retireStale': '清理失效凭证并恢复',
       'ov.attention.retiring': '正在清理失效凭证…',
       'ov.attention.retiredOk': '已清理失效凭证，正在重新连接…',
@@ -1799,11 +1790,14 @@
       // Onboarding view
       'ob.title': '设备接入',
       'ob.sub':
-        '将此设备接入 MeshHarbor 网络。向组织管理员获取注册令牌（管理 → 设备 → 生成注册令牌）—— 令牌仅限使用一次，10 分钟后过期。',
+        '使用 MeshHarbor 账号登录以长期接入此设备，或输入 8 位邀请码进行临时接入。',
       'ob.login.title': '使用账号登录',
+      'ob.login.reenrollNote':
+        '此设备的凭证已被撤销或移除。请在浏览器中重新登录以恢复连接，现有设置和邀请不会丢失。',
       'ob.login.body':
         '会在浏览器中打开 MeshHarbor 网页。在网页中批准此设备后即可加入你的组织，随后所有设备会显示在「设备」页面中。新接入的个人设备会自动启用受支持的所有者服务（包括以服务账号运行的 SSH 和命令，可能是 root / SYSTEM）。本地已关闭的选项和操作系统权限会保留。功能启用还取决于安装包是否包含相应组件；勾选权限不会自动安装组件。',
       'ob.login.btn': '登录账号…',
+      'ob.login.reenrollBtn': '重新登录以恢复连接…',
       'ob.login.starting': '正在启动…',
       'ob.login.cancel': '取消登录',
       'ob.login.fillDeviceName': '请先填写设备名称。',
@@ -1917,18 +1911,8 @@
       'ob.feat.network': '网络服务',
       'ob.feat.warning':
         'SSH 和命令执行可能授予完整系统权限（root / SYSTEM）；网络访问即使在对应专用功能关闭时也可能触达其他系统服务。此处仅控制授权范围，不会安装缺失的采集/输入/SSH 构建组件；本地开关、管理员策略和操作系统权限依然生效。',
-      'ob.form.reenrollNote':
-        '此设备已经接入 —— 提交后将刷新令牌。服务器地址和设备名称已锁定为当前接入信息。',
-      'ob.form.serverUrl': '服务器地址',
       'ob.form.deviceName': '设备名称',
       'ob.form.deviceNamePlaceholder': '默认使用本机主机名',
-      'ob.form.token': '注册令牌',
-      'ob.form.enrollBtn': '接入此设备',
-      'ob.form.reenrollBtn': '重新接入此设备',
-      'ob.form.enrolling': '正在接入…',
-      'ob.form.reenrolling': '正在重新接入…',
-      'ob.form.pasteToken': '请粘贴新的注册令牌。',
-      'ob.form.fillAll': '请完整填写三项信息。',
       'ob.form.enrolledHead': '接入成功。',
       'ob.form.enrolledDetail': '设备 {agentId} · 组织 {tenantId}',
       'ob.form.installAutostart': '安装用户自启动',
@@ -1937,9 +1921,7 @@
       'ob.form.installFailed': '安装失败：{err}',
       'ob.form.continueTour': '继续欢迎引导',
       'ob.form.gotoOverview': '前往概览',
-      'ob.form.reenrolledHead': '重新接入成功 —— 令牌已刷新。',
-      'ob.form.reenrollFailed': '重新接入失败：{err}',
-      'ob.form.enrollFailed': '接入失败：{err}',
+      'ob.form.reenrolledHead': '已重新连接 —— 凭证已刷新。',
 
       // Welcome tour
       'wl.title': '欢迎使用 MeshHarbor',
@@ -1957,8 +1939,8 @@
       'wl.dev.enrolledPost': '。',
       'wl.dev.notEnrolledTitle': '尚未接入',
       'wl.dev.notEnrolledBody':
-        '要加入你的组织，需要从管理员处获取一个注册令牌（管理 → 设备 → 生成注册令牌）。你也可以稍后再完成。',
-      'wl.dev.enrollBtn': '接入此设备…',
+        '使用 MeshHarbor 账号登录即可加入你的组织，或输入 8 位邀请码进行临时接入。你也可以稍后再完成。',
+      'wl.dev.enrollBtn': '登录账号…',
       'wl.dev.about':
         'MeshHarbor 会在后台以服务方式运行。这个桌面应用负责和你沟通：展示设备运行状态，并在有人请求查看你的屏幕时弹出确认。',
       'wl.dev.offline':

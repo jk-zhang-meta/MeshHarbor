@@ -776,8 +776,10 @@ async fn enroll_agent_ephemeral(
 pub struct RenewedAgentToken {
     /// A fresh agent token for the same device, at the row's generation.
     pub agent_token: String,
-    /// When it expires, RFC 3339. The device renews again well before then.
-    pub expires_at: String,
+    /// When it expires, RFC 3339 (`None` when `rc.agent_token_ttl_secs == 0`,
+    /// i.e. a non-expiring credential).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// POST /api/agent/self/renew — FR-103: a device buys a fresh agent token
@@ -810,8 +812,12 @@ pub async fn self_renew(
         agent.agent.token_gen,
         Some(ttl),
     )?;
-    let expires = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
-    let expires_at = expires.to_rfc3339();
+    let (exp_unix, expires_at) = if ttl > 0 {
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
+        (Some(expires.timestamp()), Some(expires.to_rfc3339()))
+    } else {
+        (None, None)
+    };
     // The device list's "credential expires" follows the renewal now, not the
     // next connect: the device keeps its socket and presents this token only
     // when it reconnects, which can be weeks away. That connect stamps what it
@@ -819,14 +825,14 @@ pub async fn self_renew(
     // Best-effort, like the connect's stamp.
     if let Err(e) = state
         .agents
-        .stamp_token_exp(agent.agent_id, expires.timestamp())
+        .stamp_token_exp(agent.agent_id, exp_unix)
         .await
     {
         tracing::warn!(agent_id = %agent.agent_id, %e, "fr-103: could not record the renewed expiry");
     }
     tracing::info!(
         tenant_id = %agent.tenant_id, agent_id = %agent.agent_id,
-        token_gen = agent.agent.token_gen, %expires_at,
+        token_gen = agent.agent.token_gen, expires_at = expires_at.as_deref().unwrap_or("never"),
         "fr-103: agent token renewed"
     );
     Ok(Json(RenewedAgentToken {

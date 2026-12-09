@@ -1973,15 +1973,19 @@ impl AgentDao {
     }
 
     /// FR-103: record the `exp` (unix seconds) of the token a device just
-    /// connected with, for the device list's "credential expires". Best-effort
-    /// by design: the caller logs a failure and carries on.
-    pub async fn stamp_token_exp(&self, agent_id: ObjectId, exp_unix: i64) -> DaoResult<bool> {
-        self.base
-            .update_by_id(
-                agent_id,
-                doc! { "$set": { "token_exp": DateTime::from_millis(exp_unix.saturating_mul(1000)) } },
-            )
-            .await
+    /// connected with, for the device list's "credential expires". `None`
+    /// clears `token_exp` when the device holds a non-expiring credential.
+    /// Best-effort by design: the caller logs a failure and carries on.
+    pub async fn stamp_token_exp(
+        &self,
+        agent_id: ObjectId,
+        exp_unix: Option<i64>,
+    ) -> DaoResult<bool> {
+        let update = match exp_unix {
+            Some(ts) => doc! { "$set": { "token_exp": DateTime::from_millis(ts.saturating_mul(1000)) } },
+            None => doc! { "$unset": { "token_exp": "" } },
+        };
+        self.base.update_by_id(agent_id, update).await
     }
 
     /// FR-51 — remove an EPHEMERAL row outright. The `(tenant_id, machine_id)`

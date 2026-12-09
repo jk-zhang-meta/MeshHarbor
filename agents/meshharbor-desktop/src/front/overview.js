@@ -1314,7 +1314,7 @@
     $('ov-btn-onboard').addEventListener('click', () => navigate('onboarding'));
     const signInOwnBtn = $('ov-btn-signin-own');
     if (signInOwnBtn) signInOwnBtn.addEventListener('click', () => navigate('onboarding'));
-    $('ov-attention-reenroll').addEventListener('click', () => navigate('onboarding'));
+    $('ov-attention-reenroll').addEventListener('click', () => navigate('onboarding?focus=login'));
     const retireBtn = $('ov-attention-retire');
     if (retireBtn) {
       retireBtn.addEventListener('click', async () => {
