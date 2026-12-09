@@ -601,6 +601,44 @@ pub fn ssh_served_for(agent_id: &str) -> bool {
         && ssh.is_some_and(|c| c != meshharbor_remote_control::models::SshServiceCeiling::Off)
 }
 
+/// Invalidate any Windows SYSTEM exec/SSH anchor belonging to `agent_id`
+/// (called when retiring a personal enrollment on sign-out). Removes the
+/// on-disk anchor file when it matches `agent_id` and clears the in-process
+/// cached health state so retired credentials can never advertise `exec-system`
+/// or `ssh-system`. No-op on non-Windows platforms.
+pub fn invalidate_anchor_if_matching(agent_id: &str) {
+    if agent_id.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(Some(anchor)) = load_anchor()
+            && anchor.agent_id == agent_id
+        {
+            match std::fs::remove_file(anchor_path()) {
+                Ok(()) => tracing::info!(
+                    agent_id,
+                    "exec-service: removed SYSTEM anchor for retired personal enrollment"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    agent_id,
+                    error = %e,
+                    "exec-service: could not remove SYSTEM anchor for retired personal enrollment"
+                ),
+            }
+        }
+        if anchored_agent().as_deref() == Some(agent_id) {
+            set_anchored_agent(None);
+            set_service_ssh(None);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = agent_id;
+    }
+}
+
 /// Put `exec-system` in `rpc`, or take it out, by equality: `exec` is a
 /// prefix of it and stays either way.
 pub fn apply_word(rpc: &mut Vec<String>, on: bool) {

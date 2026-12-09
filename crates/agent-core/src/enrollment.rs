@@ -669,6 +669,13 @@ pub fn apply_enrollment(
         return Ok((fresh, EnrollOutcome::FreshPrimary));
     };
 
+    if existing.is_standby() {
+        return Ok((
+            preserve_operator_config(fresh, existing),
+            EnrollOutcome::FreshPrimary,
+        ));
+    }
+
     let old_primary_mid = existing.machine_id.clone();
 
     if force_replace {
@@ -815,9 +822,9 @@ pub fn unique_org_label(
 /// signaling connection, and the default derivation from `server_url` is
 /// correct in every ordinary setup.
 pub fn preserve_operator_config(fresh: AgentConfig, existing: AgentConfig) -> AgentConfig {
-    let same_primary = fresh.server_url == existing.server_url
-        && fresh.tenant_id == existing.tenant_id
-        && fresh.agent_id == existing.agent_id;
+    let same_org =
+        fresh.server_url == existing.server_url && fresh.tenant_id == existing.tenant_id;
+    let same_primary = same_org && fresh.agent_id == existing.agent_id;
     let machine_name = if same_primary && existing.name_sync.is_some() {
         existing.machine_name.clone()
     } else {
@@ -825,6 +832,11 @@ pub fn preserve_operator_config(fresh: AgentConfig, existing: AgentConfig) -> Ag
     };
     let name_sync = if same_primary {
         existing.name_sync.clone()
+    } else {
+        None
+    };
+    let overlay_exit_node = if same_org {
+        existing.overlay_exit_node.clone()
     } else {
         None
     };
@@ -837,6 +849,7 @@ pub fn preserve_operator_config(fresh: AgentConfig, existing: AgentConfig) -> Ag
         machine_id: fresh.machine_id,
         machine_name,
         name_sync,
+        overlay_exit_node,
         config_schema_version: fresh.config_schema_version,
         ..existing
     }
@@ -1349,9 +1362,34 @@ mod tests {
         assert_eq!(merged.machine_name, "canonical");
         assert_eq!(merged.name_sync, existing.name_sync);
         fresh.server_url = "https://another.example".into();
-        let rebound = preserve_operator_config(fresh, existing);
+        let mut with_exit = existing.clone();
+        with_exit.overlay_exit_node = Some("old-org-exit".into());
+        let rebound = preserve_operator_config(fresh, with_exit);
         assert!(rebound.name_sync.is_none());
+        assert!(
+            rebound.overlay_exit_node.is_none(),
+            "cross-org replace must clear org-scoped overlay_exit_node"
+        );
         assert_eq!(rebound.machine_name, "stale-login-name");
+    }
+
+    #[test]
+    fn apply_enrollment_from_standby_becomes_fresh_primary_preserving_local_prefs() {
+        let mut standby = crate::config::test_fixture();
+        standby.machine_name = "my-box".into();
+        standby.protected = true;
+        standby.allow_plaintext_server = true;
+        standby.clear_for_standby();
+        assert!(standby.is_standby());
+
+        let fresh = fresh_for("https://mh.example", "tenant-new", "tok-new");
+        let (merged, outcome) = apply_enrollment(Some(standby), fresh, None, false).unwrap();
+        assert_eq!(outcome, EnrollOutcome::FreshPrimary);
+        assert_eq!(merged.tenant_id, "tenant-new");
+        assert_eq!(merged.agent_token, "tok-new");
+        assert!(merged.orgs.is_empty());
+        assert!(merged.protected);
+        assert!(merged.allow_plaintext_server);
     }
 
     fn fresh_for(server: &str, tenant: &str, token: &str) -> AgentConfig {

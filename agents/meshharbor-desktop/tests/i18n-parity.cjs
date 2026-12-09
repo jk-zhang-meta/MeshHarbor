@@ -177,12 +177,14 @@ for (const m of soundBlock[1].matchAll(/^\s+([a-z0-9_]+):/gm)) {
 }
 
 const obSrc = fs.readFileSync(path.join(DESKTOP_FRONT, 'onboarding.js'), 'utf8');
-const featBlock = obSrc.match(/const featureLabels = \[([\s\S]*?)\];/);
-assert.ok(featBlock, 'onboarding.js: featureLabels table not found');
-for (const m of featBlock[1].matchAll(/\['([a-z0-9_]+)',/g)) {
+const featBlock = obSrc.match(/const FEATURE_GROUPS = \[([\s\S]*?)\n  \];/);
+assert.ok(featBlock, 'onboarding.js: FEATURE_GROUPS table not found');
+const featNames = [...featBlock[1].matchAll(/\{\s*name:\s*'([a-z0-9_]+)'/g)].map((m) => m[1]);
+assert.ok(featNames.length >= 8, 'onboarding.js: expected >= 8 feature entries in FEATURE_GROUPS');
+for (const name of featNames) {
   assert.ok(
-    Object.prototype.hasOwnProperty.call(desktopI18n.MESSAGES.en, 'ob.feat.' + m[1]),
-    `onboarding.js: missing ob.feat.${m[1]} in desktop i18n`,
+    Object.prototype.hasOwnProperty.call(desktopI18n.MESSAGES.en, 'ob.feat.' + name),
+    `onboarding.js: missing ob.feat.${name} in desktop i18n`,
   );
 }
 

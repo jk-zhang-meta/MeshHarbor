@@ -1421,22 +1421,26 @@ async fn login_cmd(
         && let Ok(cfg) = config::load(config_path)
     {
         let markers = device_invite::read_markers(config_path);
-        let all_temporary = enrollments(&cfg).iter().all(|(_, _, _, aid, _, primary)| {
-            markers.contains_key(aid)
-                || (*primary && markers.contains_key(device_invite::PRIMARY_KEY))
-        });
-        let already_target_scope =
-            !promote_system || personal_system::is_system_config_path(config_path);
-        if !all_temporary && already_target_scope {
-            println!(
-                "This machine is already signed in as {:?} ({}).\n\
-                 Run `mh login --replace` to sign it in to another organization.",
-                cfg.machine_name, cfg.server_url
-            );
-            return Ok(());
-        }
-        if all_temporary {
-            beside_invitations = true;
+        match login_precheck_existing_config(
+            &cfg,
+            &markers,
+            replace,
+            promote_system,
+            personal_system::is_system_config_path(config_path),
+        ) {
+            LoginPrecheck::AlreadySignedIn => {
+                println!(
+                    "This machine is already signed in as {:?} ({}).\n\
+                     Run `mh login --replace` to sign it in to another organization.",
+                    cfg.machine_name, cfg.server_url
+                );
+                return Ok(());
+            }
+            LoginPrecheck::Proceed {
+                beside_invitations: beside,
+            } => {
+                beside_invitations = beside;
+            }
         }
     }
     let name = match name {
@@ -1555,7 +1559,14 @@ async fn login_cmd(
             let _ = device_invite::write_marker_for(config_path, &cfg.agent_id, true, None);
         }
         link_history(config_path).await;
-        restart_service(config_path).await;
+        restart_service_checked(config_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "signed in and saved config at {}, but MeshHarbor could not restart its background service",
+                    config_path.display()
+                )
+            })?;
     } else if before.is_none() {
         // FR-123 P3 — say what happened. Until 0.4.189 a failed install AND a
         // failed start printed nothing at all and the command returned success:
@@ -1579,9 +1590,54 @@ async fn login_cmd(
         }
     } else {
         link_history(config_path).await;
-        restart_service(config_path).await;
+        restart_service_checked(config_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "signed in and saved config at {}, but MeshHarbor could not restart its background service",
+                    config_path.display()
+                )
+            })?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginPrecheck {
+    AlreadySignedIn,
+    Proceed { beside_invitations: bool },
+}
+
+fn login_precheck_existing_config(
+    cfg: &config::AgentConfig,
+    markers: &std::collections::BTreeMap<String, meshharbor_node_core::device_invite::TemporaryInfo>,
+    replace: bool,
+    promote_system: bool,
+    is_system_path: bool,
+) -> LoginPrecheck {
+    if replace || cfg.is_standby() {
+        return LoginPrecheck::Proceed {
+            beside_invitations: false,
+        };
+    }
+    let list = enrollments(cfg);
+    if list.is_empty() {
+        return LoginPrecheck::Proceed {
+            beside_invitations: false,
+        };
+    }
+    let all_temporary = list.iter().all(|(_, _, _, aid, _, primary)| {
+        markers.contains_key(aid)
+            || (*primary
+                && markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY))
+    });
+    let already_target_scope = !promote_system || is_system_path;
+    if !all_temporary && already_target_scope {
+        return LoginPrecheck::AlreadySignedIn;
+    }
+    LoginPrecheck::Proceed {
+        beside_invitations: all_temporary,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -1593,15 +1649,28 @@ fn now_ms() -> i64 {
 
 /// Restart the running daemon (an added or removed enrollment takes effect at
 /// a start): through the daemon's own supervised restart (`mh restart`), which
-/// waits for the new process; else stop and start the service. Best-effort:
-/// no service here is not an error.
-async fn restart_service(config_path: &std::path::Path) {
-    if let Err(e) = restart_service_checked(config_path).await {
-        tracing::debug!(error = %e, "best-effort service restart did not complete");
-    }
-}
-
-async fn restart_service_checked(config_path: &std::path::Path) -> Result<()> {
+/// waits for the new process; else stop and start the service and verify the
+/// replacement daemon came up via `wait_for_daemon_reload` (P2.2).
+///
+/// Returns `Ok(Some(status))` when the replacement daemon is confirmed running
+/// over LocalAPI, or `Ok(None)` when service start succeeded but reload is still
+/// pending (caller should report reload pending honestly instead of claiming
+/// completion).
+async fn restart_service_checked_with_identity(
+    config_path: &std::path::Path,
+    old_identity: Option<(Option<u32>, Option<u64>)>,
+) -> Result<Option<tunnel_core::localapi::NodeStatus>> {
+    let old_identity = match old_identity {
+        Some(id) => Some(id),
+        None => match tunnel_core::localapi::connect().await {
+            Ok(mut client) => client
+                .status()
+                .await
+                .ok()
+                .map(|s| (s.pid, s.started_at_ms)),
+            Err(_) => None,
+        },
+    };
     match meshharbor_cli::localclient::restart(
         "an invitation changed this machine's enrollments",
         false,
@@ -1609,7 +1678,11 @@ async fn restart_service_checked(config_path: &std::path::Path) -> Result<()> {
     )
     .await
     {
-        Ok(()) => return Ok(()),
+        Ok(()) => {
+            let verified =
+                wait_for_daemon_reload(old_identity, std::time::Duration::from_secs(10)).await;
+            return Ok(verified);
+        }
         Err(e) => {
             tracing::debug!(error = %e, "supervised restart unavailable; stopping and starting")
         }
@@ -1619,21 +1692,37 @@ async fn restart_service_checked(config_path: &std::path::Path) -> Result<()> {
         Err(e) => tracing::debug!(error = %e, "no service to stop"),
     }
     meshharbord::service::ensure_started()?;
-    println!("The MeshHarbor service is starting.");
+    let verified = wait_for_daemon_reload(old_identity, std::time::Duration::from_secs(20)).await;
+    if verified.is_none() {
+        println!(
+            "The MeshHarbor service was started — reload pending (the replacement daemon has not confirmed readiness yet)."
+        );
+    }
+    Ok(verified)
+}
+
+async fn restart_service_checked(config_path: &std::path::Path) -> Result<()> {
+    let _ = restart_service_checked_with_identity(config_path, None).await?;
     Ok(())
 }
 
-/// Every enrollment of a config: (label, server, tenant, agent id, token, primary?).
+/// Every non-empty enrollment of a config: (label, server, tenant, agent id, token, primary?).
 fn enrollments(cfg: &config::AgentConfig) -> Vec<(String, String, String, String, String, bool)> {
-    let mut v = vec![(
-        config::PRIMARY_ORG_LABEL.to_string(),
-        cfg.server_url.clone(),
-        cfg.tenant_id.clone(),
-        cfg.agent_id.clone(),
-        cfg.agent_token.clone(),
-        true,
-    )];
+    let mut v = Vec::with_capacity(1 + cfg.orgs.len());
+    if !cfg.agent_token.trim().is_empty() {
+        v.push((
+            config::PRIMARY_ORG_LABEL.to_string(),
+            cfg.server_url.clone(),
+            cfg.tenant_id.clone(),
+            cfg.agent_id.clone(),
+            cfg.agent_token.clone(),
+            true,
+        ));
+    }
     for o in &cfg.orgs {
+        if o.agent_token.trim().is_empty() {
+            continue;
+        }
         v.push((
             o.label.clone(),
             o.server_url.clone(),
@@ -1921,9 +2010,163 @@ async fn join_cmd(
     Ok(())
 }
 
+/// Poll LocalAPI until a replacement daemon process (different `pid` or
+/// `started_at_ms`) answers `status()`, returning `Some(new_status)` if the
+/// replacement came back within `timeout`, or `None` if reload is still pending.
+async fn wait_for_daemon_reload(
+    old_identity: Option<(Option<u32>, Option<u64>)>,
+    timeout: std::time::Duration,
+) -> Option<tunnel_core::localapi::NodeStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Ok(Ok(mut c)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tunnel_core::localapi::connect(),
+        )
+        .await
+            && let Ok(Ok(st)) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), c.status()).await
+        {
+            let changed = match old_identity {
+                Some((old_pid, old_started)) => {
+                    (old_pid.is_some() && st.pid != old_pid)
+                        || (old_started.is_some() && st.started_at_ms != old_started)
+                }
+                None => true,
+            };
+            if changed {
+                return Some(st);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InviteFeaturesRoute {
+    /// Route through the running daemon's gated LocalAPI (`EditInviteFeatures`)
+    /// so `Scope::Full` and the Windows SCM widening gate are always enforced.
+    DaemonLocalApi,
+    /// Direct offline config mutation (allowed ONLY when no running daemon owns
+    /// `config_path` AND `config_path` is not owned by a Windows SCM service).
+    DirectOfflineConfig,
+}
+
+/// Pure routing decision for `invite-features` (P1.3): even when `--config` is
+/// explicitly passed, if it matches the running daemon's authoritative config it
+/// MUST route through `DaemonLocalApi` so the Windows SCM widening gate can
+/// never be bypassed.
+fn decide_invite_features_route(
+    target_config: &std::path::Path,
+    explicit_config: bool,
+    daemon_config_path: Option<&str>,
+    daemon_reachable: bool,
+    windows_scm_owned: bool,
+) -> Result<InviteFeaturesRoute> {
+    if daemon_reachable {
+        if explicit_config {
+            let _ = active_invitation_config(Some(target_config), daemon_config_path)?;
+        }
+        return Ok(InviteFeaturesRoute::DaemonLocalApi);
+    }
+    if windows_scm_owned {
+        bail!(
+            "MeshHarbor is installed as a Windows service, but LocalAPI is unreachable; refusing direct config mutation"
+        );
+    }
+    Ok(InviteFeaturesRoute::DirectOfflineConfig)
+}
+
+fn is_windows_scm_owned_config(config_path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        if matches!(
+            meshharbord::service::Install::detect(config_path),
+            meshharbord::service::Install::WindowsService
+        ) {
+            return true;
+        }
+        let sys_path = config::machine_global_config_path();
+        if matches!(
+            meshharbord::service::Install::detect(&sys_path),
+            meshharbord::service::Install::WindowsService
+        ) {
+            let norm_target = std::fs::canonicalize(config_path)
+                .unwrap_or_else(|_| config_path.to_path_buf());
+            let norm_sys = std::fs::canonicalize(&sys_path).unwrap_or(sys_path);
+            if norm_target == norm_sys {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_path;
+        false
+    }
+}
+
+/// Whether a LocalAPI client error indicates the daemon closed the pipe/socket
+/// mid-RPC (e.g. `FatalGoodbye` exited the worker before flushing the reply).
+fn is_localapi_transport_disconnect(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        e.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+    ) {
+        return true;
+    }
+    let msg = e.to_string().to_ascii_lowercase();
+    msg.contains("unexpected eof")
+        || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+        || msg.contains("closed the connection")
+        || msg.contains("daemon closed")
+}
+
+/// Reconcile a lost `LeaveInvite` LocalAPI reply against on-disk state (P1.2).
+/// Returns `Some(signed_out)` when the requested leave already took effect on
+/// disk (standby / removed config when that config path was known to exist
+/// before the call, or target invitation(s) no longer present).
+fn leave_reconciled_from_disk(
+    config_path: &std::path::Path,
+    existed_before: bool,
+    invite: Option<&str>,
+    all: bool,
+) -> Option<bool> {
+    if !config_path.exists() {
+        return existed_before.then_some(true);
+    }
+    let cfg = config::read_if_present(&config_path.to_path_buf())?;
+    if cfg.is_standby() {
+        return Some(true);
+    }
+    let remaining_grants = meshharbord::localapi_state::list_invitations_at_config(config_path)
+        .ok()
+        .map(|info| info.grants)
+        .unwrap_or_default();
+    let reconciled = match (invite, all) {
+        (Some(id), _) => !remaining_grants.iter().any(|g| g.invite_id == id),
+        (None, true) => remaining_grants.is_empty(),
+        (None, false) => remaining_grants.is_empty(),
+    };
+    reconciled.then_some(false)
+}
+
 /// Use the current server revision, never cached markers, for a host's edit.
+/// ALWAYS checks whether a running daemon owns `config_path` (even when
+/// `--config` is explicitly provided) and routes through the daemon's gated
+/// `EditInviteFeatures` verb so `Scope::Full` and the Windows SCM widening
+/// gate cannot be bypassed (P1.3).
 async fn invite_features_cmd(
     config_path: &std::path::PathBuf,
+    explicit_config: bool,
     invite: &str,
     raw: &str,
     expected_revision: Option<u32>,
@@ -1933,6 +2176,130 @@ async fn invite_features_cmd(
     println!(
         "This briefly interrupts existing MeshHarbor-managed connections and foreground commands across ALL organizations on this device; authorization settings for other grants are unchanged. It does not undo completed commands or deliberately detached tasks. Run this from the local console/tray, not a managed SSH session that will itself be closed."
     );
+
+    let localapi_probe = tunnel_core::localapi::connect().await;
+    match localapi_probe {
+        Ok(mut client) => {
+            let status = client.status().await.ok();
+            let old_identity = status.as_ref().map(|s| (s.pid, s.started_at_ms));
+            let daemon_cfg = status.as_ref().and_then(|s| s.config_path.as_deref());
+            let route = decide_invite_features_route(
+                config_path,
+                explicit_config,
+                daemon_cfg,
+                true,
+                is_windows_scm_owned_config(config_path),
+            )?;
+            if route == InviteFeaturesRoute::DaemonLocalApi {
+                let features_val = serde_json::to_value(selected)?;
+                let res = client
+                    .edit_invite_features(invite, features_val, expected_revision)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                drop(client);
+
+                if res.cleanup_pending {
+                    bail!("{}", res.message);
+                }
+
+                let mut reload_confirmed = !(res.restart_triggered || res.restart_needed);
+                if res.restart_needed {
+                    reload_confirmed = restart_service_checked_with_identity(
+                        config_path,
+                        old_identity,
+                    )
+                    .await
+                    .context(
+                        "capabilities were saved, but restarting the MeshHarbor service failed",
+                    )?
+                    .is_some();
+                } else if res.restart_triggered {
+                    reload_confirmed = wait_for_daemon_reload(
+                        old_identity,
+                        std::time::Duration::from_secs(20),
+                    )
+                    .await
+                    .is_some();
+                }
+
+                if !reload_confirmed {
+                    if !res.message.is_empty() {
+                        println!("{}", res.message);
+                    }
+                    println!(
+                        "Daemon restart triggered — reload pending (the replacement daemon has not confirmed readiness yet)."
+                    );
+                    return Ok(());
+                }
+
+                if res.revocation_pending && (res.restart_triggered || res.restart_needed) {
+                    // Wait briefly for the replacement daemon's deferred
+                    // `AccessReady` ACK reconciler to confirm cleanup with the
+                    // server before reporting completion.
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+                    let mut settled = false;
+                    while tokio::time::Instant::now() < deadline {
+                        if let Ok(mut c) = tunnel_core::localapi::connect().await
+                            && let Ok(info) = c.invitations_list().await
+                        {
+                            let still_pending = info.grants.iter().any(|g| {
+                                g.invite_id == invite
+                                    && g.features_revision == res.features_revision
+                                    && g.revocation_pending
+                            });
+                            if !still_pending {
+                                settled = true;
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    if settled {
+                        println!(
+                            "Invitation {invite}: {} (revision {}).",
+                            res.features, res.features_revision
+                        );
+                    } else {
+                        println!(
+                            "Invitation {invite}: {} (revision {}); daemon reloaded, server readiness confirmation still pending.",
+                            res.features, res.features_revision
+                        );
+                    }
+                    return Ok(());
+                }
+
+                if !res.message.is_empty() {
+                    println!("{}", res.message);
+                } else {
+                    println!(
+                        "Invitation {invite}: {} (revision {}).",
+                        res.features, res.features_revision
+                    );
+                }
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(e).context(
+                "permission denied connecting to the MeshHarbor daemon; refusing direct config mutation",
+            );
+        }
+        Err(e) => {
+            let _ = decide_invite_features_route(
+                config_path,
+                explicit_config,
+                None,
+                false,
+                is_windows_scm_owned_config(config_path),
+            )?;
+            tracing::debug!(
+                error = %e,
+                "invite-features: LocalAPI daemon not running; falling back to direct offline config"
+            );
+        }
+    }
+
     let cfg = config::load(config_path).context("this machine is not signed in")?;
     for (_, server, _, aid, token, primary) in enrollments(&cfg) {
         let Some(info) = device_invite::self_status(&server, &token).await? else {
@@ -2114,19 +2481,152 @@ async fn leave_cmd(
             }
         }
         if daemon_supported {
+            let pre_status = client.status().await.ok();
+            let old_identity = pre_status.as_ref().map(|s| (s.pid, s.started_at_ms));
+            let daemon_config_path = pre_status
+                .as_ref()
+                .and_then(|s| s.config_path.as_deref())
+                .map(std::path::PathBuf::from);
+            let reconcile_path = daemon_config_path.as_deref().unwrap_or(config_path);
+            let reconcile_existed_before = reconcile_path.exists();
             match client.leave_invite(invite, all).await {
-                Ok((left, signed_out)) => {
+                Ok(outcome) => {
+                    drop(client);
+                    let mut reload_pending = false;
+                    let reloaded_status = if outcome.restart_needed {
+                        restart_service_checked_with_identity(config_path, old_identity)
+                            .await
+                            .with_context(|| {
+                                "left invitation(s), but restarting the MeshHarbor service failed"
+                            })?
+                    } else if outcome.restart_triggered {
+                        wait_for_daemon_reload(old_identity, std::time::Duration::from_secs(20))
+                            .await
+                    } else {
+                        None
+                    };
+                    if outcome.restart_needed || outcome.restart_triggered {
+                        match reloaded_status {
+                            Some(new_status) => {
+                                if outcome.signed_out {
+                                    if !new_status.node_id.is_empty()
+                                        || new_status.personal_enrolled == Some(true)
+                                    {
+                                        reload_pending = true;
+                                    }
+                                } else if let Ok(mut c) = tunnel_core::localapi::connect().await
+                                    && let Ok(info) = c.invitations_list().await
+                                {
+                                    let still_present = match (invite, all) {
+                                        (Some(id), _) => {
+                                            info.grants.iter().any(|g| g.invite_id == id)
+                                        }
+                                        (None, true) => !info.grants.is_empty(),
+                                        (None, false) => false,
+                                    };
+                                    if still_present {
+                                        reload_pending = true;
+                                    }
+                                } else {
+                                    reload_pending = true;
+                                }
+                            }
+                            None => {
+                                reload_pending = true;
+                            }
+                        }
+                    }
                     println!(
-                        "Left {left} invitation{}.",
-                        if left == 1 { "" } else { "s" }
+                        "Left {} invitation{}.",
+                        outcome.left,
+                        if outcome.left == 1 { "" } else { "s" }
                     );
-                    if signed_out {
+                    if reload_pending {
+                        println!(
+                            "Daemon restart triggered — reload pending (the replacement daemon has not confirmed the new topology yet)."
+                        );
+                    } else if outcome.signed_out {
                         println!("This machine is no longer signed in.");
                     }
                     return Ok(());
                 }
                 Err(e) if e.to_string().contains("unknown variant") => {
                     tracing::debug!(error = %e, "daemon predates LocalAPI LeaveInvite; falling back to local config");
+                }
+                Err(e) if is_localapi_transport_disconnect(&e) => {
+                    // P1.2: `FatalGoodbye` can exit the worker before flushing
+                    // the LocalAPI reply. Reconcile against disk/daemon and
+                    // drive caller restart (especially Windows Scheduled Task)
+                    // instead of stranding the worker with a transport error.
+                    drop(client);
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    if let Some(signed_out) = leave_reconciled_from_disk(
+                        reconcile_path,
+                        reconcile_existed_before,
+                        invite,
+                        all,
+                    ) {
+                        let live_status = match tunnel_core::localapi::connect().await {
+                            Ok(mut c) => c.status().await.ok(),
+                            Err(_) => None,
+                        };
+                        let already_reloaded = live_status.as_ref().is_some_and(|st| {
+                            let identity_changed = match old_identity {
+                                Some((old_pid, old_started)) => {
+                                    st.pid != old_pid
+                                        || (old_started.is_some()
+                                            && st.started_at_ms != old_started)
+                                }
+                                None => true,
+                            };
+                            identity_changed
+                                && (!signed_out
+                                    || (st.node_id.is_empty()
+                                        && st.personal_enrolled != Some(true)))
+                        });
+                        let mut reload_pending = false;
+                        if !already_reloaded {
+                            // Try waiting briefly for a supervisor-driven respawn first;
+                            // if none arrives (e.g. Windows Scheduled Task), drive restart.
+                            let reloaded = match wait_for_daemon_reload(
+                                old_identity,
+                                std::time::Duration::from_secs(3),
+                            )
+                            .await
+                            {
+                                Some(st) => Some(st),
+                                None => restart_service_checked_with_identity(
+                                    config_path,
+                                    old_identity,
+                                )
+                                .await
+                                .with_context(|| {
+                                    "left invitation(s), but restarting the MeshHarbor service failed"
+                                })?,
+                            };
+                            match reloaded {
+                                Some(st) => {
+                                    if signed_out
+                                        && (!st.node_id.is_empty()
+                                            || st.personal_enrolled == Some(true))
+                                    {
+                                        reload_pending = true;
+                                    }
+                                }
+                                None => reload_pending = true,
+                            }
+                        }
+                        println!("Left invitation.");
+                        if reload_pending {
+                            println!(
+                                "Daemon restart triggered — reload pending (the replacement daemon has not confirmed the new topology yet)."
+                            );
+                        } else if signed_out {
+                            println!("This machine is no longer signed in.");
+                        }
+                        return Ok(());
+                    }
+                    bail!("{e}");
                 }
                 Err(e) => bail!("{e}"),
             }
@@ -2164,20 +2664,35 @@ async fn leave_cmd(
         return Ok(());
     }
     if outcome.signed_out {
-        match meshharbord::service::stop(config_path) {
-            Ok(what) => tracing::info!(%what, "leave: service stopped"),
-            Err(e) => tracing::debug!(error = %e, "leave: no service to stop"),
+        let verified = restart_service_checked_with_identity(config_path, None)
+            .await
+            .with_context(|| {
+                "left invitation(s) and entered standby, but restarting the MeshHarbor service failed"
+            })?;
+        let reload_pending = match verified {
+            Some(st) => !st.node_id.is_empty() || st.personal_enrolled == Some(true),
+            None => true,
+        };
+        if reload_pending {
+            println!(
+                "Daemon restart triggered — reload pending (the replacement daemon has not confirmed standby yet)."
+            );
+        } else {
+            println!(
+                "This machine is no longer signed in.{}",
+                outcome
+                    .aside
+                    .map(|p| format!(" (The old enrollment was set aside at {}.)", p.display()))
+                    .unwrap_or_default()
+            );
         }
-        println!(
-            "This machine is no longer signed in.{}",
-            outcome
-                .aside
-                .map(|p| format!(" (The old enrollment was set aside at {}.)", p.display()))
-                .unwrap_or_default()
-        );
         return Ok(());
     }
-    restart_service(config_path).await;
+    let _ = restart_service_checked_with_identity(config_path, None)
+        .await
+        .with_context(|| {
+            "left invitation(s), but restarting the MeshHarbor service failed"
+        })?;
     Ok(())
 }
 
@@ -2560,13 +3075,34 @@ async fn daemon_main() -> Result<()> {
     }
 
     let config_path = if matches!(cli.command.as_ref(), Some(Command::InviteFeatures { .. })) {
-        let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut client = tunnel_core::localapi::connect().await?;
             client.status().await
         })
         .await
-        .context("timed out locating the active daemon config; no policy was changed")??;
-        active_invitation_config(cli.config.as_deref(), status.config_path.as_deref())?
+        {
+            Ok(Ok(status)) => {
+                active_invitation_config(cli.config.as_deref(), status.config_path.as_deref())?
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(e).context(
+                    "permission denied connecting to the MeshHarbor daemon; Administrator rights may be required",
+                );
+            }
+            Ok(Err(e)) => {
+                let resolved = resolve_config_path(cli.config.clone())?;
+                if is_windows_scm_owned_config(&resolved) {
+                    return Err(e).context(
+                        "MeshHarbor is installed as a Windows service, but LocalAPI is unreachable; refusing direct config mutation",
+                    );
+                }
+                let _ = e;
+                resolved
+            }
+            Err(_) => {
+                bail!("timed out locating the active daemon config; no policy was changed");
+            }
+        }
     } else if matches!(cli.command.as_ref(), Some(Command::SelfUpdate { .. })) {
         let base = resolve_config_path(cli.config.clone())?;
         #[cfg(target_os = "windows")]
@@ -2688,7 +3224,16 @@ async fn daemon_main() -> Result<()> {
             invite,
             features,
             expected_revision,
-        } => invite_features_cmd(&config_path, &invite, &features, expected_revision).await,
+        } => {
+            invite_features_cmd(
+                &config_path,
+                cli.config.is_some(),
+                &invite,
+                &features,
+                expected_revision,
+            )
+            .await
+        }
         Command::Leave { invite, all } => {
             leave_cmd(&config_path, cli.config.is_some(), invite.as_deref(), all).await
         }
@@ -4714,6 +5259,15 @@ async fn run_cmd(
     // when its own token is the person's: shared file sessions decide by it.
     meshharbord::share_files::note_supervision(supervision);
 
+    // Credential-free standby mode: when config.toml holds zero enrollments
+    // (and this is not a delegated macOS GUI worker), keep the daemon alive
+    // with LocalAPI + person socket reachable so Desktop / CLI can sign in or
+    // accept an invitation without systemd / Windows SCM exit-0 crash-loops,
+    // while starting ZERO signaling, overlay, DERP/TURN, tunnel, or RC loops.
+    if !unenrolled_worker && cfg.is_standby() {
+        return run_standby_mode(config_path, &cfg, supervision, process_started, stop_event).await;
+    }
+
     #[cfg(target_os = "macos")]
     macos_permission_preflight();
 
@@ -5631,8 +6185,15 @@ async fn run_cmd(
     // registry `NodeStatus.orgs` reads. Secondary handles (connected flag /
     // terminal-error slot / OrgCtx) are minted here so the registry rows and
     // the spawned supervisors share the SAME instances.
+    let primary_retired_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let primary_rc_session_ids = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::HashSet::<bson::oid::ObjectId>::new(),
+    ));
     let primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
         .with_renewal(token_renewal)
+        .with_supervision(supervision)
+        .with_retired(primary_retired_flag.clone())
+        .with_active_rc_sessions(primary_rc_session_ids.clone())
         .unenrolled(unenrolled_worker);
     let mut org_spawns: Vec<OrgSpawn> = Vec::new();
     // Multi-org — every secondary org.s live overlay view, so `peers` can
@@ -5651,6 +6212,7 @@ async fn run_cmd(
             updates_ignored: primary_ctx.updates_ignored.clone(),
             overlay_mode: cfg.primary_overlay_mode().wire(),
             token: primary_ctx.token.clone(),
+            live_netmap_applied: primary_ctx.live_netmap_applied.clone(),
         }];
         for ((org, problem), org_ctx) in org_partition.iter().zip(org_ctxs.iter()) {
             let org_ctx = org_ctx.clone();
@@ -5668,6 +6230,7 @@ async fn run_cmd(
                 updates_ignored: org_ctx.updates_ignored.clone(),
                 overlay_mode: org.overlay_mode.wire(),
                 token: org_ctx.token.clone(),
+                live_netmap_applied: org_ctx.live_netmap_applied.clone(),
             });
             if org.enabled && problem.is_none() {
                 org_spawns.push((org.clone(), org_ctx, connected, terminal));
@@ -5790,6 +6353,8 @@ async fn run_cmd(
         process_started,
         meshharbord::supervision::restart_record_path(config_path),
     );
+    let (primary_retire_tx, primary_retire_rx) = tokio::sync::watch::channel(false);
+    let (primary_drained_tx, primary_drained_rx) = tokio::sync::watch::channel(false);
     let daemon_state = localapi_state::DaemonState::new(
         cfg.agent_id.clone(),
         cfg.machine_name.clone(),
@@ -5803,12 +6368,18 @@ async fn run_cmd(
         rtt_cache.clone(),
     )
     .with_routes(route_reconciler)
+    // P1.6 — freeze primary config generation ONCE from the startup `cfg` loaded
+    // into this daemon (never re-read live from disk in `status()`).
+    .with_startup_config_generation(cfg.primary_config_generation())
     // The rename verb persists through the daemon's own resolved
     // config path + the P6 write lock (profile-correct under SYSTEM).
     .with_config_persist(config_path.clone(), cfg_write_lock.clone())
     // FR-84 D3 — the restart verb (reads `local_restart_enabled` through the
     // config path above, fresh on every request).
     .with_restart(restart.clone())
+    .with_primary_retired_flag(primary_retired_flag)
+    .with_primary_rc_session_ids(primary_rc_session_ids)
+    .with_primary_retire(primary_retire_tx, primary_drained_rx)
     // …and the live gate-4 flags, so a `config set` here is in force
     // as fast as a pushed one (docs/remote-config.md).
     .with_remote_config(remote_cfg.clone())
@@ -5980,6 +6551,7 @@ async fn run_cmd(
     // FR-84 D1 — the named-pipe listener pool. `localapi_pipe_pool = 1` is
     // the pre-FR-84 single instance (the kill switch); unset = 4.
     let localapi_pipe_pool = tunnel_core::localapi::effective_pipe_pool(cfg.localapi_pipe_pool);
+    let localapi_state_for_ack = localapi_state.clone();
     let localapi_task = tokio::spawn({
         let shutdown = shutdown_rx.clone();
         async move {
@@ -6173,6 +6745,7 @@ async fn run_cmd(
                         updates_ignored: org_ctx.updates_ignored.clone(),
                         overlay_mode: org.overlay_mode.wire(),
                         token: org_ctx.token.clone(),
+                        live_netmap_applied: org_ctx.live_netmap_applied.clone(),
                     });
                 }
                 // FR-84 D5b — and its HTTP identity, replacing any row for
@@ -6310,15 +6883,44 @@ async fn run_cmd(
         let view_tx = overlay_view_tx.clone();
         let sample_slot = rtt_sample_slot.clone();
         let rc_sessions_primary = rc_sessions.clone();
+        let primary_retire_check = primary_retire_rx.clone();
+        let mut retire_watch = primary_retire_rx;
         async move {
-            signaling::run(
+            let (primary_shutdown_tx, primary_shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut global_bridge = rx.clone();
+            let mut retire_for_abort = retire_watch.clone();
+            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+            let primary_org_key = cfg.org_runtime_key();
+            let bridge = tokio::spawn(async move {
+                loop {
+                    if *global_bridge.borrow() || *retire_watch.borrow() {
+                        let _ = primary_shutdown_tx.send(true);
+                        break;
+                    }
+                    tokio::select! {
+                        r = global_bridge.changed() => {
+                            if r.is_err() || *global_bridge.borrow() {
+                                let _ = primary_shutdown_tx.send(true);
+                                break;
+                            }
+                        }
+                        r = retire_watch.changed() => {
+                            if r.is_err() || *retire_watch.borrow() {
+                                let _ = primary_shutdown_tx.send(true);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let mut inner = tokio::spawn(signaling::run(
                 primary_ctx,
                 // FR-43 P2b — the PRIMARY loop is the only one that may hand a
                 // session to the GUI worker, and the only one a worker serves.
                 delegation_role,
                 cfg,
                 encoder_preference,
-                rx,
+                primary_shutdown_rx,
                 connected,
                 view_tx,
                 sample_slot,
@@ -6326,9 +6928,72 @@ async fn run_cmd(
                 tunnel_hub,
                 remote_cfg,
                 rc_sessions_primary,
-            )
-            .await
+            ));
+            let res: Result<()> = tokio::select! {
+                joined = &mut inner => match joined {
+                    Ok(r) => r,
+                    Err(e) => Err(anyhow::anyhow!("primary signaling task join error: {e}")),
+                },
+                _ = async {
+                    while !*retire_for_abort.borrow() {
+                        if retire_for_abort.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    // P1.1: Give primary signaling up to 2 s to exit cleanly on
+                    // `primary_shutdown_rx`; if it stalls mid-setup or on a wedged
+                    // socket, forcibly abort it and drop its overlay runtime slot
+                    // before signalling `primary_drained_tx`.
+                    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut inner).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => Err(anyhow::anyhow!("primary signaling task join error: {e}")),
+                        Err(_) => {
+                            tracing::warn!(
+                                "primary retirement: signaling loop did not exit within 2s; forcibly aborting primary task"
+                            );
+                            inner.abort();
+                            let _ = inner.await;
+                            Ok(())
+                        }
+                    }
+                }
+            };
+            bridge.abort();
+            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+            if *primary_retire_check.borrow() && !primary_org_key.is_empty() {
+                meshharbord::overlay::drop_runtime_slot(&primary_org_key);
+            }
+            let _ = primary_drained_tx.send(true);
+            // If primary signaling stopped ONLY because the primary enrollment
+            // was retired in-process (`SignOutPersonal` / final `LeaveInvite`),
+            // keep `sig_task` parked until global daemon shutdown arrives so
+            // LocalAPI can finish flushing the reply and remain reachable if
+            // reload is caller-driven (Windows Scheduled Task).
+            if *primary_retire_check.borrow() && !*rx.borrow() {
+                let mut wait_rx = rx;
+                while !*wait_rx.borrow() {
+                    if wait_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+            res
         }
+    });
+
+    // P1 #8: Reconcile any deferred invitation feature ACKs ONLY after this
+    // replacement daemon confirms `AccessReady` (rebuilt overlay netmap),
+    // retrying transient ACK/status failures on backoff instead of dropping them.
+    let pending_ack_task = (!unenrolled_worker).then(|| {
+        tokio::spawn(localapi_state::run_pending_feature_acks_reconciler(
+            localapi_state_for_ack,
+            config_path.clone(),
+            cfg_write_lock.clone(),
+            Some(restart.clone()),
+            shutdown_rx.clone(),
+        ))
     });
 
     // Clean-run promotion task: after the agent has been alive for
@@ -6487,6 +7152,9 @@ async fn run_cmd(
     }
     wd_task.abort();
     clean_run_task.abort();
+    if let Some(t) = pending_ack_task {
+        t.abort();
+    }
     crash_drain_task.abort();
     localapi_task.abort();
     #[cfg(target_os = "macos")]
@@ -6526,7 +7194,7 @@ async fn run_cmd(
         // The LocalAPI task is already aborted at this point, but the
         // clean-run promotion task may still be mid-save.
         let _write_guard = cfg_write_lock.lock().await;
-        if let Ok(mut current) = config::load(config_path) {
+        if let Ok(current) = config::load(config_path) {
             // FR-51 P3 — an EPHEMERAL device leaving on an OS stop removes
             // itself NOW instead of waiting out the reap deadline. Bounded
             // and best-effort (the fn caps at 3 s; the reaper is the backstop
@@ -6545,14 +7213,19 @@ async fn run_cmd(
             // (rollbacks included); the policy itself is one pure table
             // (`updater::should_self_unenroll`). Platform-neutral on purpose.
             let update_in_flight = updater::update_in_flight();
-            if updater::should_self_unenroll(current.ephemeral, os_initiated_stop, update_in_flight)
+            if !current.is_standby()
+                && updater::should_self_unenroll(
+                    current.ephemeral,
+                    os_initiated_stop,
+                    update_in_flight,
+                )
             {
                 match enrollment::self_unenroll(&current.server_url, &current.agent_token).await {
                     Ok(()) => tracing::info!("ephemeral device unenrolled itself on shutdown"),
                     Err(e) => tracing::warn!(error = %e,
                         "ephemeral self-unenroll failed; the server-side reaper will collect this device"),
                 }
-            } else if current.ephemeral && os_initiated_stop {
+            } else if !current.is_standby() && current.ephemeral && os_initiated_stop {
                 // The one way the gate says no to an ephemeral OS stop. Named,
                 // so "why is this row still here?" has an answer in the log.
                 tracing::info!(
@@ -6563,10 +7236,16 @@ async fn run_cmd(
             }
             // Reload-modify-save under the shared cross-process config lock
             // AFTER any async self-unenroll so a concurrent Desktop promotion
-            // or credential rotation is never overwritten on shutdown.
+            // or credential rotation is never overwritten on shutdown. Skip
+            // rewriting when `last_run_unhealthy` is already false (e.g.
+            // sign-out / final leave already persisted a clean standby or
+            // promoted config without `.prev`).
             if let Err(e) =
                 meshharbor_node_core::device_invite::with_config_lock(config_path, || {
                     let mut fresh = config::load(config_path)?;
+                    if !fresh.last_run_unhealthy || fresh.is_standby() {
+                        return Ok(());
+                    }
                     config::mark_clean_shutdown(&mut fresh);
                     config::save(config_path, &fresh)
                 })
@@ -6587,6 +7266,153 @@ async fn run_cmd(
     // a `launchctl bootout`, an admin's `kill` asked this process to STAY
     // down, and relaunching it would fight them.
     let restart_exit = if graceful_shutdown && !os_initiated_stop {
+        restart.accepted_exit_code()
+    } else {
+        None
+    };
+    Ok(restart_exit)
+}
+
+/// Credential-free standby mode: binds LocalAPI (and `person_socket` on Unix
+/// system installs) so Desktop and CLI stay connected for sign-in, invitation
+/// acceptance, status, and updates, while starting ZERO signaling loops, ZERO
+/// overlay/TUN/netstack adapters, and ZERO DERP/TURN/tunnel/RC listeners.
+async fn run_standby_mode(
+    config_path: &PathBuf,
+    cfg: &config::AgentConfig,
+    supervision: meshharbord::supervision::Supervision,
+    process_started: std::time::Instant,
+    stop_event: Option<&str>,
+) -> Result<Option<i32>> {
+    tracing::info!(
+        path = %config_path.display(),
+        supervisor = supervision.wire(),
+        "meshharbord entering credential-free standby mode (zero active enrollments); \
+         LocalAPI remains reachable"
+    );
+
+    let fallbacks = config::env_fallbacks(cfg);
+    if !fallbacks.is_empty() {
+        tunnel_core::env::register_config_fallbacks(fallbacks);
+    }
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let cfg_write_lock: config::WriteLock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let restart = localapi_state::RestartHandle::new(
+        supervision,
+        shutdown_tx.clone(),
+        process_started,
+        meshharbord::supervision::restart_record_path(config_path),
+    );
+
+    let auto_update_enabled = node_env("AUTO_UPDATE")
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    let update_interval = updater::resolve_check_interval(cfg);
+    let update_trigger_rx = updater::install_update_trigger(auto_update_enabled);
+    let upd_task = update_trigger_rx.map(|rx| {
+        let srx = shutdown_rx.clone();
+        let stx = shutdown_tx.clone();
+        tokio::spawn(async move { updater::run_periodic(srx, stx, update_interval, rx).await })
+    });
+
+    let localapi_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_overlay_view_tx, overlay_view_rx) =
+        tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
+    let consent_dir = config_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let consent_broker =
+        meshharbord::consent::ConsentBroker::new(meshharbord::consent::Mode::AutoGrant, consent_dir)
+            .unwrap_or_else(|_| {
+                meshharbord::consent::ConsentBroker::new(
+                    meshharbord::consent::Mode::AutoGrant,
+                    std::env::temp_dir(),
+                )
+                .expect("creating standby consent broker")
+            });
+    let tunnel_hub =
+        meshharbord::tunnel::client_mgr::TunnelClientHub::new(env!("CARGO_PKG_VERSION").to_string());
+    let rtt_cache = localapi_state::RttCache::default();
+    let display_name = if cfg.machine_name.trim().is_empty() {
+        meshharbor_node_core::machine::hostname().unwrap_or_default()
+    } else {
+        cfg.machine_name.clone()
+    };
+
+    let daemon_state = localapi_state::DaemonState::new(
+        String::new(),
+        display_name,
+        tunnel_core::localapi::DaemonMode::Service,
+        None,
+        localapi_connected,
+        overlay_view_rx,
+        consent_broker,
+        None,
+        tunnel_hub,
+        rtt_cache,
+    )
+    .with_config_persist(config_path.clone(), cfg_write_lock)
+    .with_restart(restart.clone());
+
+    let localapi_state: std::sync::Arc<dyn tunnel_core::localapi::LocalApiState> =
+        std::sync::Arc::new(daemon_state);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let person_socket_task = tokio::spawn(meshharbord::person_socket::run(
+        localapi_state.clone(),
+        shutdown_rx.clone(),
+    ));
+
+    let localapi_pipe_pool = tunnel_core::localapi::effective_pipe_pool(cfg.localapi_pipe_pool);
+    let localapi_task = tokio::spawn({
+        let shutdown = shutdown_rx.clone();
+        async move {
+            if let Err(e) =
+                tunnel_core::localapi::serve_with_pool(localapi_state, shutdown, localapi_pipe_pool)
+                    .await
+            {
+                tracing::warn!(error = %e, "localapi (standby): listener exited with error");
+            }
+        }
+    });
+
+    let mut os_initiated_stop = false;
+    tokio::select! {
+        _ = async {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {
+            tracing::info!("standby daemon exiting via internal shutdown/restart signal");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("standby daemon shutdown requested");
+            os_initiated_stop = true;
+            let _ = shutdown_tx.send(true);
+        }
+        _ = terminate_signal(stop_event, config_path) => {
+            tracing::info!("standby daemon received OS/service-manager stop");
+            os_initiated_stop = true;
+            let _ = shutdown_tx.send(true);
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), localapi_task).await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), person_socket_task).await;
+    if let Some(t) = upd_task {
+        t.abort();
+    }
+
+    #[cfg(target_os = "windows")]
+    meshharbord::win_service::session_end::clean_stop_done();
+
+    let restart_exit = if !os_initiated_stop {
         restart.accepted_exit_code()
     } else {
         None
@@ -8431,6 +9257,114 @@ mod tests {
     }
 
     #[test]
+    fn invite_features_route_never_bypasses_daemon_or_scm_with_explicit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("config.toml");
+        let other = dir.path().join("other.toml");
+        std::fs::write(&active, "active").unwrap();
+        std::fs::write(&other, "other").unwrap();
+
+        // 1. Explicit `--config` matching the running daemon MUST route through LocalAPI!
+        assert_eq!(
+            decide_invite_features_route(&active, true, active.to_str(), true, true).unwrap(),
+            InviteFeaturesRoute::DaemonLocalApi
+        );
+        // 2. Implicit default with running daemon MUST route through LocalAPI!
+        assert_eq!(
+            decide_invite_features_route(&active, false, active.to_str(), true, false).unwrap(),
+            InviteFeaturesRoute::DaemonLocalApi
+        );
+        // 3. Explicit `--config` pointing elsewhere while daemon is running MUST fail closed!
+        assert!(
+            decide_invite_features_route(&other, true, active.to_str(), true, false).is_err(),
+            "mismatched --config must not bypass running daemon"
+        );
+        // 4. Daemon unreachable on a Windows SCM-owned config MUST fail closed even with `--config`!
+        assert!(
+            decide_invite_features_route(&active, true, None, false, true).is_err(),
+            "Windows SCM config must refuse direct mutation even when --config is explicit"
+        );
+        // 5. Offline non-SCM config with NO running daemon may use direct offline mutation.
+        assert_eq!(
+            decide_invite_features_route(&other, true, None, false, false).unwrap(),
+            InviteFeaturesRoute::DirectOfflineConfig
+        );
+    }
+
+    #[test]
+    fn lost_leave_reply_disconnect_detection_and_disk_reconciliation() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use std::io::{Error, ErrorKind};
+
+        assert!(is_localapi_transport_disconnect(&Error::new(
+            ErrorKind::UnexpectedEof,
+            "eof"
+        )));
+        assert!(is_localapi_transport_disconnect(&Error::new(
+            ErrorKind::BrokenPipe,
+            "broken pipe"
+        )));
+        assert!(is_localapi_transport_disconnect(&Error::new(
+            ErrorKind::ConnectionReset,
+            "reset"
+        )));
+        assert!(is_localapi_transport_disconnect(&Error::other(
+            "daemon closed the connection"
+        )));
+        assert!(!is_localapi_transport_disconnect(&Error::other(
+            "invalid invitation id"
+        )));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Standby config on disk reconciles as signed_out = true.
+        let mut standby = config::test_fixture();
+        standby.clear_for_standby();
+        config::save(&cfg_path, &standby).unwrap();
+        assert_eq!(
+            leave_reconciled_from_disk(&cfg_path, true, Some("aaaaaaaaaaaaaaaaaaaaaaaa"), false),
+            Some(true)
+        );
+
+        // Enrolled config still holding the target invite is NOT reconciled yet.
+        let mut enrolled = config::test_fixture();
+        enrolled.agent_id = "aid-1".into();
+        enrolled.agent_token = "tok-1".into();
+        config::save(&cfg_path, &enrolled).unwrap();
+        let inv_a = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let inv_b = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        let info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Prof".into(),
+            org: "Lab".into(),
+            grants: vec![GrantInfo {
+                invite_id: inv_a.into(),
+                inviter: "Prof".into(),
+                org: "Lab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: None,
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-1", true, Some(&info)).unwrap();
+        assert_eq!(leave_reconciled_from_disk(&cfg_path, true, Some(inv_a), false), None);
+        // Leaving a DIFFERENT invite that is already absent reconciles as signed_out = false.
+        assert_eq!(
+            leave_reconciled_from_disk(&cfg_path, true, Some(inv_b), false),
+            Some(false)
+        );
+        // A missing caller-profile config path that never existed before the call
+        // must NOT be treated as proof of sign-out.
+        let nonexistent = dir.path().join("never-existed.toml");
+        assert_eq!(
+            leave_reconciled_from_disk(&nonexistent, false, Some(inv_a), false),
+            None
+        );
+    }
+
+    #[test]
     fn cli_raw_dispatch_help_and_version_are_not_outer_informational_exits() {
         for args in [
             vec!["meshharbord", "cli", "--help"],
@@ -9239,6 +10173,61 @@ mod tests {
         assert_eq!(
             resolve_adopted_ssh_persist_org(&cfg_empty, &desc_with("tid-only", "")).as_deref(),
             Some("tid-only")
+        );
+    }
+
+    #[test]
+    fn login_precheck_does_not_treat_standby_as_already_signed_in() {
+        use meshharbor_node_core::device_invite::TemporaryInfo;
+        use std::collections::BTreeMap;
+
+        let mut standby = meshharbord::config::test_fixture();
+        standby.clear_for_standby();
+        assert!(standby.is_standby());
+        assert!(
+            enrollments(&standby).is_empty(),
+            "standby config must report zero enrollments"
+        );
+        let empty_markers = BTreeMap::new();
+        assert_eq!(
+            login_precheck_existing_config(&standby, &empty_markers, false, false, false),
+            LoginPrecheck::Proceed {
+                beside_invitations: false,
+            },
+            "plain `mh login` must proceed cleanly from standby without rejecting as already signed in"
+        );
+
+        // Personal enrolled config on same scope rejects plain `mh login` without `--replace`.
+        let mut personal = meshharbord::config::test_fixture();
+        personal.agent_id = "aid-personal".into();
+        personal.agent_token = "tok-personal".into();
+        assert_eq!(
+            login_precheck_existing_config(&personal, &empty_markers, false, false, false),
+            LoginPrecheck::AlreadySignedIn
+        );
+        assert_eq!(
+            login_precheck_existing_config(&personal, &empty_markers, true, false, false),
+            LoginPrecheck::Proceed {
+                beside_invitations: false,
+            }
+        );
+
+        // Temporary-only config proceeds with `beside_invitations: true`.
+        let mut temp_markers = BTreeMap::new();
+        temp_markers.insert(
+            "aid-personal".to_string(),
+            TemporaryInfo {
+                access_until_ms: 4_102_444_800_000,
+                inviter: "Prof".into(),
+                org: "Lab".into(),
+                grants: Vec::new(),
+            },
+        );
+        assert_eq!(
+            login_precheck_existing_config(&personal, &temp_markers, false, false, false),
+            LoginPrecheck::Proceed {
+                beside_invitations: true,
+            }
         );
     }
 }

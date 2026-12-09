@@ -28,7 +28,7 @@
           </svg>
           <span data-i18n="nav.overview">Overview</span>
         </a>
-        <a href="#/devices" data-view="devices">
+        <a href="#/devices" data-view="devices" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
             <line x1="8" y1="21" x2="16" y2="21"></line>
@@ -36,7 +36,7 @@
           </svg>
           <span data-i18n="nav.devices">Devices</span>
         </a>
-        <a href="#/gpu" data-view="gpu">
+        <a href="#/gpu" data-view="gpu" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="4" y="4" width="16" height="16" rx="2"></rect>
             <rect x="9" y="9" width="6" height="6"></rect>
@@ -51,11 +51,11 @@
           </svg>
           <span data-i18n="nav.gpu">GPU Servers</span>
         </a>
-        <a href="#/account" data-view="account">
+        <a href="#/account" data-view="account" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="7" r="4"></circle><path d="M4 22v-3a8 8 0 0 1 16 0v3"></path></svg>
           <span data-i18n="nav.account">My devices &amp; sharing</span>
         </a>
-        <a href="#/tunnels" data-view="tunnels">
+        <a href="#/tunnels" data-view="tunnels" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="17 1 21 5 17 9"></polyline>
             <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
@@ -86,6 +86,46 @@
         </a>
       </nav>
 
+      <div id="sidebar-account" class="sb-account">
+        <button type="button" id="sb-signin-btn" class="primary sb-signin-btn" data-i18n="sb.account.signIn">Sign in…</button>
+        <p id="sb-invited-badge" class="muted small sb-invited-badge" hidden></p>
+        <div id="sb-account-wrap" class="sb-account-wrap" hidden>
+          <button
+            type="button"
+            id="sb-account-btn"
+            class="sb-account-pill"
+            aria-haspopup="menu"
+            aria-expanded="false"
+          >
+            <span id="sb-account-avatar" class="sb-account-avatar" aria-hidden="true">U</span>
+            <span id="sb-account-label" class="sb-account-label"></span>
+            <span class="sb-account-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="sb-account-menu" class="sb-account-menu" role="menu" hidden>
+            <div id="sb-account-menu-email" class="sb-account-menu-email muted small"></div>
+            <button type="button" id="sb-switch-btn" class="sb-menu-item" role="menuitem" data-i18n="sb.account.switch">Switch account…</button>
+            <button type="button" id="sb-signout-btn" class="sb-menu-item sb-menu-danger" role="menuitem" data-i18n="sb.account.signOut">Sign out…</button>
+          </div>
+        </div>
+        <div id="sb-account-progress" class="sb-account-progress" hidden>
+          <p id="sb-account-progress-text" class="small" style="margin: 0 0 6px"></p>
+          <div id="sb-approval-manual" class="sb-approval-manual" hidden>
+            <div class="sb-approval-row">
+              <code id="sb-approval-code" class="sb-approval-code"></code>
+              <button type="button" id="sb-approval-copy-code" class="sm" data-i18n="ob.login.copyCode">Copy code</button>
+            </div>
+            <code id="sb-approval-url" class="sb-approval-url"></code>
+            <div class="actions" style="margin-top: 6px">
+              <button type="button" id="sb-approval-copy-url" class="sm" data-i18n="ob.login.copyUrl">Copy link</button>
+            </div>
+            <p id="sb-approval-copy-feedback" class="muted small" style="margin: 4px 0 0" hidden></p>
+          </div>
+          <button type="button" id="sb-switch-cancel" class="sm" data-i18n="common.cancel">Cancel</button>
+        </div>
+        <p id="sb-account-notice" class="small sb-account-notice" role="status" hidden></p>
+        <p id="sb-account-error" class="error small sb-account-error" role="alert" hidden></p>
+      </div>
+
       <div id="conn-indicator">
         <span class="dot dot-off" id="conn-dot"></span>
         <span id="conn-label">Connecting…</span>
@@ -109,10 +149,11 @@
 
         <div id="ov-not-enrolled" class="banner banner-warn" hidden>
           <div>
-            <strong data-i18n="ov.notEnrolled.title">Not enrolled</strong>
+            <strong data-i18n="ov.notEnrolled.title">Not signed in</strong>
             <p class="muted small" style="margin: 4px 0 8px" data-i18n="ov.notEnrolled.body">
-              This device isn't part of a MeshHarbor network yet. Enroll it with a
-              token from a tenant admin.
+              This device isn't connected to a MeshHarbor account yet. Sign in with
+              your browser to add it to your organization, or accept an 8-digit
+              invite code for temporary access.
             </p>
             <button type="button" class="primary" id="ov-btn-onboard" data-i18n="ov.notEnrolled.btn">Set up this device</button>
           </div>
@@ -704,7 +745,7 @@
           <div id="gpu-empty" class="card gpu-empty" hidden>
             <strong id="gpu-empty-title" data-i18n="gpu.empty.title">No marked GPU servers</strong>
             <p class="muted small" id="gpu-empty-body" data-i18n="gpu.empty.body">
-              Mark any device as a GPU server in the web console (or via an enrollment token, key, or temporary invite) to see live cards here.
+              Mark any device as a GPU server in the web console (or via an enrollment key or temporary invite) to see live cards here.
             </p>
             <button type="button" id="gpu-empty-reset" hidden data-i18n="gpu.empty.reset">Clear filters</button>
           </div>
@@ -1093,7 +1134,7 @@
           </p>
         </div>
 
-        <div class="card">
+        <div class="card" id="st-rename-card">
           <h3 data-i18n="st.rename.title">Device name</h3>
           <form id="rename-form" class="form-narrow" autocomplete="off">
             <input
@@ -1119,13 +1160,13 @@
           </p>
         </div>
 
-        <!-- S1b: enrollment lives in ONE place now — Onboarding handles both
-             fresh enroll and token refresh. This card is just the pointer. -->
+        <!-- S1b: enrollment lives in ONE place now — Onboarding handles
+             sign-in, reconnection, account switching, and invitations. -->
         <div class="card">
-          <h3 data-i18n="st.enroll.title">Enrollment</h3>
+          <h3 data-i18n="st.enroll.title">Account &amp; onboarding</h3>
           <p class="muted small" style="margin: 0 0 8px" data-i18n="st.enroll.body">
-            Need a new token (revoked/expired)? Re-enrollment moved to the
-            Onboarding view — server URL and device name are preserved there.
+            Sign in with your browser, reconnect if device credentials were revoked,
+            switch accounts, or manage temporary invitations in Onboarding.
           </p>
           <div class="actions">
             <button type="button" id="btn-goto-onboarding" data-i18n="st.enroll.btn">Open Onboarding</button>
@@ -1170,7 +1211,7 @@
              per-key editors keyed on the entry's `kind`. FR-84 D2: an
              Essentials section first, then one collapsible section per group
              the daemon names; a daemon without groups gets the flat list. -->
-        <div class="card">
+        <div class="card" id="st-cfg-card">
           <h3 data-i18n="st.cfg.title">Device configuration</h3>
           <p class="muted small" style="margin: 0 0 8px" data-i18n="st.cfg.sub">
             Per-device options — the essentials first, the rest grouped.
@@ -1288,6 +1329,22 @@
           </div>
           <div id="login-pending" class="banner" hidden></div>
         </div>
+        <div class="card form-narrow" id="ob-switch-card" hidden>
+          <div class="card-title-row">
+            <h3 style="margin-top:0" data-i18n="ob.switch.title">Connected account</h3>
+            <span id="ob-switch-chip" class="chip chip-ok" data-i18n="ov.device.enrolled">Enrolled</span>
+          </div>
+          <p id="ob-switch-account-info" class="small mono" style="margin: 0 0 6px"></p>
+          <p class="muted small" style="margin: 0 0 10px" data-i18n="ob.switch.body">
+            This device is signed in to your personal account. You can switch to another MeshHarbor account via browser approval — any active temporary invitations will be preserved.
+          </p>
+          <div class="actions">
+            <button type="button" id="btn-switch-account" class="primary" data-i18n="ob.switch.btn">Switch account…</button>
+            <button type="button" id="btn-ob-signout" class="danger" data-i18n="sb.account.signOut">Sign out…</button>
+          </div>
+          <div id="ob-switch-pending" class="banner" hidden></div>
+        </div>
+
         <div id="enroll-result" class="banner form-narrow" hidden></div>
 
         <!-- Invitations: someone invited this machine for a while. No
@@ -1326,6 +1383,7 @@
           <p class="muted small" data-i18n="ob.held.body">
             Every external invitation currently active on this computer. You can inspect live connection status, adjust allowed permissions, or leave at any time.
           </p>
+          <div id="held-invitations-warn" class="banner banner-warn small" hidden role="status"></div>
           <div id="held-invitations"></div>
         </div>
       </section>
@@ -1368,13 +1426,13 @@
             </div>
             <div id="wl-dev-unenrolled" class="banner banner-warn" hidden>
               <div>
-                <strong data-i18n="wl.dev.notEnrolledTitle">Not enrolled yet</strong>
+                <strong data-i18n="wl.dev.notEnrolledTitle">Not signed in yet</strong>
                 <p class="muted small" style="margin: 4px 0 8px" data-i18n="wl.dev.notEnrolledBody">
-                  To join your organisation, this computer needs an enrollment
-                  token from an admin (Admin → Devices → Generate enrollment
-                  token). You can also do this later.
+                  Sign in with your MeshHarbor account to join your organization,
+                  or use an 8-digit invite code for temporary access. You can also
+                  do this later.
                 </p>
-                <button type="button" class="primary" id="wl-btn-enroll" data-i18n="wl.dev.enrollBtn">Enroll this device…</button>
+                <button type="button" class="primary" id="wl-btn-enroll" data-i18n="wl.dev.enrollBtn">Sign in…</button>
               </div>
             </div>
             <p data-i18n="wl.dev.about">
@@ -1523,6 +1581,21 @@
         </div>
       </section>
     </main>
+
+    <!-- Sign-out confirmation modal (shared by sidebar account menu & Onboarding) -->
+    <div id="sb-signout-modal" class="mh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sb-signout-title" hidden>
+      <div class="mh-modal-card card">
+        <h3 id="sb-signout-title" style="margin-top: 0" data-i18n="sb.signout.title">Sign out</h3>
+        <p id="sb-signout-account" class="small mono" style="margin: 0 0 8px" hidden></p>
+        <p id="sb-signout-body" class="muted small" style="margin: 0 0 12px"></p>
+        <p id="sb-signout-error" class="error small" role="alert" style="margin: 0 0 10px" hidden></p>
+        <div class="actions" style="margin-top: 0">
+          <button type="button" id="sb-signout-confirm" class="danger" data-i18n="sb.signout.confirm">Sign out</button>
+          <button type="button" id="sb-signout-manage-invites" hidden data-i18n="sb.signout.manageInvites">Manage invitations…</button>
+          <button type="button" id="sb-signout-cancel" data-i18n="common.cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
 
     <script src="i18n.js"></script>
     <script src="app.js"></script>

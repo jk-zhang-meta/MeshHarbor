@@ -4091,6 +4091,8 @@
   "deviceLogin": {
     "userSessionConsent": "Sign in to this computer as {email}. It will keep a revocable account session in this computer's operating-system credential store so remote control and account pages can open without another web sign-in. Approve only a computer you trust and are using now. This is more than enrolling a device.",
     "currentAccount": "your currently signed-in account",
+    "signedInAs": "Signed in as {email}",
+    "useAnotherAccount": "Use another account",
     "verifiedEmailRequired": "Verify a real account email before signing the desktop app into your account.",
     "verifyEmail": "Set up account email",
     "approveSignIn": "Approve account sign-in",

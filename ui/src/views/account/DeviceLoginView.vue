@@ -8,6 +8,26 @@
       <h1 class="text-h5 mb-2">{{ t('deviceLogin.title') }}</h1>
       <p class="text-medium-emphasis mb-4">{{ t('deviceLogin.intro') }}</p>
 
+      <div
+        v-if="auth.isAuthenticated && !done"
+        class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4 px-3 py-2 rounded border"
+        data-testid="device-login-account-bar"
+      >
+        <span class="text-body-2 text-medium-emphasis">
+          {{ t('deviceLogin.signedInAs', { email: auth.user?.email ?? t('deviceLogin.currentAccount') }) }}
+        </span>
+        <v-btn
+          variant="text"
+          size="small"
+          color="primary"
+          :disabled="busy"
+          data-testid="device-login-switch-account"
+          @click="useAnotherAccount"
+        >
+          {{ t('deviceLogin.useAnotherAccount') }}
+        </v-btn>
+      </div>
+
       <v-alert v-if="error" type="error" class="mb-4" role="alert" data-testid="device-login-error">{{ error }}</v-alert>
 
       <v-alert v-if="done === 'approved'" type="success" data-testid="device-login-approved">
@@ -76,11 +96,12 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api, ApiError } from '@/api/client'
 import { useTenantStore } from '@/stores/tenant'
 import { useAuthStore } from '@/stores/auth'
+import { unsubscribePush } from '@/composables/usePush'
 import { markDeviceLoginDecided } from '@/utils/deviceLoginPresence'
 
 interface Preview {
@@ -95,6 +116,7 @@ interface Preview {
 
 const { t } = useI18n()
 const route = useRoute()
+const router = useRouter()
 const tenants = useTenantStore()
 const auth = useAuthStore()
 const code = ref(typeof route.query.code === 'string' ? route.query.code : '')
@@ -155,6 +177,36 @@ async function decide(approve: boolean) {
     preview.value = null
   } catch (e) {
     error.value = e instanceof ApiError && e.status === 403 ? t('deviceLogin.noPermission') : t('deviceLogin.failed')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function useAnotherAccount() {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  const queryCode = Array.isArray(route.query.code) ? route.query.code[0] : route.query.code
+  const rawQueryCode = typeof queryCode === 'string' ? queryCode.trim() : ''
+  const target = validCode.value
+    ? `/device-login?code=${encodeURIComponent(displayCode.value)}`
+    : rawQueryCode
+      ? `/device-login?code=${encodeURIComponent(rawQueryCode)}`
+      : '/device-login'
+  try {
+    sessionStorage.setItem('pending_redirect', target)
+  } catch {
+    // ignore storage errors; redirect query still preserves target
+  }
+  unsubscribePush().catch(() => {})
+  try {
+    await api.post('/auth/logout', {})
+  } catch {
+    // Best-effort server logout; always clear local session and navigate once.
+  }
+  auth.forgetLocalSession()
+  try {
+    await router.replace({ name: 'login', query: { redirect: target } })
   } finally {
     busy.value = false
   }

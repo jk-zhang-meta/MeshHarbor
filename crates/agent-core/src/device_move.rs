@@ -199,6 +199,15 @@ pub fn is_cross_org_replace(
         && token_tenant(enrollment_token).is_some_and(|t| t != existing.tenant_id)
 }
 
+/// FR-129 — fail-closed check of whether two-factor protection is active for
+/// `config_path`. A two-factor state file that cannot even be checked counts
+/// as on (closed), matching [`move_refusal`] and the daemon's two-factor engine.
+pub fn two_factor_enabled_at(config_path: &Path) -> bool {
+    crate::two_factor::state_path(config_path)
+        .try_exists()
+        .unwrap_or(true)
+}
+
 /// FR-127 / FR-129 — why this device refuses to be moved, if it does. A
 /// protected device closes every way in its owner did not allow, and a
 /// two-factor device asks for a code on every way in; a move hands the
@@ -215,10 +224,7 @@ pub fn move_refusal(existing: &AgentConfig, config_path: &Path) -> Option<String
                 .to_string(),
         );
     }
-    if crate::two_factor::state_path(config_path)
-        .try_exists()
-        .unwrap_or(true)
-    {
+    if two_factor_enabled_at(config_path) {
         return Some(
             "This device asks for a two-factor code, so it cannot be moved to another \
              organization. Switch two-factor off first (on its organization's admin page, \

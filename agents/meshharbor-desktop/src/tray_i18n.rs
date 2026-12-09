@@ -295,10 +295,24 @@ pub const fn sign_in_ellipsis(lang: Lang) -> &'static str {
     }
 }
 
+pub const fn switch_account(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Switch account…",
+        Lang::ZhCn => "切换账号…",
+    }
+}
+
 pub const fn sign_out_account(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "Sign out of account (device stays on the network)…",
-        Lang::ZhCn => "退出账号（本设备仍保持在线）…",
+        Lang::En => "Sign out…",
+        Lang::ZhCn => "退出登录…",
+    }
+}
+
+pub const fn invited_only(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Invited-only",
+        Lang::ZhCn => "仅临时受邀",
     }
 }
 
@@ -611,6 +625,7 @@ pub fn leave_invite(lang: Lang, who: &str, left: &str) -> String {
 
 // ─── FR-133 ("Move this device?" dialog strings) ───────────────────────────
 
+#[allow(dead_code)]
 pub const fn move_title(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Move this device?",
@@ -618,6 +633,7 @@ pub const fn move_title(lang: Lang) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub const fn move_yes(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Move",
@@ -625,6 +641,7 @@ pub const fn move_yes(lang: Lang) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub const fn move_no(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Keep",
@@ -632,6 +649,7 @@ pub const fn move_no(lang: Lang) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub fn move_belongs_to(lang: Lang, org: &str) -> String {
     match lang {
         Lang::En => format!("This device belongs to {org}."),
@@ -639,6 +657,7 @@ pub fn move_belongs_to(lang: Lang, org: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn move_question(lang: Lang, org: &str) -> String {
     match lang {
         Lang::En => format!("This device belongs to {org}. Move it to your organization?"),
@@ -646,6 +665,7 @@ pub fn move_question(lang: Lang, org: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn move_open_link(lang: Lang, code: &str, url: &str) -> String {
     match lang {
         Lang::En => format!(
@@ -657,6 +677,7 @@ pub fn move_open_link(lang: Lang, code: &str, url: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub const fn move_done_title(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Device moved",
@@ -664,6 +685,7 @@ pub const fn move_done_title(lang: Lang) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub fn move_done_body(lang: Lang, org: &str, notice: Option<&str>) -> String {
     match (lang, notice) {
         (Lang::En, Some(n)) => format!("This device is now enrolled in your organization.\n\n{n}"),
@@ -675,6 +697,7 @@ pub fn move_done_body(lang: Lang, org: &str, notice: Option<&str>) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub const fn move_failed_title(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "The device was not moved",
@@ -836,9 +859,19 @@ mod tests {
                 sign_in_ellipsis(Lang::ZhCn).into(),
             ),
             (
+                "switch_account",
+                switch_account(Lang::En).into(),
+                switch_account(Lang::ZhCn).into(),
+            ),
+            (
                 "sign_out_account",
                 sign_out_account(Lang::En).into(),
                 sign_out_account(Lang::ZhCn).into(),
+            ),
+            (
+                "invited_only",
+                invited_only(Lang::En).into(),
+                invited_only(Lang::ZhCn).into(),
             ),
             (
                 "join_invite",
@@ -1140,5 +1173,11 @@ mod tests {
         }
         assert!(move_question(Lang::En, "Acme").contains("Acme"));
         assert!(move_question(Lang::ZhCn, "Acme").contains("Acme"));
+        assert_eq!(switch_account(Lang::En), "Switch account…");
+        assert_eq!(switch_account(Lang::ZhCn), "切换账号…");
+        assert_eq!(sign_out_account(Lang::En), "Sign out…");
+        assert_eq!(sign_out_account(Lang::ZhCn), "退出登录…");
+        assert_eq!(invited_only(Lang::En), "Invited-only");
+        assert_eq!(invited_only(Lang::ZhCn), "仅临时受邀");
     }
 }

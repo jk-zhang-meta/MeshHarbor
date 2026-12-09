@@ -313,6 +313,51 @@ const router = createRouter({
   routes,
 })
 
+function safeSessionGet(key: string): string | null {
+  try {
+    return sessionStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeSessionSet(key: string, value: string): void {
+  try {
+    sessionStorage.setItem(key, value)
+  } catch {
+    // Storage may be blocked in hardened/embedded browsers; login query preserves target.
+  }
+}
+
+function safeSessionRemove(key: string): void {
+  try {
+    sessionStorage.removeItem(key)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function sanitizeRedirect(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || !trimmed.startsWith('/')) return null
+  if (trimmed.startsWith('//') || trimmed.includes('\\')) return null
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const pathOnly = trimmed.split(/[?#]/, 1)[0]
+  if (pathOnly.includes(':')) return null
+  try {
+    const resolved = new URL(trimmed, 'https://meshharbor.local')
+    if (resolved.origin !== 'https://meshharbor.local') return null
+    return resolved.pathname + resolved.search + resolved.hash
+  } catch {
+    return null
+  }
+}
+
+function isSafePostLoginTarget(path: string | null): path is string {
+  return Boolean(path && !/^\/(login|register|oauth\/callback)(?:[/?#]|$)/.test(path))
+}
+
 router.beforeEach((to, _from, next) => {
   // A HINT, not a credential — the session is an HttpOnly cookie this code
   // cannot read. Guarding on it only decides which screen to render; every
@@ -325,28 +370,36 @@ router.beforeEach((to, _from, next) => {
       next({ name: 'landing' })
     } else {
       // S2: remember the protected deep-link (e.g. the desktop app's
-      // "View screen" → /tenant/{tid}/agent/{aid}/remote) and go
-      // straight to login — the landing page would strand the link.
-      // Consumed by the guest guard below and the login/OAuth handlers.
-      sessionStorage.setItem('pending_redirect', to.fullPath)
-      next({ name: 'login' })
+      // "View screen" → /tenant/{tid}/agent/{aid}/remote, or /device-login?code=...)
+      // and go straight to login — the landing page would strand the link.
+      // Pass the validated return target in the login query too so navigation
+      // still succeeds when sessionStorage is blocked.
+      const safeTarget = sanitizeRedirect(to.fullPath)
+      if (safeTarget) {
+        safeSessionSet('pending_redirect', safeTarget)
+        next({ name: 'login', query: { redirect: safeTarget } })
+      } else {
+        next({ name: 'login' })
+      }
     }
   } else if (to.meta.guest && signedIn) {
-    // After login/register, check for pending invite
-    const pendingInvite = sessionStorage.getItem('pending_invite_code')
-    const pendingRedirect = sessionStorage.getItem('pending_redirect')
+    // After login/register, check for pending invite or return target
+    const pendingInvite = safeSessionGet('pending_invite_code')
+    const rawQueryRedirect = Array.isArray(to.query.redirect)
+      ? to.query.redirect[0]
+      : to.query.redirect
+    const queryRedirect = sanitizeRedirect(rawQueryRedirect)
+    const storageRedirect = sanitizeRedirect(safeSessionGet('pending_redirect'))
+    const pendingRedirect = isSafePostLoginTarget(queryRedirect)
+      ? queryRedirect
+      : isSafePostLoginTarget(storageRedirect)
+        ? storageRedirect
+        : null
     if (pendingInvite) {
-      sessionStorage.removeItem('pending_invite_code')
+      safeSessionRemove('pending_invite_code')
       next({ name: 'invite', params: { code: pendingInvite } })
-    } else if (
-      // Same-origin paths ONLY: `startsWith('/')` alone also admits the
-      // protocol-relative `//evil.com` / `/\evil.com` open-redirect forms.
-      pendingRedirect &&
-      pendingRedirect.startsWith('/') &&
-      !pendingRedirect.startsWith('//') &&
-      !pendingRedirect.startsWith('/\\')
-    ) {
-      sessionStorage.removeItem('pending_redirect')
+    } else if (pendingRedirect) {
+      safeSessionRemove('pending_redirect')
       next(pendingRedirect)
     } else {
       next({ name: 'dashboard' })

@@ -13,12 +13,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tunnel_core::localapi::{
     ConnectionType, ConsentRequest, DaemonMode, ExternalPasswordState, FlowInfo, LocalApiState,
     NodeStatus, OverlayView, PeerInfo, Response, Secret,
@@ -222,6 +222,32 @@ pub struct DaemonState {
     /// else, and in the worker itself: there this process's own engine and
     /// registry are the ones that run.
     keep_busy_worker: Option<crate::delegate::DelegateHost>,
+    /// Set once this daemon process has retired its primary enrollment on disk
+    /// (via `SignOutPersonal`, `LeaveInvite`, or `EditInviteFeatures`) so the
+    /// retiring runtime never flips `personal_enrolled: true` or serves
+    /// retired personal data while waiting for reload. Shared with the primary
+    /// signaling loop (`OrgCtx.retired`) so mid-setup overlay bring-up aborts
+    /// instead of recreating the retired overlay slot.
+    primary_retired: Arc<AtomicBool>,
+    /// Optional handle to tear down ONLY the primary signaling/overlay loop
+    /// in-process (without tearing down LocalAPI or surviving secondary orgs)
+    /// and wait for it to drain before acknowledging sign-out.
+    primary_retire: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
+    /// Active RC session IDs owned exclusively by the primary signaling loop,
+    /// so `retire_primary_runtime` disconnects ONLY primary RC sessions without
+    /// disrupting surviving secondary org sessions in the shared `rc_sessions`
+    /// registry.
+    primary_rc_session_ids: Option<Arc<Mutex<std::collections::HashSet<bson::oid::ObjectId>>>>,
+    /// P1.6 — frozen at daemon startup from the loaded `AgentConfig` (never
+    /// re-read live from disk in `status()`), so a same-ID credential
+    /// replacement written on disk by another process can never be reported as
+    /// this old daemon's own generation.
+    startup_config_generation: Option<String>,
+    /// Live per-org HTTP registry (holding the daemon's in-memory `TokenSlot`
+    /// for `"primary"`), so in-process token renewal updates `config_generation`
+    /// in lockstep with disk while cross-process disk replacements remain
+    /// distinguishable as stale.
+    primary_http_registry: Option<crate::self_view::OrgHttpRegistry>,
 }
 
 /// FR-84 D3 — what the `RestartDaemon` verb needs from `run_cmd`: who
@@ -441,6 +467,10 @@ pub struct OrgRuntime {
     /// FR-103 — the enrollment's LIVE token slot (shared with its loop), so
     /// `OrgStatus.token_expires_at` moves the moment a renewal lands.
     pub token: crate::token_slot::TokenSlot,
+    /// P1.8 — set to `true` ONLY after a live `ServerMsg::OverlayNetmap` has
+    /// been received on the current control WS connection and applied by this
+    /// enrollment's overlay runtime (reset on disconnect).
+    pub live_netmap_applied: Arc<AtomicBool>,
 }
 
 /// Shared registry of [`OrgRuntime`] rows (primary first).
@@ -501,7 +531,53 @@ impl DaemonState {
             // Built once, in `run_cmd`, seconds into the process's life.
             started_at_ms: unix_now_ms(),
             keep_busy_worker: None,
+            primary_retired: Arc::new(AtomicBool::new(false)),
+            primary_retire: None,
+            primary_rc_session_ids: None,
+            startup_config_generation: None,
+            primary_http_registry: None,
         }
+    }
+
+    /// Share the primary retirement flag with `OrgCtx::with_retired` so
+    /// mid-setup primary signaling/overlay bring-up aborts and drops its slot
+    /// once retirement begins.
+    pub fn with_primary_retired_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.primary_retired = flag;
+        self
+    }
+
+    /// Share the set of primary-owned RC session IDs so retiring the primary
+    /// disconnects ONLY primary RC sessions and leaves surviving secondary org
+    /// RC sessions intact.
+    pub fn with_primary_rc_session_ids(
+        mut self,
+        ids: Arc<Mutex<std::collections::HashSet<bson::oid::ObjectId>>>,
+    ) -> Self {
+        self.primary_rc_session_ids = Some(ids);
+        self
+    }
+
+    /// Freeze this daemon process's own primary config generation at startup
+    /// (P1.6) so `status()` never re-reads a newer replacement credential from
+    /// disk as if it belonged to this running process.
+    pub fn with_startup_config_generation(mut self, generation: Option<String>) -> Self {
+        self.startup_config_generation = generation;
+        self
+    }
+
+    /// Attach a dedicated primary-loop retirement trigger + drain receiver so
+    /// retiring the primary enrollment (`SignOutPersonal` / final `LeaveInvite`)
+    /// tears down the old primary signaling WS and overlay synchronously before
+    /// returning the LocalAPI response, without aborting the LocalAPI listener
+    /// or surviving secondary orgs.
+    pub fn with_primary_retire(
+        mut self,
+        retire_tx: watch::Sender<bool>,
+        drained_rx: watch::Receiver<bool>,
+    ) -> Self {
+        self.primary_retire = Some((retire_tx, drained_rx));
+        self
     }
 
     /// FR-92 — answer the keep-busy verbs from the attached GUI worker of a
@@ -553,6 +629,7 @@ impl DaemonState {
     /// `Devices` / `Mesh` verbs can ask the org's server. Builder style like
     /// the rest, so `new()`'s call sites stay put.
     pub fn with_org_http(mut self, registry: crate::self_view::OrgHttpRegistry) -> Self {
+        self.primary_http_registry = Some(registry.clone());
         self.self_view = Some(Arc::new(crate::self_view::SelfView::new(registry)));
         self
     }
@@ -607,6 +684,14 @@ impl DaemonState {
         path: std::path::PathBuf,
         lock: crate::config::WriteLock,
     ) -> Self {
+        if self.startup_config_generation.is_none()
+            && !self.node_id.is_empty()
+            && let Some(disk_cfg) = crate::config::read_if_present(&path)
+            && !disk_cfg.is_standby()
+            && disk_cfg.agent_id == self.node_id
+        {
+            self.startup_config_generation = disk_cfg.primary_config_generation();
+        }
         self.config_persist = Some((path, lock));
         self
     }
@@ -647,6 +732,11 @@ impl DaemonState {
         (!agent_id.is_empty() && markers.contains_key(agent_id))
             || (is_primary
                 && markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY))
+    }
+
+    fn is_primary_label(org: &str) -> bool {
+        let label = org.trim();
+        label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL)
     }
 
     fn resolved_org_label(org: &str) -> String {
@@ -1043,20 +1133,322 @@ impl DaemonState {
             }
         })
     }
+
+    fn is_primary_retired(&self) -> bool {
+        self.primary_retired.load(Ordering::SeqCst)
+    }
+
+    fn primary_retired_error() -> Response {
+        Response::Error {
+            message: "signed out — daemon reload pending".into(),
+        }
+    }
+
+    fn is_org_primary(&self, org: &str) -> bool {
+        if Self::is_primary_label(org) {
+            return true;
+        }
+        let label = org.trim();
+        self.orgs
+            .as_ref()
+            .and_then(|o| o.lock().ok())
+            .is_some_and(|rows| rows.iter().any(|r| r.primary && r.label == label))
+    }
+
+    /// Whether this daemon has any enabled surviving secondary organizations.
+    fn has_surviving_secondary_orgs(&self) -> bool {
+        self.orgs
+            .as_ref()
+            .and_then(|o| o.lock().ok())
+            .is_some_and(|rows| rows.iter().any(|r| !r.primary && r.enabled))
+    }
+
+    /// Secondary org labels (for fallback RC session scoping when
+    /// `primary_rc_session_ids` was not explicitly attached).
+    fn secondary_org_labels(&self) -> Vec<String> {
+        self.orgs
+            .as_ref()
+            .and_then(|o| o.lock().ok())
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| !r.primary)
+                    .map(|r| r.label.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Stop admitting work on the retiring primary enrollment and drain active
+    /// primary signaling, overlay, SSH, exec, RC, and tunnel sessions BEFORE
+    /// acknowledging sign-out / retirement. Even if daemon reload stalls or is
+    /// caller-driven (Windows Scheduled Task), the retired primary cannot
+    /// authorize or execute any further work, while surviving secondary org RC
+    /// sessions remain isolated and untouched.
+    ///
+    /// Returns `Ok(())` only when both primary signaling and SSH/exec drains
+    /// confirmed completion without timeout or error.
+    async fn retire_primary_runtime(&self) -> Result<(), String> {
+        self.primary_retired.store(true, Ordering::SeqCst);
+        self.connected.store(false, Ordering::SeqCst);
+        if let Some(orgs) = self.orgs.as_ref()
+            && let Ok(rows) = orgs.lock()
+        {
+            for row in rows.iter() {
+                if row.primary {
+                    row.connected.store(false, Ordering::SeqCst);
+                    row.live_netmap_applied.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        // Drop any already-installed primary overlay runtime slot immediately so
+        // no traffic can traverse it while drain proceeds; we drop it again
+        // after signaling finishes draining to close any mid-setup race.
+        #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+        if let Some(tid) = self.tenant_id.as_deref() {
+            let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
+            if !org_key.is_empty() {
+                crate::overlay::drop_runtime_slot(&org_key);
+            }
+        }
+
+        let mut drain_errors: Vec<String> = Vec::new();
+
+        // Trigger the primary signaling loop's dedicated retirement channel and
+        // wait for it to close/abort its WS, overlay runtime, and SinkGuard.
+        if let Some((retire_tx, drained_rx)) = self.primary_retire.as_ref() {
+            let _ = retire_tx.send(true);
+            let mut rx = drained_rx.clone();
+            let sig_wait = tokio::time::timeout(Duration::from_secs(4), async {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                *rx.borrow()
+            })
+            .await;
+            match sig_wait {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!("retire_primary_runtime: primary drain channel closed before confirming drain");
+                    drain_errors.push("primary signaling loop closed before confirming drain".into());
+                }
+                Err(_) => {
+                    tracing::warn!("retire_primary_runtime: timed out waiting for primary signaling drain");
+                    drain_errors.push("timed out waiting for primary signaling loop to drain".into());
+                }
+            }
+        }
+
+        // Proactively close active SSH and exec sessions and verify completion.
+        let native_wait = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                crate::ssh::close_all_and_wait(),
+                crate::exec::shared().close_all_and_wait()
+            )
+        })
+        .await;
+        let native_clean = match native_wait {
+            Ok((Ok(()), Ok(()))) => true,
+            Ok((ssh_res, exec_res)) => {
+                if let Err(e) = ssh_res {
+                    tracing::warn!(error = %e, "retire_primary_runtime: SSH drain failed");
+                    drain_errors.push(format!("SSH drain failed: {e}"));
+                }
+                if let Err(e) = exec_res {
+                    tracing::warn!(error = %e, "retire_primary_runtime: exec drain failed");
+                    drain_errors.push(format!("exec drain failed: {e}"));
+                }
+                false
+            }
+            Err(_) => {
+                tracing::warn!("retire_primary_runtime: timed out waiting for SSH/exec drain");
+                drain_errors.push("timed out waiting for SSH/exec sessions to drain".into());
+                false
+            }
+        };
+        // If surviving secondary orgs remain (e.g. State D -> State B with
+        // caller-driven reload), reopen process-wide SSH/exec admission once
+        // the primary signaling loop is stopped so surviving secondary orgs are
+        // not frozen while waiting for restart.
+        if native_clean && self.has_surviving_secondary_orgs() {
+            let _ = crate::ssh::resume_after_close();
+            let _ = crate::exec::shared().resume_after_close();
+        }
+
+        // Disconnect ONLY primary remote-control sessions; surviving secondary
+        // org RC sessions in the shared registry MUST remain untouched (P1.1).
+        if let Some(reg) = self.rc_sessions.as_ref() {
+            if let Some(primary_ids) = self.primary_rc_session_ids.as_ref() {
+                let ids: Vec<bson::oid::ObjectId> = primary_ids
+                    .lock()
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+                for oid in ids {
+                    let _ = reg.disconnect(&oid);
+                }
+            } else {
+                let secondary_labels = self.secondary_org_labels();
+                for s in reg.list() {
+                    if !secondary_labels.is_empty()
+                        && !s.org.is_empty()
+                        && secondary_labels.iter().any(|l| l == &s.org)
+                    {
+                        continue;
+                    }
+                    if let Ok(oid) = bson::oid::ObjectId::parse_str(&s.session_id) {
+                        let _ = reg.disconnect(&oid);
+                    }
+                }
+            }
+        }
+        if let Some(worker) = self.keep_busy_worker.as_ref() {
+            for s in worker.worker_sessions() {
+                let _ = worker.disconnect_worker_session(&s.session_id);
+            }
+        }
+
+        // Kill all active primary tunnel flows.
+        for flow in self.tunnel_hub.flows_snapshot() {
+            let _ = self.tunnel_hub.kill_flow(&flow.id);
+        }
+
+        // Drop the primary overlay runtime slot again after signaling has
+        // drained/aborted so no mid-setup task could leave a slot behind.
+        #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+        if let Some(tid) = self.tenant_id.as_deref() {
+            let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
+            if !org_key.is_empty() {
+                crate::overlay::drop_runtime_slot(&org_key);
+            }
+        }
+
+        if drain_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(drain_errors.join("; "))
+        }
+    }
+
+    /// Whether `edit_invite_features` must defer the server `acknowledge_features`
+    /// call until a replacement daemon reloads and confirms `AccessReady`.
+    ///
+    /// Invariant (P1 #8): Whenever an overlay runtime is active/configured for
+    /// this enrollment OR the edit changes any non-SSH/exec capability (such as
+    /// `network`, `rdp`, `desktop_view`, `desktop_control`, `clipboard`, or
+    /// `files`, or legacy `None` features), the OLD daemon MUST NOT send
+    /// `acknowledge_features` before the replacement daemon confirms
+    /// `AccessReady`. Only when NO overlay runtime is active for the target
+    /// enrollment AND only SSH/exec changed (already closed synchronously via
+    /// `close_all_and_wait` + `exec_service::close_access`) may the daemon ACK
+    /// in-process without a reload.
+    fn feature_edit_requires_reload(
+        &self,
+        agent_id: &str,
+        primary: bool,
+        current: Option<&meshharbor_remote_control::models::DeviceAccessFeatures>,
+        selected: &meshharbor_remote_control::models::DeviceAccessFeatures,
+    ) -> bool {
+        // 1. If the target enrollment has an active or configured overlay runtime,
+        //    always reload and wait for `AccessReady` before ACKing.
+        if primary && self.overlay.borrow().self_ip.is_some() {
+            return true;
+        }
+        if let Some(orgs) = self.orgs.as_ref()
+            && let Ok(rows) = orgs.lock()
+            && let Some(row) = rows.iter().find(|r| r.agent_id == agent_id)
+        {
+            let overlay_configured = cfg!(any(feature = "overlay-l3", feature = "overlay-netstack"))
+                && row.enabled
+                && row.overlay_mode != "off";
+            if overlay_configured {
+                return true;
+            }
+            if !row.primary
+                && self
+                    .org_views
+                    .as_ref()
+                    .and_then(|v| v.lock().ok())
+                    .is_some_and(|views| {
+                        views
+                            .iter()
+                            .find(|(l, _)| l == &row.label)
+                            .is_some_and(|(_, rx)| rx.borrow().self_ip.is_some())
+                    })
+            {
+                return true;
+            }
+        }
+
+        // 2. Fail closed on legacy grants with unknown prior features.
+        let Some(cur) = current else {
+            return true;
+        };
+
+        // 3. Any change outside SSH/exec requires daemon/overlay reload before ACK.
+        cur.desktop_view != selected.desktop_view
+            || cur.desktop_control != selected.desktop_control
+            || cur.clipboard != selected.clipboard
+            || cur.files != selected.files
+            || cur.rdp != selected.rdp
+            || cur.network != selected.network
+    }
+
+    async fn try_arm_supervisor_restart(&self, reason: &str) -> (bool, bool) {
+        let mut restart_triggered = false;
+        if let Some(restart) = self.restart.as_ref() {
+            if restart.supervision().restart_by() == "supervisor" {
+                match restart.arm_from_within(reason).await {
+                    Ok(_) => restart_triggered = true,
+                    Err(err) => {
+                        tracing::warn!(
+                            %reason,
+                            %err,
+                            "daemon restart after lifecycle change was refused"
+                        );
+                    }
+                }
+            } else {
+                tracing::info!(
+                    %reason,
+                    "deferring caller-driven restart (Windows Scheduled Task)"
+                );
+            }
+        }
+        (restart_triggered, !restart_triggered)
+    }
 }
 
 #[async_trait]
 impl LocalApiState for DaemonState {
     fn status(&self) -> NodeStatus {
-        let connected = self.connected.load(Ordering::Relaxed);
+        let primary_retired = self.is_primary_retired();
+        let connected = !primary_retired && self.connected.load(Ordering::Relaxed);
         let markers = self.temporary_markers();
-        let personal_enrolled = self.config_persist.as_ref().map(|_| {
-            if self.node_id.is_empty() {
-                false
-            } else {
-                !Self::is_enrollment_temporary(&markers, &self.node_id, true)
+        let (personal_enrolled, config_generation) = match self.config_persist.as_ref() {
+            Some(_) => {
+                if self.node_id.is_empty() || primary_retired {
+                    (Some(false), None)
+                } else {
+                    let is_temp = Self::is_enrollment_temporary(&markers, &self.node_id, true);
+                    let live_generation = self.primary_http_registry.as_ref().and_then(|reg| {
+                        let rows = reg.lock().unwrap_or_else(|p| p.into_inner());
+                        let primary = rows.iter().find(|r| r.primary)?;
+                        crate::config::AgentConfig::config_generation_for(
+                            &self.node_id,
+                            &primary.server_url,
+                            &primary.token.get(),
+                        )
+                    });
+                    match live_generation.or_else(|| self.startup_config_generation.clone()) {
+                        Some(generation) => (Some(!is_temp), Some(generation)),
+                        None => (Some(false), None),
+                    }
+                }
             }
-        });
+            None => (None, None),
+        };
         let primary_org_key = crate::config::AgentConfig::runtime_org_key(
             self.tenant_id.as_deref().unwrap_or(""),
             &self.node_id,
@@ -1099,14 +1491,23 @@ impl LocalApiState for DaemonState {
             system_privileged,
             tenant_id: self.tenant_id.clone(),
             // The overlay IP the runtime last assigned us — a stable identity,
-            // so it's kept even across a brief disconnect.
-            overlay_ip: overlay.self_ip.clone(),
-            overlay_ip6: overlay.self_ip6,
-            overlay_socks5_port: overlay.overlay_socks5_port.or_else(|| {
-                (!primary_org_key.is_empty())
-                    .then(|| crate::overlay_supervision::effective_socks5_port(&primary_org_key))
-                    .flatten()
-            }),
+            // so it's kept even across a brief disconnect (but hidden once the
+            // primary enrollment has been retired).
+            overlay_ip: (!primary_retired)
+                .then(|| overlay.self_ip.clone())
+                .flatten(),
+            overlay_ip6: (!primary_retired).then_some(overlay.self_ip6).flatten(),
+            overlay_socks5_port: (!primary_retired)
+                .then(|| {
+                    overlay.overlay_socks5_port.or_else(|| {
+                        (!primary_org_key.is_empty())
+                            .then(|| {
+                                crate::overlay_supervision::effective_socks5_port(&primary_org_key)
+                            })
+                            .flatten()
+                    })
+                })
+                .flatten(),
             connected,
             // FR-51 P4 — the primary enrollment's nature, stamped at startup.
             ephemeral: self.ephemeral,
@@ -1123,6 +1524,7 @@ impl LocalApiState for DaemonState {
                 .config_persist
                 .as_ref()
                 .map(|(p, _)| p.display().to_string()),
+            config_generation,
             // S2 — MagicDNS status the overlay runtime published.
             dns: overlay.dns,
             // NAT-traversal — the srflx gather outcome. Empty candidates means
@@ -1214,7 +1616,8 @@ impl LocalApiState for DaemonState {
                                             .then(|| o.agent_id.clone()),
                                         primary: o.primary,
                                         enabled: o.enabled,
-                                        connected: o.connected.load(Ordering::Relaxed),
+                                        connected: !(o.primary && primary_retired)
+                                            && o.connected.load(Ordering::Relaxed),
                                         terminal_error: o
                                             .terminal_error
                                             .lock()
@@ -1235,7 +1638,9 @@ impl LocalApiState for DaemonState {
                                             o.primary,
                                         ),
                                         overlay_ip: if o.primary {
-                                            overlay.self_ip.clone()
+                                            (!primary_retired)
+                                                .then(|| overlay.self_ip.clone())
+                                                .flatten()
                                         } else {
                                             self.org_views
                                                 .as_ref()
@@ -1391,10 +1796,11 @@ impl LocalApiState for DaemonState {
         // persistent overlay runtime. Retain only live `Direct` peers while
         // disconnected so `mh peers`, `mh rdp`, and Companion see reachable
         // local peers without reporting dead relay peers.
+        let primary_retired = self.is_primary_retired();
         let markers = self.temporary_markers();
         let primary_temporary = Self::is_enrollment_temporary(&markers, &self.node_id, true);
-        let primary_connected = self.connected.load(Ordering::Relaxed);
-        let mut peers = if primary_temporary {
+        let primary_connected = !primary_retired && self.connected.load(Ordering::Relaxed);
+        let mut peers = if primary_retired || primary_temporary {
             Vec::new()
         } else {
             let mut p = self.overlay.borrow().peers.clone();
@@ -1495,6 +1901,9 @@ impl LocalApiState for DaemonState {
     }
 
     fn flows(&self) -> Vec<FlowInfo> {
+        if self.is_primary_retired() {
+            return Vec::new();
+        }
         // P3b-2 PR-C: the tunnel data plane folded into the daemon — report the
         // supervised forwards / SOCKS5 listeners it originates over its agent WS.
         self.tunnel_hub.flows_snapshot()
@@ -1602,6 +2011,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn ping(&self, target: &str, timeout_ms: u64, prefer_v6: bool) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some(pinger) = self.pinger.clone() else {
             // rc.204 — say what to do in BOTH non-netstack shapes: an OS-TUN
             // node pings peers with the system `ping` (the old message sent
@@ -1640,6 +2052,9 @@ impl LocalApiState for DaemonState {
         transport: &str,
         start_transport: &str,
     ) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         match self
             .tunnel_hub
             .create_forward(node, local, remote, transport, start_transport)
@@ -1651,6 +2066,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn create_socks5(&self, node: &str, local: u16, transport: &str) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         match self.tunnel_hub.create_socks5(node, local, transport).await {
             Ok(id) => Response::FlowCreated { id },
             Err(message) => Response::Error { message },
@@ -1662,10 +2080,16 @@ impl LocalApiState for DaemonState {
     }
 
     fn route_list(&self) -> Vec<tunnel_core::localapi::RouteInfo> {
+        if self.is_primary_retired() {
+            return Vec::new();
+        }
         self.routes.as_ref().map(|r| r.list()).unwrap_or_default()
     }
 
     async fn route_add(&self, route: tunnel_core::localapi::RouteDescriptor) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some(routes) = self.routes.as_ref() else {
             return Response::Error {
                 message: "declared routes are not available on this daemon".into(),
@@ -1678,6 +2102,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn set_device_name(&self, name: &str) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some(services) = self.remote_config.as_ref() else {
             return Response::Error {
                 message: "renaming is not supported on this node".into(),
@@ -1695,6 +2122,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn route_remove(&self, id: &str) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some(routes) = self.routes.as_ref() else {
             return Response::Error {
                 message: "declared routes are not available on this daemon".into(),
@@ -1707,6 +2137,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn route_set_enabled(&self, id: &str, enabled: bool) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some(routes) = self.routes.as_ref() else {
             return Response::Error {
                 message: "declared routes are not available on this daemon".into(),
@@ -1721,6 +2154,9 @@ impl LocalApiState for DaemonState {
     /// FR-84 D1 — the atomic route edit; the reconciler's `replace` owns the
     /// validation and the one-write persistence.
     async fn route_update(&self, route: tunnel_core::localapi::RouteDescriptor) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some(routes) = self.routes.as_ref() else {
             return Response::Error {
                 message: "declared routes are not available on this daemon".into(),
@@ -2163,7 +2599,7 @@ impl LocalApiState for DaemonState {
         };
         // Snapshot org metadata and drop `orgs` before touching `org_views` or
         // `overlay` so `orgs` and `org_views` are never nested.
-        let (enabled, primary, label, connected, terminal, overlay_mode) = {
+        let (enabled, primary, label, connected, terminal, overlay_mode, live_netmap_applied) = {
             let Ok(orgs) = orgs.lock() else {
                 return Response::Error {
                     message: "organization runtime state unavailable".into(),
@@ -2186,6 +2622,7 @@ impl LocalApiState for DaemonState {
                 org.connected.load(Ordering::SeqCst),
                 terminal,
                 org.overlay_mode,
+                org.live_netmap_applied.load(Ordering::SeqCst),
             )
         };
         if !enabled {
@@ -2213,6 +2650,7 @@ impl LocalApiState for DaemonState {
             terminal,
             overlay_mode,
             view.as_ref(),
+            live_netmap_applied,
             cfg!(any(feature = "overlay-l3", feature = "overlay-netstack")),
         );
         Response::AccessReady {
@@ -2234,10 +2672,14 @@ impl LocalApiState for DaemonState {
                 let _guard = lock.lock().await;
                 crate::config::load(path).map_err(|e| e.to_string())?
             };
-            let mut identities = vec![(cfg.server_url.clone(), cfg.agent_token.clone())];
+            let mut identities = Vec::new();
+            if !cfg.agent_token.trim().is_empty() {
+                identities.push((cfg.server_url.clone(), cfg.agent_token.clone()));
+            }
             identities.extend(
                 cfg.orgs
                     .iter()
+                    .filter(|org| !org.agent_token.trim().is_empty())
                     .map(|org| (org.server_url.clone(), org.agent_token.clone())),
             );
             let mut matched = false;
@@ -2433,6 +2875,9 @@ impl LocalApiState for DaemonState {
         timeout_ms: u64,
         two_factor_code: Option<&str>,
     ) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some(sink) = self.tunnel_hub.sink_now() else {
             if let Some(tid) = self.tenant_id.as_deref() {
                 let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
@@ -2521,6 +2966,9 @@ impl LocalApiState for DaemonState {
         session_secs: u64,
         two_factor_code: Option<&str>,
     ) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some(sink) = self.tunnel_hub.sink_now() else {
             if let Some(tid) = self.tenant_id.as_deref() {
                 let org_key = crate::config::AgentConfig::runtime_org_key(tid, &self.node_id);
@@ -2605,6 +3053,14 @@ impl LocalApiState for DaemonState {
     /// the root half's, asked over its person socket
     /// ([`crate::person_socket::or_machine_view`]).
     async fn devices(&self, org: &str, query: &tunnel_core::localapi::DevicesQuery) -> Response {
+        if self.is_org_primary(org) && self.is_primary_retired() {
+            return Response::Upstream {
+                code: "unauthorized".into(),
+                message: "this device's personal enrollment was retired; waiting for daemon reload"
+                    .into(),
+                status: Some(401),
+            };
+        }
         if self.is_org_label_temporary(org) {
             return Response::Devices(Box::new(self.temporary_devices_page(org, query)));
         }
@@ -2651,6 +3107,14 @@ impl LocalApiState for DaemonState {
     /// FR-84 D5b — the mesh graph for the same set (and, FR-97 P2g, the
     /// machine's on a Mac's per-user half, as [`Self::devices`]).
     async fn mesh(&self, org: &str) -> Response {
+        if self.is_org_primary(org) && self.is_primary_retired() {
+            return Response::Upstream {
+                code: "unauthorized".into(),
+                message: "this device's personal enrollment was retired; waiting for daemon reload"
+                    .into(),
+                status: Some(401),
+            };
+        }
         if self.is_org_label_temporary(org) {
             return Response::Mesh(Box::new(tunnel_core::localapi::MeshView {
                 org: Self::resolved_org_label(org),
@@ -2682,6 +3146,14 @@ impl LocalApiState for DaemonState {
         hosts: &[String],
         interval_ms: Option<u32>,
     ) -> Response {
+        if self.is_org_primary(org) && self.is_primary_retired() {
+            return Response::Upstream {
+                code: "unauthorized".into(),
+                message: "this device's personal enrollment was retired; waiting for daemon reload"
+                    .into(),
+                status: Some(401),
+            };
+        }
         if self.is_org_label_temporary(org) {
             return Response::GpuFleet(Box::new(tunnel_core::localapi::GpuFleetPage {
                 org: Self::resolved_org_label(org),
@@ -2708,6 +3180,14 @@ impl LocalApiState for DaemonState {
 
     /// FR-139 — per-Linux-user GPU·h usage table from `/api/agent/self/gpu/users`.
     async fn gpu_users(&self, org: &str, range: &str) -> Response {
+        if self.is_org_primary(org) && self.is_primary_retired() {
+            return Response::Upstream {
+                code: "unauthorized".into(),
+                message: "this device's personal enrollment was retired; waiting for daemon reload"
+                    .into(),
+                status: Some(401),
+            };
+        }
         if self.is_org_label_temporary(org) {
             return Response::GpuUsers(tunnel_core::localapi::GpuUsersPage {
                 org: Self::resolved_org_label(org),
@@ -2811,6 +3291,7 @@ impl LocalApiState for DaemonState {
     }
 
     async fn leave_invite(&self, invite_id: Option<&str>, all: bool) -> Response {
+        let _leave_guard = enter_leave_rpc_guard();
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -2818,28 +3299,32 @@ impl LocalApiState for DaemonState {
         };
         match leave_invite_at_config(path, Some(lock), invite_id, all).await {
             Ok(outcome) => {
-                if let Some(restart) = self.restart.as_ref() {
-                    if outcome.signed_out {
-                        if let Err(existing_code) = restart.arm_clean_shutdown() {
-                            tracing::warn!(
-                                existing_code,
-                                "leave_invite: clean shutdown not armed because an exit code was already set"
-                            );
-                        }
-                    } else if outcome.ended_any_enrollment
-                        && let Err(reason) = restart
-                            .arm_from_within("left an invitation; reloading enrollments")
-                            .await
-                    {
-                        tracing::warn!(
-                            %reason,
-                            "leave_invite: restart after ending enrollment was refused"
-                        );
-                    }
+                let drain_res = if outcome.signed_out || outcome.ended_primary {
+                    self.retire_primary_runtime().await
+                } else {
+                    Ok(())
+                };
+                let (restart_triggered, restart_needed) = if outcome.signed_out {
+                    self.try_arm_supervisor_restart("left last invitation; entering standby")
+                        .await
+                } else if outcome.ended_any_enrollment {
+                    self.try_arm_supervisor_restart("left an invitation; reloading enrollments")
+                        .await
+                } else {
+                    (false, false)
+                };
+                if let Err(drain_err) = drain_res {
+                    return Response::Error {
+                        message: format!(
+                            "invitation retired on disk, but primary runtime drain did not complete ({drain_err}); restart the daemon to finish cleanup"
+                        ),
+                    };
                 }
                 Response::LeaveInviteResult {
                     left: outcome.left,
                     signed_out: outcome.signed_out,
+                    restart_triggered,
+                    restart_needed,
                 }
             }
             Err(e) => Response::Error {
@@ -2848,9 +3333,621 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    fn require_elevated_windows_invites(&self) -> bool {
+        self.restart.as_ref().is_some_and(|r| {
+            matches!(r.supervision(), crate::supervision::Supervision::WindowsScm)
+        })
+    }
+
+    async fn sign_out_personal(
+        &self,
+        expected_agent_id: Option<&str>,
+        expected_server_url: Option<&str>,
+        expected_generation: Option<&str>,
+    ) -> Response {
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "this daemon has no authoritative config".into(),
+            };
+        };
+        let expected = SignOutExpectation {
+            expected_agent_id,
+            expected_server_url,
+            expected_generation,
+        };
+        match sign_out_personal_checked_at_config(path, Some(lock), expected).await {
+            Ok(outcome) => {
+                if outcome.stale {
+                    return Response::PersonalSignedOut(
+                        tunnel_core::localapi::PersonalSignOutResult {
+                            signed_out: false,
+                            stale: true,
+                            promoted_temporary: false,
+                            restart_triggered: false,
+                            restart_needed: false,
+                        },
+                    );
+                }
+                if !outcome.changed {
+                    return Response::PersonalSignedOut(
+                        tunnel_core::localapi::PersonalSignOutResult {
+                            signed_out: outcome.signed_out,
+                            stale: false,
+                            promoted_temporary: false,
+                            restart_triggered: false,
+                            restart_needed: false,
+                        },
+                    );
+                }
+                let drain_res = self.retire_primary_runtime().await;
+                let reason = if outcome.promoted_temporary {
+                    "signed out personal account; keeping active temporary invitations"
+                } else {
+                    "signed out personal account; entering standby"
+                };
+                let (restart_triggered, restart_needed) =
+                    self.try_arm_supervisor_restart(reason).await;
+                if let Err(drain_err) = drain_res {
+                    return Response::Error {
+                        message: format!(
+                            "personal account retired on disk, but primary runtime drain did not complete ({drain_err}); restart the daemon to finish cleanup"
+                        ),
+                    };
+                }
+                Response::PersonalSignedOut(tunnel_core::localapi::PersonalSignOutResult {
+                    signed_out: outcome.signed_out,
+                    stale: false,
+                    promoted_temporary: outcome.promoted_temporary,
+                    restart_triggered,
+                    restart_needed,
+                })
+            }
+            Err(e) => Response::Error {
+                message: format!("{e:#}"),
+            },
+        }
+    }
+
+    async fn edit_invite_features(
+        &self,
+        invite_id: &str,
+        features: &serde_json::Value,
+        expected_revision: Option<u32>,
+        allow_widen: bool,
+    ) -> Response {
+        const WIDEN_ADMIN_REQUIRED: &str = "Administrator rights are required to enable additional invitation permissions on a system-installed device.";
+        use meshharbor_node_core::device_invite;
+
+        if !crate::exec_service::valid_object_id(invite_id) {
+            return Response::Error {
+                message: "invalid invitation id".into(),
+            };
+        }
+        let selected = match parse_invite_features_value(Some(features)) {
+            Ok(f) => f,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
+            }
+        };
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "this daemon has no authoritative config".into(),
+            };
+        };
+
+        // P1 #7: Resume any durable pending local cleanup BEFORE attempting a
+        // live server grant lookup (the server already deleted that enrollment
+        // so its bearer token is dead / 401). If the record was pre-ACK
+        // (`!confirmed_deleted`), verify with `self_status` first so a crash
+        // before ACK send never retires a live enrollment still accepted by the
+        // server.
+        if let Some(pending) = device_invite::load_pending_cleanups(path)
+            .into_iter()
+            .find(|p| p.invite_id == invite_id)
+        {
+            let mut confirmed = pending.confirmed_deleted;
+            if !confirmed && !pending.agent_token.is_empty() && !pending.server_url.is_empty() {
+                match device_invite::self_status(&pending.server_url, &pending.agent_token).await {
+                    Ok(Some(_)) => {
+                        let _ = device_invite::clear_pending_cleanup(
+                            path,
+                            &pending.invite_id,
+                            &pending.agent_id,
+                        );
+                    }
+                    Ok(None) => confirmed = true,
+                    Err(err) if error_indicates_auth_rejected(&err) => confirmed = true,
+                    Err(err) => {
+                        return Response::Error {
+                            message: format!(
+                                "pending invitation cleanup could not verify server deletion status yet: {err:#}"
+                            ),
+                        };
+                    }
+                }
+            }
+            if confirmed {
+                let features_text = device_invite::feature_names(&selected);
+                match retire_removed_invite_enrollment_locally(path, Some(lock), &pending).await {
+                    Ok(retired_primary) => {
+                        let drain_res = if retired_primary {
+                            self.retire_primary_runtime().await
+                        } else {
+                            Ok(())
+                        };
+                        let (restart_triggered, restart_needed) = self
+                            .try_arm_supervisor_restart(
+                                "completed pending local cleanup for revoked invitation",
+                            )
+                            .await;
+                        if let Err(drain_err) = drain_res {
+                            return Response::Error {
+                                message: format!(
+                                    "pending invitation retired on disk, but primary runtime drain did not complete ({drain_err}); restart the daemon to finish cleanup"
+                                ),
+                            };
+                        }
+                        return Response::InviteFeaturesResult(
+                            tunnel_core::localapi::EditInviteFeaturesResult {
+                                invite_id: invite_id.to_string(),
+                                features: features_text,
+                                features_revision: pending.features_revision,
+                                revocation_pending: false,
+                                enrollment_removed: true,
+                                cleanup_pending: false,
+                                restart_triggered,
+                                restart_needed,
+                                message: format!(
+                                    "Invitation {invite_id}: completed pending local retirement (revision {}).",
+                                    pending.features_revision
+                                ),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            invite_id,
+                            agent_id = %pending.agent_id,
+                            error = %e,
+                            "edit_invite_features: retry of pending local retirement failed"
+                        );
+                        return Response::InviteFeaturesResult(
+                            tunnel_core::localapi::EditInviteFeaturesResult {
+                                invite_id: invite_id.to_string(),
+                                features: features_text,
+                                features_revision: pending.features_revision,
+                                revocation_pending: true,
+                                enrollment_removed: false,
+                                cleanup_pending: true,
+                                restart_triggered: false,
+                                restart_needed: false,
+                                message: format!(
+                                    "Server revoked invitation {invite_id} (revision {}), \
+                                     but local configuration cleanup failed ({e:#}). Retry to complete local cleanup.",
+                                    pending.features_revision
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Snapshot authoritative enrollments and temporary.json under both
+        // locks; release locks before network I/O.
+        let (mut candidates, cached_owner) = {
+            let _guard = lock.lock().await;
+            let loaded = device_invite::with_config_lock(path, || {
+                let cfg = crate::config::load(&path.to_path_buf())?;
+                let markers = device_invite::read_markers(path);
+                Ok((cfg, markers))
+            });
+            let (cfg, markers) = match loaded {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return Response::Error {
+                        message: format!("{e:#}"),
+                    };
+                }
+            };
+            if cfg.is_standby() {
+                return Response::Error {
+                    message: format!("this machine holds no invitation {invite_id:?}"),
+                };
+            }
+
+            // Fast-path fail-closed widening check against cached temporary.json
+            // before making any server round-trip.
+            let mut owner_aid: Option<String> = None;
+            for (aid_key, info) in &markers {
+                if let Some(grant) = info.each().into_iter().find(|g| g.invite_id == invite_id) {
+                    if !allow_widen && features_widen(grant.features.as_ref(), &selected) {
+                        return Response::Error {
+                            message: WIDEN_ADMIN_REQUIRED.into(),
+                        };
+                    }
+                    owner_aid = Some(if aid_key == device_invite::PRIMARY_KEY {
+                        cfg.agent_id.clone()
+                    } else {
+                        aid_key.clone()
+                    });
+                    break;
+                }
+            }
+
+            (config_enrollments(&cfg), owner_aid)
+        };
+
+        if candidates.is_empty() {
+            return Response::Error {
+                message: format!("this machine holds no invitation {invite_id:?}"),
+            };
+        }
+
+        // Probe the marker-matched enrollment first so we avoid unnecessary HTTP calls.
+        if let Some(ref owner) = cached_owner
+            && let Some(pos) = candidates.iter().position(|(_, _, _, aid, _, _)| aid == owner)
+        {
+            let matched = candidates.remove(pos);
+            candidates.insert(0, matched);
+        }
+
+        for (_, server, _, aid, token, primary) in candidates {
+            let info = match device_invite::self_status(&server, &token).await {
+                Ok(Some(info)) => info,
+                Ok(None) => continue,
+                Err(e) => {
+                    if cached_owner.as_deref() == Some(aid.as_str()) {
+                        return Response::Error {
+                            message: format!("{e:#}"),
+                        };
+                    }
+                    continue;
+                }
+            };
+            let Some(grant) = info.grants.iter().find(|g| g.invite_id == invite_id) else {
+                continue;
+            };
+
+            // Authoritative widening gate against live server grant (fail closed
+            // on unknown/None legacy features).
+            if !allow_widen && features_widen(grant.features.as_ref(), &selected) {
+                return Response::Error {
+                    message: WIDEN_ADMIN_REQUIRED.into(),
+                };
+            }
+
+            if expected_revision.is_some_and(|rev| rev != grant.features_revision) {
+                let _guard = lock.lock().await;
+                let _ = device_invite::with_config_lock(path, || {
+                    device_invite::write_marker_for(path, &aid, primary, Some(&info))
+                });
+                return Response::Error {
+                    message:
+                        "invitation features changed; refresh the device's invitation list before saving"
+                            .into(),
+                };
+            }
+
+            let (revision, mut revocation_pending) =
+                if let Some(rev) = grant.matching_pending_revision(&selected) {
+                    (rev, true)
+                } else {
+                    match device_invite::set_features(
+                        &server,
+                        &token,
+                        invite_id,
+                        selected,
+                        grant.features_revision,
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            return Response::Error {
+                                message: format!("{e:#}"),
+                            };
+                        }
+                    }
+                };
+
+            let mut enrollment_removed = false;
+            let mut needs_reload = false;
+            let mut ack_warning: Option<String> = None;
+            let mut deferred_ack_for_reload = false;
+            let mut closed_native_admission = false;
+            let mut pre_recorded_cleanup: Option<device_invite::PendingInviteCleanup> = None;
+
+            if revocation_pending {
+                let (ssh, exec, service) = tokio::join!(
+                    crate::ssh::close_all_and_wait(),
+                    crate::exec::shared().close_all_and_wait(),
+                    crate::exec_service::close_access(invite_id, revision)
+                );
+                let cleanup_err = ssh.err().or_else(|| exec.err()).or_else(|| service.err());
+                if let Some(err_msg) = cleanup_err {
+                    // Overlay-off P1: `ssh::close_all_and_wait` and
+                    // `exec::close_all_and_wait` already froze process-wide
+                    // admission above — reopen before returning so other
+                    // enrollments are not left stuck closed on a Windows
+                    // SYSTEM cleanup error.
+                    let reopen_failed = crate::ssh::resume_after_close().is_err()
+                        || crate::exec::shared().resume_after_close().is_err();
+                    if reopen_failed {
+                        let _ = self
+                            .try_arm_supervisor_restart(
+                                "reopen SSH/exec admission after partial feature cleanup failure",
+                            )
+                            .await;
+                    }
+                    // Best-effort local marker refresh so UI reflects pending cleanup.
+                    if let Ok(updated) = device_invite::self_status(&server, &token).await {
+                        let _guard = lock.lock().await;
+                        let _ = device_invite::with_config_lock(path, || {
+                            device_invite::write_marker_for(path, &aid, primary, updated.as_ref())
+                        });
+                    }
+                    return Response::Error {
+                        message: format!("policy saved; cleanup remains pending: {err_msg}"),
+                    };
+                }
+                closed_native_admission = true;
+
+                // P1 #8: Never send server `acknowledge_features` from the OLD
+                // daemon before a reload-requiring capability/overlay change
+                // has been applied by the replacement daemon confirming
+                // `AccessReady`.
+                if self.feature_edit_requires_reload(&aid, primary, grant.features.as_ref(), &selected)
+                {
+                    if let Err(e) = device_invite::record_pending_feature_ack(
+                        path,
+                        device_invite::PendingFeatureAck {
+                            invite_id: invite_id.to_string(),
+                            agent_id: aid.clone(),
+                            server_url: server.clone(),
+                            expected_revision: revision,
+                        },
+                    ) {
+                        // Do not leave global SSH/exec admission stuck closed on an error return.
+                        let _ = crate::ssh::resume_after_close();
+                        let _ = crate::exec::shared().resume_after_close();
+                        return Response::Error {
+                            message: format!(
+                                "policy saved and native sessions closed, but deferred readiness ACK could not be recorded: {e:#}"
+                            ),
+                        };
+                    }
+                    needs_reload = true;
+                    deferred_ack_for_reload = true;
+                    // Keep `revocation_pending = true` until the replacement
+                    // daemon confirms `AccessReady` and sends the server ACK.
+                } else {
+                    // P1.7: Persist durable exact-credential cleanup intent
+                    // BEFORE calling `acknowledge_features` because ACK can
+                    // delete the server enrollment (e.g. all features turned
+                    // off or an expired invitation). If recording fails, abort
+                    // before touching the server and reopen native admission.
+                    let pending_cleanup = device_invite::PendingInviteCleanup {
+                        invite_id: invite_id.to_string(),
+                        agent_id: aid.clone(),
+                        server_url: server.clone(),
+                        agent_token: token.clone(),
+                        features_revision: revision,
+                        confirmed_deleted: false,
+                    };
+                    if let Err(e) =
+                        device_invite::record_pending_cleanup(path, pending_cleanup.clone())
+                    {
+                        let _ = crate::ssh::resume_after_close();
+                        let _ = crate::exec::shared().resume_after_close();
+                        return Response::Error {
+                            message: format!(
+                                "policy saved and native sessions closed, but durable cleanup intent could not be recorded before ACK: {e:#}"
+                            ),
+                        };
+                    }
+                    pre_recorded_cleanup = Some(pending_cleanup);
+
+                    match device_invite::acknowledge_features(&server, &token, invite_id, revision)
+                        .await
+                    {
+                        Ok(removed) => {
+                            revocation_pending = false;
+                            enrollment_removed = removed;
+                            if removed {
+                                if let Some(ref mut pc) = pre_recorded_cleanup {
+                                    pc.confirmed_deleted = true;
+                                    let _ = device_invite::record_pending_cleanup(path, pc.clone());
+                                }
+                            } else {
+                                let _ = device_invite::clear_pending_cleanup(path, invite_id, &aid);
+                                pre_recorded_cleanup = None;
+                            }
+                        }
+                        Err(e) => {
+                            let may_have_deleted =
+                                selected == meshharbor_remote_control::models::DeviceAccessFeatures::none()
+                                    || grant.access_until_ms <= unix_now_ms() as i64;
+                            match device_invite::self_status(&server, &token).await {
+                                Ok(_) => {
+                                    // Token still accepted by server -> enrollment was NOT deleted.
+                                    let _ =
+                                        device_invite::clear_pending_cleanup(path, invite_id, &aid);
+                                    pre_recorded_cleanup = None;
+                                }
+                                Err(status_err) => {
+                                    if !may_have_deleted
+                                        && !error_indicates_auth_rejected(&status_err)
+                                    {
+                                        let _ = device_invite::clear_pending_cleanup(
+                                            path, invite_id, &aid,
+                                        );
+                                        pre_recorded_cleanup = None;
+                                    }
+                                }
+                            }
+                            tracing::warn!(
+                                invite_id,
+                                revision,
+                                error = %e,
+                                "edit_invite_features: server ACK unconfirmed; revocation remains pending"
+                            );
+                            ack_warning = Some(format!(
+                                "native cleanup completed, but server ACK is unconfirmed; revocation remains pending ({e:#})"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Persist authoritative local state (retire removed enrollment or
+            // refresh temporary.json) under both locks.
+            let mut cleanup_pending = false;
+            let mut local_cleanup_err: Option<String> = None;
+            let mut primary_drain_err: Option<String> = None;
+            if enrollment_removed {
+                let pending = pre_recorded_cleanup.unwrap_or_else(|| {
+                    device_invite::PendingInviteCleanup {
+                        invite_id: invite_id.to_string(),
+                        agent_id: aid.clone(),
+                        server_url: server.clone(),
+                        agent_token: token.clone(),
+                        features_revision: revision,
+                        confirmed_deleted: true,
+                    }
+                });
+                match retire_removed_invite_enrollment_locally(path, Some(lock), &pending).await {
+                    Ok(retired_primary) => {
+                        if retired_primary
+                            && let Err(drain_err) = self.retire_primary_runtime().await
+                        {
+                            primary_drain_err = Some(drain_err);
+                        }
+                        needs_reload = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            invite_id,
+                            agent_id = %aid,
+                            error = %e,
+                            "edit_invite_features: failed to retire removed enrollment locally"
+                        );
+                        enrollment_removed = false;
+                        cleanup_pending = true;
+                        revocation_pending = true;
+                        needs_reload = false;
+                        local_cleanup_err = Some(format!(
+                            "Server revoked invitation {invite_id} (revision {revision}), \
+                             but local configuration cleanup failed ({e:#}). Retry to complete local cleanup."
+                        ));
+                    }
+                }
+            } else {
+                let refreshed = if deferred_ack_for_reload {
+                    None
+                } else {
+                    device_invite::self_status(&server, &token).await.ok()
+                };
+                let _guard = lock.lock().await;
+                let _ = device_invite::with_config_lock(path, || {
+                    if let Some(updated) = refreshed.as_ref() {
+                        device_invite::write_marker_for(path, &aid, primary, updated.as_ref())
+                    } else {
+                        let mut fallback = info.clone();
+                        for g in &mut fallback.grants {
+                            if g.invite_id == invite_id {
+                                g.features = Some(selected);
+                                g.features_revision = revision;
+                                g.revocation_pending = revocation_pending;
+                            }
+                        }
+                        device_invite::write_marker_for(path, &aid, primary, Some(&fallback))
+                    }
+                });
+            }
+
+            // New P1: Never return from an overlay-off feature edit without a
+            // reload while process-wide SSH/exec admission is still frozen
+            // (which would freeze all surviving enrollments until restart).
+            if closed_native_admission && !needs_reload {
+                let resume_err = crate::ssh::resume_after_close()
+                    .err()
+                    .or_else(|| crate::exec::shared().resume_after_close().err());
+                if let Some(err) = resume_err {
+                    tracing::warn!(
+                        invite_id,
+                        revision,
+                        %err,
+                        "edit_invite_features: could not reopen process-wide SSH/exec admission; forcing daemon reload"
+                    );
+                    needs_reload = true;
+                }
+            }
+
+            let (restart_triggered, restart_needed) = if needs_reload {
+                let reason = if enrollment_removed {
+                    "expired invitation removed after capability cleanup"
+                } else {
+                    "invitation capabilities changed; reloading connections"
+                };
+                self.try_arm_supervisor_restart(reason).await
+            } else {
+                (false, false)
+            };
+
+            if let Some(drain_err) = primary_drain_err {
+                return Response::Error {
+                    message: format!(
+                        "invitation removed on disk, but primary runtime drain did not complete ({drain_err}); restart the daemon to finish cleanup"
+                    ),
+                };
+            }
+
+            let features_text = device_invite::feature_names(&selected);
+            let message = if let Some(err_msg) = local_cleanup_err {
+                err_msg
+            } else if let Some(warn) = ack_warning {
+                warn
+            } else if deferred_ack_for_reload {
+                format!(
+                    "Invitation {invite_id}: {features_text} (revision {revision}); reloading daemon before confirming readiness to server."
+                )
+            } else if enrollment_removed {
+                format!(
+                    "Invitation {invite_id}: cleanup confirmed (revision {revision}); expired enrollment removed locally."
+                )
+            } else {
+                format!("Invitation {invite_id}: {features_text} (revision {revision}).")
+            };
+
+            return Response::InviteFeaturesResult(
+                tunnel_core::localapi::EditInviteFeaturesResult {
+                    invite_id: invite_id.to_string(),
+                    features: features_text,
+                    features_revision: revision,
+                    revocation_pending,
+                    enrollment_removed,
+                    cleanup_pending,
+                    restart_triggered,
+                    restart_needed,
+                    message,
+                },
+            );
+        }
+
+        Response::Error {
+            message: format!("this machine holds no invitation {invite_id:?}"),
+        }
+    }
+
     /// FR-139 — recent GPU alerts received on `rc:gpu.alert` strictly newer
     /// than `after_seq`. Read-only from the host-wide GPU supervisor ring.
     fn gpu_alerts(&self, after_seq: u64) -> tunnel_core::localapi::GpuAlertsPage {
+        if self.is_primary_retired() {
+            return tunnel_core::localapi::GpuAlertsPage { alerts: Vec::new() };
+        }
         let alerts = self
             .remote_config
             .as_ref()
@@ -2913,6 +4010,9 @@ impl LocalApiState for DaemonState {
     ///   * the stale copy is renamed aside (`config.toml.stale-<ts>`), never
     ///     deleted.
     async fn config_cleanup_stale(&self) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
         let Some((live_path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "config cleanup is not available on this daemon".into(),
@@ -3142,20 +4242,32 @@ fn is_hex_object_id(s: &str) -> bool {
     s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Runtime self_ip is published only AFTER the first server Netmap is applied
-/// (overlay/runtime.rs initial apply_peers -> publish_view), not from config.
+/// P1.8 — Runtime `self_ip` is only authoritative for `AccessReady` AFTER a
+/// live post-connect server Netmap has been applied (`live_netmap_applied == true`),
+/// never from a cold-boot local cache seed before the first live netmap.
 fn access_runtime_ready(
     connected: bool,
     terminal: bool,
     mode: &str,
     view: Option<&OverlayView>,
+    live_netmap_applied: bool,
     compiled: bool,
 ) -> (bool, bool) {
     let required = compiled && mode != "off";
     (
-        connected && !terminal && (!required || view.is_some_and(|v| v.self_ip.is_some())),
+        connected
+            && !terminal
+            && (!required || (live_netmap_applied && view.is_some_and(|v| v.self_ip.is_some()))),
         required,
     )
+}
+
+fn error_indicates_auth_rejected(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("unauthorized")
+        || msg.contains("forbidden")
 }
 
 /// Outcome of [`join_invite_at_config`], shared by LocalAPI `JoinInvite` and
@@ -3179,8 +4291,754 @@ pub struct LeaveInviteOutcome {
     pub left: usize,
     pub left_inviters: Vec<String>,
     pub ended_any_enrollment: bool,
+    pub ended_primary: bool,
     pub signed_out: bool,
     pub aside: Option<std::path::PathBuf>,
+}
+
+fn delete_overlay_cache_for_enrollment(
+    config_path: &std::path::Path,
+    org_key: &str,
+    tenant_id: &str,
+) {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        if !org_key.is_empty() {
+            crate::overlay_cache::delete_cache(config_path, org_key);
+        }
+        if !tenant_id.is_empty() && tenant_id != org_key {
+            crate::overlay_cache::delete_cache(config_path, tenant_id);
+        }
+    }
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    {
+        let _ = (config_path, org_key, tenant_id);
+    }
+}
+
+// ─── in-flight LeaveInvite RPC coordination with FatalGoodbye ────────────────
+
+static LEAVE_RPC_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static LAST_LEAVE_RPC_FINISHED_MS: AtomicU64 = AtomicU64::new(0);
+static LEAVE_RPC_NOTIFY: OnceLock<Notify> = OnceLock::new();
+
+fn leave_rpc_notify() -> &'static Notify {
+    LEAVE_RPC_NOTIFY.get_or_init(Notify::new)
+}
+
+/// RAII guard tracking an active LocalAPI `LeaveInvite` RPC so a concurrent
+/// `FatalGoodbye` frame from the server waits briefly before exiting the
+/// process, allowing the LocalAPI reply to be written and flushed cleanly.
+pub struct LeaveRpcGuard;
+
+impl Drop for LeaveRpcGuard {
+    fn drop(&mut self) {
+        LAST_LEAVE_RPC_FINISHED_MS.store(unix_now_ms(), Ordering::SeqCst);
+        if LEAVE_RPC_INFLIGHT.fetch_sub(1, Ordering::SeqCst) == 1 {
+            leave_rpc_notify().notify_waiters();
+        }
+    }
+}
+
+pub fn enter_leave_rpc_guard() -> LeaveRpcGuard {
+    LEAVE_RPC_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+    LeaveRpcGuard
+}
+
+/// Wait up to `max_wait` for any in-flight LocalAPI `LeaveInvite` RPC to finish
+/// (plus a brief flush grace so `serve_connection` can write the response frame
+/// onto the socket/pipe before `FatalGoodbye` exits). Returns immediately when
+/// no `LeaveInvite` RPC is active or recently completed.
+pub async fn wait_for_inflight_leave_rpc(max_wait: Duration) {
+    const FLUSH_GRACE_MS: u64 = 250;
+    let deadline = Instant::now() + max_wait;
+    let mut observed = false;
+
+    while LEAVE_RPC_INFLIGHT.load(Ordering::SeqCst) > 0 {
+        observed = true;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let notified = leave_rpc_notify().notified();
+        if LEAVE_RPC_INFLIGHT.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        let _ = tokio::time::timeout(remaining.min(Duration::from_millis(100)), notified).await;
+    }
+
+    let finished_ms = LAST_LEAVE_RPC_FINISHED_MS.load(Ordering::SeqCst);
+    if observed || finished_ms > 0 {
+        let elapsed_ms = unix_now_ms().saturating_sub(finished_ms);
+        if observed || elapsed_ms < FLUSH_GRACE_MS {
+            let grace = Duration::from_millis(FLUSH_GRACE_MS.saturating_sub(elapsed_ms).max(50));
+            tokio::time::sleep(grace.min(max_wait)).await;
+        }
+    }
+}
+
+/// Retire a server-removed temporary invitation enrollment locally under
+/// `write_lock` + `with_config_lock` using exact `(agent_id, server_url, agent_token)`
+/// matching (`retire_matching_enrollment_locally`), clearing `PendingInviteCleanup`
+/// ONLY once the local config write succeeds or disk no longer holds that exact
+/// credential (e.g. a replacement credential was already installed).
+/// Returns `Ok(retired_primary)` on success.
+async fn retire_removed_invite_enrollment_locally(
+    config_path: &std::path::Path,
+    write_lock: Option<&crate::config::WriteLock>,
+    pending: &meshharbor_node_core::device_invite::PendingInviteCleanup,
+) -> anyhow::Result<bool> {
+    use meshharbor_node_core::device_invite::{self, LocalEnd};
+
+    let aid = pending.agent_id.as_str();
+    let (retired_primary, standby_cache) = {
+        let _guard = match write_lock {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
+        let pre_keys = crate::config::read_if_present(&config_path.to_path_buf())
+            .filter(|c| {
+                !c.is_standby()
+                    && c.agent_id == aid
+                    && !pending.agent_token.is_empty()
+                    && c.agent_token == pending.agent_token
+            })
+            .map(|c| (c.org_runtime_key(), c.tenant_id.clone()));
+
+        let done = if pending.agent_token.is_empty() {
+            // Never retire by `agent_id` alone without an exact token match.
+            LocalEnd::NotFound
+        } else {
+            device_invite::retire_matching_enrollment_locally(
+                config_path,
+                aid,
+                &pending.server_url,
+                &pending.agent_token,
+            )?
+        };
+        match done {
+            LocalEnd::SignedOut(_) => (true, pre_keys),
+            LocalEnd::Promoted { .. } => (true, None),
+            LocalEnd::OrgRemoved { .. } => (false, None),
+            LocalEnd::NotFound => (false, None),
+        }
+    };
+
+    if let Some((org_key, tenant_id)) = standby_cache {
+        delete_overlay_cache_for_enrollment(config_path, &org_key, &tenant_id);
+        crate::notify::clear_attention();
+    }
+    let _ = device_invite::clear_pending_cleanup(config_path, &pending.invite_id, aid);
+    Ok(retired_primary)
+}
+
+/// Replacement-daemon startup reconciler for deferred feature ACKs (P1 #8).
+///
+/// Waits for `LocalApiState::access_ready(agent_id)` to confirm `ready: true`
+/// (control WS connected AND fresh post-connect overlay netmap applied, when
+/// overlay is required) BEFORE calling `device_invite::acknowledge_features`,
+/// so the server never clears `revocation_pending` while a pre-reload or cached
+/// overlay is active.
+///
+/// Runs a single pass over all currently persisted `PendingFeatureAck` entries.
+pub async fn reconcile_pending_feature_acks(
+    state: Arc<dyn LocalApiState>,
+    config_path: std::path::PathBuf,
+    write_lock: crate::config::WriteLock,
+    restart: Option<RestartHandle>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let _ = reconcile_pending_feature_acks_once(state, config_path, write_lock, restart, shutdown)
+        .await;
+}
+
+/// Long-running startup reconciler task for `main.rs`: retries transiently
+/// failed deferred ACKs on exponential backoff until all clear or shutdown fires.
+pub async fn run_pending_feature_acks_reconciler(
+    state: Arc<dyn LocalApiState>,
+    config_path: std::path::PathBuf,
+    write_lock: crate::config::WriteLock,
+    restart: Option<RestartHandle>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut backoff = Duration::from_secs(5);
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let has_retryable = reconcile_pending_feature_acks_once(
+            state.clone(),
+            config_path.clone(),
+            write_lock.clone(),
+            restart.clone(),
+            shutdown.clone(),
+        )
+        .await;
+        if !has_retryable {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// Single reconciliation pass over persisted `PendingFeatureAck` records.
+/// Returns `true` if any pending ACK remains transiently unconfirmed for retry.
+pub async fn reconcile_pending_feature_acks_once(
+    state: Arc<dyn LocalApiState>,
+    config_path: std::path::PathBuf,
+    write_lock: crate::config::WriteLock,
+    restart: Option<RestartHandle>,
+    mut shutdown: watch::Receiver<bool>,
+) -> bool {
+    use meshharbor_node_core::device_invite;
+
+    let pending = device_invite::load_pending_feature_acks(&config_path);
+    if pending.is_empty() {
+        return false;
+    }
+
+    let mut any_retryable = false;
+
+    for ack in pending {
+        if *shutdown.borrow() {
+            return any_retryable;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if *shutdown.borrow() {
+                return any_retryable;
+            }
+            match state.access_ready(&ack.agent_id).await {
+                Response::AccessReady {
+                    ready: true,
+                    agent_id,
+                    ..
+                } if agent_id == ack.agent_id => {
+                    ready = true;
+                    break;
+                }
+                Response::Error { message }
+                    if message.contains("not in this daemon") =>
+                {
+                    let still_in_cfg = {
+                        let _g = write_lock.lock().await;
+                        crate::config::read_if_present(&config_path)
+                            .is_some_and(|c| {
+                                config_enrollments(&c)
+                                    .iter()
+                                    .any(|(_, _, _, aid, _, _)| aid == &ack.agent_id)
+                            })
+                    };
+                    if !still_in_cfg {
+                        let _ = device_invite::clear_pending_feature_ack(
+                            &config_path,
+                            &ack.invite_id,
+                            &ack.agent_id,
+                            ack.expected_revision,
+                        );
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return any_retryable;
+                    }
+                }
+            }
+        }
+        if !ready {
+            tracing::warn!(
+                invite_id = %ack.invite_id,
+                agent_id = %ack.agent_id,
+                revision = ack.expected_revision,
+                "deferred feature ACK: target enrollment did not reach AccessReady in time"
+            );
+            any_retryable = true;
+            continue;
+        }
+
+        let cred = {
+            let _g = write_lock.lock().await;
+            crate::config::read_if_present(&config_path).and_then(|c| {
+                config_enrollments(&c)
+                    .into_iter()
+                    .find(|(_, _, _, aid, _, _)| aid == &ack.agent_id)
+                    .map(|(_, server, _, _, token, primary)| (server, token, primary))
+            })
+        };
+        let Some((server, token, primary)) = cred else {
+            let _ = device_invite::clear_pending_feature_ack(
+                &config_path,
+                &ack.invite_id,
+                &ack.agent_id,
+                ack.expected_revision,
+            );
+            continue;
+        };
+
+        // P1.7: Persist durable exact-credential cleanup intent BEFORE sending
+        // `acknowledge_features` (and BEFORE clearing `PendingFeatureAck`) so a
+        // crash right after the server deletes the enrollment can never lose
+        // local cleanup intent.
+        let mut cleanup = device_invite::PendingInviteCleanup {
+            invite_id: ack.invite_id.clone(),
+            agent_id: ack.agent_id.clone(),
+            server_url: server.clone(),
+            agent_token: token.clone(),
+            features_revision: ack.expected_revision,
+            confirmed_deleted: false,
+        };
+        if let Err(e) = device_invite::record_pending_cleanup(&config_path, cleanup.clone()) {
+            tracing::warn!(
+                invite_id = %ack.invite_id,
+                agent_id = %ack.agent_id,
+                error = %e,
+                "deferred feature ACK: could not persist cleanup intent before ACK; retrying later"
+            );
+            any_retryable = true;
+            continue;
+        }
+
+        match device_invite::acknowledge_features(
+            &server,
+            &token,
+            &ack.invite_id,
+            ack.expected_revision,
+        )
+        .await
+        {
+            Ok(enrollment_removed) => {
+                if enrollment_removed {
+                    cleanup.confirmed_deleted = true;
+                    let _ = device_invite::record_pending_cleanup(&config_path, cleanup.clone());
+                    // `PendingInviteCleanup` is ALREADY durable on disk -> NOW
+                    // clear `PendingFeatureAck` and perform exact local retirement.
+                    let _ = device_invite::clear_pending_feature_ack(
+                        &config_path,
+                        &ack.invite_id,
+                        &ack.agent_id,
+                        ack.expected_revision,
+                    );
+                    match retire_removed_invite_enrollment_locally(
+                        &config_path,
+                        Some(&write_lock),
+                        &cleanup,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            if let Some(ref r) = restart
+                                && r.supervision().restart_by() == "supervisor"
+                                && r.arm_from_within(
+                                    "expired invitation removed after deferred readiness ACK",
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                r.commit();
+                                return false;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                invite_id = %ack.invite_id,
+                                agent_id = %ack.agent_id,
+                                error = %e,
+                                "deferred feature ACK: server removed enrollment, local cleanup remains pending"
+                            );
+                        }
+                    }
+                } else {
+                    let _ = device_invite::clear_pending_cleanup(
+                        &config_path,
+                        &ack.invite_id,
+                        &ack.agent_id,
+                    );
+                    let _ = device_invite::clear_pending_feature_ack(
+                        &config_path,
+                        &ack.invite_id,
+                        &ack.agent_id,
+                        ack.expected_revision,
+                    );
+                    if let Ok(updated) = device_invite::self_status(&server, &token).await {
+                        let _g = write_lock.lock().await;
+                        let _ = device_invite::with_config_lock(&config_path, || {
+                            device_invite::write_marker_for(
+                                &config_path,
+                                &ack.agent_id,
+                                primary,
+                                updated.as_ref(),
+                            )
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                // P1.8: Distinguish confirmed non-pending state from transient
+                // failure. When BOTH `acknowledge_features` and `self_status`
+                // fail transiently, NEVER drop the `PendingFeatureAck` record!
+                match device_invite::self_status(&server, &token).await {
+                    Ok(Some(info)) => {
+                        let _ = device_invite::clear_pending_cleanup(
+                            &config_path,
+                            &ack.invite_id,
+                            &ack.agent_id,
+                        );
+                        let still_pending = info.grants.iter().any(|g| {
+                            g.invite_id == ack.invite_id
+                                && g.features_revision == ack.expected_revision
+                                && g.revocation_pending
+                        });
+                        if !still_pending {
+                            let _ = device_invite::clear_pending_feature_ack(
+                                &config_path,
+                                &ack.invite_id,
+                                &ack.agent_id,
+                                ack.expected_revision,
+                            );
+                            let _g = write_lock.lock().await;
+                            let _ = device_invite::with_config_lock(&config_path, || {
+                                device_invite::write_marker_for(
+                                    &config_path,
+                                    &ack.agent_id,
+                                    primary,
+                                    Some(&info),
+                                )
+                            });
+                        } else {
+                            tracing::warn!(
+                                invite_id = %ack.invite_id,
+                                agent_id = %ack.agent_id,
+                                revision = ack.expected_revision,
+                                error = %e,
+                                "deferred feature ACK failed; grant still pending on server, keeping for retry"
+                            );
+                            any_retryable = true;
+                        }
+                    }
+                    Ok(None) => {
+                        // Server confirmed enrollment is no longer temporary.
+                        let _ = device_invite::clear_pending_cleanup(
+                            &config_path,
+                            &ack.invite_id,
+                            &ack.agent_id,
+                        );
+                        let _ = device_invite::clear_pending_feature_ack(
+                            &config_path,
+                            &ack.invite_id,
+                            &ack.agent_id,
+                            ack.expected_revision,
+                        );
+                    }
+                    Err(status_err) => {
+                        if error_indicates_auth_rejected(&status_err) {
+                            // Server rejected bearer token (401/403) — enrollment
+                            // was already deleted; keep `PendingInviteCleanup`
+                            // durable and clear `PendingFeatureAck` so cleanup
+                            // replays cleanly without hitting a dead token.
+                            let _ = device_invite::clear_pending_feature_ack(
+                                &config_path,
+                                &ack.invite_id,
+                                &ack.agent_id,
+                                ack.expected_revision,
+                            );
+                        } else {
+                            // Transient network/HTTP failure on BOTH ACK and
+                            // follow-up status check: clear unconfirmed cleanup
+                            // intent and PRESERVE `PendingFeatureAck` for retry!
+                            let _ = device_invite::clear_pending_cleanup(
+                                &config_path,
+                                &ack.invite_id,
+                                &ack.agent_id,
+                            );
+                            tracing::warn!(
+                                invite_id = %ack.invite_id,
+                                agent_id = %ack.agent_id,
+                                revision = ack.expected_revision,
+                                ack_error = %e,
+                                status_error = %status_err,
+                                "deferred feature ACK and follow-up status check both failed transiently; preserving pending ACK for retry"
+                            );
+                            any_retryable = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    any_retryable
+}
+
+/// Optional caller-supplied expectation checked under the daemon's config lock
+/// before retiring a personal enrollment (P1 #6).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SignOutExpectation<'a> {
+    pub expected_agent_id: Option<&'a str>,
+    pub expected_server_url: Option<&'a str>,
+    pub expected_generation: Option<&'a str>,
+}
+
+/// Outcome of [`sign_out_personal_at_config`] / [`sign_out_personal_checked_at_config`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalSignOutOutcome {
+    pub signed_out: bool,
+    pub stale: bool,
+    pub promoted_temporary: bool,
+    pub changed: bool,
+}
+
+/// Returns `true` if `requested` enables ANY capability not already enabled in
+/// `current`. Treats `None` (legacy grant without feature metadata) as
+/// `DeviceAccessFeatures::none()` so permission checks fail closed.
+pub fn features_widen(
+    current: Option<&meshharbor_remote_control::models::DeviceAccessFeatures>,
+    requested: &meshharbor_remote_control::models::DeviceAccessFeatures,
+) -> bool {
+    let cur = current
+        .copied()
+        .unwrap_or_else(meshharbor_remote_control::models::DeviceAccessFeatures::none);
+    (!cur.desktop_view && requested.desktop_view)
+        || (!cur.desktop_control && requested.desktop_control)
+        || (!cur.clipboard && requested.clipboard)
+        || (!cur.files && requested.files)
+        || (!cur.ssh && requested.ssh)
+        || (!cur.exec && requested.exec)
+        || (!cur.rdp && requested.rdp)
+        || (!cur.network && requested.network)
+}
+
+/// Retire the personal enrollment locally on `config_path` (100% offline).
+///
+/// - Idempotent when already in standby or invited-only (primary is temporary).
+/// - Refuses when `cfg.protected == true`.
+/// - Case D -> B (eligible surviving `[[orgs]]`): promotes an eligible temporary
+///   org to primary, cleans/migrates `temporary.json` markers, removes
+///   `config.toml.prev`, clears retired `name_sync`/`overlay_exit_node`/overlay
+///   cache/attention/Windows SYSTEM exec anchor.
+/// - Case C -> A (zero eligible surviving `[[orgs]]`): transitions `config.toml`
+///   to credential-free standby, removes `config.toml.prev`, clears
+///   `temporary.json`, clears retired overlay cache/attention/Windows anchor.
+pub async fn sign_out_personal_at_config(
+    config_path: &std::path::Path,
+    write_lock: Option<&crate::config::WriteLock>,
+) -> anyhow::Result<PersonalSignOutOutcome> {
+    sign_out_personal_checked_at_config(config_path, write_lock, SignOutExpectation::default())
+        .await
+}
+
+/// Like [`sign_out_personal_at_config`], but compares any supplied expected
+/// primary `(agent_id, server_url, config_generation)` against the
+/// authoritative on-disk config under the cross-process config lock BEFORE
+/// mutating disk. On any mismatch, returns `PersonalSignOutOutcome { signed_out: false, stale: true, .. }`
+/// and leaves the newer enrollment completely untouched.
+pub async fn sign_out_personal_checked_at_config(
+    config_path: &std::path::Path,
+    write_lock: Option<&crate::config::WriteLock>,
+    expected: SignOutExpectation<'_>,
+) -> anyhow::Result<PersonalSignOutOutcome> {
+    use anyhow::Context as _;
+    use meshharbor_node_core::device_invite;
+
+    let _guard = match write_lock {
+        Some(l) => Some(l.lock().await),
+        None => None,
+    };
+
+    let (outcome, cleanup) = device_invite::with_config_lock(config_path, || {
+        if !config_path.exists() {
+            return Ok((
+                PersonalSignOutOutcome {
+                    signed_out: true,
+                    stale: false,
+                    promoted_temporary: false,
+                    changed: false,
+                },
+                None,
+            ));
+        }
+        let mut cfg = crate::config::load(&config_path.to_path_buf())
+            .context("reading config for sign-out")?;
+        let markers = device_invite::read_markers(config_path);
+        let is_temp_primary = (!cfg.agent_id.is_empty() && markers.contains_key(&cfg.agent_id))
+            || markers.contains_key(device_invite::PRIMARY_KEY);
+        if cfg.is_standby() || cfg.agent_token.trim().is_empty() || is_temp_primary {
+            return Ok((
+                PersonalSignOutOutcome {
+                    signed_out: true,
+                    stale: false,
+                    promoted_temporary: false,
+                    changed: false,
+                },
+                None,
+            ));
+        }
+        if let Some(exp_aid) = expected
+            .expected_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && cfg.agent_id != exp_aid
+        {
+            return Ok((
+                PersonalSignOutOutcome {
+                    signed_out: false,
+                    stale: true,
+                    promoted_temporary: false,
+                    changed: false,
+                },
+                None,
+            ));
+        }
+        if let Some(exp_srv) = expected
+            .expected_server_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && cfg.server_url.trim().trim_end_matches('/') != exp_srv.trim_end_matches('/')
+        {
+            return Ok((
+                PersonalSignOutOutcome {
+                    signed_out: false,
+                    stale: true,
+                    promoted_temporary: false,
+                    changed: false,
+                },
+                None,
+            ));
+        }
+        if let Some(exp_gen) = expected
+            .expected_generation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && cfg.primary_config_generation().as_deref() != Some(exp_gen)
+        {
+            return Ok((
+                PersonalSignOutOutcome {
+                    signed_out: false,
+                    stale: true,
+                    promoted_temporary: false,
+                    changed: false,
+                },
+                None,
+            ));
+        }
+        if cfg.protected {
+            anyhow::bail!(
+                "This device is protected; turn off device protection before signing out."
+            );
+        }
+        if meshharbor_node_core::device_move::two_factor_enabled_at(config_path) {
+            anyhow::bail!(
+                "This device asks for a two-factor code, so it cannot be signed out. \
+                 Switch two-factor off first (on its organization's admin page, \
+                 or `meshharbord two-factor reset` on the device), then try again."
+            );
+        }
+
+        let now_ms = unix_now_ms() as i64;
+        if let Some(perm_secondary) = cfg.orgs.iter().find(|o| {
+            o.enabled
+                && !o.agent_token.trim().is_empty()
+                && !markers.contains_key(&o.agent_id)
+                && !device_invite::is_known_expired_invite_agent(config_path, &o.agent_id, now_ms)
+        }) {
+            anyhow::bail!(
+                "Cannot sign out personal account while permanent secondary organization {:?} \
+                 is still enrolled; remove or disable that organization first.",
+                perm_secondary.label
+            );
+        }
+
+        let retired_agent_id = cfg.agent_id.clone();
+        let retired_org_key = cfg.org_runtime_key();
+        let retired_tenant_id = cfg.tenant_id.clone();
+
+        cfg.name_sync = None;
+        cfg.overlay_exit_node = None;
+        cfg.ephemeral = false;
+
+        let eligible_org = cfg
+            .orgs
+            .iter()
+            .find(|o| {
+                o.enabled
+                    && !o.agent_token.trim().is_empty()
+                    && markers
+                        .get(&o.agent_id)
+                        .is_some_and(|m| m.has_active_grant_at(now_ms))
+            })
+            .map(|o| (o.label.clone(), o.agent_id.clone()));
+
+        let promoted_temporary = if let Some((promo_label, promo_aid)) = eligible_org {
+            let demoted = if retired_agent_id.is_empty() {
+                "ended-personal".to_string()
+            } else {
+                format!("ended-{}", &retired_agent_id[..retired_agent_id.len().min(8)])
+            };
+            crate::config::promote_keeping_mesh(&mut cfg, &promo_label, Some(&demoted))
+                .context("promoting surviving temporary invitation to primary")?;
+            cfg.orgs.retain(|o| {
+                o.label != demoted
+                    && (retired_agent_id.is_empty() || o.agent_id != retired_agent_id)
+            });
+            cfg.name_sync = None;
+            cfg.overlay_exit_node = None;
+            cfg.ephemeral = false;
+            cfg.last_run_unhealthy = false;
+            let _ = crate::org_join::heal_netstack_ports(&mut cfg);
+            crate::config::save_without_prev(&config_path.to_path_buf(), &cfg)
+                .context("saving promoted temporary config after personal sign-out")?;
+
+            // Migrate any legacy `"primary"` marker to `promo_aid` if needed,
+            // and drop any marker for the retired personal identity.
+            let promo_marker = markers
+                .get(&promo_aid)
+                .or_else(|| markers.get(device_invite::PRIMARY_KEY));
+            if let Some(info) = promo_marker {
+                let _ = device_invite::write_marker_for(config_path, &promo_aid, true, Some(info));
+            } else if markers.contains_key(device_invite::PRIMARY_KEY) {
+                let _ = device_invite::write_marker_for(config_path, &retired_agent_id, true, None);
+            }
+            if !retired_agent_id.is_empty() && retired_agent_id != promo_aid {
+                let _ =
+                    device_invite::write_marker_for(config_path, &retired_agent_id, false, None);
+            }
+            true
+        } else {
+            device_invite::enter_standby_locally(config_path, &mut cfg)?;
+            false
+        };
+
+        Ok((
+            PersonalSignOutOutcome {
+                signed_out: true,
+                stale: false,
+                promoted_temporary,
+                changed: true,
+            },
+            Some((retired_agent_id, retired_org_key, retired_tenant_id)),
+        ))
+    })?;
+
+    if let Some((retired_agent_id, retired_org_key, retired_tenant_id)) = cleanup {
+        delete_overlay_cache_for_enrollment(config_path, &retired_org_key, &retired_tenant_id);
+        crate::notify::clear_attention();
+        crate::exec_service::invalidate_anchor_if_matching(&retired_agent_id);
+    }
+
+    Ok(outcome)
 }
 
 /// Parse `Request::JoinInvite.features`: `None` ⇒ all features; JSON string ⇒
@@ -3218,7 +5076,8 @@ pub fn list_invitations_at_config(
     }
     let cfg = crate::config::load(&config_path.to_path_buf())?;
     let markers = device_invite::read_markers(config_path);
-    let own_account = !cfg.agent_id.is_empty()
+    let own_account = !cfg.is_standby()
+        && !cfg.agent_id.is_empty()
         && !(markers.contains_key(&cfg.agent_id)
             || markers.contains_key(device_invite::PRIMARY_KEY));
     let mut grants = Vec::new();
@@ -3251,15 +5110,21 @@ pub fn list_invitations_at_config(
 fn config_enrollments(
     cfg: &crate::config::AgentConfig,
 ) -> Vec<(String, String, String, String, String, bool)> {
-    let mut v = vec![(
-        crate::config::PRIMARY_ORG_LABEL.to_string(),
-        cfg.server_url.clone(),
-        cfg.tenant_id.clone(),
-        cfg.agent_id.clone(),
-        cfg.agent_token.clone(),
-        true,
-    )];
+    let mut v = Vec::with_capacity(1 + cfg.orgs.len());
+    if !cfg.agent_token.trim().is_empty() {
+        v.push((
+            crate::config::PRIMARY_ORG_LABEL.to_string(),
+            cfg.server_url.clone(),
+            cfg.tenant_id.clone(),
+            cfg.agent_id.clone(),
+            cfg.agent_token.clone(),
+            true,
+        ));
+    }
     for o in &cfg.orgs {
+        if o.agent_token.trim().is_empty() {
+            continue;
+        }
         v.push((
             o.label.clone(),
             o.server_url.clone(),
@@ -3397,7 +5262,7 @@ pub async fn join_invite_at_config(
     // renewal or promotion): probe the server authoritatively first, and defer
     // actual retirement until AFTER the new invitation has been redeemed and
     // enrolled cleanly.
-    if let Some(cfg) = existing.as_ref() {
+    if let Some(cfg) = existing.as_ref().filter(|c| !c.is_standby()) {
         let now_ms = unix_now_ms() as i64;
         let primary_marker = markers
             .get(&cfg.agent_id)
@@ -3614,10 +5479,10 @@ pub async fn join_invite_at_config(
 
                 let (agent_id, primary, spawned_secondary) = if let Some(fresh) = fresh_enrollment {
                     let enrolled_aid = fresh.agent_id.clone();
-                    let had_existing = current.is_some();
+                    let had_existing_enrollment = current.as_ref().is_some_and(|c| !c.is_standby());
                     let (mut cfg, _outcome) =
                         crate::enrollment::apply_enrollment(current, fresh, None, false)?;
-                    if !had_existing {
+                    if !had_existing_enrollment {
                         device_invite::apply_fresh_features(&mut cfg, &selected);
                         cfg.overlay_enabled = true;
                         crate::config::save(&config_path.to_path_buf(), &cfg)
@@ -3759,83 +5624,156 @@ pub async fn leave_invite_at_config(
         crate::config::load(&config_path.to_path_buf()).context("this machine is not signed in")?
     };
 
-    let mut held = Vec::new();
-    for (label, server, _, agent_id, token, primary) in config_enrollments(&cfg) {
-        let info = match device_invite::self_status(&server, &token).await {
-            Ok(i) => i,
-            Err(_) => device_invite::marker_for(config_path, &agent_id, primary),
-        };
-        if let Some(info) = info {
-            for g in info.each() {
-                held.push((
-                    label.clone(),
-                    server.clone(),
-                    agent_id.clone(),
-                    token.clone(),
-                    primary,
-                    g,
-                ));
+    // P1 #7: Check durable pending local cleanup records BEFORE attempting any
+    // live server lookup with a deleted enrollment's dead bearer token.
+    let pending_cleanups = device_invite::load_pending_cleanups(config_path);
+    let matched_cleanups: Vec<device_invite::PendingInviteCleanup> = match (invite, all) {
+        (Some(id), _) => pending_cleanups
+            .iter()
+            .filter(|p| p.invite_id == id)
+            .cloned()
+            .collect(),
+        (None, true) => pending_cleanups.clone(),
+        (None, false) if pending_cleanups.len() == 1 => pending_cleanups.clone(),
+        (None, false) => Vec::new(),
+    };
+    let mut ended_enrollments: Vec<(String, String, String, bool)> = Vec::new();
+    let mut left_inviters: Vec<String> = Vec::new();
+    let mut resolved_cleanups: Vec<device_invite::PendingInviteCleanup> = Vec::new();
+    let enrollments = config_enrollments(&cfg);
+    for p in &matched_cleanups {
+        let mut confirmed = p.confirmed_deleted;
+        if !confirmed && !p.agent_token.is_empty() && !p.server_url.is_empty() {
+            match device_invite::self_status(&p.server_url, &p.agent_token).await {
+                Ok(Some(_)) => {
+                    let _ = device_invite::clear_pending_cleanup(
+                        config_path,
+                        &p.invite_id,
+                        &p.agent_id,
+                    );
+                    continue;
+                }
+                Ok(None) => confirmed = true,
+                Err(err) if error_indicates_auth_rejected(&err) => confirmed = true,
+                Err(_) => continue,
             }
         }
-    }
-    if held.is_empty() {
-        anyhow::bail!(
-            "this machine holds no invitation; removing its own enrollment is the \
-             organization's call (an administrator removes it from the Devices page)"
-        );
-    }
-    let chosen: Vec<_> = match (invite, all) {
-        (Some(id), _) => held.iter().filter(|h| h.5.invite_id == id).collect(),
-        (None, true) => held.iter().collect(),
-        (None, false) if held.len() == 1 => held.iter().collect(),
-        (None, false) => {
-            anyhow::bail!(
-                "this machine holds {} invitations; specify invite_id or set all=true",
-                held.len()
-            );
-        }
-    };
-    if chosen.is_empty() {
-        anyhow::bail!(
-            "this machine holds no invitation {:?}",
-            invite.unwrap_or("")
-        );
-    }
-
-    let mut ended_enrollments: Vec<(String, bool)> = Vec::new();
-    let mut left_inviters = Vec::with_capacity(chosen.len());
-    for h in &chosen {
-        let gone = if h.5.invite_id.is_empty() {
-            crate::enrollment::self_unenroll(&h.1, &h.3)
-                .await
-                .context("the server did not accept the leave")?;
-            true
-        } else {
-            device_invite::leave_one(&h.1, &h.3, &h.5.invite_id).await?
-        };
-        left_inviters.push(if h.5.inviter.is_empty() {
-            "the organization".to_string()
-        } else {
-            h.5.inviter.clone()
-        });
-        if gone && !ended_enrollments.iter().any(|(a, _)| a == &h.2) {
-            ended_enrollments.push((h.2.clone(), h.4));
-        }
-    }
-    for h in &chosen {
-        if ended_enrollments.iter().any(|(a, _)| a == &h.2) {
+        if !confirmed {
             continue;
         }
-        if let Ok(info) = device_invite::self_status(&h.1, &h.3).await {
-            let _ = device_invite::write_marker_for(config_path, &h.2, h.4, info.as_ref());
+        let matched = enrollments.iter().find(|(_, srv, _, aid, tok, _)| {
+            aid == &p.agent_id
+                && !p.agent_token.is_empty()
+                && tok == &p.agent_token
+                && srv.trim().trim_end_matches('/') == p.server_url.trim().trim_end_matches('/')
+        });
+        if let Some((_, srv, _, _, tok, primary)) = matched {
+            if !ended_enrollments.iter().any(|(a, _, t, _)| a == &p.agent_id && t == tok) {
+                ended_enrollments.push((p.agent_id.clone(), srv.clone(), tok.clone(), *primary));
+            }
         }
+        left_inviters.push("the organization".to_string());
+        resolved_cleanups.push(p.clone());
     }
-    let left = chosen.len();
+
+    // If a specific invite was requested and fully matched a pending cleanup,
+    // skip live server queries entirely (its server-side enrollment is already gone).
+    let skip_live_lookup = invite.is_some() && !resolved_cleanups.is_empty();
+    let mut live_left = 0usize;
+    if !skip_live_lookup {
+        let mut held = Vec::new();
+        for (label, server, _, agent_id, token, primary) in &enrollments {
+            if resolved_cleanups.iter().any(|p| {
+                p.agent_id == *agent_id
+                    && !p.agent_token.is_empty()
+                    && p.agent_token == *token
+                    && p.server_url.trim().trim_end_matches('/')
+                        == server.trim().trim_end_matches('/')
+            }) {
+                continue;
+            }
+            let info = match device_invite::self_status(server, token).await {
+                Ok(i) => i,
+                Err(_) => device_invite::marker_for(config_path, agent_id, *primary),
+            };
+            if let Some(info) = info {
+                for g in info.each() {
+                    if resolved_cleanups.iter().any(|p| p.invite_id == g.invite_id) {
+                        continue;
+                    }
+                    held.push((
+                        label.clone(),
+                        server.clone(),
+                        agent_id.clone(),
+                        token.clone(),
+                        *primary,
+                        g,
+                    ));
+                }
+            }
+        }
+        if held.is_empty() && resolved_cleanups.is_empty() {
+            anyhow::bail!(
+                "this machine holds no invitation; removing its own enrollment is the \
+                 organization's call (an administrator removes it from the Devices page)"
+            );
+        }
+        let chosen: Vec<_> = match (invite, all) {
+            (Some(id), _) => held.iter().filter(|h| h.5.invite_id == id).collect(),
+            (None, true) => held.iter().collect(),
+            (None, false) if held.len() + resolved_cleanups.len() == 1 => held.iter().collect(),
+            (None, false) => {
+                anyhow::bail!(
+                    "this machine holds {} invitations; specify invite_id or set all=true",
+                    held.len() + resolved_cleanups.len()
+                );
+            }
+        };
+        if chosen.is_empty() && resolved_cleanups.is_empty() {
+            anyhow::bail!(
+                "this machine holds no invitation {:?}",
+                invite.unwrap_or("")
+            );
+        }
+
+        for h in &chosen {
+            let gone = if h.5.invite_id.is_empty() {
+                crate::enrollment::self_unenroll(&h.1, &h.3)
+                    .await
+                    .context("the server did not accept the leave")?;
+                true
+            } else {
+                device_invite::leave_one(&h.1, &h.3, &h.5.invite_id).await?
+            };
+            left_inviters.push(if h.5.inviter.is_empty() {
+                "the organization".to_string()
+            } else {
+                h.5.inviter.clone()
+            });
+            if gone && !ended_enrollments.iter().any(|(a, _, t, _)| a == &h.2 && t == &h.3) {
+                ended_enrollments.push((h.2.clone(), h.1.clone(), h.3.clone(), h.4));
+            }
+        }
+        for h in &chosen {
+            if ended_enrollments.iter().any(|(a, _, t, _)| a == &h.2 && t == &h.3) {
+                continue;
+            }
+            if let Ok(info) = device_invite::self_status(&h.1, &h.3).await {
+                let _ = device_invite::write_marker_for(config_path, &h.2, h.4, info.as_ref());
+            }
+        }
+        live_left = chosen.len();
+    }
+    let left = live_left + resolved_cleanups.len();
     if ended_enrollments.is_empty() {
+        for p in &resolved_cleanups {
+            let _ = device_invite::clear_pending_cleanup(config_path, &p.invite_id, &p.agent_id);
+        }
         return Ok(LeaveInviteOutcome {
             left,
             left_inviters,
             ended_any_enrollment: false,
+            ended_primary: false,
             signed_out: false,
             aside: None,
         });
@@ -3845,36 +5783,74 @@ pub async fn leave_invite_at_config(
         Some(l) => Some(l.lock().await),
         None => None,
     };
-    let latest_cfg = crate::config::load(&config_path.to_path_buf()).unwrap_or(cfg);
-    let remaining = config_enrollments(&latest_cfg);
-    let only = !remaining.is_empty()
-        && remaining
-            .iter()
-            .all(|(_, _, _, aid, _, _)| ended_enrollments.iter().any(|(e, _)| e == aid));
-    if only {
-        let aside = device_invite::end_locally(config_path)?;
+    let standby_cleanup = device_invite::with_config_lock(config_path, || {
+        let mut latest_cfg = crate::config::load(&config_path.to_path_buf()).unwrap_or(cfg);
+        let remaining = config_enrollments(&latest_cfg);
+        let only = !remaining.is_empty()
+            && remaining.iter().all(|(_, srv, _, aid, tok, _)| {
+                ended_enrollments.iter().any(|(e_aid, e_srv, e_tok, _)| {
+                    e_aid == aid
+                        && e_tok == tok
+                        && e_srv.trim().trim_end_matches('/')
+                            == srv.trim().trim_end_matches('/')
+                })
+            });
+        if only {
+            let org_key = latest_cfg.org_runtime_key();
+            let tenant_id = latest_cfg.tenant_id.clone();
+            device_invite::enter_standby_locally(config_path, &mut latest_cfg)?;
+            Ok(Some((org_key, tenant_id)))
+        } else {
+            Ok(None)
+        }
+    })?;
+    if let Some((org_key, tenant_id)) = standby_cleanup {
+        for p in &resolved_cleanups {
+            let _ = device_invite::clear_pending_cleanup(config_path, &p.invite_id, &p.agent_id);
+        }
+        delete_overlay_cache_for_enrollment(config_path, &org_key, &tenant_id);
+        crate::notify::clear_attention();
         return Ok(LeaveInviteOutcome {
             left,
             left_inviters,
             ended_any_enrollment: true,
+            ended_primary: true,
             signed_out: true,
-            aside,
+            aside: None,
         });
     }
-    for (aid, _) in &ended_enrollments {
-        let done = device_invite::end_enrollment_locally(config_path, aid)?;
+    let mut ended_primary = ended_enrollments.iter().any(|(_, _, _, primary)| *primary);
+    let mut signed_out = false;
+    for (aid, srv, tok, _) in &ended_enrollments {
+        let done =
+            device_invite::retire_matching_enrollment_locally(config_path, aid, srv, tok)?;
         tracing::info!(?done, "leave: enrollment ended locally");
+        match done {
+            device_invite::LocalEnd::SignedOut(_) => {
+                ended_primary = true;
+                signed_out = true;
+            }
+            device_invite::LocalEnd::Promoted { .. } => {
+                ended_primary = true;
+            }
+            device_invite::LocalEnd::OrgRemoved { .. }
+            | device_invite::LocalEnd::NotFound => {}
+        }
+    }
+    for p in &resolved_cleanups {
+        let _ = device_invite::clear_pending_cleanup(config_path, &p.invite_id, &p.agent_id);
     }
     if let Ok(mut post_cfg) = crate::config::load(&config_path.to_path_buf())
         && crate::org_join::heal_netstack_ports(&mut post_cfg)
     {
-        let _ = crate::config::save(&config_path.to_path_buf(), &post_cfg);
+        let _ = crate::config::save_without_prev(&config_path.to_path_buf(), &post_cfg);
     }
     Ok(LeaveInviteOutcome {
         left,
         left_inviters,
         ended_any_enrollment: true,
-        signed_out: false,
+        ended_primary,
+        signed_out,
         aside: None,
     })
 }
@@ -3883,32 +5859,43 @@ pub async fn leave_invite_at_config(
 mod tests {
     use super::*;
 
+    /// Serializes unit tests in this module that touch the process-global
+    /// `crate::ssh` / `crate::exec::shared()` admission latches so a test
+    /// simulating a reload-requiring freeze cannot race another test asserting
+    /// that a non-reloading edit leaves global exec admission open.
+    static SHARED_ADMISSION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn post_restart_readiness_uses_applied_view_not_configured_overlay() {
         let mut view = OverlayView::default();
         assert_eq!(
-            access_runtime_ready(true, false, "netstack", Some(&view), true),
+            access_runtime_ready(true, false, "netstack", Some(&view), true, true),
             (false, true)
         );
         view.self_ip = Some("100.64.0.2".into());
+        // P1.8: cached overlay IP BEFORE a live post-connect netmap is applied MUST NOT be ready!
         assert_eq!(
-            access_runtime_ready(true, false, "netstack", Some(&view), true),
+            access_runtime_ready(true, false, "netstack", Some(&view), false, true),
+            (false, true)
+        );
+        assert_eq!(
+            access_runtime_ready(true, false, "netstack", Some(&view), true, true),
             (true, true)
         );
         assert_eq!(
-            access_runtime_ready(false, false, "netstack", Some(&view), true),
+            access_runtime_ready(false, false, "netstack", Some(&view), true, true),
             (false, true)
         );
         assert_eq!(
-            access_runtime_ready(true, true, "netstack", Some(&view), true),
+            access_runtime_ready(true, true, "netstack", Some(&view), true, true),
             (false, true)
         );
         assert_eq!(
-            access_runtime_ready(true, false, "off", None, true),
+            access_runtime_ready(true, false, "off", None, false, true),
             (true, false)
         );
         assert_eq!(
-            access_runtime_ready(true, false, "netstack", None, false),
+            access_runtime_ready(true, false, "netstack", None, false, false),
             (true, false)
         );
     }
@@ -5347,6 +7334,7 @@ mod tests {
             updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             overlay_mode: "tun",
             token: crate::token_slot::TokenSlot::new("tok"),
+            live_netmap_applied: Arc::new(AtomicBool::new(false)),
         }]));
         let state = DaemonState::new(
             agent.into(),
@@ -5516,6 +7504,7 @@ mod tests {
                 updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 overlay_mode: "netstack",
                 token: crate::token_slot::TokenSlot::new("tok1"),
+                live_netmap_applied: Arc::new(AtomicBool::new(true)),
             },
             OrgRuntime {
                 label: "org-b".into(),
@@ -5529,6 +7518,7 @@ mod tests {
                 updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 overlay_mode: "netstack",
                 token: crate::token_slot::TokenSlot::new("tok2"),
+                live_netmap_applied: Arc::new(AtomicBool::new(true)),
             },
         ]));
         let org_views: OrgViewRegistry = Arc::new(Mutex::new(vec![("org-b".into(), sec_rx)]));
@@ -5665,6 +7655,7 @@ mod tests {
                 updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 overlay_mode: "tun",
                 token: crate::token_slot::TokenSlot::new("tok-p"),
+                live_netmap_applied: Arc::new(AtomicBool::new(true)),
             },
             OrgRuntime {
                 label: "invite-lab".into(),
@@ -5678,6 +7669,7 @@ mod tests {
                 updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 overlay_mode: "netstack",
                 token: crate::token_slot::TokenSlot::new("tok-i"),
+                live_netmap_applied: Arc::new(AtomicBool::new(true)),
             },
         ]));
         let org_views: OrgViewRegistry = Arc::new(Mutex::new(vec![("invite-lab".into(), irx)]));
@@ -5939,5 +7931,2338 @@ mod tests {
         let after = crate::config::load(&cfg_path).unwrap();
         assert_eq!(after.agent_id, "aid-personal");
         assert!(after.orgs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn standby_status_reports_disconnected_not_personal_enrolled_and_empty_orgs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.machine_name = "standby-box".into();
+        cfg.clear_for_standby();
+        crate::config::save_without_prev(&cfg_path, &cfg).unwrap();
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            String::new(),
+            cfg.machine_name.clone(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path, Arc::new(tokio::sync::Mutex::new(())));
+
+        let st = state.status();
+        assert!(!st.connected);
+        assert_eq!(st.personal_enrolled, Some(false));
+        assert!(st.node_id.is_empty());
+        assert!(st.tenant_id.is_none());
+        assert!(st.orgs.is_empty());
+        assert_eq!(st.name, "standby-box");
+
+        match state.invitations_list().await {
+            Response::Invitations(info) => {
+                assert!(!info.own_account);
+                assert!(info.grants.is_empty());
+            }
+            other => panic!("expected Invitations, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_personal_c_to_a_enters_standby_removes_prev_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = "https://unreachable.invalid".into();
+        cfg.tenant_id = "tid-personal".into();
+        cfg.agent_id = "aid-personal".into();
+        cfg.agent_token = "tok-personal".into();
+        cfg.machine_name = "my-laptop".into();
+        cfg.machine_id = "mid-stable-001".into();
+        cfg.overlay_wg_secret_key = Some("secret-wg-key".into());
+        cfg.overlay_exit_node = Some("exit-node-1".into());
+        cfg.ephemeral = true;
+        cfg.name_sync = Some(crate::config::DeviceNameJournal {
+            server_url: cfg.server_url.clone(),
+            tenant_id: cfg.tenant_id.clone(),
+            agent_id: cfg.agent_id.clone(),
+            revision: Some("3".into()),
+            canonical_name: Some("my-laptop".into()),
+            error: None,
+            pending: None,
+        });
+        // Two saves populate config.toml.prev with personal credentials.
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        assert!(crate::config::prev_path(&cfg_path).exists());
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            cfg.machine_name.clone(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        match state.sign_out_personal(None, None, None).await {
+            Response::PersonalSignedOut(res) => {
+                assert!(res.signed_out);
+                assert!(!res.stale);
+                assert!(!res.promoted_temporary);
+                assert!(!res.restart_triggered);
+                assert!(res.restart_needed);
+            }
+            other => panic!("expected PersonalSignedOut, got {other:?}"),
+        }
+
+        assert!(
+            !crate::config::prev_path(&cfg_path).exists(),
+            "config.toml.prev must be removed so old creds never resurrect"
+        );
+        assert!(
+            !meshharbor_node_core::device_invite::marker_path(&cfg_path).exists(),
+            "temporary.json must be absent in standby"
+        );
+        let after = crate::config::load(&cfg_path).expect("standby config must load cleanly");
+        assert!(after.is_standby());
+        assert_eq!(after.machine_name, "my-laptop");
+        assert_eq!(after.machine_id, "mid-stable-001");
+        assert!(after.overlay_wg_secret_key.is_none());
+        assert!(after.overlay_exit_node.is_none());
+        assert!(after.name_sync.is_none());
+        assert!(!after.ephemeral);
+
+        // Second call is idempotent and does not request another restart.
+        match state.sign_out_personal(None, None, None).await {
+            Response::PersonalSignedOut(res) => {
+                assert!(res.signed_out);
+                assert!(!res.stale);
+                assert!(!res.promoted_temporary);
+                assert!(!res.restart_triggered);
+                assert!(!res.restart_needed);
+            }
+            other => panic!("expected idempotent PersonalSignedOut, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_personal_d_to_b_promotes_eligible_temp_org_and_removes_prev() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = "https://unreachable.invalid".into();
+        cfg.tenant_id = "tid-personal".into();
+        cfg.agent_id = "aid-personal".into();
+        cfg.agent_token = "tok-personal".into();
+        cfg.overlay_enabled = true;
+        cfg.overlay_exit_node = Some("old-exit".into());
+        // Disabled org — must be skipped.
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "disabled-org".into(),
+            server_url: "https://unreachable.invalid".into(),
+            ws_url: None,
+            agent_token: "tok-disabled".into(),
+            agent_id: "aid-disabled".into(),
+            tenant_id: "tid-disabled".into(),
+            enabled: false,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(10801),
+            machine_id: Some("mid-disabled".into()),
+        });
+        // Known-expired temporary org — must be skipped.
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "expired-temp".into(),
+            server_url: "https://unreachable.invalid".into(),
+            ws_url: None,
+            agent_token: "tok-expired".into(),
+            agent_id: "aid-expired".into(),
+            tenant_id: "tid-expired".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(10802),
+            machine_id: Some("mid-expired".into()),
+        });
+        // Active eligible temporary org — MUST be promoted to primary!
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "active-temp".into(),
+            server_url: "https://unreachable.invalid".into(),
+            ws_url: None,
+            agent_token: "tok-active-temp".into(),
+            agent_id: "aid-active-temp".into(),
+            tenant_id: "tid-active-temp".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(10803),
+            machine_id: Some("mid-active-temp".into()),
+        });
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        assert!(crate::config::prev_path(&cfg_path).exists());
+
+        let expired_info = TemporaryInfo {
+            access_until_ms: 1_000, // in the past
+            inviter: "OldProf".into(),
+            org: "OldLab".into(),
+            grants: vec![GrantInfo {
+                invite_id: "aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                inviter: "OldProf".into(),
+                org: "OldLab".into(),
+                access_until_ms: 1_000,
+                features: None,
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        let active_info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000, // far future
+            inviter: "Prof".into(),
+            org: "ActiveLab".into(),
+            grants: vec![GrantInfo {
+                invite_id: "bbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                inviter: "Prof".into(),
+                org: "ActiveLab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: Some(meshharbor_remote_control::models::DeviceAccessFeatures::all()),
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-expired", false, Some(&expired_info))
+            .unwrap();
+        device_invite::write_marker_for(&cfg_path, "aid-active-temp", false, Some(&active_info))
+            .unwrap();
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let outcome = sign_out_personal_at_config(&cfg_path, Some(&lock))
+            .await
+            .unwrap();
+        assert!(outcome.signed_out);
+        assert!(outcome.promoted_temporary);
+        assert!(outcome.changed);
+        assert!(
+            !crate::config::prev_path(&cfg_path).exists(),
+            "config.toml.prev must be removed on D->B sign-out"
+        );
+
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert!(!after.is_standby());
+        assert_eq!(after.agent_id, "aid-active-temp");
+        assert_eq!(after.tenant_id, "tid-active-temp");
+        assert!(after.overlay_exit_node.is_none());
+        assert!(
+            !after.orgs.iter().any(|o| o.agent_id == "aid-personal"),
+            "retired personal org must not remain in [[orgs]]"
+        );
+        let markers = device_invite::read_markers(&cfg_path);
+        assert!(markers.contains_key("aid-active-temp"));
+        assert!(!markers.contains_key("aid-personal"));
+        assert!(!markers.contains_key(device_invite::PRIMARY_KEY));
+
+        // Now in invited-only mode: another sign_out_personal is a no-op!
+        let second = sign_out_personal_at_config(&cfg_path, Some(&lock))
+            .await
+            .unwrap();
+        assert!(second.signed_out);
+        assert!(!second.promoted_temporary);
+        assert!(!second.changed);
+    }
+
+    #[tokio::test]
+    async fn sign_out_personal_refuses_when_device_is_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.agent_id = "aid-protected".into();
+        cfg.agent_token = "tok-protected".into();
+        cfg.protected = true;
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            cfg.machine_name.clone(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        match state.sign_out_personal(None, None, None).await {
+            Response::Error { message } => {
+                assert!(
+                    message.contains("protected"),
+                    "expected protected refusal message, got: {message}"
+                );
+            }
+            other => panic!("expected Error refusal for protected device, got {other:?}"),
+        }
+
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert_eq!(after.agent_id, "aid-protected");
+        assert!(!after.is_standby());
+    }
+
+    #[tokio::test]
+    async fn leave_invite_last_enrollment_enters_standby_and_removes_prev() {
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let invite_id = "fedcba9876543210fedcba98";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = server_url.clone();
+        cfg.tenant_id = "tid-only-invite".into();
+        cfg.agent_id = "aid-only-invite".into();
+        cfg.agent_token = "tok-only-invite".into();
+        cfg.machine_name = "guest-box".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        assert!(crate::config::prev_path(&cfg_path).exists());
+
+        let temp_info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Host".into(),
+            org: "GuestOrg".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Host".into(),
+                org: "GuestOrg".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: None,
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-only-invite", true, Some(&temp_info))
+            .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/agent/self/temporary") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"temporary":true,"access_until_ms":4102444800000,"inviter":"Host","org":"GuestOrg","grants":[{{"invite_id":"{invite_id}","inviter":"Host","org":"GuestOrg","access_until_ms":4102444800000}}]}}"#
+                        ),
+                    )
+                } else if first_line
+                    .starts_with(&format!("POST /api/agent/self/temporary/{invite_id}/leave"))
+                {
+                    ("200 OK", r#"{"device_removed":true}"#.to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let outcome = leave_invite_at_config(&cfg_path, Some(&lock), Some(invite_id), false)
+            .await
+            .unwrap();
+        server_task.abort();
+
+        assert_eq!(outcome.left, 1);
+        assert!(outcome.ended_any_enrollment);
+        assert!(outcome.signed_out);
+        assert!(cfg_path.exists(), "standby config.toml must remain on disk");
+        assert!(
+            !crate::config::prev_path(&cfg_path).exists(),
+            "config.toml.prev must be removed on final-invite standby"
+        );
+        assert!(
+            !device_invite::marker_path(&cfg_path).exists(),
+            "temporary.json must be cleared on final-invite standby"
+        );
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert!(after.is_standby());
+        assert_eq!(after.machine_name, "guest-box");
+    }
+
+    #[tokio::test]
+    async fn edit_invite_features_gates_widening_and_allows_narrowing() {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Pure helper check: legacy None features fail closed.
+        let mut ssh_only = DeviceAccessFeatures::none();
+        ssh_only.ssh = true;
+        assert!(features_widen(None, &ssh_only));
+        assert!(!features_widen(None, &DeviceAccessFeatures::none()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let invite_id = "11223344556677889900aabb";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = server_url.clone();
+        cfg.allow_plaintext_server = true;
+        cfg.tenant_id = "tid-inv".into();
+        cfg.agent_id = "aid-inv".into();
+        cfg.agent_token = "tok-inv".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let mut initial_features = DeviceAccessFeatures::none();
+        initial_features.desktop_view = true;
+        initial_features.ssh = true;
+
+        let temp_info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Prof".into(),
+            org: "Lab".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Prof".into(),
+                org: "Lab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: Some(initial_features),
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-inv", true, Some(&temp_info)).unwrap();
+
+        let current_state = Arc::new(tokio::sync::Mutex::new((initial_features, 1u32, false)));
+        let srv_state = current_state.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let mut guard = srv_state.lock().await;
+                let (status, body) = if first_line.starts_with("GET /api/agent/self/temporary") {
+                    let (f, rev, pend) = *guard;
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "temporary": true,
+                            "access_until_ms": 4_102_444_800_000i64,
+                            "inviter": "Prof",
+                            "org": "Lab",
+                            "grants": [{
+                                "invite_id": invite_id,
+                                "inviter": "Prof",
+                                "org": "Lab",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "features": f,
+                                "features_revision": rev,
+                                "revocation_pending": pend,
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if first_line
+                    .starts_with(&format!("POST /api/agent/self/temporary/{invite_id}/features/ack"))
+                {
+                    guard.2 = false;
+                    let rev = guard.1;
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "invite_id": invite_id,
+                            "features_revision": rev,
+                            "revocation_pending": false,
+                            "enrollment_removed": false,
+                        })
+                        .to_string(),
+                    )
+                } else if first_line
+                    .starts_with(&format!("POST /api/agent/self/temporary/{invite_id}/features"))
+                {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(body_str).unwrap_or_default();
+                    let next_f: DeviceAccessFeatures =
+                        serde_json::from_value(payload["features"].clone()).unwrap();
+                    let narrowed = (guard.0.desktop_view && !next_f.desktop_view)
+                        || (guard.0.ssh && !next_f.ssh)
+                        || (guard.0.exec && !next_f.exec);
+                    guard.0 = next_f;
+                    guard.1 += 1;
+                    guard.2 = narrowed;
+                    let (f, rev, pend) = *guard;
+                    (
+                        if pend { "202 Accepted" } else { "200 OK" },
+                        serde_json::json!({
+                            "invite_id": invite_id,
+                            "features": f,
+                            "features_revision": rev,
+                            "revocation_pending": pend,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            cfg.machine_name.clone(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        // 1. Widening refused when allow_widen = false (including mixed narrow+widen).
+        let mut mixed_widen = DeviceAccessFeatures::none();
+        mixed_widen.desktop_view = true;
+        mixed_widen.exec = true; // ssh removed, exec added -> STILL widens!
+        match state
+            .edit_invite_features(
+                invite_id,
+                &serde_json::to_value(mixed_widen).unwrap(),
+                Some(1),
+                false,
+            )
+            .await
+        {
+            Response::Error { message } => {
+                assert!(
+                    message.contains("Administrator rights are required"),
+                    "unexpected refusal: {message}"
+                );
+            }
+            other => panic!("expected widening refusal, got {other:?}"),
+        }
+
+        // 2. Narrowing allowed when allow_widen = false (drops ssh, keeps desktop_view).
+        let mut narrowed = DeviceAccessFeatures::none();
+        narrowed.desktop_view = true;
+        match state
+            .edit_invite_features(
+                invite_id,
+                &serde_json::to_value(narrowed).unwrap(),
+                Some(1),
+                false,
+            )
+            .await
+        {
+            Response::InviteFeaturesResult(res) => {
+                assert_eq!(res.invite_id, invite_id);
+                assert_eq!(res.features_revision, 2);
+                assert!(!res.revocation_pending);
+                assert!(!res.enrollment_removed);
+            }
+            other => panic!("expected InviteFeaturesResult on narrow, got {other:?}"),
+        }
+
+        // 3. Widening allowed when allow_widen = true (enables exec).
+        let mut widened = narrowed;
+        widened.exec = true;
+        match state
+            .edit_invite_features(
+                invite_id,
+                &serde_json::to_value(widened).unwrap(),
+                Some(2),
+                true,
+            )
+            .await
+        {
+            Response::InviteFeaturesResult(res) => {
+                assert_eq!(res.invite_id, invite_id);
+                assert_eq!(res.features_revision, 3);
+                assert!(!res.revocation_pending);
+            }
+            other => panic!("expected InviteFeaturesResult on authorized widen, got {other:?}"),
+        }
+
+        server_task.abort();
+        let markers = device_invite::read_markers(&cfg_path);
+        let grant = &markers["aid-inv"].grants[0];
+        assert_eq!(grant.features_revision, 3);
+        assert_eq!(grant.features, Some(widened));
+    }
+
+    #[tokio::test]
+    async fn join_invite_at_config_from_standby_installs_as_fresh_primary() {
+        use meshharbor_node_core::device_invite;
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        // Start from a credential-free standby config.toml on disk.
+        let mut standby = crate::config::test_fixture();
+        standby.machine_name = "standby-box".into();
+        standby.allow_plaintext_server = true;
+        standby.clear_for_standby();
+        crate::config::save_without_prev(&cfg_path, &standby).unwrap();
+
+        let invite_id = "abcdef0123456789abcdef01";
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) =
+                    if first_line.starts_with("POST /api/native/device-invite/preview") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "org": "GuestLab",
+                                "tenant_id": "tid-guest",
+                                "inviter": "Alice",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "features_supported": true,
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /api/native/device-invite/redeem") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "invite_id": invite_id,
+                                "device_proof": "proof-secret",
+                                "enrollment_token": "enroll-tok-guest",
+                                "tenant_id": "tid-guest",
+                                "org": "GuestLab",
+                                "inviter": "Alice",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "attached": false,
+                                "features": DeviceAccessFeatures::all(),
+                                "features_revision": 1,
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /api/agent/enroll") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "agent_id": "aid-guest-primary",
+                            "tenant_id": "tid-guest",
+                            "agent_token": "tok-guest-primary",
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let outcome = join_invite_at_config(
+            &cfg_path,
+            Some(&lock),
+            "1234-5678",
+            None,
+            DeviceAccessFeatures::all(),
+            Some(&server_url),
+            true,
+        )
+        .await
+        .unwrap();
+        server_task.abort();
+
+        assert!(outcome.fresh_primary);
+        assert!(outcome.needs_restart);
+        assert_eq!(outcome.agent_id, "aid-guest-primary");
+
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert!(!after.is_standby());
+        assert_eq!(after.agent_id, "aid-guest-primary");
+        assert_eq!(after.tenant_id, "tid-guest");
+        assert!(after.orgs.is_empty(), "must become primary, not secondary behind empty standby");
+        assert!(after.overlay_enabled);
+        let markers = device_invite::read_markers(&cfg_path);
+        assert!(markers.contains_key("aid-guest-primary"));
+    }
+
+    #[tokio::test]
+    async fn leave_invite_returns_restart_contract_and_keeps_retiring_runtime_out_of_personal_status()
+    {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let invite_id = "abababababababababababab";
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.allow_plaintext_server = true;
+        cfg.server_url = server_url.clone();
+        cfg.tenant_id = "tid-temp-only".into();
+        cfg.agent_id = "aid-temp-only".into();
+        cfg.agent_token = "tok-temp-only".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Prof".into(),
+            org: "TempLab".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Prof".into(),
+                org: "TempLab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: Some(meshharbor_remote_control::models::DeviceAccessFeatures::all()),
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-temp-only", true, Some(&info)).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/agent/self/temporary") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "temporary": true,
+                            "access_until_ms": 4_102_444_800_000i64,
+                            "inviter": "Prof",
+                            "org": "TempLab",
+                            "grants": [{
+                                "invite_id": invite_id,
+                                "inviter": "Prof",
+                                "org": "TempLab",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "features_revision": 1,
+                                "revocation_pending": false,
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with(&format!(
+                    "POST /api/agent/self/temporary/{invite_id}/leave"
+                )) {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "device_removed": true }).to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // WindowsTask defers caller-driven restart -> restart_needed: true, restart_triggered: false.
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let restart = RestartHandle::new(
+            crate::supervision::Supervision::WindowsTask,
+            shutdown_tx,
+            Instant::now() - Duration::from_secs(120),
+            dir.path().join("restart-request.json"),
+        );
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            "temp-box".into(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_restart(restart);
+
+        assert_eq!(state.status().personal_enrolled, Some(false));
+
+        match state.leave_invite(Some(invite_id), false).await {
+            Response::LeaveInviteResult {
+                left,
+                signed_out,
+                restart_triggered,
+                restart_needed,
+            } => {
+                assert_eq!(left, 1);
+                assert!(signed_out);
+                assert!(!restart_triggered);
+                assert!(
+                    restart_needed,
+                    "WindowsTask deferred leave must report restart_needed: true"
+                );
+            }
+            other => panic!("expected LeaveInviteResult, got {other:?}"),
+        }
+        server_task.abort();
+
+        // Temporary marker is now gone and standby config is on disk, yet the
+        // retiring worker MUST stay out of `personal_enrolled: true` until reload!
+        assert!(!device_invite::marker_path(&cfg_path).exists());
+        assert_eq!(
+            state.status().personal_enrolled,
+            Some(false),
+            "retiring worker must never flip to personal_enrolled: true after removing temporary marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_out_personal_blocks_two_factor_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.agent_id = "aid-2fa".into();
+        cfg.agent_token = "tok-2fa".into();
+        cfg.protected = false;
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        // Presence of two-factor state file beside config.toml must block SignOutPersonal.
+        let tf_path = meshharbor_node_core::two_factor::state_path(&cfg_path);
+        std::fs::write(&tf_path, "{}\n").unwrap();
+
+        let err = sign_out_personal_at_config(&cfg_path, None)
+            .await
+            .expect_err("two-factor protected device must refuse SignOutPersonal");
+        assert!(
+            format!("{err:#}").contains("two-factor"),
+            "error must name two-factor protection: {err:#}"
+        );
+        let still_live = crate::config::load(&cfg_path).unwrap();
+        assert!(!still_live.is_standby());
+        assert_eq!(still_live.agent_id, "aid-2fa");
+    }
+
+    #[tokio::test]
+    async fn sign_out_personal_refuses_unmarked_permanent_secondary_instead_of_promoting_as_temporary()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = "https://unreachable.invalid".into();
+        cfg.tenant_id = "tid-personal".into();
+        cfg.agent_id = "aid-personal".into();
+        cfg.agent_token = "tok-personal".into();
+        // Enabled permanent secondary organization (NO temporary marker!).
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "corp-secondary".into(),
+            server_url: "https://unreachable.invalid".into(),
+            ws_url: None,
+            agent_token: "tok-corp".into(),
+            agent_id: "aid-corp".into(),
+            tenant_id: "tid-corp".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(10805),
+            machine_id: Some("mid-corp".into()),
+        });
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let err = sign_out_personal_at_config(&cfg_path, None)
+            .await
+            .expect_err("unmarked permanent secondary must not be promoted as temporary or wiped");
+        assert!(
+            format!("{err:#}").contains("corp-secondary"),
+            "error must identify the permanent secondary org: {err:#}"
+        );
+        // Config must remain completely intact.
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert_eq!(after.agent_id, "aid-personal");
+        assert_eq!(after.orgs.len(), 1);
+        assert_eq!(after.orgs[0].agent_id, "aid-corp");
+    }
+
+    #[test]
+    fn require_elevated_windows_invites_matches_scm_supervision() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_state = |sup: Option<crate::supervision::Supervision>| {
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let consent = crate::consent::ConsentBroker::new(
+                crate::consent::Mode::AutoGrant,
+                dir.path().to_path_buf(),
+            )
+            .unwrap();
+            let base = DaemonState::new(
+                "aid-1".into(),
+                "box".into(),
+                DaemonMode::Service,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                ov_rx,
+                consent,
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            );
+            match sup {
+                Some(s) => {
+                    let (tx, _rx) = watch::channel(false);
+                    base.with_restart(RestartHandle::new(
+                        s,
+                        tx,
+                        Instant::now(),
+                        dir.path().join("restart.json"),
+                    ))
+                }
+                None => base,
+            }
+        };
+
+        assert!(
+            make_state(Some(crate::supervision::Supervision::WindowsScm))
+                .require_elevated_windows_invites()
+        );
+        assert!(
+            !make_state(Some(crate::supervision::Supervision::WindowsTask))
+                .require_elevated_windows_invites()
+        );
+        assert!(
+            !make_state(Some(crate::supervision::Supervision::None))
+                .require_elevated_windows_invites()
+        );
+        assert!(!make_state(None).require_elevated_windows_invites());
+    }
+
+    #[tokio::test]
+    async fn edit_invite_features_surfaces_cleanup_pending_when_local_retirement_write_fails() {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let invite_id = "cccccccccccccccccccccccc";
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.allow_plaintext_server = true;
+        cfg.server_url = server_url.clone();
+        cfg.tenant_id = "tid-edit".into();
+        cfg.agent_id = "aid-edit".into();
+        cfg.agent_token = "tok-edit".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let mut initial = DeviceAccessFeatures::none();
+        initial.desktop_view = true;
+        initial.ssh = true;
+        let mut narrowed = DeviceAccessFeatures::none();
+        narrowed.desktop_view = true;
+
+        let info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Prof".into(),
+            org: "EditLab".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Prof".into(),
+                org: "EditLab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: Some(initial),
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-edit", true, Some(&info)).unwrap();
+
+        // Plant a directory at `config.toml.prev` so `save_without_prev` fails cleanly (even as root).
+        std::fs::create_dir(crate::config::prev_path(&cfg_path)).unwrap();
+
+        let narrowed_json = serde_json::to_value(narrowed).unwrap();
+        let initial_json = serde_json::to_value(initial).unwrap();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/agent/self/temporary") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "temporary": true,
+                            "access_until_ms": 4_102_444_800_000i64,
+                            "inviter": "Prof",
+                            "org": "EditLab",
+                            "grants": [{
+                                "invite_id": invite_id,
+                                "inviter": "Prof",
+                                "org": "EditLab",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "features": initial_json,
+                                "features_revision": 1,
+                                "revocation_pending": false,
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with(&format!(
+                    "POST /api/agent/self/temporary/{invite_id}/features/ack"
+                )) {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "invite_id": invite_id,
+                            "features_revision": 2,
+                            "revocation_pending": false,
+                            "enrollment_removed": true,
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with(&format!(
+                    "POST /api/agent/self/temporary/{invite_id}/features"
+                )) {
+                    (
+                        "202 Accepted",
+                        serde_json::json!({
+                            "invite_id": invite_id,
+                            "features": narrowed_json,
+                            "features_revision": 2,
+                            "revocation_pending": true,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let restart = RestartHandle::new(
+            crate::supervision::Supervision::Launchd,
+            shutdown_tx,
+            Instant::now() - Duration::from_secs(120),
+            dir.path().join("restart-request.json"),
+        );
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            "edit-box".into(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_restart(restart.clone());
+
+        let resp = state
+            .edit_invite_features(invite_id, &serde_json::to_value(narrowed).unwrap(), Some(1), false)
+            .await;
+        server_task.abort();
+
+        match resp {
+            Response::InviteFeaturesResult(res) => {
+                assert!(
+                    !res.enrollment_removed,
+                    "must NOT claim enrollment_removed: true after local write failure"
+                );
+                assert!(
+                    res.cleanup_pending,
+                    "must set cleanup_pending: true when local config retirement fails"
+                );
+                assert!(
+                    res.revocation_pending,
+                    "must keep revocation_pending: true when local config retirement fails"
+                );
+                assert!(
+                    !res.restart_triggered && !res.restart_needed,
+                    "must NOT arm restart on failed local write"
+                );
+                assert!(
+                    res.message.contains("local configuration cleanup failed"),
+                    "message must explain server revocation vs local failure: {}",
+                    res.message
+                );
+            }
+            other => panic!("expected InviteFeaturesResult, got {other:?}"),
+        }
+        assert!(
+            restart.accepted_exit_code().is_none(),
+            "restart handle must NOT be armed when local retirement write failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_primary_blocks_ssh_exec_devices_mesh_gpu_peers_and_drains_primary_channel() {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = "https://unreachable.invalid".into();
+        cfg.tenant_id = "tid-retire".into();
+        cfg.agent_id = "aid-retire".into();
+        cfg.agent_token = "tok-retire".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let (ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.9".into()),
+            peers: vec![PeerInfo {
+                node_id: "peer-1".into(),
+                agent_id: Some("aid-peer-1".into()),
+                name: "peer-one".into(),
+                org: String::new(),
+                overlay_ip: Some("100.64.0.10".into()),
+                overlay_ip6: None,
+                online: true,
+                connection: ConnectionType::Direct,
+                upgrading: false,
+                stalled: false,
+                rtt_ms: None,
+                last_seen_ms: None,
+                relay_local: None,
+                relay_dst: None,
+                relay_kind: None,
+                relay_transport: None,
+                relay_server: None,
+                why: None,
+                probes: Vec::new(),
+                debug: None,
+            }],
+            ..Default::default()
+        });
+        let _keep_ov = ov_tx;
+
+        let (retire_tx, mut retire_rx) = watch::channel(false);
+        let (drained_tx, drained_rx) = watch::channel(false);
+        let drain_task = tokio::spawn(async move {
+            let _ = retire_rx.changed().await;
+            assert!(*retire_rx.borrow());
+            let _ = drained_tx.send(true);
+        });
+
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            "retire-box".into(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_primary_retire(retire_tx, drained_rx);
+
+        assert_eq!(state.peers().len(), 1);
+        assert!(state.status().connected);
+        assert_eq!(state.status().config_generation, cfg.primary_config_generation());
+
+        // Sign out personal -> primary runtime drains and primary_retired is set.
+        match state.sign_out_personal(None, None, None).await {
+            Response::PersonalSignedOut(res) => assert!(res.signed_out && !res.stale),
+            other => panic!("expected PersonalSignedOut, got {other:?}"),
+        }
+        drain_task.await.unwrap();
+
+        let st = state.status();
+        assert!(!st.connected);
+        assert_eq!(st.personal_enrolled, Some(false));
+        assert_eq!(st.config_generation, None);
+        assert_eq!(st.overlay_ip, None);
+        assert!(state.peers().is_empty(), "retired primary must expose no peers");
+        assert!(state.flows().is_empty(), "retired primary must expose no flows");
+        assert!(state.route_list().is_empty());
+        assert!(state.gpu_alerts(0).alerts.is_empty());
+
+        // Verify ssh_session (allowed on Scope::Person!) and exec_remote refuse immediately.
+        match state.ssh_session("peer-one", "ssh-ed25519 AAAA", 60, None).await {
+            Response::Error { message } => assert!(
+                message.contains("signed out"),
+                "ssh_session must refuse retired primary: {message}"
+            ),
+            other => panic!("expected Error from ssh_session after sign-out, got {other:?}"),
+        }
+        match state.exec_remote("peer-one", "sh", "id", 1000, None).await {
+            Response::Error { message } => assert!(
+                message.contains("signed out"),
+                "exec_remote must refuse retired primary: {message}"
+            ),
+            other => panic!("expected Error from exec_remote after sign-out, got {other:?}"),
+        }
+        // Verify Scope::Person dispatch over LocalAPI wire stream blocks ssh_session too.
+        {
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+            let (mut client_io, server_io) = tokio::io::duplex(4096);
+            let req_line = serde_json::to_string(&tunnel_core::localapi::Request::SshSession {
+                node: "peer-one".into(),
+                public_key: "ssh-ed25519 AAAA".into(),
+                session_secs: 60,
+                two_factor_code: None,
+            })
+            .unwrap();
+            let (serve_res, client_res) = tokio::join!(
+                tunnel_core::localapi::serve_connection_scoped(
+                    server_io,
+                    &state,
+                    tunnel_core::localapi::ClientPeer::UNKNOWN,
+                    tunnel_core::localapi::Scope::Person,
+                ),
+                async move {
+                    client_io.write_all(req_line.as_bytes()).await.unwrap();
+                    client_io.write_all(b"\n").await.unwrap();
+                    client_io.flush().await.unwrap();
+                    let mut reader = BufReader::new(client_io);
+                    let mut resp_line = String::new();
+                    reader.read_line(&mut resp_line).await.unwrap();
+                    serde_json::from_str::<Response>(&resp_line).unwrap()
+                }
+            );
+            serve_res.unwrap();
+            assert!(
+                matches!(client_res, Response::Error { ref message } if message.contains("signed out")),
+                "Scope::Person SshSession must be refused after sign-out, got {client_res:?}"
+            );
+        }
+
+        // Verify devices, mesh, gpu_fleet, gpu_users refuse for primary org.
+        let dq = tunnel_core::localapi::DevicesQuery::default();
+        assert!(matches!(
+            state.devices("", &dq).await,
+            Response::Upstream { ref code, status: Some(401), .. } if code == "unauthorized"
+        ));
+        assert!(matches!(
+            state.mesh("primary").await,
+            Response::Upstream { ref code, status: Some(401), .. } if code == "unauthorized"
+        ));
+        assert!(matches!(
+            state.gpu_fleet("", false, 0, &[], None).await,
+            Response::Upstream { ref code, status: Some(401), .. } if code == "unauthorized"
+        ));
+        assert!(matches!(
+            state.gpu_users("primary", "24h").await,
+            Response::Upstream { ref code, status: Some(401), .. } if code == "unauthorized"
+        ));
+        assert!(matches!(
+            state.create_forward("peer-one", 0, "127.0.0.1:80", "auto", "auto").await,
+            Response::Error { ref message } if message.contains("signed out")
+        ));
+        assert!(matches!(
+            state.create_socks5("peer-one", 0, "auto").await,
+            Response::Error { ref message } if message.contains("signed out")
+        ));
+        assert!(matches!(
+            state.set_device_name("new-name").await,
+            Response::Error { ref message } if message.contains("signed out")
+        ));
+    }
+
+    #[tokio::test]
+    async fn sign_out_personal_rejects_stale_identity_and_generation_under_config_lock() {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg_a = crate::config::test_fixture();
+        cfg_a.server_url = "https://app.example.com".into();
+        cfg_a.tenant_id = "tid-a".into();
+        cfg_a.agent_id = "aid-same".into();
+        cfg_a.agent_token = "tok-account-a".into();
+        crate::config::save(&cfg_path, &cfg_a).unwrap();
+        let gen_a = cfg_a.primary_config_generation().unwrap();
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        // Old daemon started while Account A was loaded -> freezes `gen_a` at startup!
+        let state = DaemonState::new(
+            cfg_a.agent_id.clone(),
+            "box".into(),
+            DaemonMode::Service,
+            Some(cfg_a.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_startup_config_generation(cfg_a.primary_config_generation())
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        // Simulate cross-process CLI re-enrollment installing Account B with
+        // the SAME agent_id and server_url, but a rotated token (new generation).
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.agent_token = "tok-account-b".into();
+        crate::config::save(&cfg_path, &cfg_b).unwrap();
+        let gen_b = cfg_b.primary_config_generation().unwrap();
+        assert_ne!(gen_a, gen_b);
+
+        // P1.6: Old daemon MUST still report its frozen startup generation (`gen_a`),
+        // NEVER re-reading `gen_b` from disk as its own identity!
+        assert_eq!(
+            state.status().config_generation.as_deref(),
+            Some(gen_a.as_str()),
+            "old daemon must keep reporting its startup generation after same-ID replacement on disk"
+        );
+
+        // 1. Mismatched expected_agent_id refuses with stale: true.
+        match state
+            .sign_out_personal(Some("aid-other"), Some("https://app.example.com"), Some(&gen_b))
+            .await
+        {
+            Response::PersonalSignedOut(res) => {
+                assert!(!res.signed_out && res.stale);
+            }
+            other => panic!("expected stale PersonalSignedOut, got {other:?}"),
+        }
+
+        // 2. Mismatched expected_server_url refuses with stale: true.
+        match state
+            .sign_out_personal(Some("aid-same"), Some("https://other.example.com"), Some(&gen_b))
+            .await
+        {
+            Response::PersonalSignedOut(res) => {
+                assert!(!res.signed_out && res.stale);
+            }
+            other => panic!("expected stale PersonalSignedOut, got {other:?}"),
+        }
+
+        // 3. Same agent_id + server_url, but stale expected_generation (Account A) refuses!
+        match state
+            .sign_out_personal(Some("aid-same"), Some("https://app.example.com/"), Some(&gen_a))
+            .await
+        {
+            Response::PersonalSignedOut(res) => {
+                assert!(!res.signed_out && res.stale);
+                assert!(!res.restart_triggered && !res.restart_needed);
+            }
+            other => panic!("expected stale PersonalSignedOut, got {other:?}"),
+        }
+        // Account B MUST remain completely intact on disk and runtime NOT retired!
+        let still_b = crate::config::load(&cfg_path).unwrap();
+        assert!(!still_b.is_standby());
+        assert_eq!(still_b.agent_token, "tok-account-b");
+        assert!(!state.is_primary_retired());
+
+        // 4. Exact matching identity + generation succeeds and retires Account B.
+        match state
+            .sign_out_personal(Some("aid-same"), Some("https://app.example.com/"), Some(&gen_b))
+            .await
+        {
+            Response::PersonalSignedOut(res) => {
+                assert!(res.signed_out && !res.stale);
+            }
+            other => panic!("expected successful PersonalSignedOut, got {other:?}"),
+        }
+        assert!(crate::config::load(&cfg_path).unwrap().is_standby());
+    }
+
+    #[tokio::test]
+    async fn pending_invitation_cleanup_recovers_via_edit_and_leave_without_live_server() {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        use meshharbor_node_core::device_invite::{self, PendingInviteCleanup};
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+
+        let invite_id = "dddddddddddddddddddddddd";
+
+        // Part A: Retry recovery via `edit_invite_features` with unreachable server.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = "http://127.0.0.1:1".into(); // closed port — NO live server!
+            cfg.allow_plaintext_server = true;
+            cfg.tenant_id = "tid-rec".into();
+            cfg.agent_id = "aid-rec".into();
+            cfg.agent_token = "tok-dead-bearer".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            device_invite::record_pending_cleanup(
+                &cfg_path,
+                PendingInviteCleanup {
+                    invite_id: invite_id.into(),
+                    agent_id: "aid-rec".into(),
+                    server_url: cfg.server_url.clone(),
+                    agent_token: cfg.agent_token.clone(),
+                    features_revision: 4,
+                    confirmed_deleted: true,
+                },
+            )
+            .unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let consent = crate::consent::ConsentBroker::new(
+                crate::consent::Mode::AutoGrant,
+                dir.path().to_path_buf(),
+            )
+            .unwrap();
+            let state = DaemonState::new(
+                cfg.agent_id.clone(),
+                "rec-box".into(),
+                DaemonMode::Service,
+                Some(cfg.tenant_id.clone()),
+                Arc::new(AtomicBool::new(true)),
+                ov_rx,
+                consent,
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+            let resp = state
+                .edit_invite_features(
+                    invite_id,
+                    &serde_json::to_value(DeviceAccessFeatures::none()).unwrap(),
+                    Some(4),
+                    false,
+                )
+                .await;
+            match resp {
+                Response::InviteFeaturesResult(res) => {
+                    assert!(res.enrollment_removed);
+                    assert!(!res.cleanup_pending);
+                    assert!(!res.revocation_pending);
+                    assert!(res.restart_needed);
+                }
+                other => panic!("expected offline cleanup recovery, got {other:?}"),
+            }
+            assert!(crate::config::load(&cfg_path).unwrap().is_standby());
+            assert!(device_invite::load_pending_cleanups(&cfg_path).is_empty());
+            assert!(state.is_primary_retired());
+        }
+
+        // Part B: Retry recovery via `leave_invite` with unreachable server.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = "http://127.0.0.1:1".into(); // NO live server!
+            cfg.allow_plaintext_server = true;
+            cfg.tenant_id = "tid-rec2".into();
+            cfg.agent_id = "aid-rec2".into();
+            cfg.agent_token = "tok-dead-bearer-2".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            device_invite::record_pending_cleanup(
+                &cfg_path,
+                PendingInviteCleanup {
+                    invite_id: invite_id.into(),
+                    agent_id: "aid-rec2".into(),
+                    server_url: cfg.server_url.clone(),
+                    agent_token: cfg.agent_token.clone(),
+                    features_revision: 5,
+                    confirmed_deleted: true,
+                },
+            )
+            .unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let consent = crate::consent::ConsentBroker::new(
+                crate::consent::Mode::AutoGrant,
+                dir.path().to_path_buf(),
+            )
+            .unwrap();
+            let state = DaemonState::new(
+                cfg.agent_id.clone(),
+                "rec-box-2".into(),
+                DaemonMode::Service,
+                Some(cfg.tenant_id.clone()),
+                Arc::new(AtomicBool::new(true)),
+                ov_rx,
+                consent,
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+            match state.leave_invite(Some(invite_id), false).await {
+                Response::LeaveInviteResult {
+                    left,
+                    signed_out,
+                    restart_needed,
+                    ..
+                } => {
+                    assert_eq!(left, 1);
+                    assert!(signed_out);
+                    assert!(restart_needed);
+                }
+                other => panic!("expected offline leave cleanup recovery, got {other:?}"),
+            }
+            assert!(crate::config::load(&cfg_path).unwrap().is_standby());
+            assert!(device_invite::load_pending_cleanups(&cfg_path).is_empty());
+            assert!(state.is_primary_retired());
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_invite_features_defers_ack_when_overlay_reload_required_and_reconciles_after_access_ready()
+    {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let invite_id = "eeeeeeeeeeeeeeeeeeeeeeee";
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.allow_plaintext_server = true;
+        cfg.server_url = server_url.clone();
+        cfg.tenant_id = "tid-ov".into();
+        cfg.agent_id = "aid-ov".into();
+        cfg.agent_token = "tok-ov".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let initial = DeviceAccessFeatures::all();
+        let mut narrowed = DeviceAccessFeatures::all();
+        narrowed.network = false;
+
+        let info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Prof".into(),
+            org: "OvLab".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Prof".into(),
+                org: "OvLab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: Some(initial),
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-ov", true, Some(&info)).unwrap();
+
+        let ack_hits = Arc::new(AtomicUsize::new(0));
+        let ack_hits_srv = ack_hits.clone();
+        let srv_state = Arc::new(tokio::sync::Mutex::new((initial, 1u32, false)));
+        let srv_state_clone = srv_state.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let mut guard = srv_state_clone.lock().await;
+                let (status, body) = if first_line.starts_with("GET /api/agent/self/temporary") {
+                    let (f, rev, pend) = *guard;
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "temporary": true,
+                            "access_until_ms": 4_102_444_800_000i64,
+                            "inviter": "Prof",
+                            "org": "OvLab",
+                            "grants": [{
+                                "invite_id": invite_id,
+                                "inviter": "Prof",
+                                "org": "OvLab",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "features": f,
+                                "features_revision": rev,
+                                "revocation_pending": pend,
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if first_line
+                    .starts_with(&format!("POST /api/agent/self/temporary/{invite_id}/features/ack"))
+                {
+                    ack_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    guard.2 = false;
+                    let rev = guard.1;
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "invite_id": invite_id,
+                            "features_revision": rev,
+                            "revocation_pending": false,
+                            "enrollment_removed": false,
+                        })
+                        .to_string(),
+                    )
+                } else if first_line
+                    .starts_with(&format!("POST /api/agent/self/temporary/{invite_id}/features"))
+                {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(body_str).unwrap_or_default();
+                    let next_f: DeviceAccessFeatures =
+                        serde_json::from_value(payload["features"].clone()).unwrap();
+                    guard.0 = next_f;
+                    guard.1 += 1;
+                    guard.2 = true;
+                    let (f, rev, pend) = *guard;
+                    (
+                        "202 Accepted",
+                        serde_json::json!({
+                            "invite_id": invite_id,
+                            "features": f,
+                            "features_revision": rev,
+                            "revocation_pending": pend,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let restart = RestartHandle::new(
+            crate::supervision::Supervision::Launchd,
+            shutdown_tx,
+            Instant::now() - Duration::from_secs(120),
+            dir.path().join("restart-request.json"),
+        );
+
+        // Old daemon has an active overlay (`self_ip: Some(...)`).
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.2".into()),
+            ..Default::default()
+        });
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let old_state = DaemonState::new(
+            cfg.agent_id.clone(),
+            "ov-box".into(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), write_lock.clone())
+        .with_restart(restart.clone());
+
+        let resp = old_state
+            .edit_invite_features(
+                invite_id,
+                &serde_json::to_value(narrowed).unwrap(),
+                Some(1),
+                false,
+            )
+            .await;
+        match resp {
+            Response::InviteFeaturesResult(res) => {
+                assert_eq!(res.features_revision, 2);
+                assert!(
+                    res.revocation_pending,
+                    "old daemon MUST NOT clear revocation_pending before reload confirms AccessReady"
+                );
+                assert!(res.restart_triggered);
+                assert!(!res.enrollment_removed);
+            }
+            other => panic!("expected InviteFeaturesResult, got {other:?}"),
+        }
+        assert_eq!(
+            ack_hits.load(Ordering::SeqCst),
+            0,
+            "old daemon MUST NOT call /features/ack before replacement daemon confirms AccessReady"
+        );
+        let pending_acks = device_invite::load_pending_feature_acks(&cfg_path);
+        assert_eq!(pending_acks.len(), 1);
+        assert_eq!(pending_acks[0].expected_revision, 2);
+
+        // Simulate replacement daemon starting up and confirming AccessReady!
+        let (rep_ov_tx, rep_ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.2".into()),
+            ..Default::default()
+        });
+        let _keep_rep_ov = rep_ov_tx;
+        let orgs: OrgStatusRegistry = Arc::new(Mutex::new(vec![OrgRuntime {
+            label: crate::config::PRIMARY_ORG_LABEL.into(),
+            server_url: server_url.clone(),
+            tenant_id: cfg.tenant_id.clone(),
+            agent_id: cfg.agent_id.clone(),
+            primary: true,
+            enabled: true,
+            connected: Arc::new(AtomicBool::new(true)),
+            terminal_error: Arc::new(Mutex::new(None)),
+            updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            overlay_mode: "netstack",
+            token: crate::token_slot::TokenSlot::new(cfg.agent_token.clone()),
+            live_netmap_applied: Arc::new(AtomicBool::new(true)),
+        }]));
+        let consent2 = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let replacement: Arc<dyn LocalApiState> = Arc::new(
+            DaemonState::new(
+                cfg.agent_id.clone(),
+                "ov-box".into(),
+                DaemonMode::Service,
+                Some(cfg.tenant_id.clone()),
+                Arc::new(AtomicBool::new(true)),
+                rep_ov_rx,
+                consent2,
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_config_persist(cfg_path.clone(), write_lock.clone())
+            .with_orgs(orgs),
+        );
+
+        reconcile_pending_feature_acks(
+            replacement,
+            cfg_path.clone(),
+            write_lock,
+            None,
+            shutdown_rx,
+        )
+        .await;
+        server_task.abort();
+
+        assert_eq!(
+            ack_hits.load(Ordering::SeqCst),
+            1,
+            "replacement daemon must send /features/ack once AccessReady is confirmed"
+        );
+        assert!(device_invite::load_pending_feature_acks(&cfg_path).is_empty());
+        let markers = device_invite::read_markers(&cfg_path);
+        assert!(!markers["aid-ov"].grants[0].revocation_pending);
+    }
+
+    #[tokio::test]
+    async fn primary_retirement_isolates_secondary_rc_sessions_and_reports_drain_failure() {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = "https://primary.invalid".into();
+        cfg.tenant_id = "tid-p".into();
+        cfg.agent_id = "aid-p".into();
+        cfg.agent_token = "tok-p".into();
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "secondary-org".into(),
+            server_url: "https://secondary.invalid".into(),
+            ws_url: None,
+            tenant_id: "tid-s".into(),
+            agent_id: "aid-s".into(),
+            agent_token: "tok-s".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+            machine_id: None,
+        });
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let rc_reg = crate::rc_sessions::RcSessionRegistry::new();
+        let (primary_kill_tx, mut primary_kill_rx) = tokio::sync::mpsc::channel(4);
+        let (sec_kill_tx, mut sec_kill_rx) = tokio::sync::mpsc::channel(4);
+        let primary_sid = bson::oid::ObjectId::new();
+        let secondary_sid = bson::oid::ObjectId::new();
+        rc_reg.insert(
+            primary_sid,
+            "PrimaryViewer".into(),
+            "VIEW".into(),
+            String::new(),
+            primary_kill_tx,
+        );
+        rc_reg.insert(
+            secondary_sid,
+            "SecondaryViewer".into(),
+            "VIEW".into(),
+            "secondary-org".into(),
+            sec_kill_tx,
+        );
+        let primary_ids = Arc::new(Mutex::new(std::collections::HashSet::from([primary_sid])));
+
+        let (retire_tx, mut retire_rx) = watch::channel(false);
+        let (drained_tx, drained_rx) = watch::channel(false);
+        // Simulate drain channel closing WITHOUT confirming drained = true -> drain failure!
+        let _fail_task = tokio::spawn(async move {
+            let _ = retire_rx.changed().await;
+            drop(drained_tx);
+        });
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            "iso-box".into(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_rc_sessions(rc_reg.clone())
+        .with_primary_rc_session_ids(primary_ids)
+        .with_primary_retire(retire_tx, drained_rx);
+
+        // Retire primary runtime directly -> must report drain error (never ignore!)
+        let err = state
+            .retire_primary_runtime()
+            .await
+            .expect_err("unconfirmed drain must return Err instead of silently succeeding");
+        assert!(err.contains("primary signaling loop"));
+        assert!(state.is_primary_retired());
+
+        // Primary RC session WAS disconnected, while secondary RC session stayed untouched!
+        assert_eq!(primary_kill_rx.try_recv().ok(), Some(primary_sid));
+        assert!(
+            sec_kill_rx.try_recv().is_err(),
+            "retiring primary MUST NOT disconnect surviving secondary org RC sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_cleanup_replay_never_retires_same_id_replacement_credential() {
+        use meshharbor_node_core::device_invite::{self, PendingInviteCleanup};
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let invite_id = "ffffffffffffffffffffffff";
+
+        // Disk now holds a REPLACEMENT credential with the SAME agent_id but a NEW token!
+        let mut replacement = crate::config::test_fixture();
+        replacement.server_url = "https://app.example.com".into();
+        replacement.tenant_id = "tid-same".into();
+        replacement.agent_id = "aid-reused".into();
+        replacement.agent_token = "tok-replacement-fresh".into();
+        crate::config::save(&cfg_path, &replacement).unwrap();
+
+        // Stale pending cleanup references the OLD dead token for the same agent_id.
+        device_invite::record_pending_cleanup(
+            &cfg_path,
+            PendingInviteCleanup {
+                invite_id: invite_id.into(),
+                agent_id: "aid-reused".into(),
+                server_url: "https://app.example.com".into(),
+                agent_token: "tok-old-revoked".into(),
+                features_revision: 3,
+                confirmed_deleted: true,
+            },
+        )
+        .unwrap();
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            replacement.agent_id.clone(),
+            "box".into(),
+            DaemonMode::Service,
+            Some(replacement.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        let _ = state
+            .edit_invite_features(
+                invite_id,
+                &serde_json::to_value(DeviceAccessFeatures::none()).unwrap(),
+                Some(3),
+                false,
+            )
+            .await;
+
+        // Replacement credential MUST remain intact on disk and NOT be retired!
+        let still_disk = crate::config::load(&cfg_path).unwrap();
+        assert!(!still_disk.is_standby(), "replacement credential must NOT be retired");
+        assert_eq!(still_disk.agent_token, "tok-replacement-fresh");
+        assert!(
+            !state.is_primary_retired(),
+            "stale cleanup replay must NOT retire the replacement runtime"
+        );
+        assert!(
+            device_invite::load_pending_cleanups(&cfg_path).is_empty(),
+            "obsolete cleanup record should be cleared after exact-credential mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn access_ready_rejects_cached_ip_without_live_netmap_and_reconciler_preserves_ack_on_transient_error()
+    {
+        use meshharbor_node_core::device_invite::{self, PendingFeatureAck};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.allow_plaintext_server = true;
+        cfg.server_url = "http://127.0.0.1:1".into(); // unreachable -> transient HTTP error!
+        cfg.tenant_id = "tid-tr".into();
+        cfg.agent_id = "aid-tr".into();
+        cfg.agent_token = "tok-tr".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let live_flag = Arc::new(AtomicBool::new(false));
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.9".into()), // cached IP BEFORE live netmap!
+            ..Default::default()
+        });
+        let orgs: OrgStatusRegistry = Arc::new(Mutex::new(vec![OrgRuntime {
+            label: crate::config::PRIMARY_ORG_LABEL.into(),
+            server_url: cfg.server_url.clone(),
+            tenant_id: cfg.tenant_id.clone(),
+            agent_id: cfg.agent_id.clone(),
+            primary: true,
+            enabled: true,
+            connected: Arc::new(AtomicBool::new(true)),
+            terminal_error: Arc::new(Mutex::new(None)),
+            updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            overlay_mode: "netstack",
+            token: crate::token_slot::TokenSlot::new(cfg.agent_token.clone()),
+            live_netmap_applied: live_flag.clone(),
+        }]));
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state: Arc<dyn LocalApiState> = Arc::new(
+            DaemonState::new(
+                cfg.agent_id.clone(),
+                "tr-box".into(),
+                DaemonMode::Service,
+                Some(cfg.tenant_id.clone()),
+                Arc::new(AtomicBool::new(true)),
+                ov_rx,
+                consent,
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_config_persist(cfg_path.clone(), write_lock.clone())
+            .with_orgs(orgs),
+        );
+
+        // 1. Cached overlay IP + connected == true + live_netmap_applied == false -> NOT ready!
+        if cfg!(any(feature = "overlay-l3", feature = "overlay-netstack")) {
+            assert!(
+                matches!(
+                    state.access_ready("aid-tr").await,
+                    Response::AccessReady { ready: false, overlay_required: true, .. }
+                ),
+                "cached overlay IP without live netmap must NOT report AccessReady"
+            );
+        }
+
+        // Flip live_netmap_applied -> now AccessReady is true, so reconciler attempts ACK.
+        live_flag.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            state.access_ready("aid-tr").await,
+            Response::AccessReady { ready: true, .. }
+        ));
+
+        // 2. Transient ACK + status error MUST preserve PendingFeatureAck on disk!
+        let ack = PendingFeatureAck {
+            invite_id: "1234567890abcdef12345678".into(),
+            agent_id: "aid-tr".into(),
+            server_url: cfg.server_url.clone(),
+            expected_revision: 7,
+        };
+        device_invite::record_pending_feature_ack(&cfg_path, ack.clone()).unwrap();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let retryable = reconcile_pending_feature_acks_once(
+            state,
+            cfg_path.clone(),
+            write_lock,
+            None,
+            sd_rx,
+        )
+        .await;
+        assert!(retryable, "transient ACK+status error must report retryable = true");
+        assert_eq!(
+            device_invite::load_pending_feature_acks(&cfg_path),
+            vec![ack],
+            "transient ACK+status failure MUST keep PendingFeatureAck persisted on disk"
+        );
+        assert!(
+            device_invite::load_pending_cleanups(&cfg_path).is_empty(),
+            "transient network error must not leave unconfirmed cleanup intent behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlay_off_ssh_narrowing_never_leaves_global_exec_admission_frozen() {
+        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        // Ensure any earlier reload-simulating test did not leave process-global
+        // admission closed before we test our non-reloading edit path.
+        let _ = crate::ssh::resume_after_close();
+        let _ = crate::exec::shared().resume_after_close();
+        use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let invite_id = "abababababababababababab";
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.allow_plaintext_server = true;
+        cfg.server_url = server_url.clone();
+        cfg.tenant_id = "tid-off".into();
+        cfg.agent_id = "aid-off".into();
+        cfg.agent_token = "tok-off".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let mut initial = DeviceAccessFeatures::none();
+        initial.desktop_view = true;
+        initial.ssh = true;
+        let mut narrowed = DeviceAccessFeatures::none();
+        narrowed.desktop_view = true;
+
+        let info = TemporaryInfo {
+            access_until_ms: 4_102_444_800_000,
+            inviter: "Prof".into(),
+            org: "OffLab".into(),
+            grants: vec![GrantInfo {
+                invite_id: invite_id.into(),
+                inviter: "Prof".into(),
+                org: "OffLab".into(),
+                access_until_ms: 4_102_444_800_000,
+                features: Some(initial),
+                features_revision: 1,
+                revocation_pending: false,
+            }],
+        };
+        device_invite::write_marker_for(&cfg_path, "aid-off", true, Some(&info)).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/agent/self/temporary") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "temporary": true,
+                            "access_until_ms": 4_102_444_800_000i64,
+                            "inviter": "Prof",
+                            "org": "OffLab",
+                            "grants": [{
+                                "invite_id": invite_id,
+                                "inviter": "Prof",
+                                "org": "OffLab",
+                                "access_until_ms": 4_102_444_800_000i64,
+                                "features": initial,
+                                "features_revision": 1,
+                                "revocation_pending": false,
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with(&format!(
+                    "POST /api/agent/self/temporary/{invite_id}/features/ack"
+                )) {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "invite_id": invite_id,
+                            "features_revision": 2,
+                            "revocation_pending": false,
+                            "enrollment_removed": false,
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with(&format!(
+                    "POST /api/agent/self/temporary/{invite_id}/features"
+                )) {
+                    (
+                        "202 Accepted",
+                        serde_json::json!({
+                            "invite_id": invite_id,
+                            "features": narrowed,
+                            "features_revision": 2,
+                            "revocation_pending": true,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            "off-box".into(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        let resp = state
+            .edit_invite_features(
+                invite_id,
+                &serde_json::to_value(narrowed).unwrap(),
+                Some(1),
+                false,
+            )
+            .await;
+        server_task.abort();
+
+        match resp {
+            Response::InviteFeaturesResult(res) => {
+                assert!(!res.revocation_pending);
+                assert!(!res.restart_triggered && !res.restart_needed);
+            }
+            other => panic!("expected InviteFeaturesResult, got {other:?}"),
+        }
+
+        // Process-wide exec admission MUST NOT be stuck frozen after a non-reloading return!
+        let outcome = crate::exec::shared()
+            .run(
+                crate::exec::ExecRequest {
+                    request_id: "post-narrow-exec-check".into(),
+                    shell: if cfg!(windows) { "cmd".into() } else { "sh".into() },
+                    command: "echo ok".into(),
+                    timeout_ms: 5_000,
+                    max_output_bytes: 4096,
+                    cwd: None,
+                    caller: "test".into(),
+                    run_as: crate::exec::RunAs::default(),
+                    start_in_home: false,
+                },
+                &crate::exec::Redactor::new(std::iter::empty::<String>()),
+            )
+            .await;
+        assert!(
+            outcome.error.is_none() && outcome.exit_code == Some(0),
+            "global exec admission must NOT remain frozen after overlay-off feature edit: {outcome:?}"
+        );
     }
 }

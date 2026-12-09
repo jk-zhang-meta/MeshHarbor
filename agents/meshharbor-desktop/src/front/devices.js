@@ -38,7 +38,7 @@
 (function () {
   'use strict';
   const R = window.MeshHarbor;
-  const { $, invoke, show, hide, fmtRelative, on, get, isInvitedOnly, navigate, currentView } = R;
+  const { $, invoke, show, hide, fmtRelative, on, get, isPersonalSignedIn, isInvitedOnly, navigate, currentView } = R;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
 
@@ -386,12 +386,20 @@
     return Boolean(s && s.enrolled && s.personal_enrolled === false);
   }
 
-  /** Fail closed until `status` resolves and confirms personal enrollment. */
+  /** Fail closed until auth/status resolves and confirms personal enrollment. */
   function isPersonalReady() {
+    if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn());
     const s = get ? get('status') : null;
     if (!s || invitedOnly()) return false;
     if (typeof s.personal_enrolled === 'boolean') return s.personal_enrolled;
     return Boolean(s.enrolled);
+  }
+
+  function isAuthResolved() {
+    const a = get ? get('auth') : null;
+    if (a !== null && a !== undefined) return a.phase !== 'checking';
+    const s = get ? get('status') : null;
+    return s !== null && s !== undefined;
   }
 
   /** On screen: the Devices view is current, visible, and confirmed personal. */
@@ -1157,6 +1165,7 @@
   async function runPing(s) {
     const target = s.target;
     if (!target || s.busy) return;
+    const epoch = get ? get('authEpoch') : 0;
     s.busy = true;
     s.btn.disabled = true;
     const label = s.btn.textContent;
@@ -1164,8 +1173,10 @@
     paintPing(s.out, null);
     try {
       const r = await invoke('cmd_ping', { target });
+      if (!isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
       pingResults.set(target, { ok: true, text: Number(r.rtt_ms).toFixed(1) + ' ms' });
     } catch (err) {
+      if (!isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
       // A short reason inline, the whole of it on hover.
       const msg = String(err);
       const short = msg.length > 60 ? msg.slice(0, 57) + '…' : msg;
@@ -1176,7 +1187,9 @@
       s.btn.disabled = false;
       paintPing(s.out, pingResults.get(target));
       // A ping is a person asking "is it there?" — ask the server too.
-      void refresh({ force: true });
+      if (isPersonalReady() && (!get || get('authEpoch') === epoch)) {
+        void refresh({ force: true });
+      }
     }
   }
 
@@ -1188,8 +1201,10 @@
     // A poll tick never stacks behind a slow ask; a person's change does.
     if (st.inFlight > 0 && !force) return;
     clearTimeout(st.timer);
+    st.timer = null;
     const org = st.org;
     const mine = ++st.seq;
+    const epoch = get ? get('authEpoch') : 0;
     st.inFlight += 1;
     if (opts && opts.loading) $('dv-grid').classList.add('is-loading');
     let page = null;
@@ -1209,8 +1224,8 @@
       st.inFlight -= 1;
       if (st.inFlight === 0) $('dv-grid').classList.remove('is-loading');
     }
-    // Fail closed if we left personal mode, switched org, or a newer ask already answered.
-    if (!isPersonalReady() || org !== st.org || mine < st.applied) return;
+    // Fail closed if we left personal mode, switched account/org, or a newer ask already answered.
+    if (!isPersonalReady() || (get && get('authEpoch') !== epoch) || org !== st.org || mine < st.applied) return;
     st.applied = mine;
     st.lastAskAt = Date.now();
     if (page) {
@@ -1546,6 +1561,7 @@
     if (mapFeed.inFlight > 0 && !force) return;
     const org = st.org;
     const mine = ++mapFeed.seq;
+    const epoch = get ? get('authEpoch') : 0;
     mapFeed.inFlight += 1;
     let page = null;
     try {
@@ -1562,7 +1578,7 @@
     } finally {
       mapFeed.inFlight -= 1;
     }
-    if (!isPersonalReady() || org !== st.org || mine < mapFeed.applied) return;
+    if (!isPersonalReady() || (get && get('authEpoch') !== epoch) || org !== st.org || mine < mapFeed.applied) return;
     mapFeed.applied = mine;
     if (page && Array.isArray(page.items)) {
       mapFeed.rows = page.items;
@@ -1595,39 +1611,111 @@
 
   function clearFetchesAndCaches() {
     clearTimeout(st.timer);
+    st.timer = null;
     clearTimeout(mesh.timer);
+    mesh.timer = null;
+    clearTimeout(searchTimer);
+    searchTimer = null;
     st.applied = ++st.seq;
     mesh.applied = ++mesh.seq;
     mapFeed.applied = ++mapFeed.seq;
     st.lastPage = null;
+    st.lastGoodAt = 0;
+    st.lastAskAt = 0;
+    st.error = null;
+    st.failures = 0;
+    st.mode = 'server';
+    st.org = PRIMARY;
+    st.page = 1;
+    st.q = '';
+    st.nextAt = 0;
+    st.rdpActionError = null;
+    st.viewerNote = null;
     mesh.view = null;
-    mapFeed.rows = null;
+    mesh.error = null;
+    mesh.failures = 0;
+    mesh.lastGoodAt = 0;
+    mesh.lastAskAt = 0;
+    mapFeed.rows = [];
+    mapFeed.lastAskAt = 0;
+    pingResults.clear();
+    closeAllSplitMenus(null);
+    if (grid) grid.render([]);
+    const search = $('dv-search');
+    if (search) search.value = '';
+    setText($('dv-total'), '');
+    setText($('dv-pager-range'), '');
+    const statusNote = $('dv-grid-status');
+    if (statusNote) { setText(statusNote, ''); statusNote.hidden = true; }
+    const errBanner = $('dv-grid-error');
+    if (errBanner) { setText(errBanner, ''); errBanner.hidden = true; }
+    const orgSel = $('dv-org');
+    if (orgSel) {
+      orgSel.dataset.sig = '';
+      hide(orgSel);
+    }
     hide($('dv-mesh-body'));
-    if (networkMap) networkMap.setActive(false);
+    const meshMeta = $('dv-mesh-meta');
+    if (meshMeta) { setText(meshMeta, ''); meshMeta.hidden = true; }
+    const meshNote = $('dv-mesh-note');
+    if (meshNote) setText(meshNote, '');
+    if (networkMap) {
+      if (typeof networkMap.setDevices === 'function') networkMap.setDevices([]);
+      if (typeof networkMap.setMesh === 'function') networkMap.setMesh(null);
+      if (typeof networkMap.resetOrg === 'function') networkMap.resetOrg();
+      networkMap.setActive(false);
+    }
+  }
+
+  function paintGateCopy() {
+    const gate = $('devices-invited-gate');
+    if (!gate) return;
+    const p = gate.querySelector ? gate.querySelector('p') : null;
+    if (p) {
+      p.textContent = invitedOnly()
+        ? t(
+            'dv.invitedGate.body',
+            null,
+            'This device is currently connected through temporary invitation access only. Sign in with your own MeshHarbor account to browse and reach your devices — your existing invitations stay active.',
+          )
+        : t(
+            'dv.signedOutGate.body',
+            null,
+            'Sign in with your MeshHarbor account to browse and reach devices in your private network.',
+          );
+    }
   }
 
   function paint() {
     if (invitedOnly()) {
       clearFetchesAndCaches();
+      paintGateCopy();
       show($('devices-invited-gate'));
       hide($('devices-unavailable'));
       hide($('devices-content'));
       return;
     }
-    hide($('devices-invited-gate'));
     if (!isPersonalReady()) {
       clearFetchesAndCaches();
-      const s = get ? get('status') : null;
-      const dv = get ? get('deviceView') : null;
-      if (s && dv && !dv.available) show($('devices-unavailable'));
-      else hide($('devices-unavailable'));
+      if (isAuthResolved()) {
+        paintGateCopy();
+        show($('devices-invited-gate'));
+      } else {
+        hide($('devices-invited-gate'));
+      }
+      hide($('devices-unavailable'));
       hide($('devices-content'));
       return;
     }
+    hide($('devices-invited-gate'));
     const dv = get('deviceView');
     if (!dv) return;
     if (!dv.available) {
-      // The service is not running: the page has nothing to ask.
+      // The service is not running: stop polling timers and hide stale content.
+      clearTimeout(st.timer);
+      st.timer = null;
+      clearTimeout(mesh.timer);
+      mesh.timer = null;
       show($('devices-unavailable'));
       hide($('devices-content'));
       if (networkMap) networkMap.setActive(false);
@@ -1710,8 +1798,10 @@
     const force = !!(opts && opts.force);
     if (mesh.inFlight > 0 && !force) return;
     clearTimeout(mesh.timer);
+    mesh.timer = null;
     const org = st.org;
     const mine = ++mesh.seq;
+    const epoch = get ? get('authEpoch') : 0;
     mesh.inFlight += 1;
     let view = null;
     let failure = null;
@@ -1722,7 +1812,7 @@
     } finally {
       mesh.inFlight -= 1;
     }
-    if (!isPersonalReady() || org !== st.org || mine < mesh.applied) return;
+    if (!isPersonalReady() || (get && get('authEpoch') !== epoch) || org !== st.org || mine < mesh.applied) return;
     mesh.applied = mine;
     mesh.lastAskAt = Date.now();
     if (view) {
@@ -1945,11 +2035,19 @@
     if (signInOwnBtn) signInOwnBtn.addEventListener('click', () => navigate('onboarding'));
 
     let wasPersonalReady = isPersonalReady();
-    on('status', () => {
+    let seenAuthEpoch = get ? get('authEpoch') : 0;
+    on('identityReset', () => {
+      clearFetchesAndCaches();
+      wasPersonalReady = false;
+    });
+    const handleAuthOrStatus = () => {
       const nowReady = isPersonalReady();
+      const curEpoch = get ? get('authEpoch') : 0;
+      const epochAdvanced = curEpoch !== seenAuthEpoch;
+      seenAuthEpoch = curEpoch;
       if (!nowReady) {
         paint();
-      } else if (!wasPersonalReady) {
+      } else if (!wasPersonalReady || epochAdvanced) {
         const prevSeq = st.seq;
         const prevMeshSeq = mesh.seq;
         paint();
@@ -1959,7 +2057,9 @@
         }
       }
       wasPersonalReady = nowReady;
-    });
+    };
+    on('auth', handleAuthOrStatus);
+    on('status', handleAuthOrStatus);
 
     // The 2 s peer poll: patch the live cells in place; the fallback rows ARE
     // the peers, so those re-derive.

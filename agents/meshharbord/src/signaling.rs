@@ -777,6 +777,23 @@ pub struct OrgCtx {
     /// root daemon's delegated messages are all it serves. No hello, no token
     /// renewal, nothing reported upstream except through the delegation channel.
     pub unenrolled: bool,
+    /// Detected process supervisor (`Supervision::None` in tests or
+    /// unsupervised runs) so planned temporary/standby exits use the
+    /// supervisor-appropriate restart exit code.
+    pub supervision: crate::supervision::Supervision,
+    /// Shared retirement flag (primary enrollment only): once set by
+    /// `retire_primary_runtime`, any mid-setup signaling/overlay work aborts
+    /// and drops its overlay runtime slot instead of recreating it.
+    pub retired: Arc<AtomicBool>,
+    /// Set to `true` ONLY after a live `ServerMsg::OverlayNetmap` frame has
+    /// been received on THIS control connection and applied by the overlay
+    /// runtime (reset to `false` on every connect/disconnect so `AccessReady`
+    /// never accepts a stale cached overlay IP).
+    pub live_netmap_applied: Arc<AtomicBool>,
+    /// Active RC session IDs owned by this signaling loop (primary loop shares
+    /// this set with `DaemonState` so `retire_primary_runtime` disconnects ONLY
+    /// primary RC sessions and leaves surviving secondary org sessions intact).
+    pub active_rc_sessions: Arc<std::sync::Mutex<std::collections::HashSet<bson::oid::ObjectId>>>,
 }
 
 impl OrgCtx {
@@ -791,6 +808,10 @@ impl OrgCtx {
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             unenrolled: false,
+            supervision: crate::supervision::Supervision::None,
+            retired: Arc::new(AtomicBool::new(false)),
+            live_netmap_applied: Arc::new(AtomicBool::new(false)),
+            active_rc_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -807,7 +828,41 @@ impl OrgCtx {
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             unenrolled: false,
+            supervision: crate::supervision::Supervision::None,
+            retired: Arc::new(AtomicBool::new(false)),
+            live_netmap_applied: Arc::new(AtomicBool::new(false)),
+            active_rc_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
+    }
+
+    /// Attach the detected process supervisor so planned standby / promotion
+    /// transitions exit with the supervisor's restart exit code.
+    pub fn with_supervision(mut self, supervision: crate::supervision::Supervision) -> Self {
+        self.supervision = supervision;
+        self
+    }
+
+    /// Share the primary retirement flag with `DaemonState` so mid-setup
+    /// overlay bring-up aborts and drops its slot if retirement fires.
+    pub fn with_retired(mut self, retired: Arc<AtomicBool>) -> Self {
+        self.retired = retired;
+        self
+    }
+
+    /// Share the live post-connect netmap readiness flag with `OrgRuntime`.
+    pub fn with_live_netmap_applied(mut self, live_netmap_applied: Arc<AtomicBool>) -> Self {
+        self.live_netmap_applied = live_netmap_applied;
+        self
+    }
+
+    /// Share the set of active RC session IDs owned by this loop with
+    /// `DaemonState` so primary retirement never disconnects secondary orgs.
+    pub fn with_active_rc_sessions(
+        mut self,
+        active_rc_sessions: Arc<std::sync::Mutex<std::collections::HashSet<bson::oid::ObjectId>>>,
+    ) -> Self {
+        self.active_rc_sessions = active_rc_sessions;
+        self
     }
 
     /// FR-103 — replace the renewal knobs (`run_cmd` passes the
@@ -973,6 +1028,24 @@ impl Drop for ConnectedGuard {
     }
 }
 
+/// P1.8 — RAII guard that resets `live_netmap_applied` to `false` whenever a
+/// new control connection begins AND whenever it exits, so `AccessReady` never
+/// trusts a cached overlay IP or a previous connection's netmap state.
+struct LiveNetmapResetGuard(Arc<AtomicBool>);
+
+impl LiveNetmapResetGuard {
+    fn enter(flag: Arc<AtomicBool>) -> Self {
+        flag.store(false, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for LiveNetmapResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Aborts a task when dropped: ties a helper task (FR-103's renewal) to the
 /// loop that owns it, on every return path.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -980,6 +1053,25 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Exit code after a temporary primary enrollment ends locally (entering
+/// standby or promoting a remaining enrollment): under a known supervisor,
+/// exit with `supervision.restart_exit_code()` so launchd (`KeepAlive{SuccessfulExit:false}`),
+/// systemd, Windows SCM, and macOS supervisor relaunch the daemon cleanly into
+/// standby (or the promoted primary) and keep LocalAPI reachable. Unsupervised
+/// runs exit `0` when entering standby or `75` when another enrollment was promoted.
+fn temporary_primary_end_exit_code(
+    supervision: crate::supervision::Supervision,
+    promoted: bool,
+) -> i32 {
+    if supervision.is_supervised() {
+        supervision.restart_exit_code()
+    } else if promoted {
+        75
+    } else {
+        0
     }
 }
 
@@ -1130,9 +1222,17 @@ pub async fn run(
     // FR-130 P2a — this org's remote-control sessions, owned here and lent to
     // each connection, so a live one can outlive the socket it was built on.
     // Every return below closes it first.
+    let base_end_hook = crate::session_table::real_end_hook(indicator.clone());
+    let tracked_sessions = ctx.active_rc_sessions.clone();
+    let end_hook: crate::session_table::EndHook = Arc::new(move |session_id, end| {
+        if let Ok(mut set) = tracked_sessions.lock() {
+            set.remove(&session_id);
+        }
+        base_end_hook(session_id, end);
+    });
     let mut table: SessionTable = SessionTable::new(
         usize::from(crate::encode::caps::rc_max_sessions()),
-        crate::session_table::real_end_hook(indicator.clone()),
+        end_hook,
     );
     // FR-130 P2b — on a supervised Mac's daemon, the table keeps records of
     // keepable delegated sessions and sends the worker orders through the host.
@@ -1227,7 +1327,7 @@ pub async fn run(
     // so LAN direct paths, MagicDNS, and local SSH interception come up
     // immediately even when the machine starts with no WAN connectivity.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    if !ctx.unenrolled {
+    if !ctx.unenrolled && !ctx.retired.load(Ordering::SeqCst) && !*shutdown.borrow() {
         let (closed_tx, closed_rx) = mpsc::channel(1);
         drop(closed_rx);
         let _ = crate::overlay::seed_from_cache(
@@ -1247,10 +1347,20 @@ pub async fn run(
             },
         )
         .await;
+        if ctx.retired.load(Ordering::SeqCst) || *shutdown.borrow() {
+            crate::overlay::drop_runtime_slot(&cfg.org_runtime_key());
+            table.close_all(ConnExit::Shutdown.label()).await;
+            close_side(&mut side, ConnExit::Shutdown.label()).await;
+            return Ok(());
+        }
     }
     loop {
-        if *shutdown.borrow() {
+        if *shutdown.borrow() || ctx.retired.load(Ordering::SeqCst) {
             info!("shutdown signalled; exiting signaling loop");
+            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+            if ctx.retired.load(Ordering::SeqCst) {
+                crate::overlay::drop_runtime_slot(&cfg.org_runtime_key());
+            }
             table.close_all(ConnExit::Shutdown.label()).await;
             close_side(&mut side, ConnExit::Shutdown.label()).await;
             return Ok(());
@@ -1469,20 +1579,24 @@ pub async fn run(
                                 LocalEnd::Promoted { label } => {
                                     notify::clear_attention();
                                     crate::purge_exit_routes();
+                                    let code = temporary_primary_end_exit_code(ctx.supervision, true);
                                     info!(
                                         %label,
+                                        exit_code = code,
                                         "temporary device: expired offline enrollment rejected (401); restarting with next enrollment as primary"
                                     );
-                                    std::process::exit(75);
+                                    std::process::exit(code);
                                 }
                                 other => {
                                     notify::clear_attention();
                                     crate::purge_exit_routes();
+                                    let code = temporary_primary_end_exit_code(ctx.supervision, false);
                                     info!(
                                         ?other,
-                                        "temporary device: expired offline enrollment rejected (401); signed out cleanly"
+                                        exit_code = code,
+                                        "temporary device: expired offline enrollment rejected (401); restarting into standby"
                                     );
-                                    std::process::exit(0);
+                                    std::process::exit(code);
                                 }
                             }
                         }
@@ -1530,7 +1644,11 @@ pub async fn run(
                     },
                 }
             }
-            Err(ConnectError::FatalGoodbye { reason, message }) => {
+            Err(ConnectError::FatalGoodbye {
+                reason,
+                message,
+                session_token,
+            }) => {
                 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                 {
                     let org_key = cfg.org_runtime_key();
@@ -1543,6 +1661,15 @@ pub async fn run(
                 // primary's overlay owns those routes), no process exit —
                 // the supervisor in `run_cmd` records the terminal error
                 // for the LocalAPI `OrgStatus`.
+                //
+                // P1.2: Use the immutable token that authenticated THIS WS
+                // connection — NEVER re-read mutable `ctx.token.get()`, which
+                // may already hold a replacement credential installed on disk.
+                let live_token = if session_token.is_empty() {
+                    cfg.agent_token.clone()
+                } else {
+                    session_token
+                };
                 if !ctx.is_primary
                     && meshharbor_node_core::device_invite::marker_for(
                         remote_cfg.config_path(),
@@ -1551,11 +1678,14 @@ pub async fn run(
                     )
                     .is_some()
                 {
-                    // A temporary enrollment's planned end: only this org
-                    // leaves the config; the machine's others stay.
-                    match meshharbor_node_core::device_invite::end_enrollment_locally(
+                    // A temporary enrollment's planned end: only retire this
+                    // exact credential under the config lock so a concurrent
+                    // re-enrollment or token rotation is never clobbered.
+                    match meshharbor_node_core::device_invite::retire_matching_enrollment_locally(
                         remote_cfg.config_path(),
                         &cfg.agent_id,
+                        &cfg.server_url,
+                        &live_token,
                     ) {
                         Ok(done) => info!(org = %ctx.label, ?done, ?reason,
                             "temporary device: this organization's access ended"),
@@ -1584,11 +1714,19 @@ pub async fn run(
                     close_side(&mut side, "loop_ended").await;
                     return Err(gone.into());
                 }
+                // Coordinate with any in-flight LocalAPI `LeaveInvite` RPC: the
+                // server sends `Goodbye` before replying to `POST /leave`, so
+                // wait briefly for the RPC to finish and flush its reply onto
+                // the LocalAPI pipe/socket before this process exits.
+                crate::localapi_state::wait_for_inflight_leave_rpc(Duration::from_millis(1500))
+                    .await;
                 // Temporary devices: the server removing a temporary device
                 // is the planned end of its access (the deadline, a
-                // revocation, a leave) — not a fault for anyone to fix. Set
-                // the enrollment aside and stop cleanly; nothing restarts a
-                // clean exit, and the machine is simply not signed in.
+                // revocation, a leave) — not a fault for anyone to fix.
+                // Retire ONLY if disk still holds this exact credential under
+                // the config lock (never overwrite a newer enrollment with a
+                // stale in-memory `cfg`), then exit with the supervisor-aware
+                // restart code.
                 if meshharbor_node_core::device_invite::marker_for(
                     remote_cfg.config_path(),
                     &cfg.agent_id,
@@ -1597,35 +1735,76 @@ pub async fn run(
                 .is_some()
                 {
                     use meshharbor_node_core::device_invite::LocalEnd;
-                    let done = meshharbor_node_core::device_invite::end_enrollment_locally(
-                        remote_cfg.config_path(),
-                        &cfg.agent_id,
-                    );
+                    let done =
+                        meshharbor_node_core::device_invite::retire_matching_enrollment_locally(
+                            remote_cfg.config_path(),
+                            &cfg.agent_id,
+                            &cfg.server_url,
+                            &live_token,
+                        );
                     notify::clear_attention();
                     crate::purge_exit_routes();
+                    let promoted = match &done {
+                        Ok(LocalEnd::Promoted { .. }) => true,
+                        Ok(LocalEnd::NotFound) => crate::config::read_if_present(
+                            &remote_cfg.config_path().to_path_buf(),
+                        )
+                        .is_some_and(|disk_cfg| !disk_cfg.is_standby()),
+                        _ => false,
+                    };
+                    let code = temporary_primary_end_exit_code(ctx.supervision, promoted);
                     match done {
-                        // Another enrollment took the primary's place: exit
-                        // as a failure so the service manager starts the
-                        // daemon again, running it.
                         Ok(LocalEnd::Promoted { label }) => {
-                            info!(%label, ?reason,
-                                "temporary device: this organization's access ended; restarting with the next enrollment as primary");
-                            std::process::exit(75);
+                            info!(
+                                %label,
+                                ?reason,
+                                exit_code = code,
+                                "temporary device: this organization's access ended; restarting with the next enrollment as primary"
+                            );
                         }
+                        Ok(LocalEnd::NotFound) => info!(
+                            ?reason,
+                            promoted,
+                            exit_code = code,
+                            "temporary device: disk config already changed before Goodbye; preserving newer config and restarting cleanly"
+                        ),
                         Ok(done) => info!(
                             ?done,
                             ?reason,
-                            "temporary device: access ended; this machine is no longer signed in"
+                            exit_code = code,
+                            "temporary device: access ended; transitioning to standby"
                         ),
                         Err(e) => {
-                            warn!(error = %e, "temporary device: could not set the enrollment aside");
-                            // Never leave an ended enrollment to be run again.
-                            let _ = meshharbor_node_core::device_invite::end_locally(
-                                remote_cfg.config_path(),
+                            warn!(
+                                error = %e,
+                                "temporary device: exact-credential retirement failed on Goodbye; preserving disk config"
                             );
                         }
                     }
-                    std::process::exit(0);
+                    std::process::exit(code);
+                }
+                // Race guard: if `LeaveInvite`, `SignOutPersonal`, or a
+                // concurrent re-enrollment already retired or replaced this
+                // primary on disk before this `Goodbye` frame was processed,
+                // DO NOT raise a fatal-goodbye sentinel or exit 7 — restart
+                // cleanly via the supervisor.
+                if let Some(disk_cfg) =
+                    crate::config::read_if_present(&remote_cfg.config_path().to_path_buf())
+                    && (disk_cfg.is_standby()
+                        || disk_cfg.agent_id != cfg.agent_id
+                        || disk_cfg.agent_token != live_token)
+                {
+                    notify::clear_attention();
+                    crate::purge_exit_routes();
+                    let promoted = !disk_cfg.is_standby();
+                    let code = temporary_primary_end_exit_code(ctx.supervision, promoted);
+                    info!(
+                        ?reason,
+                        standby = disk_cfg.is_standby(),
+                        exit_code = code,
+                        "primary enrollment already retired or replaced locally before Goodbye; restarting cleanly"
+                    );
+                    std::process::exit(code);
                 }
                 // rc.53: server told us to stop reconnecting. The
                 // teardown of in-flight peers already ran in the
@@ -2003,6 +2182,8 @@ enum ConnectError {
     FatalGoodbye {
         reason: AgentCloseReason,
         message: String,
+        /// Exact token that authenticated the WS session receiving `Goodbye`.
+        session_token: String,
     },
     /// rc.53: server told us a newer WS connection displaced us
     /// (duplicate-instance duel). The outer loop backs off ≥60 s on
@@ -2206,7 +2387,15 @@ async fn connect_once(
     // one pod (the rc-hub is pod-local). Server validates it against
     // the JWT's tenant claim; pre-S6 servers just ignore the param.
     // FR-103 — the token as of THIS connect, never the startup copy.
+    // P1.2 — captured once per connection and threaded into FatalGoodbye so
+    // retirement compares against the exact token this socket authenticated with.
     let token = ctx.token.get();
+    // P1.8 — reset live post-connect netmap readiness on connect AND on every
+    // exit of this connection so AccessReady never trusts a stale cached IP.
+    let _live_netmap_guard = LiveNetmapResetGuard::enter(ctx.live_netmap_applied.clone());
+    if ctx.retired.load(Ordering::SeqCst) || *shutdown.borrow() {
+        return Ok(());
+    }
     let url = format!(
         "{}?token={}&role=agent&tid={}",
         cfg.ws_url(),
@@ -2241,8 +2430,17 @@ async fn connect_once(
         // FR-130 — the dial (FR-128's ladder of paths to the centre
         // included) serves what the last connection kept meanwhile.
         let dial = dial_centre(ctx, cfg, &url);
-        let (ws, response) =
-            match serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await {
+        let dial_res = {
+            let mut dial_shutdown = shutdown.clone();
+            tokio::select! {
+                res = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator) => Some(res),
+                _ = wait_shutdown(&mut dial_shutdown) => None,
+            }
+        };
+        let Some(dial_res) = dial_res else {
+            return Ok(());
+        };
+        let (ws, response) = match dial_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => {
                     if let tokio_tungstenite::tungstenite::Error::Http(ref resp) = e
@@ -2287,6 +2485,9 @@ async fn connect_once(
     // the pump already counts: name it, so a stall here is not blamed on the
     // select loop. Dropped where the loop starts; its arms name their own.
     let setup_stage = watchdog::enter(ctx.pump, "setup");
+    if ctx.retired.load(Ordering::SeqCst) || *shutdown.borrow() {
+        return Ok(());
+    }
     // Unification P1 — mark the daemon connected for the LocalAPI; the guard
     // clears it on every return path (like `_pump_guard`). Sentinel clearing
     // is primary-only (see `ConnectedGuard::mark`).
@@ -2561,9 +2762,16 @@ async fn connect_once(
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     watchdog::stage(ctx.pump, "setup.overlay");
     // FR-43 P3 — never in an unenrolled worker: the mesh is the root daemon's.
+    // P1.1 — never start or retain the overlay runtime once this enrollment
+    // has been retired (or shutdown was signalled) during setup.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     let mut overlay_evt_tx = if ctx.unenrolled {
         None
+    } else if ctx.retired.load(Ordering::SeqCst) || *shutdown.borrow() {
+        crate::overlay::drop_runtime_slot(&cfg.org_runtime_key());
+        peers.end_connection(ConnExit::Shutdown).await;
+        close_side(side, ConnExit::Shutdown.label()).await;
+        return Ok(());
     } else {
         let start = crate::overlay::maybe_start(
             cfg,
@@ -2585,7 +2793,19 @@ async fn connect_once(
         // FR-130 P2a-2 (L8) — a re-attach to a persistent runtime awaits that
         // runtime's event channel, unbounded, so what the last connection
         // kept is served meanwhile, as at the dial.
-        serving_kept(start, peers, side, kill_rx, idle_rx, &indicator).await
+        let mut setup_shutdown = shutdown.clone();
+        let started = tokio::select! {
+            tx = serving_kept(start, peers, side, kill_rx, idle_rx, &indicator) => Some(tx),
+            _ = wait_shutdown(&mut setup_shutdown) => None,
+        };
+        if started.is_none() || ctx.retired.load(Ordering::SeqCst) || *shutdown.borrow() {
+            drop(started);
+            crate::overlay::drop_runtime_slot(&cfg.org_runtime_key());
+            peers.end_connection(ConnExit::Shutdown).await;
+            close_side(side, ConnExit::Shutdown.label()).await;
+            return Ok(());
+        }
+        started.flatten()
     };
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     watchdog::stage(ctx.pump, "setup");
@@ -2785,8 +3005,18 @@ async fn connect_once(
 
     // #2551 — setup is done: from here each arm names its own stage.
     drop(setup_stage);
+    // P1.8 — armed right before forwarding a live `ServerMsg::OverlayNetmap` to
+    // the overlay runtime; resolves once `OverlayRuntime` publishes a fresh
+    // post-netmap `OverlayView` with `self_ip.is_some()`.
+    let mut pending_live_netmap_rx: Option<watch::Receiver<OverlayView>> = None;
     loop {
         tokio::select! {
+            applied = wait_live_netmap_applied(&mut pending_live_netmap_rx) => {
+                if applied && !ctx.retired.load(Ordering::SeqCst) {
+                    ctx.live_netmap_applied.store(true, Ordering::SeqCst);
+                    pending_live_netmap_rx = None;
+                }
+            }
             _ = entry_back.notified() => {
                 return Err(ConnectError::Transient(anyhow::anyhow!(
                     "management path: moving back onto an entry"
@@ -2819,7 +3049,7 @@ async fn connect_once(
             }
             _ = wait_overlay_immediate_respawn(&org_key, &overlay_evt_tx) => {
                 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-                {
+                if !ctx.retired.load(Ordering::SeqCst) && !*shutdown.borrow() {
                     let _stage = watchdog::enter(ctx.pump, "overlay.fallback_respawn");
                     warn!(
                         "overlay runtime exited after latching Windows netstack fallback — rebuilding immediately"
@@ -2838,10 +3068,14 @@ async fn connect_once(
                                 indicator: indicator.clone(),
                             },
                             activity: crate::ssh::ActivitySink::new(cfg, outbound_tx.clone()),
-                lifecycle: Some(crate::ssh::ActivitySink::always(outbound_tx.clone())),
+                            lifecycle: Some(crate::ssh::ActivitySink::always(outbound_tx.clone())),
                         },
                     )
                     .await;
+                    if ctx.retired.load(Ordering::SeqCst) || *shutdown.borrow() {
+                        overlay_evt_tx = None;
+                        crate::overlay::drop_runtime_slot(&cfg.org_runtime_key());
+                    }
                 }
             }
             _ = shutdown.changed() => {
@@ -2851,6 +3085,11 @@ async fn connect_once(
                     info!("shutdown signalled; closing ws");
                     if ctx.is_primary {
                         crate::mgmt_entry::stop();
+                    }
+                    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                    if ctx.retired.load(Ordering::SeqCst) {
+                        overlay_evt_tx = None;
+                        crate::overlay::drop_runtime_slot(&cfg.org_runtime_key());
                     }
                     // FR-141 — persist short-lived sealed continuity records for
                     // live non-external RC sessions and announce the graceful
@@ -2893,10 +3132,13 @@ async fn connect_once(
                 // `should_poll_start` handles both a closed channel (`Some(true)`)
                 // and a backoff-suppressed `None` once the retry window expires.
                 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-                if crate::overlay_supervision::should_poll_start(
-                    cfg,
-                    overlay_evt_tx.as_ref().map(|t| t.is_closed()),
-                ) {
+                if !ctx.retired.load(Ordering::SeqCst)
+                    && !*shutdown.borrow()
+                    && crate::overlay_supervision::should_poll_start(
+                        cfg,
+                        overlay_evt_tx.as_ref().map(|t| t.is_closed()),
+                    )
+                {
                     warn!(
                         "overlay runtime exited or backoff expired — respawning now \
                          instead of waiting for the next reconnect"
@@ -2915,10 +3157,14 @@ async fn connect_once(
                                 indicator: indicator.clone(),
                             },
                             activity: crate::ssh::ActivitySink::new(cfg, outbound_tx.clone()),
-                lifecycle: Some(crate::ssh::ActivitySink::always(outbound_tx.clone())),
+                            lifecycle: Some(crate::ssh::ActivitySink::always(outbound_tx.clone())),
                         },
                     )
                     .await;
+                    if ctx.retired.load(Ordering::SeqCst) || *shutdown.borrow() {
+                        overlay_evt_tx = None;
+                        crate::overlay::drop_runtime_slot(&cfg.org_runtime_key());
+                    }
                 }
                 let wall_gap = skew_wall.elapsed().unwrap_or_default();
                 let mono_gap = skew_mono.elapsed();
@@ -3875,10 +4121,20 @@ async fn connect_once(
                             }
                             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                             let parsed = match &overlay_evt_tx {
-                                Some(tx) => match crate::overlay::intercept(tx, parsed, ctx.is_primary, &cfg.agent_id, &cfg.tenant_id) {
-                                    Some(p) => p,
-                                    None => continue,
-                                },
+                                Some(tx) => {
+                                    if matches!(parsed, ServerMsg::OverlayNetmap { .. })
+                                        && !ctx.live_netmap_applied.load(Ordering::SeqCst)
+                                        && pending_live_netmap_rx.is_none()
+                                    {
+                                        let mut rx = overlay_view_tx.subscribe();
+                                        rx.borrow_and_update();
+                                        pending_live_netmap_rx = Some(rx);
+                                    }
+                                    match crate::overlay::intercept(tx, parsed, ctx.is_primary, &cfg.agent_id, &cfg.tenant_id) {
+                                        Some(p) => p,
+                                        None => continue,
+                                    }
+                                }
                                 None => parsed,
                             };
                             // P3b-2 PR-C: route client-bound tunnel replies to
@@ -3892,7 +4148,7 @@ async fn connect_once(
                                 Some(p) => p,
                                 None => continue,
                             };
-                            handle_server_msg(
+                            match handle_server_msg(
                                 ctx,
                                 &cfg.tenant_id,
                                 &mut ws,
@@ -3928,7 +4184,22 @@ async fn connect_once(
                                 None,
                                 carrier_ready_tx,
                             )
-                            .await?;
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(ConnectError::FatalGoodbye {
+                                    reason,
+                                    message,
+                                    ..
+                                }) => {
+                                    return Err(ConnectError::FatalGoodbye {
+                                        reason,
+                                        message,
+                                        session_token: token.clone(),
+                                    });
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                         // A parse failure has TWO causes that this arm used to
                         // report as one, and the difference is the difference
@@ -5950,6 +6221,9 @@ async fn handle_server_msg(
             // banner, and LocalAPI session registry publication.
             if !silent_monitor {
                 crate::lock_on_end::set_session_ask(session_id, lock_ask);
+                if let Ok(mut set) = ctx.active_rc_sessions.lock() {
+                    set.insert(session_id);
+                }
                 indicator.show_session_full(
                     session_id,
                     banner_name,
@@ -5978,6 +6252,9 @@ async fn handle_server_msg(
                 // FR-99 P3: a session that never went live has no say in
                 // locking the screen.
                 crate::lock_on_end::session_aborted(session_id);
+                if let Ok(mut set) = ctx.active_rc_sessions.lock() {
+                    set.remove(&session_id);
+                }
                 indicator.hide_session(session_id.to_hex());
                 close_within_budget(peer.close(), session_id, "answer_send_failed").await;
                 return Err(ConnectError::Transient(e.context("sending answer")));
@@ -6183,7 +6460,11 @@ async fn handle_server_msg(
                         crate::overlay_cache::delete_cache(remote_cfg.config_path(), &org_key);
                         crate::overlay::drop_runtime_slot(&org_key);
                     }
-                    Err(ConnectError::FatalGoodbye { reason, message })
+                    Err(ConnectError::FatalGoodbye {
+                        reason,
+                        message,
+                        session_token: String::new(),
+                    })
                 }
                 AgentCloseReason::ReplacedByNewerConnection => {
                     Err(ConnectError::ReplacedByNewer { message })
@@ -8520,6 +8801,32 @@ async fn wait_overlay_immediate_respawn(_tenant_id: &str, _evt_tx: &Option<()>) 
     std::future::pending::<()>().await;
 }
 
+/// Resolves as soon as the shutdown/retirement watch becomes `true` (or its
+/// sender drops), allowing mid-setup dials and overlay bring-up to abort
+/// immediately without waiting for timeouts.
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// P1.8 — resolves `true` once `OverlayRuntime` publishes a fresh `OverlayView`
+/// carrying `self_ip: Some(...)` after receiving a live `ServerMsg::OverlayNetmap`.
+async fn wait_live_netmap_applied(rx: &mut Option<watch::Receiver<OverlayView>>) -> bool {
+    match rx.as_mut() {
+        Some(r) => match r.changed().await {
+            Ok(()) => r.borrow().self_ip.is_some(),
+            Err(_) => {
+                *rx = None;
+                false
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
 fn sas_advertised() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -10336,5 +10643,146 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn temporary_primary_end_exit_code_restarts_supervised_daemons_into_standby() {
+        use crate::supervision::{Supervision, SystemdUnit};
+        use crate::watchdog::RESTART_REQUESTED_EXIT_CODE;
+
+        // launchd KeepAlive{SuccessfulExit:false} MUST see non-zero to respawn into standby!
+        assert_eq!(
+            temporary_primary_end_exit_code(Supervision::Launchd, false),
+            RESTART_REQUESTED_EXIT_CODE
+        );
+        assert_eq!(
+            temporary_primary_end_exit_code(Supervision::Launchd, true),
+            RESTART_REQUESTED_EXIT_CODE
+        );
+        assert_eq!(
+            temporary_primary_end_exit_code(
+                Supervision::Systemd(SystemdUnit {
+                    name: "meshharbor.service",
+                    user: true,
+                }),
+                false
+            ),
+            RESTART_REQUESTED_EXIT_CODE
+        );
+        assert_eq!(
+            temporary_primary_end_exit_code(Supervision::MacosSupervisor, false),
+            RESTART_REQUESTED_EXIT_CODE
+        );
+        assert_eq!(
+            temporary_primary_end_exit_code(Supervision::WindowsTask, false),
+            RESTART_REQUESTED_EXIT_CODE
+        );
+        // Windows SCM respawns immediately with no backoff on exit 0.
+        assert_eq!(
+            temporary_primary_end_exit_code(Supervision::WindowsScm, false),
+            0
+        );
+        assert_eq!(
+            temporary_primary_end_exit_code(Supervision::WindowsScm, true),
+            0
+        );
+        // Unsupervised runs exit 0 on standby and 75 on promotion.
+        assert_eq!(temporary_primary_end_exit_code(Supervision::None, false), 0);
+        assert_eq!(temporary_primary_end_exit_code(Supervision::None, true), 75);
+    }
+
+    #[tokio::test]
+    async fn live_netmap_waiter_ignores_cached_view_until_post_netmap_publish_and_resets_on_drop() {
+        let live_flag = Arc::new(AtomicBool::new(true));
+        let (view_tx, _view_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.2".into()), // seeded from local cache BEFORE live netmap!
+            ..Default::default()
+        });
+        {
+            let _guard = LiveNetmapResetGuard::enter(live_flag.clone());
+            assert!(
+                !live_flag.load(Ordering::SeqCst),
+                "entering a new connection must reset live_netmap_applied to false"
+            );
+
+            // Subscribe and mark the cached view seen right before forwarding live OverlayNetmap.
+            let mut sub = view_tx.subscribe();
+            sub.borrow_and_update();
+            let mut pending = Some(sub);
+
+            // Must NOT resolve on the cached view alone!
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(20),
+                    wait_live_netmap_applied(&mut pending),
+                )
+                .await
+                .is_err(),
+                "cached overlay IP must not mark live_netmap_applied"
+            );
+
+            // OverlayRuntime applies the live netmap and publishes a fresh OverlayView.
+            view_tx.send_replace(OverlayView {
+                self_ip: Some("100.64.0.2".into()),
+                ..Default::default()
+            });
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    wait_live_netmap_applied(&mut pending),
+                )
+                .await
+                .unwrap(),
+                "fresh post-netmap view publish must resolve waiter"
+            );
+            live_flag.store(true, Ordering::SeqCst);
+            assert!(live_flag.load(Ordering::SeqCst));
+        }
+        assert!(
+            !live_flag.load(Ordering::SeqCst),
+            "dropping connection guard must reset live_netmap_applied to false"
+        );
+    }
+
+    #[test]
+    fn fatal_goodbye_captures_immutable_session_token_not_mutated_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Connection started with `tok-old`, then another process installed
+        // a replacement credential (`tok-new`) on disk AND refreshed `ctx.token`.
+        let slot = crate::token_slot::TokenSlot::new("tok-old");
+        let captured_session_token = slot.get();
+        slot.set("tok-new".into());
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = "https://app.example.com".into();
+        cfg.tenant_id = "tid-1".into();
+        cfg.agent_id = "aid-same".into();
+        cfg.agent_token = "tok-new".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let err = ConnectError::FatalGoodbye {
+            reason: AgentCloseReason::AgentDeleted,
+            message: "removed".into(),
+            session_token: captured_session_token,
+        };
+        let ConnectError::FatalGoodbye { session_token, .. } = err else {
+            unreachable!();
+        };
+        assert_eq!(session_token, "tok-old");
+        assert_eq!(slot.get(), "tok-new");
+
+        // Exact-credential retirement using `session_token` MUST NOT touch the replacement!
+        let done = meshharbor_node_core::device_invite::retire_matching_enrollment_locally(
+            &cfg_path,
+            &cfg.agent_id,
+            &cfg.server_url,
+            &session_token,
+        )
+        .unwrap();
+        assert_eq!(done, meshharbor_node_core::device_invite::LocalEnd::NotFound);
+        let still_new = crate::config::load(&cfg_path).unwrap();
+        assert_eq!(still_new.agent_token, "tok-new");
     }
 }

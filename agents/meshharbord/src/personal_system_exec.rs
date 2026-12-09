@@ -73,6 +73,12 @@ fn resolve_personal_machine_id_and_identity<'a>(
             })
         });
 
+    let target_tenant = (!enrollment_token.trim().is_empty())
+        .then(|| crate::enrollment::enrollment_token_tenant_id(enrollment_token))
+        .flatten();
+    let target_server = target_tenant
+        .as_ref()
+        .map(|_| device_invite::base(server_url).to_ascii_lowercase());
     let mut temp_mids: HashSet<&str> = HashSet::new();
     for (cfg_opt, markers) in [(existing_sys, sys_markers), (seed_cfg, seed_markers)] {
         if let Some(cfg) = cfg_opt {
@@ -80,11 +86,23 @@ fn resolve_personal_machine_id_and_identity<'a>(
                 temp_mids.insert(cfg.machine_id.as_str());
             }
             for o in &cfg.orgs {
-                if is_marked_temporary(markers, &o.agent_id, false)
-                    && let Some(mid) = o.machine_id.as_deref()
+                if !is_marked_temporary(markers, &o.agent_id, false) {
+                    continue;
+                }
+                if let Some(mid) = o.machine_id.as_deref()
                     && !mid.is_empty()
                 {
                     temp_mids.insert(mid);
+                } else if let (Some(tenant), Some(srv)) =
+                    (target_tenant.as_deref(), target_server.as_deref())
+                    && o.tenant_id == tenant
+                    && device_invite::base(&o.server_url).to_ascii_lowercase() == srv
+                    && !cfg.machine_id.is_empty()
+                {
+                    // A temporary secondary org without its own `machine_id` shares
+                    // `cfg.machine_id` on the server; avoid colliding when enrolling
+                    // a separate permanent identity into that same (server, tenant).
+                    temp_mids.insert(cfg.machine_id.as_str());
                 }
             }
         }
@@ -416,6 +434,7 @@ fn same_org_identity(server_a: &str, tenant_a: &str, server_b: &str, tenant_b: &
 
 /// Candidate enrollment extracted from a per-user `AgentConfig` snapshot.
 struct SeedCandidate {
+    from_primary: bool,
     label_hint: Option<String>,
     entry: crate::config::OrgEntry,
     marker: Option<device_invite::TemporaryInfo>,
@@ -441,6 +460,7 @@ fn candidates_from_user_config(
             crate::config::OrgOverlayMode::Off
         };
         out.push(SeedCandidate {
+            from_primary: true,
             label_hint: None,
             entry: crate::config::OrgEntry {
                 label: String::new(),
@@ -476,6 +496,7 @@ fn candidates_from_user_config(
         let marker = seed_markers.get(&org.agent_id).cloned();
         let hint = Some(org.label.clone());
         out.push(SeedCandidate {
+            from_primary: false,
             label_hint: hint,
             entry: org,
             marker,
@@ -547,10 +568,13 @@ fn fold_seeded_user_config(
         // A temporary invitation and a personal/permanent enrollment (or two
         // distinct temporary invitations) coexist cleanly in the same org;
         // only two conflicting permanent enrollments in the same org bail.
-        // For a non-temporary candidate, inspect ALL non-temporary enrollments
-        // in `sys_cfg` (both primary and every `sys_cfg.orgs` entry), so a
-        // temporary primary in the same org never masks a permanent secondary.
+        // When `replace == true`, a non-temporary per-user primary is being
+        // explicitly replaced by `fresh_cfg`, so never preserve it as a
+        // lingering secondary org.
         if cand.marker.is_none() {
+            if replace && cand.from_primary {
+                continue;
+            }
             let refreshed_by_login = same_org_identity(
                 &cand.entry.server_url,
                 &cand.entry.tenant_id,
@@ -558,20 +582,22 @@ fn fold_seeded_user_config(
                 &fresh_cfg.tenant_id,
             );
             let mut skipped_as_refreshed = false;
-            let sys_entries = std::iter::once((
-                true,
-                sys_cfg.server_url.as_str(),
-                sys_cfg.tenant_id.as_str(),
-                sys_cfg.agent_id.as_str(),
-            ))
-            .chain(sys_cfg.orgs.iter().map(|o| {
-                (
-                    false,
-                    o.server_url.as_str(),
-                    o.tenant_id.as_str(),
-                    o.agent_id.as_str(),
-                )
-            }));
+            let sys_entries = (!sys_cfg.agent_token.trim().is_empty())
+                .then_some((
+                    true,
+                    sys_cfg.server_url.as_str(),
+                    sys_cfg.tenant_id.as_str(),
+                    sys_cfg.agent_id.as_str(),
+                ))
+                .into_iter()
+                .chain(sys_cfg.orgs.iter().map(|o| {
+                    (
+                        false,
+                        o.server_url.as_str(),
+                        o.tenant_id.as_str(),
+                        o.agent_id.as_str(),
+                    )
+                }));
             for (is_sys_primary, s_url, s_tid, s_aid) in sys_entries {
                 if !same_org_identity(s_url, s_tid, &cand.entry.server_url, &cand.entry.tenant_id) {
                     continue;
@@ -579,21 +605,19 @@ fn fold_seeded_user_config(
                 if is_marked_temporary(&sys_markers, s_aid, is_sys_primary) {
                     continue;
                 }
-                if refreshed_by_login {
+                if refreshed_by_login || (replace && is_sys_primary) {
                     skipped_as_refreshed = true;
                     break;
                 }
-                if !(replace && is_sys_primary) {
-                    bail!(
-                        "per-user config holds a distinct enrollment ({}) for {} (tenant {}) \
-                         while system config already holds ({}); refusing to retire per-user \
-                         credentials automatically",
-                        cand.entry.agent_id,
-                        cand.entry.server_url,
-                        cand.entry.tenant_id,
-                        s_aid
-                    );
-                }
+                bail!(
+                    "per-user config holds a distinct enrollment ({}) for {} (tenant {}) \
+                     while system config already holds ({}); refusing to retire per-user \
+                     credentials automatically",
+                    cand.entry.agent_id,
+                    cand.entry.server_url,
+                    cand.entry.tenant_id,
+                    s_aid
+                );
             }
             if skipped_as_refreshed {
                 continue;
@@ -1851,14 +1875,30 @@ fn merge_and_promote_personal_enrollment(
 
     let markers = device_invite::read_markers(target_path);
     let old_primary = existing.as_ref().map(|c| c.agent_id.clone());
+    let old_primary_org = existing
+        .as_ref()
+        .filter(|c| !c.agent_token.trim().is_empty())
+        .map(|c| (c.server_url.clone(), c.tenant_id.clone()));
+    let primary_empty = existing
+        .as_ref()
+        .is_some_and(|c| c.agent_token.trim().is_empty());
     let primary_was_invited = !replace
+        && !primary_empty
         && old_primary.as_ref().is_some_and(|id| {
             markers.contains_key(id) || markers.contains_key(device_invite::PRIMARY_KEY)
         });
 
+    let effective_replace = replace || primary_empty;
     let (mut cfg, outcome) =
-        crate::enrollment::apply_enrollment(existing, fresh_cfg, None, replace)
+        crate::enrollment::apply_enrollment(existing, fresh_cfg, None, effective_replace)
             .context("merging system enrollment")?;
+
+    if let Some((old_server, old_tenant)) = old_primary_org.as_ref()
+        && !same_org_identity(old_server, old_tenant, &cfg.server_url, &cfg.tenant_id)
+    {
+        cfg.name_sync = None;
+        cfg.overlay_exit_node = None;
+    }
 
     crate::org_join::apply_overlay_flag(&mut cfg, &outcome);
 
@@ -2610,5 +2650,148 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&user_dir);
+    }
+
+    #[test]
+    fn resolve_personal_machine_id_guards_against_inherited_none_temp_secondary() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+
+        let mut existing = mk_cfg("https://mh.example", "tid-other", "aid-other", "my-box");
+        existing.machine_id = "mid-shared-inherited".into();
+        existing.orgs.push(crate::config::OrgEntry {
+            label: "temp-same-org".into(),
+            server_url: "https://mh.example".into(),
+            ws_url: None,
+            agent_token: "tok-temp".into(),
+            agent_id: "aid-temp-sec".into(),
+            tenant_id: "tid-target".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(10810),
+            machine_id: None, // inherits existing.machine_id on the server!
+        });
+        let sys_markers = device_invite::parse_markers_strict(
+            r#"{"enrollments":{"aid-temp-sec":{"access_until_ms":4102444800000,"inviter":"Prof"}}}"#,
+        )
+        .unwrap();
+
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"tenant_id":"tid-target"}"#);
+        let tok = format!("hdr.{payload}.sig");
+
+        let (mid, existing_id) = resolve_personal_machine_id_and_identity(
+            &target,
+            "https://mh.example",
+            &tok,
+            Some(&existing),
+            &sys_markers,
+            None,
+            &BTreeMap::new(),
+        );
+        assert!(existing_id.is_none());
+        assert_ne!(
+            mid, "mid-shared-inherited",
+            "must NOT reuse machine_id inherited by a same-org temporary secondary (machine_id = None)"
+        );
+    }
+
+    #[test]
+    fn replace_true_retires_per_user_personal_primary_and_clears_org_scoped_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+
+        let mut sys_cfg = mk_cfg("https://mh.example", "tid-old", "aid-sys-old", "my-box");
+        sys_cfg.overlay_exit_node = Some("old-exit-peer".into());
+        sys_cfg.name_sync = Some(crate::config::DeviceNameJournal {
+            server_url: sys_cfg.server_url.clone(),
+            tenant_id: sys_cfg.tenant_id.clone(),
+            agent_id: sys_cfg.agent_id.clone(),
+            revision: Some("5".into()),
+            canonical_name: Some("my-box".into()),
+            error: None,
+            pending: None,
+        });
+        crate::config::save(&target, &sys_cfg).unwrap();
+
+        // Per-user config holds an older personal primary + a temporary secondary invite.
+        let mut user_cfg = mk_cfg("https://mh.example", "tid-old-user", "aid-user-old", "my-box");
+        user_cfg.orgs.push(crate::config::OrgEntry {
+            label: "lab-invite".into(),
+            server_url: "https://mh.example".into(),
+            ws_url: None,
+            agent_token: "tok-temp".into(),
+            agent_id: "aid-temp".into(),
+            tenant_id: "tid-temp".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Netstack,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: Some(10820),
+            machine_id: Some("mid-temp".into()),
+        });
+        let seed_markers = device_invite::parse_markers_strict(
+            r#"{"enrollments":{"aid-temp":{"access_until_ms":4102444800000,"inviter":"Prof"}}}"#,
+        )
+        .unwrap();
+
+        let fresh = mk_cfg("https://mh.example", "tid-new", "aid-new", "my-box");
+        let combined = fold_seeded_user_config(
+            &target,
+            Some(sys_cfg),
+            Some(user_cfg),
+            &seed_markers,
+            &fresh,
+            true,
+        )
+        .unwrap();
+        let (merged, outcome) =
+            merge_and_promote_personal_enrollment(&target, combined, fresh, true).unwrap();
+
+        assert_eq!(outcome, crate::enrollment::EnrollOutcome::ReplacedPrimary);
+        assert_eq!(merged.agent_id, "aid-new");
+        assert_eq!(merged.tenant_id, "tid-new");
+        assert!(merged.name_sync.is_none());
+        assert!(merged.overlay_exit_node.is_none());
+        assert_eq!(
+            merged.orgs.len(),
+            1,
+            "only the temporary invitation should remain in [[orgs]]; old personal primary must be retired: {:?}",
+            merged.orgs.iter().map(|o| &o.agent_id).collect::<Vec<_>>()
+        );
+        assert_eq!(merged.orgs[0].agent_id, "aid-temp");
+    }
+
+    #[test]
+    fn personal_enrollment_from_standby_system_config_becomes_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+
+        let mut standby = mk_cfg("https://mh.example", "tid-old", "aid-old", "my-box");
+        standby.protected = true;
+        standby.clear_for_standby();
+        assert!(standby.is_standby());
+        crate::config::save_without_prev(&target, &standby).unwrap();
+
+        let fresh = mk_cfg("https://mh.example", "tid-fresh", "aid-fresh", "my-box");
+        let (merged, _outcome) =
+            merge_and_promote_personal_enrollment(&target, Some(standby), fresh, false).unwrap();
+
+        assert!(!merged.is_standby());
+        assert_eq!(merged.agent_id, "aid-fresh");
+        assert_eq!(merged.tenant_id, "tid-fresh");
+        assert!(merged.orgs.is_empty());
+        assert!(merged.protected, "machine-local protection must survive standby->enrolled");
+        assert!(merged.overlay_enabled);
     }
 }

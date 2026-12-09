@@ -3853,8 +3853,65 @@ pub fn unenrolled() -> Result<AgentConfig> {
 
 /// Sibling copy of the last config that both saved AND parsed, kept so an
 /// unreadable live file can be recovered without re-enrolling the host.
-fn prev_path(path: &std::path::Path) -> PathBuf {
+pub fn prev_path(path: &std::path::Path) -> PathBuf {
     path.with_extension("toml.prev")
+}
+
+/// Durable removal of the sibling `.prev` recovery file so retired credentials
+/// can never be resurrected by [`load`]. Returns `Ok(())` if `.prev` was
+/// removed or did not exist; returns `Err` on any other I/O error (including
+/// parent directory open or `sync_all` failure on Unix) so callers never
+/// silently commit a retirement without durable backup invalidation.
+pub fn remove_prev(path: &std::path::Path) -> Result<()> {
+    remove_prev_with_sync(path, sync_parent_dir)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &std::path::Path) -> std::io::Result<()> {
+    let dir = std::fs::File::open(parent)?;
+    dir.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn remove_prev_with_sync(
+    path: &std::path::Path,
+    mut sync_parent: impl FnMut(&std::path::Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let prev = prev_path(path);
+    match std::fs::remove_file(&prev) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("removing previous config recovery copy {}", prev.display())
+            });
+        }
+    }
+    // Always sync the parent directory — even when `remove_file` returned
+    // `NotFound` — because a prior attempt may have unlinked `.prev` in the
+    // page cache and then failed its directory sync. Retrying must still
+    // achieve durable directory metadata before `rename` replaces live config.
+    #[cfg(unix)]
+    {
+        let parent = prev
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        sync_parent(parent).with_context(|| {
+            format!(
+                "syncing parent directory {} after removing {}",
+                parent.display(),
+                prev.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = &mut sync_parent;
+    Ok(())
 }
 
 pub fn load(path: &PathBuf) -> Result<AgentConfig> {
@@ -3957,7 +4014,9 @@ fn try_load(path: &PathBuf) -> Result<AgentConfig> {
     crate::http_client::note_config(cfg.use_system_proxy);
     // FR-134 — likewise remember the configured centre host and owner-local management entries
     // so every native HTTP/WS client in this process follows the management path ladder.
-    crate::management_path::note_config(&cfg.server_url, &cfg.management_entries);
+    if !cfg.is_standby() || !cfg.management_entries.is_empty() {
+        crate::management_path::note_config(&cfg.server_url, &cfg.management_entries);
+    }
     // FR-101 P1b — TLS to the server whatever the file says, unless its owner
     // kept plaintext (`allow_plaintext_server`). Here, because every reader
     // parses through this function: the daemon, the probe, the recovery.
@@ -4030,6 +4089,74 @@ fn env_flag_disabled(key: &str) -> bool {
 }
 
 impl AgentConfig {
+    /// True when this config holds zero enrollments (empty primary token and
+    /// no secondary `[[orgs]]` entries). `meshharbord run` enters credential-free
+    /// standby mode on such a config so LocalAPI stays reachable without
+    /// starting any signaling, overlay, or tunnel loops.
+    pub fn is_standby(&self) -> bool {
+        self.agent_token.trim().is_empty() && self.orgs.is_empty()
+    }
+
+    /// Deterministic, non-secret generation tag identifying this primary
+    /// enrollment's exact `(agent_id, server_url, agent_token)` credential
+    /// tuple (first 16 hex chars of SHA-256).
+    ///
+    /// Returns `None` in standby or when `agent_id` or `agent_token` is empty.
+    /// Compute the non-secret primary enrollment generation fingerprint for an
+    /// explicit `(agent_id, server_url, agent_token)` tuple. Used both from
+    /// disk `AgentConfig` and from the daemon's live in-memory `TokenSlot` so
+    /// in-process token renewals stay in sync with disk while cross-process
+    /// replacements still fail stale sign-out checks.
+    pub fn config_generation_for(
+        agent_id: &str,
+        server_url: &str,
+        agent_token: &str,
+    ) -> Option<String> {
+        let aid = agent_id.trim();
+        let tok = agent_token.trim();
+        if aid.is_empty() || tok.is_empty() {
+            return None;
+        }
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(aid.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(server_url.trim().trim_end_matches('/').as_bytes());
+        hasher.update([0u8]);
+        hasher.update(tok.as_bytes());
+        let digest = hasher.finalize();
+        Some(hex::encode(&digest[..8]))
+    }
+
+    /// Used by `SignOutPersonal` so a stale confirmation captured before a
+    /// cross-process re-enrollment (even onto the same `agent_id` and
+    /// `server_url` with a rotated token) never retires the newer enrollment.
+    pub fn primary_config_generation(&self) -> Option<String> {
+        if self.is_standby() {
+            return None;
+        }
+        Self::config_generation_for(&self.agent_id, &self.server_url, &self.agent_token)
+    }
+
+    /// Clear all enrollment-owned credentials and runtime identity fields to
+    /// produce a credential-free standby config while preserving machine-local
+    /// operator preferences (`machine_name`, `machine_id`, `protected`, local
+    /// settings).
+    pub fn clear_for_standby(&mut self) {
+        self.server_url.clear();
+        self.ws_url = None;
+        self.agent_token.clear();
+        self.agent_id.clear();
+        self.tenant_id.clear();
+        self.orgs.clear();
+        self.overlay_wg_secret_key = None;
+        self.overlay_wg_key_epoch = 0;
+        self.overlay_exit_node = None;
+        self.name_sync = None;
+        self.ephemeral = false;
+        self.last_run_unhealthy = false;
+    }
+
     /// FR-139 — effective local GPU telemetry switch (default ON).
     /// Either `gpu_telemetry = false` in TOML OR `MESHHARBORD_GPU_TELEMETRY=0|false|no|off`
     /// disables local GPU telemetry collection.
@@ -4113,13 +4240,43 @@ pub(crate) fn write_private_temp_and_sync_with_observer(
 }
 
 pub fn save(path: &PathBuf, cfg: &AgentConfig) -> Result<()> {
-    save_with_observer(path, cfg, |_, _| Ok(()))
+    save_inner(path, cfg, true, |_, _| Ok(()))
 }
 
+/// Atomically save `cfg` WITHOUT rotating the outgoing live file to `.prev`,
+/// durably removing any pre-existing `.prev` recovery copy BEFORE committing
+/// the live config rename. Fails with `Err` (leaving the live config untouched)
+/// if `.prev` cannot be removed for any reason other than `NotFound`. Used
+/// whenever credentials are retired (sign-out, final invitation leave) so old
+/// credentials can NEVER be resurrected by [`load`].
+pub fn save_without_prev(path: &PathBuf, cfg: &AgentConfig) -> Result<()> {
+    save_inner(path, cfg, false, |_, _| Ok(()))
+}
+
+#[cfg(test)]
 pub(crate) fn save_with_observer(
     path: &PathBuf,
     cfg: &AgentConfig,
+    before_first_write: impl FnMut(&std::path::Path, &std::fs::File) -> Result<()>,
+) -> Result<()> {
+    save_inner(path, cfg, true, before_first_write)
+}
+
+fn save_inner(
+    path: &PathBuf,
+    cfg: &AgentConfig,
+    rotate_prev: bool,
+    before_first_write: impl FnMut(&std::path::Path, &std::fs::File) -> Result<()>,
+) -> Result<()> {
+    save_inner_with_prev_sync(path, cfg, rotate_prev, before_first_write, sync_parent_dir)
+}
+
+fn save_inner_with_prev_sync(
+    path: &PathBuf,
+    cfg: &AgentConfig,
+    rotate_prev: bool,
     mut before_first_write: impl FnMut(&std::path::Path, &std::fs::File) -> Result<()>,
+    mut sync_prev_parent: impl FnMut(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -4156,17 +4313,27 @@ pub(crate) fn save_with_observer(
     // allowed to overwrite the last known-good rotation. Stage via a private
     // 0600 temp file + atomic rename rather than `fs::copy` so an existing
     // looser `.prev` or source mode can never expose credentials mid-copy.
-    if try_load(path).is_ok()
-        && let Ok(existing_bytes) = std::fs::read(path)
-    {
-        let prev_tmp = path.with_extension(format!("toml.prev.tmp.{}", std::process::id()));
-        if write_private_temp_and_sync_with_observer(&prev_tmp, &existing_bytes, |p, f| {
-            before_first_write(p, f)
-        })
-        .is_ok()
-            && std::fs::rename(&prev_tmp, prev_path(path)).is_err()
+    if rotate_prev {
+        if try_load(path).is_ok()
+            && let Ok(existing_bytes) = std::fs::read(path)
         {
-            let _ = std::fs::remove_file(&prev_tmp);
+            let prev_tmp = path.with_extension(format!("toml.prev.tmp.{}", std::process::id()));
+            if write_private_temp_and_sync_with_observer(&prev_tmp, &existing_bytes, |p, f| {
+                before_first_write(p, f)
+            })
+            .is_ok()
+                && std::fs::rename(&prev_tmp, prev_path(path)).is_err()
+            {
+                let _ = std::fs::remove_file(&prev_tmp);
+            }
+        }
+    } else {
+        // Durably purge `.prev` BEFORE replacing the live config so no crash
+        // window or failed unlink/sync can ever leave retired credentials
+        // available to `load()`'s recovery fallback.
+        if let Err(e) = remove_prev_with_sync(path, &mut sync_prev_parent) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
     }
 
@@ -4176,16 +4343,31 @@ pub(crate) fn save_with_observer(
         format!("renaming config into place at {}", path.display())
     })?;
 
-    // Make the rename itself durable. Best-effort: a failure here means the
-    // save is still correct in the page cache, so it must not fail the call.
+    // Make the rename itself durable. For credential-retiring `save_without_prev`
+    // (`!rotate_prev`), propagate directory sync errors so callers never report
+    // durable retirement when the post-rename dir sync failed.
     // Unix only — std cannot open a directory as a File on Windows, and the
     // temp-file `sync_all()` above is the load-bearing half regardless.
     #[cfg(unix)]
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
     {
-        let _ = dir.sync_all();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if !rotate_prev {
+            sync_prev_parent(parent).with_context(|| {
+                format!(
+                    "syncing parent directory {} after saving {}",
+                    parent.display(),
+                    path.display()
+                )
+            })?;
+        } else {
+            let _ = sync_prev_parent(parent);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = &mut sync_prev_parent;
     Ok(())
 }
 
@@ -5621,5 +5803,222 @@ tenant_id = "tid2"
             None,
             "protected devices never serve a management entry"
         );
+    }
+
+    #[test]
+    fn standby_config_clears_credentials_loads_cleanly_and_purges_prev() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut cfg = test_fixture();
+        cfg.machine_name = "workstation-1".into();
+        cfg.machine_id = "stable-mid-123".into();
+        cfg.overlay_wg_secret_key = Some("wg-secret".into());
+        cfg.overlay_exit_node = Some("exit-peer".into());
+        cfg.ephemeral = true;
+        cfg.last_run_unhealthy = true;
+        assert!(!cfg.is_standby());
+
+        // Two normal saves create a credential-bearing `.prev`.
+        save(&path, &cfg).unwrap();
+        save(&path, &cfg).unwrap();
+        assert!(prev_path(&path).exists());
+
+        cfg.clear_for_standby();
+        assert!(cfg.is_standby());
+        assert_eq!(cfg.machine_name, "workstation-1");
+        assert_eq!(cfg.machine_id, "stable-mid-123");
+        assert!(cfg.server_url.is_empty());
+        assert!(cfg.agent_token.is_empty());
+        assert!(cfg.agent_id.is_empty());
+        assert!(cfg.tenant_id.is_empty());
+        assert!(cfg.overlay_wg_secret_key.is_none());
+        assert!(cfg.overlay_exit_node.is_none());
+        assert!(cfg.name_sync.is_none());
+        assert!(!cfg.ephemeral);
+        assert!(!cfg.last_run_unhealthy);
+
+        save_without_prev(&path, &cfg).unwrap();
+        assert!(
+            !prev_path(&path).exists(),
+            "save_without_prev must remove .prev so retired creds can never resurrect"
+        );
+
+        let loaded = load(&path).expect("standby config must load cleanly");
+        assert!(loaded.is_standby());
+        assert_eq!(loaded.machine_name, "workstation-1");
+        assert_eq!(loaded.machine_id, "stable-mid-123");
+
+        // Even if the committed standby file is later corrupted (all-NUL),
+        // `load()` MUST NOT resurrect the retired credentials because `.prev`
+        // was durably removed before retirement committed.
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        assert!(
+            load(&path).is_err(),
+            "recovery must not resurrect retired credentials after save_without_prev"
+        );
+    }
+
+    #[test]
+    fn save_without_prev_fails_transition_when_prev_cannot_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut live = test_fixture();
+        live.agent_id = "aid-live".into();
+        live.agent_token = "tok-live".into();
+        save(&path, &live).unwrap();
+
+        // Plant a directory at `.prev` so `remove_file` fails (even as root).
+        let prev = prev_path(&path);
+        std::fs::create_dir(&prev).unwrap();
+
+        let mut standby = live.clone();
+        standby.clear_for_standby();
+        let err = save_without_prev(&path, &standby)
+            .expect_err("unremovable .prev must fail retirement transition instead of succeeding silently");
+        assert!(
+            format!("{err:#}").contains("previous config recovery copy"),
+            "error should explain .prev removal failure: {err:#}"
+        );
+
+        // Live config must remain untouched and no temp file should be left behind.
+        let still_live = load(&path).expect("original live config must remain intact");
+        assert_eq!(still_live.agent_id, "aid-live");
+        assert_eq!(still_live.agent_token, "tok-live");
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        assert!(!tmp.exists(), "temp file must be cleaned up on failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_without_prev_aborts_when_parent_dir_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut live = test_fixture();
+        live.agent_id = "aid-live".into();
+        live.agent_token = "tok-live".into();
+        // Two normal saves so `.prev` exists before retirement.
+        save(&path, &live).unwrap();
+        save(&path, &live).unwrap();
+        assert!(prev_path(&path).exists());
+
+        let mut standby = live.clone();
+        standby.clear_for_standby();
+        let err = save_inner_with_prev_sync(
+            &path,
+            &standby,
+            false,
+            |_, _| Ok(()),
+            |_| Err(std::io::Error::new(std::io::ErrorKind::Other, "injected EIO on dir sync")),
+        )
+        .expect_err("parent directory sync failure after removing .prev must abort retirement");
+        assert!(
+            format!("{err:#}").contains("syncing parent directory"),
+            "error should report parent directory sync failure: {err:#}"
+        );
+
+        // Live config must NOT have been renamed/replaced, and temp file must be cleaned up.
+        let still_live = load(&path).expect("original live config must remain untouched on sync failure");
+        assert_eq!(still_live.agent_id, "aid-live");
+        assert_eq!(still_live.agent_token, "tok-live");
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        assert!(!tmp.exists(), "temp file must be cleaned up on sync failure");
+    }
+
+    #[test]
+    fn primary_config_generation_is_deterministic_non_secret_and_sensitive_to_credentials() {
+        let mut cfg = test_fixture();
+        cfg.server_url = "https://app.example.com/".into();
+        cfg.agent_id = "aid-1".into();
+        cfg.agent_token = "tok-secret-a".into();
+
+        let g1 = cfg.primary_config_generation().expect("enrolled config has generation");
+        assert_eq!(g1.len(), 16);
+        assert!(g1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!g1.contains("tok-secret"));
+
+        // Trailing slash normalization yields the same generation.
+        cfg.server_url = "https://app.example.com".into();
+        assert_eq!(cfg.primary_config_generation().as_deref(), Some(g1.as_str()));
+
+        // Token rotation with the SAME agent_id and server_url MUST change generation.
+        cfg.agent_token = "tok-secret-b".into();
+        let g2 = cfg.primary_config_generation().expect("rotated config has generation");
+        assert_ne!(g1, g2);
+
+        // Standby yields None.
+        cfg.clear_for_standby();
+        assert_eq!(cfg.primary_config_generation(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_without_prev_retry_after_notfound_still_syncs_and_propagates_post_rename_sync_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut live = test_fixture();
+        live.agent_id = "aid-live".into();
+        live.agent_token = "tok-live".into();
+        save(&path, &live).unwrap();
+        save(&path, &live).unwrap();
+        assert!(prev_path(&path).exists());
+
+        let mut standby = live.clone();
+        standby.clear_for_standby();
+
+        // Attempt 1: unlink `.prev` succeeds, pre-rename dir sync fails -> abort.
+        let err1 = save_inner_with_prev_sync(
+            &path,
+            &standby,
+            false,
+            |_, _| Ok(()),
+            |_| Err(std::io::Error::new(std::io::ErrorKind::Other, "EIO attempt 1")),
+        )
+        .expect_err("attempt 1 must fail on pre-rename sync error");
+        assert!(format!("{err1:#}").contains("syncing parent directory"));
+        assert!(!prev_path(&path).exists(), ".prev was unlinked on attempt 1");
+
+        // Attempt 2 (retry): `.prev` is now NotFound, yet pre-rename sync MUST still run and fail!
+        let mut retry_sync_calls = 0usize;
+        let err2 = save_inner_with_prev_sync(
+            &path,
+            &standby,
+            false,
+            |_, _| Ok(()),
+            |_| {
+                retry_sync_calls += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "EIO retry"))
+            },
+        )
+        .expect_err("retry after NotFound must still sync parent dir and fail if sync fails");
+        assert_eq!(retry_sync_calls, 1, "parent-dir sync must run even on NotFound");
+        assert!(format!("{err2:#}").contains("syncing parent directory"));
+        assert_eq!(load(&path).unwrap().agent_id, "aid-live");
+
+        // Attempt 3: pre-rename sync succeeds, rename runs, post-rename sync fails -> MUST propagate!
+        let mut call_num = 0usize;
+        let err3 = save_inner_with_prev_sync(
+            &path,
+            &standby,
+            false,
+            |_, _| Ok(()),
+            |_| {
+                call_num += 1;
+                if call_num == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "EIO post-rename sync",
+                    ))
+                }
+            },
+        )
+        .expect_err("post-rename dir sync error on save_without_prev must propagate");
+        assert_eq!(call_num, 2, "both pre-rename and post-rename dir syncs must run");
+        assert!(format!("{err3:#}").contains("after saving"));
     }
 }

@@ -3,6 +3,7 @@
 //! No agent token, password, or user JWT crosses the desktop IPC bridge.
 use tauri::Manager;
 pub const LABEL: &str = "meshharbor-account";
+pub const WEB_LABEL: &str = "meshharbor-web";
 pub const DEFAULT_CENTER: &str = "https://www.itachi.fans/meshharbor";
 /// The reused account window reads its current non-secret centre policy on every popup.
 /// Reopening under a different server/prefix must not retain the first window's policy.
@@ -15,6 +16,11 @@ impl CenterPolicy {
             .lock()
             .map_err(|_| "Account centre policy unavailable")? = Some(base);
         Ok(())
+    }
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
     }
     #[cfg(test)]
     fn allows(&self, url: &tauri::Url) -> bool {
@@ -94,11 +100,20 @@ fn viewer_link(base: &tauri::Url, url: &tauri::Url) -> bool {
     }
 }
 /// The URL was issued by the bound private loopback handoff, not by web IPC.
-pub fn open_authorized<R: tauri::Runtime>(
+/// Rechecks `expected_epoch` right before opening/navigating the window (on the
+/// main thread on Windows) so a queued open from before sign-out or an account
+/// switch can never construct or reuse a webview for the old identity.
+pub async fn open_authorized_for_epoch<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     server: &str,
     launch: &str,
+    expected_epoch: u64,
 ) -> Result<(), String> {
+    if crate::commands::is_sign_out_in_progress()
+        || crate::commands::current_auth_epoch() != expected_epoch
+    {
+        return Err("Account state changed before the account window could open.".into());
+    }
     let base = secure_server(server)?;
     let url: tauri::Url = launch.parse().map_err(|_| "Invalid local account launch")?;
     if url.scheme() != "http"
@@ -112,7 +127,84 @@ pub fn open_authorized<R: tauri::Runtime>(
     {
         return Err("Unsafe account handoff URL".into());
     }
-    open_destination(app, base, url)
+    #[cfg(windows)]
+    {
+        let app2 = app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let result = if crate::commands::is_sign_out_in_progress()
+                || crate::commands::current_auth_epoch() != expected_epoch
+            {
+                Err("Account state changed before the account window could open.".into())
+            } else {
+                let res = open_destination(&app2, base, url);
+                if res.is_ok()
+                    && (crate::commands::is_sign_out_in_progress()
+                        || crate::commands::current_auth_epoch() != expected_epoch)
+                {
+                    close_auth_windows_immediate(&app2);
+                    Err("Account state changed before the account window could open.".into())
+                } else {
+                    res
+                }
+            };
+            let _ = tx.send(result);
+        })
+        .map_err(|_| "Cannot schedule the account window".to_string())?;
+        rx.await
+            .map_err(|_| "Account window task ended".to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        if crate::commands::is_sign_out_in_progress()
+            || crate::commands::current_auth_epoch() != expected_epoch
+        {
+            return Err("Account state changed before the account window could open.".into());
+        }
+        let res = open_destination(app, base, url);
+        if res.is_ok()
+            && (crate::commands::is_sign_out_in_progress()
+                || crate::commands::current_auth_epoch() != expected_epoch)
+        {
+            close_auth_windows_immediate(app);
+            return Err("Account state changed before the account window could open.".into());
+        }
+        res
+    }
+}
+
+fn close_auth_windows_immediate<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(policy) = app.try_state::<CenterPolicy>() {
+        policy.clear();
+    }
+    crate::commands::clear_web_window_origin();
+    for label in [LABEL, WEB_LABEL] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.close();
+        }
+    }
+}
+
+/// Close both `"meshharbor-account"` and `"meshharbor-web"` windows (if open)
+/// and reset navigation origin policies so no old-account webview survives
+/// sign-out or account switching. Callers MUST advance `AUTH_EPOCH` before
+/// calling this function; on Windows we also schedule a main-thread follow-up
+/// guarded by the current epoch so an already-queued window open cannot race
+/// past this teardown.
+pub fn close_all_auth_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let close_epoch = crate::commands::current_auth_epoch();
+    close_auth_windows_immediate(app);
+    #[cfg(windows)]
+    {
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if crate::commands::current_auth_epoch() == close_epoch {
+                close_auth_windows_immediate(&app2);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = close_epoch;
 }
 
 fn open_destination<R: tauri::Runtime>(
@@ -120,11 +212,13 @@ fn open_destination<R: tauri::Runtime>(
     base: tauri::Url,
     url: tauri::Url,
 ) -> Result<(), String> {
+    // Update CenterPolicy BEFORE navigating or creating the window so no
+    // navigation or popup event can ever observe the previous centre's policy.
+    app.state::<CenterPolicy>().replace(base)?;
     if let Some(window) = app.get_webview_window(LABEL) {
         window
             .navigate(url)
             .map_err(|_| "Cannot navigate the account window")?;
-        app.state::<CenterPolicy>().replace(base)?;
         window
             .show()
             .map_err(|_| "Cannot show the account window")?;
@@ -133,7 +227,6 @@ fn open_destination<R: tauri::Runtime>(
             .map_err(|_| "Cannot focus the account window")?;
         return Ok(());
     }
-    app.state::<CenterPolicy>().replace(base)?;
     let handle = app.clone();
     // A data-only external-origin webview works on Windows, macOS and Linux.
     // Real desktop/file viewers still use the established Chromium/browser policy.
@@ -144,9 +237,13 @@ fn open_destination<R: tauri::Runtime>(
             if let Some(server) = handle.state::<CenterPolicy>().server_for(&url) {
                 let handle = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ =
+                    if let Err(err) =
                         crate::commands::open_account_viewer_link(&handle, &server, url.as_str())
-                            .await;
+                            .await
+                    {
+                        tracing::warn!(error = %err, "account window: failed to open viewer link");
+                        crate::tray::report_ui_error(err);
+                    }
                 });
             }
             tauri::webview::NewWindowResponse::Deny
@@ -238,5 +335,7 @@ mod tests {
         assert!(!policy.allows(&a));
         assert!(!policy.allows(&b));
         assert!(policy.allows(&c));
+        policy.clear();
+        assert!(!policy.allows(&c));
     }
 }

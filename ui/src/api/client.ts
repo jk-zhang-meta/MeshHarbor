@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { appPath } from '@/utils/deployment'
+import { appPath, appRoutePath } from '@/utils/deployment'
 import router from '@/plugins/router'
 import i18n from '@/plugins/i18n'
 import { useSnackbar } from '@/composables/useSnackbar'
@@ -33,6 +33,55 @@ class ApiError extends Error {
   }
 }
 
+function sanitizeRedirect(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || !trimmed.startsWith('/')) return null
+  if (trimmed.startsWith('//') || trimmed.includes('\\')) return null
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const pathOnly = trimmed.split(/[?#]/, 1)[0]
+  if (pathOnly.includes(':')) return null
+  try {
+    const resolved = new URL(trimmed, 'https://meshharbor.local')
+    if (resolved.origin !== 'https://meshharbor.local') return null
+    return resolved.pathname + resolved.search + resolved.hash
+  } catch {
+    return null
+  }
+}
+
+function isSafePostLoginTarget(path: string | null): path is string {
+  return Boolean(
+    path &&
+      path !== '/' &&
+      !/^\/(login|register|oauth\/callback)(?:[/?#]|$)/.test(path),
+  )
+}
+
+function resolveCurrentReturnTarget(): string | null {
+  const current = router.currentRoute?.value
+  if (current?.meta?.guest) return null
+  const fromRoute =
+    current?.meta?.auth && current.fullPath ? sanitizeRedirect(current.fullPath) : null
+  if (isSafePostLoginTarget(fromRoute)) return fromRoute
+
+  // Fall back to window.location when an early 401 arrives before Vue Router
+  // finishes populating currentRoute (e.g. START_LOCATION) or when fullPath is
+  // absent.
+  if (
+    (!current?.fullPath || (current.fullPath === '/' && !current.name)) &&
+    typeof window !== 'undefined' &&
+    window.location
+  ) {
+    const routePath = appRoutePath(window.location.pathname)
+    const fromWindow = routePath
+      ? sanitizeRedirect(`${routePath}${window.location.search}${window.location.hash}`)
+      : null
+    if (isSafePostLoginTarget(fromWindow)) return fromWindow
+  }
+  return null
+}
+
 /**
  * End the session locally after the server has rejected it.
  *
@@ -42,15 +91,21 @@ class ApiError extends Error {
  */
 function endSessionLocally(): void {
   const current = router.currentRoute?.value
-  if (current?.meta?.auth && current.fullPath && current.fullPath !== '/') {
+  const safeTarget = resolveCurrentReturnTarget()
+  if (safeTarget) {
     try {
-      sessionStorage.setItem('pending_redirect', current.fullPath)
+      sessionStorage.setItem('pending_redirect', safeTarget)
     } catch {
-      /* storage may be unavailable */
+      /* storage may be unavailable; login query still preserves safeTarget */
     }
   }
   clearSignedIn()
-  router.push({ name: 'login' })
+  if (current?.name === 'login') return
+  if (safeTarget) {
+    router.push({ name: 'login', query: { redirect: safeTarget } })
+  } else {
+    router.push({ name: 'login' })
+  }
 }
 
 /**

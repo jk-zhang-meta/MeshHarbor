@@ -4091,6 +4091,8 @@
   "deviceLogin": {
     "userSessionConsent": "在这台电脑上以 {email} 登录账号。电脑会将可撤销的账号会话保存在操作系统凭据库中，让远控和账号页面无需重复网页登录。只批准你此刻正在使用且信任的电脑；这不只是设备入网授权。",
     "currentAccount": "当前已登录账号",
+    "signedInAs": "当前登录账号：{email}",
+    "useAnotherAccount": "切换其他账号",
     "verifiedEmailRequired": "请先验证真实账号邮箱，再让桌面软件登录此账号。",
     "verifyEmail": "设置账号邮箱",
     "approveSignIn": "批准账号登录",

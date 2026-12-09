@@ -597,6 +597,18 @@ impl TemporaryInfo {
             .fold(self.access_until_ms, i64::max);
         max_until > 0 && now_ms >= max_until
     }
+
+    /// Whether this temporary marker proves at least one active (unexpired or
+    /// revocation-pending) invitation grant at `now_ms`.
+    pub fn has_active_grant_at(&self, now_ms: i64) -> bool {
+        if !self.grants.is_empty() {
+            self.grants
+                .iter()
+                .any(|g| g.revocation_pending || (g.access_until_ms > 0 && now_ms < g.access_until_ms))
+        } else {
+            self.access_until_ms > 0 && now_ms < self.access_until_ms
+        }
+    }
 }
 
 /// Authoritative server probe of a local enrollment's authentication and
@@ -938,6 +950,37 @@ fn write_marker_for_observed(
     write_private_sidecar_observed(&path, &bytes, "temporary.json", before_first_write)
 }
 
+/// Remove `temporary.json` completely under [`MARKER_LOCK`] (used when entering
+/// credential-free standby with zero enrollments).
+pub fn clear_markers(config_path: &Path) {
+    let _g = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = marker_path(config_path);
+    if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "could not remove temporary.json"
+        );
+    }
+}
+
+/// Transition `config_path` into a credential-free standby config: clear all
+/// enrollment credentials while keeping machine-local operator preferences,
+/// atomically save WITHOUT `.prev` (and delete any pre-existing `.prev`), and
+/// clear `temporary.json`. Caller should hold [`with_config_lock`].
+pub fn enter_standby_locally(
+    config_path: &Path,
+    cfg: &mut crate::config::AgentConfig,
+) -> Result<()> {
+    cfg.clear_for_standby();
+    crate::config::save_without_prev(&config_path.to_path_buf(), cfg)
+        .context("writing credential-free standby config")?;
+    clear_markers(config_path);
+    Ok(())
+}
+
 // ─── the machine's history and proofs ───────────────────────────────────────
 
 /// One invitation this machine accepted.
@@ -1137,7 +1180,7 @@ pub fn with_config_lock<T>(config_path: &Path, f: impl FnOnce() -> Result<T>) ->
 /// own account drives the machine.
 pub fn end_enrollment_locally(config_path: &Path, agent_id: &str) -> Result<LocalEnd> {
     with_config_lock(config_path, || {
-        end_enrollment_locally_unlocked(config_path, agent_id, None)
+        end_enrollment_locally_unlocked(config_path, agent_id, None, None)
     })
 }
 
@@ -1150,8 +1193,190 @@ pub fn end_enrollment_locally_matching_token(
     expected_token: &str,
 ) -> Result<LocalEnd> {
     with_config_lock(config_path, || {
-        end_enrollment_locally_unlocked(config_path, agent_id, Some(expected_token))
+        end_enrollment_locally_unlocked(config_path, agent_id, None, Some(expected_token))
     })
+}
+
+/// Exact-credential retirement under the cross-process config lock: re-reads
+/// `config.toml` from disk and ONLY retires the primary or secondary entry if
+/// its `(agent_id, server_url, agent_token)` STILL matches the exact credential
+/// that received `FatalGoodbye`. If disk already holds a newer enrollment,
+/// rotated token, different server URL, or standby, returns
+/// `Ok(LocalEnd::NotFound)` without modifying disk.
+pub fn retire_matching_enrollment_locally(
+    config_path: &Path,
+    expected_agent_id: &str,
+    expected_server_url: &str,
+    expected_token: &str,
+) -> Result<LocalEnd> {
+    with_config_lock(config_path, || {
+        if !config_path.exists() {
+            return Ok(LocalEnd::NotFound);
+        }
+        end_enrollment_locally_unlocked(
+            config_path,
+            expected_agent_id,
+            Some(expected_server_url),
+            Some(expected_token),
+        )
+    })
+}
+
+// ─── durable pending invitation cleanup & deferred feature ACKs ─────────────
+
+fn default_cleanup_confirmed() -> bool {
+    true
+}
+
+/// Durable local cleanup intent recorded around server-side invitation
+/// deletion/revocation (`enrollment_removed == true`), so if local
+/// `config.toml` retirement fails (e.g. `.prev` unlink or disk I/O error), a
+/// retry via `edit_invite_features` or `leave_invite` can resume local
+/// retirement WITHOUT calling the server with the dead bearer token.
+///
+/// Pre-ACK intent is persisted with `confirmed_deleted = false` and upgraded to
+/// `true` once the server confirms deletion; replay MUST verify via
+/// `self_status` before retiring an unconfirmed (`confirmed_deleted == false`)
+/// record so a crash before send or concurrent retry never retires a live
+/// server-accepted enrollment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingInviteCleanup {
+    pub invite_id: String,
+    pub agent_id: String,
+    pub server_url: String,
+    #[serde(default)]
+    pub agent_token: String,
+    #[serde(default)]
+    pub features_revision: u32,
+    #[serde(default = "default_cleanup_confirmed")]
+    pub confirmed_deleted: bool,
+}
+
+/// `<config dir>/pending-invite-cleanup.json`.
+pub fn pending_cleanup_path(config_path: &Path) -> PathBuf {
+    beside_config(config_path, "pending-invite-cleanup.json")
+}
+
+/// Load any pending local invitation retirement records beside `config_path`.
+pub fn load_pending_cleanups(config_path: &Path) -> Vec<PendingInviteCleanup> {
+    let _g = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_pending_cleanups_unlocked(config_path)
+}
+
+fn load_pending_cleanups_unlocked(config_path: &Path) -> Vec<PendingInviteCleanup> {
+    std::fs::read_to_string(pending_cleanup_path(config_path))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<PendingInviteCleanup>>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Durably record a pending local invitation retirement beside `config_path`.
+pub fn record_pending_cleanup(config_path: &Path, entry: PendingInviteCleanup) -> Result<()> {
+    let _g = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load_pending_cleanups_unlocked(config_path);
+    all.retain(|existing| {
+        !(existing.invite_id == entry.invite_id && existing.agent_id == entry.agent_id)
+    });
+    all.push(entry);
+    let path = pending_cleanup_path(config_path);
+    let bytes = serde_json::to_vec_pretty(&all)?;
+    write_private_sidecar_observed(&path, &bytes, "pending-invite-cleanup.json", |_, _| Ok(()))
+}
+
+/// Remove a completed pending local invitation retirement record.
+pub fn clear_pending_cleanup(config_path: &Path, invite_id: &str, agent_id: &str) -> Result<()> {
+    let _g = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load_pending_cleanups_unlocked(config_path);
+    let before = all.len();
+    all.retain(|existing| !(existing.invite_id == invite_id && existing.agent_id == agent_id));
+    if all.len() == before {
+        return Ok(());
+    }
+    let path = pending_cleanup_path(config_path);
+    if all.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).context("removing pending-invite-cleanup.json"),
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&all)?;
+    write_private_sidecar_observed(&path, &bytes, "pending-invite-cleanup.json", |_, _| Ok(()))
+}
+
+/// Durable deferred feature-revocation ACK recorded when `edit_invite_features`
+/// closes native sessions and triggers a daemon/overlay reload. The replacement
+/// daemon sends `acknowledge_features` ONLY after confirming `AccessReady` for
+/// `agent_id` (fresh overlay map applied), so the server never lifts its
+/// revocation barrier while the old overlay is still active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFeatureAck {
+    pub invite_id: String,
+    pub agent_id: String,
+    pub server_url: String,
+    pub expected_revision: u32,
+}
+
+/// `<config dir>/pending-feature-ack.json`.
+pub fn pending_feature_ack_path(config_path: &Path) -> PathBuf {
+    beside_config(config_path, "pending-feature-ack.json")
+}
+
+/// Load all deferred feature ACKs waiting for replacement daemon readiness.
+pub fn load_pending_feature_acks(config_path: &Path) -> Vec<PendingFeatureAck> {
+    let _g = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_pending_feature_acks_unlocked(config_path)
+}
+
+fn load_pending_feature_acks_unlocked(config_path: &Path) -> Vec<PendingFeatureAck> {
+    std::fs::read_to_string(pending_feature_ack_path(config_path))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<PendingFeatureAck>>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Durably record a deferred feature ACK to be sent by the replacement daemon
+/// after it confirms `AccessReady`.
+pub fn record_pending_feature_ack(config_path: &Path, entry: PendingFeatureAck) -> Result<()> {
+    let _g = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load_pending_feature_acks_unlocked(config_path);
+    all.retain(|existing| {
+        !(existing.invite_id == entry.invite_id && existing.agent_id == entry.agent_id)
+    });
+    all.push(entry);
+    let path = pending_feature_ack_path(config_path);
+    let bytes = serde_json::to_vec_pretty(&all)?;
+    write_private_sidecar_observed(&path, &bytes, "pending-feature-ack.json", |_, _| Ok(()))
+}
+
+/// Clear a deferred feature ACK once confirmed or superseded on the server.
+pub fn clear_pending_feature_ack(
+    config_path: &Path,
+    invite_id: &str,
+    agent_id: &str,
+    expected_revision: u32,
+) -> Result<()> {
+    let _g = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load_pending_feature_acks_unlocked(config_path);
+    let before = all.len();
+    all.retain(|existing| {
+        !(existing.invite_id == invite_id
+            && existing.agent_id == agent_id
+            && existing.expected_revision == expected_revision)
+    });
+    if all.len() == before {
+        return Ok(());
+    }
+    let path = pending_feature_ack_path(config_path);
+    if all.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).context("removing pending-feature-ack.json"),
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&all)?;
+    write_private_sidecar_observed(&path, &bytes, "pending-feature-ack.json", |_, _| Ok(()))
 }
 
 /// Atomically retire a confirmed-dead primary enrollment and promote a specific
@@ -1184,7 +1409,7 @@ pub fn retire_primary_and_promote_matching(
         crate::config::promote_keeping_mesh(&mut cur, promo_label, Some(&demoted))
             .context("promoting verified replacement")?;
         cur.orgs.retain(|o| o.agent_id != dead_aid);
-        crate::config::save(&path, &cur).context("writing the config")?;
+        crate::config::save_without_prev(&path, &cur).context("writing the config")?;
         let _ = write_marker_for(config_path, dead_aid, true, None);
         Ok(())
     })
@@ -1193,20 +1418,31 @@ pub fn retire_primary_and_promote_matching(
 fn end_enrollment_locally_unlocked(
     config_path: &Path,
     agent_id: &str,
+    expected_server_url: Option<&str>,
     expected_token: Option<&str>,
 ) -> Result<LocalEnd> {
     let path = config_path.to_path_buf();
     let mut cfg = crate::config::load(&path).context("reading the config")?;
+    if cfg.is_standby() {
+        return Ok(LocalEnd::NotFound);
+    }
     let markers = read_markers(config_path);
-    let was_primary = cfg.agent_id == agent_id;
+    let server_matches = |actual: &str| {
+        expected_server_url.is_none_or(|exp| base(actual) == base(exp))
+    };
+    let was_primary = !agent_id.is_empty() && cfg.agent_id == agent_id;
     let outcome = if was_primary {
+        if !server_matches(&cfg.server_url) {
+            return Ok(LocalEnd::NotFound);
+        }
         if let Some(tok) = expected_token
             && cfg.agent_token != tok
         {
             return Ok(LocalEnd::NotFound);
         }
         if cfg.orgs.is_empty() {
-            return Ok(LocalEnd::SignedOut(end_locally(config_path)?));
+            enter_standby_locally(config_path, &mut cfg)?;
+            return Ok(LocalEnd::SignedOut(None));
         }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1231,7 +1467,14 @@ fn end_enrollment_locally_unlocked(
         crate::config::promote_keeping_mesh(&mut cfg, &next, Some(&demoted))?;
         cfg.orgs.retain(|o| o.agent_id != agent_id);
         LocalEnd::Promoted { label: next }
-    } else if let Some(o) = cfg.orgs.iter().find(|o| o.agent_id == agent_id) {
+    } else if let Some(o) = cfg
+        .orgs
+        .iter()
+        .find(|o| !agent_id.is_empty() && o.agent_id == agent_id)
+    {
+        if !server_matches(&o.server_url) {
+            return Ok(LocalEnd::NotFound);
+        }
         if let Some(tok) = expected_token
             && o.agent_token != tok
         {
@@ -1243,7 +1486,7 @@ fn end_enrollment_locally_unlocked(
     } else {
         return Ok(LocalEnd::NotFound);
     };
-    crate::config::save(&path, &cfg).context("writing the config")?;
+    crate::config::save_without_prev(&path, &cfg).context("writing the config")?;
     let _ = write_marker_for(config_path, agent_id, was_primary, None);
     Ok(outcome)
 }
@@ -1958,5 +2201,144 @@ mod tests {
         assert!(enriched.gpu_server);
         assert_eq!(enriched.allow_role_count, 3);
         assert_eq!(enriched.server_now_ms, Some(940));
+    }
+
+    #[test]
+    fn end_enrollment_locally_last_enrollment_enters_standby_and_purges_prev() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.agent_id = "aid-temp-only".into();
+        cfg.agent_token = "tok-temp-only".into();
+        cfg.machine_name = "lab-box".into();
+        cfg.machine_id = "mid-keep".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        assert!(crate::config::prev_path(&cfg_path).exists());
+        write_marker_for(&cfg_path, "aid-temp-only", true, Some(&info(9_999_999, "Alex"))).unwrap();
+
+        let done = end_enrollment_locally(&cfg_path, "aid-temp-only").unwrap();
+        assert_eq!(done, LocalEnd::SignedOut(None));
+        assert!(cfg_path.exists(), "standby config must stay in place");
+        assert!(
+            !crate::config::prev_path(&cfg_path).exists(),
+            ".prev must be purged when last enrollment ends"
+        );
+        assert!(read_markers(&cfg_path).is_empty());
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert!(after.is_standby());
+        assert_eq!(after.machine_name, "lab-box");
+        assert_eq!(after.machine_id, "mid-keep");
+    }
+
+    #[test]
+    fn retire_matching_enrollment_locally_refuses_newer_enrollment_and_retires_exact_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = "https://app.example.com/".into();
+        cfg.agent_id = "aid-new".into();
+        cfg.agent_token = "tok-new".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+        write_marker_for(&cfg_path, "aid-new", true, Some(&info(9_999_999, "Bob"))).unwrap();
+
+        // Different agent_id must NOT touch disk.
+        assert_eq!(
+            retire_matching_enrollment_locally(
+                &cfg_path,
+                "aid-old",
+                "https://app.example.com",
+                "tok-new"
+            )
+            .unwrap(),
+            LocalEnd::NotFound
+        );
+        // Same agent_id + server, different token (e.g. re-enrolled) must NOT touch disk.
+        assert_eq!(
+            retire_matching_enrollment_locally(
+                &cfg_path,
+                "aid-new",
+                "https://app.example.com",
+                "tok-old"
+            )
+            .unwrap(),
+            LocalEnd::NotFound
+        );
+        // Same agent_id + token, different server must NOT touch disk.
+        assert_eq!(
+            retire_matching_enrollment_locally(
+                &cfg_path,
+                "aid-new",
+                "https://other.example.com",
+                "tok-new"
+            )
+            .unwrap(),
+            LocalEnd::NotFound
+        );
+        let still = crate::config::load(&cfg_path).unwrap();
+        assert!(!still.is_standby());
+        assert_eq!(still.agent_id, "aid-new");
+        assert_eq!(still.agent_token, "tok-new");
+
+        // Exact credential match (normalizing trailing slash) retires into standby cleanly.
+        assert_eq!(
+            retire_matching_enrollment_locally(
+                &cfg_path,
+                "aid-new",
+                "https://app.example.com",
+                "tok-new"
+            )
+            .unwrap(),
+            LocalEnd::SignedOut(None)
+        );
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert!(after.is_standby());
+        assert!(read_markers(&cfg_path).is_empty());
+
+        // Already standby -> NotFound no-op.
+        assert_eq!(
+            retire_matching_enrollment_locally(
+                &cfg_path,
+                "aid-new",
+                "https://app.example.com",
+                "tok-new"
+            )
+            .unwrap(),
+            LocalEnd::NotFound
+        );
+    }
+
+    #[test]
+    fn pending_cleanup_and_feature_ack_sidecars_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let c = PendingInviteCleanup {
+            invite_id: "a".repeat(24),
+            agent_id: "aid-1".into(),
+            server_url: "https://app.example.com".into(),
+            agent_token: "tok-exact-1".into(),
+            features_revision: 3,
+            confirmed_deleted: true,
+        };
+        record_pending_cleanup(&cfg_path, c.clone()).unwrap();
+        assert_eq!(load_pending_cleanups(&cfg_path), vec![c.clone()]);
+        clear_pending_cleanup(&cfg_path, &c.invite_id, &c.agent_id).unwrap();
+        assert!(load_pending_cleanups(&cfg_path).is_empty());
+        assert!(!pending_cleanup_path(&cfg_path).exists());
+
+        let a = PendingFeatureAck {
+            invite_id: "b".repeat(24),
+            agent_id: "aid-2".into(),
+            server_url: "https://app.example.com".into(),
+            expected_revision: 5,
+        };
+        record_pending_feature_ack(&cfg_path, a.clone()).unwrap();
+        assert_eq!(load_pending_feature_acks(&cfg_path), vec![a.clone()]);
+        clear_pending_feature_ack(&cfg_path, &a.invite_id, &a.agent_id, 5).unwrap();
+        assert!(load_pending_feature_acks(&cfg_path).is_empty());
+        assert!(!pending_feature_ack_path(&cfg_path).exists());
     }
 }

@@ -44,9 +44,39 @@
       'conn.notSignedIn': 'Not signed in',
       'conn.serviceOffline': 'Service offline',
       'conn.connected': 'Connected',
-      'conn.inviteConnectedPrimaryOff': 'Invite active · primary offline',
+      'conn.inviteActive': 'Invite active',
+      'conn.inviteConnecting': 'Invite connecting…',
+      'conn.applying': 'Updating account…',
+      'conn.inviteConnectedPrimaryOff': 'Invite active · account offline',
       'conn.partialConnected': 'Partially connected',
       'conn.serverUnreachable': 'Server unreachable',
+      'sb.account.signIn': 'Sign in…',
+      'sb.account.signedInFallback': 'Signed in',
+      'sb.account.temporaryAccessOnly': 'Temporary access only',
+      'sb.account.switch': 'Switch account…',
+      'sb.account.signOut': 'Sign out…',
+      'sb.account.switching': 'Starting account switch…',
+      'sb.account.switchWaiting': 'Approve in browser ({code})…',
+      'sb.account.signInWaiting': 'Approve sign-in in browser ({code})…',
+      'sb.account.switchBrowserOpenFailed':
+        'Could not open browser automatically. Open the link below and verify code {code}:',
+      'sb.account.signInBrowserOpenFailed':
+        'Could not open browser automatically. Open the link below to finish sign-in ({code}):',
+      'sb.account.switchFailed': 'Could not switch account: {err}',
+      'sb.account.reloadPending':
+        'Configuration updated; background service is finishing reload…',
+      'sb.signout.title': 'Sign out',
+      'sb.signout.accountLine': 'Account: {who}',
+      'sb.signout.bodyNoInvites':
+        'Sign out of this account on this device? Devices and private network access will disconnect immediately.',
+      'sb.signout.bodyWithInvites':
+        'Sign out of your personal account? Your {n} active temporary invitation(s) will remain online in Invited-only mode. You can manage or leave them in Onboarding.',
+      'sb.signout.confirm': 'Sign out',
+      'sb.signout.signingOut': 'Signing out…',
+      'sb.signout.manageInvites': 'Manage invitations…',
+      'sb.signout.failed': 'Could not sign out: {err}',
+      'sb.signout.reloadPending':
+        'Signed out. Personal access is closed; background service is finishing reload…',
 
       // Common / relative time / units
       'common.dash': '—',
@@ -82,9 +112,9 @@
       // Overview
       'ov.title': 'Overview',
       'ov.sub': 'This device and its place in your MeshHarbor network.',
-      'ov.notEnrolled.title': 'Not enrolled',
+      'ov.notEnrolled.title': 'Not signed in',
       'ov.notEnrolled.body':
-        "This device isn't part of a MeshHarbor network yet. Enroll it with a token from a tenant admin.",
+        "This device isn't connected to a MeshHarbor account yet. Sign in with your browser to add it to your organization, or accept an 8-digit invite code for temporary access.",
       'ov.notEnrolled.btn': 'Set up this device',
       'ov.invitedOnly.title': 'Invited-only mode',
       'ov.invitedOnly.body':
@@ -129,9 +159,10 @@
       'ov.device.noOverlayIp': '(no overlay IP)',
       'ov.device.server': 'Server',
       'ov.device.serverLink': 'Server link',
-      'ov.device.linkNotSignedIn': 'not signed in',
+      'ov.device.linkNotSignedIn': 'Not signed in',
       'ov.device.linkOffline': 'service offline',
       'ov.device.linkConnected': 'connected',
+      'ov.device.linkInviteActive': 'invite active',
       'ov.device.linkInviteOnlyOnline': 'primary offline · invite connected',
       'ov.device.linkDisconnected': 'disconnected',
       'ov.device.service': 'Service',
@@ -263,6 +294,7 @@
       'acc.footnote':
         "Account sign-in and sharing permissions are enforced by the centre. This window never borrows the device service's credentials. Desktop/file sessions use the existing supported viewer or browser.",
       'acc.openError': 'Cannot open the account centre. Check this device’s server URL and try again.',
+      'acc.openErrorDetail': 'Cannot open the account centre: {err}',
 
       // Devices view + grid + mesh
       'dv.title': 'Devices',
@@ -274,6 +306,8 @@
       'dv.invitedGate.title': 'Sign in to view your devices',
       'dv.invitedGate.body':
         'This device is currently connected through temporary invitation access only. Sign in with your own MeshHarbor account to browse and reach your devices — your existing invitations stay active.',
+      'dv.signedOutGate.body':
+        'Sign in with your MeshHarbor account to browse and reach devices in your private network.',
       'dv.invitedGate.btn': 'Sign in with your account',
       'dv.searchPlaceholder': 'Search name, tag, IP, MagicDNS…',
       'dv.searchAria': 'Search devices',
@@ -662,9 +696,9 @@
       'st.rename.legacy': 'Live synchronization requires a connected, compatible daemon.',
       'st.rename.queued': 'Name proposal queued; the canonical name changes after server acceptance.',
       'st.rename.err': 'Rename failed: {err}',
-      'st.enroll.title': 'Enrollment',
+      'st.enroll.title': 'Account & onboarding',
       'st.enroll.body':
-        'Need a new token (revoked/expired)? Re-enrollment moved to the Onboarding view — server URL and device name are preserved there.',
+        'Sign in with your browser, reconnect if device credentials were revoked, switch accounts, or manage temporary invitations in Onboarding.',
       'st.enroll.btn': 'Open Onboarding',
       'st.autostart.title': 'Start at login',
       'st.autostart.check': 'Start MeshHarbor when I sign in',
@@ -744,8 +778,22 @@
       'ob.login.fillDeviceName': 'Fill in the device name first.',
       'ob.login.opened': 'Approve this device in the browser window that just opened.',
       'ob.login.openLink': 'Open this link and approve the device:',
+      'ob.login.openFailedManual':
+        'Could not open your browser automatically. Open this link manually to approve this device:',
       'ob.login.showCode': 'The page must show the code {code}. Waiting for approval…',
+      'ob.login.copyUrl': 'Copy link',
+      'ob.login.copyCode': 'Copy code',
+      'ob.login.copiedUrl': 'Link copied.',
+      'ob.login.copiedCode': 'Code copied.',
+      'ob.login.copyFailed': 'Could not copy to clipboard.',
       'ob.login.failed': 'Sign-in failed: {err}',
+      'ob.switch.title': 'Connected account',
+      'ob.switch.body':
+        'This device is signed in to your personal account. You can switch to another MeshHarbor account via browser approval — any active temporary invitations will be preserved.',
+      'ob.switch.btn': 'Switch account…',
+      'ob.switch.cancel': 'Cancel switch',
+      'ob.switch.switchedHead': 'Account switched.',
+      'ob.switch.switchedDetail': 'Now connected as {who}.',
       'ob.join.title': 'Join with an invite code',
       'ob.join.badge': 'Temporary access',
       'ob.join.body':
@@ -823,13 +871,27 @@
       'ob.held.saving':
         'Saving and interrupting managed connections and foreground commands across organizations on this device. Waiting for cleanup confirmation…',
       'ob.held.notCompleted': 'Not fully completed: {err}',
+      'ob.held.cleanupPendingWarn':
+        'Server access was revoked, but local configuration cleanup failed. Retry leaving or removing this invitation to finish cleanup.',
+      'ob.held.cleanupPendingWarnDetail':
+        'Server access was revoked, but local configuration cleanup failed ({detail}). Retry leaving or removing this invitation to finish cleanup.',
+      'ob.held.retryLeave': 'Retry leave / remove',
       'ob.held.leave': 'Leave invitation',
       'ob.held.leaveConfirmOne': 'End temporary access for {who} now? Their active connections will drop immediately; your own account stays connected.',
       'ob.held.leaveConfirmLast': 'End temporary access for {who} now? This is the only enrollment on this device, so it will disconnect until you sign in or accept another invite.',
       'ob.held.leaveConfirmBtn': 'Confirm leave',
       'ob.held.leaving': 'Leaving invitation…',
       'ob.held.leaveFailed': 'Could not leave invitation: {err}',
+      'ob.held.leaveReloadPending':
+        'Invitation removed locally, but the background service is still finishing reload. Wait a moment or check Background service in Settings.',
+      'ob.held.leaveReloadPendingDetail':
+        'Invitation removed locally, but the background service is still finishing reload ({detail}). Wait a moment or check Background service in Settings.',
+      'ob.invite.reloadPending':
+        'Changes were saved, but the background service is still finishing reload. Wait a moment or check Background service in Settings.',
+      'ob.invite.reloadPendingDetail':
+        'Changes were saved, but the background service is still finishing reload ({detail}). Wait a moment or check Background service in Settings.',
       'ob.held.readFailed': 'Could not read invitations: {err}',
+      'ob.held.refreshWarn': 'Could not refresh invitations right now ({err}). Showing the last loaded list.',
       'ob.feat.legend': 'Features this invitation may use',
       'ob.feat.presetsLabel': 'Quick preset:',
       'ob.feat.presetView': 'View only',
@@ -878,7 +940,7 @@
       'wl.dev.enrolledPre': 'This computer is enrolled as ',
       'wl.dev.enrolledMid': ' on ',
       'wl.dev.enrolledPost': '.',
-      'wl.dev.notEnrolledTitle': 'Not enrolled yet',
+      'wl.dev.notEnrolledTitle': 'Not signed in yet',
       'wl.dev.notEnrolledBody':
         'Sign in with your MeshHarbor account to join your organization, or use an 8-digit invite code for temporary access. You can also do this later.',
       'wl.dev.enrollBtn': 'Sign in…',
@@ -913,7 +975,7 @@
       'wl.net.macPrivDesc':
         'The private network runs in MeshHarbor\'s system service, which has its own enrollment (it appears among your devices with "-daemon" after its name). There is nothing to turn on here.',
       'wl.net.macNoPrivDesc':
-        "On a Mac the private network runs in MeshHarbor's system service, which the installer adds when given a second enrollment token (install.sh --daemon-token). Screen sharing works without it.",
+        "On a Mac, the private network runs in MeshHarbor's system service, which can be enabled by signing in as an administrator or via the system service installer. Screen sharing works without it.",
       'wl.net.userMultiOrg':
         "This is a per-user installation, and this computer is set to join several organisations' networks at once (overlay_multi_org). Userspace mode can serve only one, so the private network here needs the machine-wide MeshHarbor service (installed by an administrator).",
       'wl.net.userUserspace':
@@ -1035,7 +1097,7 @@
       'gpu.filter.offline': 'Offline',
       'gpu.empty.title': 'No marked GPU servers',
       'gpu.empty.body':
-        'Mark any device as a GPU server in the web console (or via an enrollment token, key, or temporary invite) to see live cards here.',
+        'Mark any device as a GPU server in the web console (or via an enrollment key or temporary invite) to see live cards here.',
       'gpu.empty.filteredTitle': 'No matching GPU servers',
       'gpu.empty.filteredBody': 'Try clearing the search query or state filter.',
       'gpu.empty.reset': 'Clear filters',
@@ -1128,9 +1190,39 @@
       'conn.notSignedIn': '未登录',
       'conn.serviceOffline': '服务未运行',
       'conn.connected': '已连接',
-      'conn.inviteConnectedPrimaryOff': '邀请在线 · 主账号离线',
+      'conn.inviteActive': '临时邀请在线',
+      'conn.inviteConnecting': '临时邀请连接中…',
+      'conn.applying': '正在切换账号状态…',
+      'conn.inviteConnectedPrimaryOff': '临时邀请在线 · 主账号离线',
       'conn.partialConnected': '部分已连接',
       'conn.serverUnreachable': '无法连接服务器',
+      'sb.account.signIn': '登录账号…',
+      'sb.account.signedInFallback': '已登录',
+      'sb.account.temporaryAccessOnly': '仅临时受邀访问',
+      'sb.account.switch': '切换账号…',
+      'sb.account.signOut': '退出登录…',
+      'sb.account.switching': '正在发起账号切换…',
+      'sb.account.switchWaiting': '请在浏览器中批准（{code}）…',
+      'sb.account.signInWaiting': '请在浏览器中批准登录（{code}）…',
+      'sb.account.switchBrowserOpenFailed':
+        '无法自动打开浏览器。请手动打开下方链接并核对验证码 {code}：',
+      'sb.account.signInBrowserOpenFailed':
+        '无法自动打开浏览器。请手动打开下方链接完成登录（{code}）：',
+      'sb.account.switchFailed': '切换账号失败：{err}',
+      'sb.account.reloadPending':
+        '配置已更新，后台服务正在完成重载…',
+      'sb.signout.title': '退出登录',
+      'sb.signout.accountLine': '当前账号：{who}',
+      'sb.signout.bodyNoInvites':
+        '确认退出当前账号？本机将立即断开个人网络并清除设备列表，稍后可随时重新登录或切换其他账号。',
+      'sb.signout.bodyWithInvites':
+        '确认退出个人账号？本机当前有 {n} 个生效中的临时邀请将继续保持在线（切换为仅受邀模式），你可在「设备接入」中管理或退出邀请。',
+      'sb.signout.confirm': '退出登录',
+      'sb.signout.signingOut': '正在退出…',
+      'sb.signout.manageInvites': '管理临时邀请…',
+      'sb.signout.failed': '退出登录失败：{err}',
+      'sb.signout.reloadPending':
+        '已退出登录。个人访问已关闭，后台服务正在完成重载…',
 
       // Common / relative time / units
       'common.dash': '—',
@@ -1166,8 +1258,8 @@
       // Overview
       'ov.title': '概览',
       'ov.sub': '本设备的状态及其在 MeshHarbor 网络中的位置。',
-      'ov.notEnrolled.title': '尚未接入',
-      'ov.notEnrolled.body': '此设备尚未加入 MeshHarbor 网络。请向组织管理员获取注册令牌完成接入。',
+      'ov.notEnrolled.title': '尚未登录',
+      'ov.notEnrolled.body': '此设备尚未登录 MeshHarbor 账号。在浏览器中登录即可将设备加入你的组织，或输入 8 位邀请码进行临时接入。',
       'ov.notEnrolled.btn': '配置此设备',
       'ov.invitedOnly.title': '仅受邀访问模式',
       'ov.invitedOnly.body':
@@ -1213,6 +1305,7 @@
       'ov.device.linkNotSignedIn': '未登录',
       'ov.device.linkOffline': '服务未运行',
       'ov.device.linkConnected': '已连接',
+      'ov.device.linkInviteActive': '临时邀请在线',
       'ov.device.linkInviteOnlyOnline': '主账号离线 · 邀请已连接',
       'ov.device.linkDisconnected': '未连接',
       'ov.device.service': '后台服务',
@@ -1340,6 +1433,7 @@
       'acc.footnote':
         '账号登录与共享权限由中心服务器强制执行。此窗口绝不会借用设备服务的凭据。远程桌面和文件会话继续使用现有的查看器或浏览器。',
       'acc.openError': '无法打开账号中心。请检查此设备的服务器地址后重试。',
+      'acc.openErrorDetail': '无法打开账号中心：{err}',
 
       // Devices view + grid + mesh
       'dv.title': '设备',
@@ -1349,6 +1443,7 @@
       'dv.invitedGate.title': '登录账号以查看你的设备',
       'dv.invitedGate.body':
         '此设备当前仅通过临时邀请接入。使用你自己的 MeshHarbor 账号登录后即可浏览和访问你的设备，现有邀请将继续保持有效。',
+      'dv.signedOutGate.body': '使用你的 MeshHarbor 账号登录后，即可查看并连接私有网络中的设备。',
       'dv.invitedGate.btn': '使用账号登录',
       'dv.searchPlaceholder': '搜索名称、标签、IP、MagicDNS…',
       'dv.searchAria': '搜索设备',
@@ -1724,8 +1819,8 @@
       'st.rename.legacy': '实时名称同步需要已连接且兼容版本的设备服务。',
       'st.rename.queued': '新名称已排队，服务器接受后正式生效。',
       'st.rename.err': '重命名失败：{err}',
-      'st.enroll.title': '设备接入',
-      'st.enroll.body': '需要更换新令牌（已吊销或过期）？重新接入已移至「设备接入」页面，服务器地址和设备名称会自动保留。',
+      'st.enroll.title': '账号与设备接入',
+      'st.enroll.body': '前往「设备接入」页面即可通过浏览器登录、在凭证失效后重新连接、切换账号，或管理临时邀请。',
       'st.enroll.btn': '打开设备接入',
       'st.autostart.title': '登录时启动',
       'st.autostart.check': '登录系统时自动启动 MeshHarbor',
@@ -1803,8 +1898,21 @@
       'ob.login.fillDeviceName': '请先填写设备名称。',
       'ob.login.opened': '请在刚刚打开的浏览器窗口中批准此设备。',
       'ob.login.openLink': '请打开以下链接并批准此设备：',
+      'ob.login.openFailedManual':
+        '无法自动打开浏览器，请手动复制并打开下方链接以批准此设备：',
       'ob.login.showCode': '页面上应显示验证码 {code}。正在等待批准…',
+      'ob.login.copyUrl': '复制链接',
+      'ob.login.copyCode': '复制验证码',
+      'ob.login.copiedUrl': '链接已复制。',
+      'ob.login.copiedCode': '验证码已复制。',
+      'ob.login.copyFailed': '复制到剪贴板失败。',
       'ob.login.failed': '登录失败：{err}',
+      'ob.switch.title': '当前登录账号',
+      'ob.switch.body': '此设备已登录你的个人账号。你可以通过浏览器批准切换至其他 MeshHarbor 账号，本机现有的临时邀请将继续保留。',
+      'ob.switch.btn': '切换账号…',
+      'ob.switch.cancel': '取消切换',
+      'ob.switch.switchedHead': '账号已切换。',
+      'ob.switch.switchedDetail': '当前已连接至 {who}。',
       'ob.join.title': '使用邀请码加入',
       'ob.join.badge': '临时接入',
       'ob.join.body':
@@ -1882,13 +1990,27 @@
       'ob.held.saving':
         '正在保存并中断本设备上所有组织的受管连接与前台命令，等待清理确认…',
       'ob.held.notCompleted': '未完全完成：{err}',
+      'ob.held.cleanupPendingWarn':
+        '服务器已撤销对方的访问权限，但本机配置清理失败。请重试退出或移除此邀请以完成本地清理。',
+      'ob.held.cleanupPendingWarnDetail':
+        '服务器已撤销对方的访问权限，但本机配置清理失败（{detail}）。请重试退出或移除此邀请以完成本地清理。',
+      'ob.held.retryLeave': '重试退出 / 移除',
       'ob.held.leave': '退出邀请',
       'ob.held.leaveConfirmOne': '确认立即结束 {who} 的临时访问？对方当前连接将立即断开，你的个人账号连接不受影响。',
       'ob.held.leaveConfirmLast': '确认立即结束 {who} 的临时访问？这是本机唯一的接入身份，退出后设备将离线直到你重新登录或接受新邀请。',
       'ob.held.leaveConfirmBtn': '确认退出',
       'ob.held.leaving': '正在退出邀请…',
       'ob.held.leaveFailed': '无法退出邀请：{err}',
+      'ob.held.leaveReloadPending':
+        '本地已移除该邀请，但后台服务仍在完成重载。请稍候片刻，或在「设置 → 后台服务」中检查状态。',
+      'ob.held.leaveReloadPendingDetail':
+        '本地已移除该邀请，但后台服务仍在完成重载（{detail}）。请稍候片刻，或在「设置 → 后台服务」中检查状态。',
+      'ob.invite.reloadPending':
+        '更改已保存，但后台服务仍在完成重载。请稍候片刻，或在「设置 → 后台服务」中检查状态。',
+      'ob.invite.reloadPendingDetail':
+        '更改已保存，但后台服务仍在完成重载（{detail}）。请稍候片刻，或在「设置 → 后台服务」中检查状态。',
       'ob.held.readFailed': '无法读取邀请：{err}',
+      'ob.held.refreshWarn': '暂时无法刷新邀请列表（{err}），当前仍显示上次加载的结果。',
       'ob.feat.legend': '此邀请可使用的功能',
       'ob.feat.presetsLabel': '快捷预设：',
       'ob.feat.presetView': '仅查看屏幕',
@@ -1937,7 +2059,7 @@
       'wl.dev.enrolledPre': '这台电脑已注册为 ',
       'wl.dev.enrolledMid': '，所属服务器：',
       'wl.dev.enrolledPost': '。',
-      'wl.dev.notEnrolledTitle': '尚未接入',
+      'wl.dev.notEnrolledTitle': '尚未登录',
       'wl.dev.notEnrolledBody':
         '使用 MeshHarbor 账号登录即可加入你的组织，或输入 8 位邀请码进行临时接入。你也可以稍后再完成。',
       'wl.dev.enrollBtn': '登录账号…',
@@ -1972,7 +2094,7 @@
       'wl.net.macPrivDesc':
         '私有网络运行在 MeshHarbor 系统服务中，拥有独立的设备注册（在设备列表中以“-daemon”结尾显示）。这里无需额外开启。',
       'wl.net.macNoPrivDesc':
-        '在 Mac 上私有网络由系统服务运行，可通过安装脚本传入第二个注册令牌（install.sh --daemon-token）启用。屏幕共享无需此项也能工作。',
+        '在 Mac 上，私有网络运行在 MeshHarbor 系统服务中，可通过管理员权限登录或系统服务安装程序启用。屏幕共享无需此项也能正常工作。',
       'wl.net.userMultiOrg':
         '当前为用户级安装，且本机已开启同时加入多个组织网络（overlay_multi_org）。用户态模式仅支持单个组织，需要由管理员安装系统级 MeshHarbor 服务。',
       'wl.net.userUserspace':
@@ -2088,7 +2210,7 @@
       'gpu.filter.offline': '离线',
       'gpu.empty.title': '暂无已标记的 GPU 服务器',
       'gpu.empty.body':
-        '在网页控制台将设备标记为 GPU 服务器（或在注册令牌、注册密钥、临时邀请中勾选 GPU 服务器）即可在此实时查看显卡状态。',
+        '在网页控制台将设备标记为 GPU 服务器（或在注册密钥、临时邀请中勾选 GPU 服务器）即可在此实时查看显卡状态。',
       'gpu.empty.filteredTitle': '没有匹配的 GPU 服务器',
       'gpu.empty.filteredBody': '请尝试清空搜索词或切换状态筛选。',
       'gpu.empty.reset': '清空筛选',

@@ -11,9 +11,17 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, on, get, isInvitedOnly, navigate, currentView } = window.MeshHarbor;
+  const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, isInvitedOnly, navigate, currentView } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
+
+  function signedInNow(s) {
+    if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
+    const st = s !== undefined ? s : get('status');
+    if (!st) return false;
+    if (typeof st.personal_enrolled === 'boolean') return st.personal_enrolled;
+    return Boolean(st.enrolled);
+  }
 
   function invitedOnlyNow(s) {
     return Boolean(isInvitedOnly ? isInvitedOnly(s) : s && s.enrolled && s.personal_enrolled === false);
@@ -21,6 +29,59 @@
 
   let routesActive = null; // painted by tunnels.js via the shared event below
   let grantHintActive = false;
+
+  function isGrantOrgConnected(grantAgentId, grant, dv) {
+    const st = dv && dv.available ? dv.status : null;
+    if (!st) return false;
+    const orgs = Array.isArray(st.orgs) ? st.orgs : [];
+    const aid = (grant && grant.agent_id) || grantAgentId || null;
+    if (aid) {
+      const exact = orgs.find((o) => o && o.agent_id === aid);
+      if (exact) return Boolean(exact.connected);
+      // Only treat primary st.connected as this grant's connection when this
+      // exact temporary grant IS the daemon's primary (invited-only mode).
+      if (st.node_id && st.node_id === aid && st.personal_enrolled === false) {
+        return Boolean(st.connected);
+      }
+    }
+    const tempOrgs = orgs.filter((o) => o && o.temporary);
+    if (tempOrgs.length === 1 && (!aid || !tempOrgs[0].agent_id)) {
+      return Boolean(tempOrgs[0].connected);
+    }
+    return false;
+  }
+
+  function resetOverviewState() {
+    ovInvSeq += 1;
+    routesActive = null;
+    grantHintActive = false;
+    grantAskedAt = 0;
+    lastOverviewGrants = [];
+    hide($('ov-btn-open-web'));
+    hide($('ov-open-web-actions'));
+    hide($('ov-counts-label'));
+    hide($('ov-counts'));
+    hide($('ov-exit-card'));
+    hide($('ov-dns-label'));
+    hide($('ov-dns'));
+    hide($('ov-grant-system'));
+    grantMsg('', false);
+    pushOutput('');
+    setText('ov-name', '—');
+    setText('ov-ip', '—');
+    setText('ov-server', '—');
+    setText('ov-counts', '—');
+    const retire = $('ov-attention-retire');
+    if (retire) retire.disabled = false;
+    const retireMsg = $('ov-attention-action-msg');
+    if (retireMsg) {
+      retireMsg.hidden = true;
+      retireMsg.textContent = '';
+    }
+    const invList = $('ov-invites-list');
+    if (invList) invList.replaceChildren();
+    hide($('ov-invites-card'));
+  }
 
   function serviceKindLabel(s) {
     if (s.service_kind === 'scmService') {
@@ -38,10 +99,11 @@
 
   function paintStatus(s) {
     if (!s) return;
+    const signedIn = signedInNow(s);
     const invitedOnly = invitedOnlyNow(s);
     // Banners.
-    if (s.enrolled) hide($('ov-not-enrolled'));
-    else show($('ov-not-enrolled'));
+    if (!signedIn && !invitedOnly) show($('ov-not-enrolled'));
+    else hide($('ov-not-enrolled'));
     if (invitedOnly) show($('ov-invited-only'));
     else hide($('ov-invited-only'));
     if (s.attention) {
@@ -69,7 +131,7 @@
       if (invitedOnly) {
         chip.textContent = t('ov.device.invitedOnly', null, 'Invited-only');
         chip.className = 'chip chip-warn';
-      } else if (s.enrolled) {
+      } else if (signedIn) {
         chip.textContent = t('ov.device.enrolled', null, 'Enrolled');
         chip.className = 'chip chip-ok';
       } else {
@@ -80,17 +142,31 @@
 
     const openWebActions = $('ov-open-web-actions');
     const openWebBtn = $('ov-btn-open-web');
-    if (openWebActions) openWebActions.hidden = invitedOnly;
-    if (openWebBtn) openWebBtn.hidden = invitedOnly;
+    if (openWebActions) openWebActions.hidden = !signedIn;
+    if (openWebBtn) openWebBtn.hidden = !signedIn;
 
-    setText('ov-server', s.server_url || '—');
-    setText('ov-app-version', s.agent_version);
-    setText('ov-service', serviceKindLabel(s));
-    // Config-file identity is a fallback for the fields the live daemon
-    // fills in below when it's reachable.
-    if (!get('deviceView') || !get('deviceView').available) {
-      setText('ov-name', s.device_name || '—');
+    if (!signedIn) {
+      hide($('ov-grant-system'));
+      hide($('ov-exit-card'));
+      hide($('ov-dns-label'));
+      hide($('ov-dns'));
     }
+
+    if (!signedIn && !invitedOnly) {
+      setText('ov-server', '—');
+      setText('ov-name', '—');
+      setText('ov-ip', '—');
+      setText('ov-link', t('ov.device.linkNotSignedIn', null, 'Not signed in'));
+    } else {
+      setText('ov-server', s.server_url || '—');
+      // Config-file identity is a fallback for the fields the live daemon
+      // fills in below when it's reachable.
+      if (!get('deviceView') || !get('deviceView').available) {
+        setText('ov-name', s.device_name || '—');
+      }
+    }
+    setText('ov-app-version', s.agent_version || '—');
+    setText('ov-service', serviceKindLabel(s));
     paintCounts(get('deviceView'));
     void refreshOverviewInvites();
   }
@@ -119,18 +195,17 @@
       return;
     }
     show(card);
+    const activeCount = lastOverviewGrants.filter(([, g]) => g && g.access_until_ms > Date.now()).length;
     if (chip) {
       chip.textContent = t(
         'ov.invites.countChip',
-        { n: lastOverviewGrants.length },
-        lastOverviewGrants.length + ' active',
+        { n: activeCount },
+        activeCount + ' active',
       );
     }
     const dv = get('deviceView');
-    const st = dv && dv.available ? dv.status : null;
-    const orgs = (st && Array.isArray(st.orgs)) ? st.orgs : [];
     list.replaceChildren();
-    for (const [, g] of lastOverviewGrants) {
+    for (const [grantAgentId, g] of lastOverviewGrants) {
       const row = document.createElement('div');
       row.className = 'inv-summary-row';
       const left = document.createElement('div');
@@ -146,17 +221,19 @@
       left.append(who, meta);
 
       const pill = document.createElement('span');
-      const tempConnected = Boolean(
-        st && (st.connected || orgs.some((o) => o && o.temporary && o.connected)),
-      );
-      const expiringSoon = g.access_until_ms - Date.now() < 3600_000 && g.access_until_ms > Date.now();
+      const grantConnected = isGrantOrgConnected(grantAgentId, g, dv);
+      const leftMs = g.access_until_ms - Date.now();
+      const expiringSoon = leftMs > 0 && leftMs < 3600_000;
       if (!dv || !dv.available) {
         pill.className = 'chip chip-err';
         pill.textContent = t('ob.held.stateServiceOff', null, 'Service offline');
       } else if (g.revocation_pending) {
         pill.className = 'chip chip-warn';
         pill.textContent = t('ob.held.stateRevoking', null, 'Cleanup pending');
-      } else if (tempConnected) {
+      } else if (leftMs <= 0) {
+        pill.className = 'chip chip-muted';
+        pill.textContent = t('ob.time.expired', null, 'Expired');
+      } else if (grantConnected) {
         pill.className = expiringSoon ? 'chip chip-warn' : 'chip chip-ok';
         pill.textContent = expiringSoon
           ? t('ob.held.stateExpiring', null, 'Expiring soon')
@@ -193,16 +270,25 @@
 
   function paintDeviceView(dv) {
     if (!dv) return;
+    const signedIn = signedInNow();
+    const invitedOnly = invitedOnlyNow();
+    // State A (signed out, no invites): stay neutral even if standby daemon is reachable.
+    if (!signedIn && !invitedOnly) {
+      setText('ov-link', t('ov.device.linkNotSignedIn', null, 'Not signed in'));
+      setText('ov-daemon-version', dv.available && dv.status && dv.status.version ? dv.status.version : '—');
+      setText('ov-name', '—');
+      setText('ov-ip', '—');
+      paintExit(null);
+      paintDns(null);
+      paintCounts(dv);
+      paintOverviewInvites();
+      return;
+    }
     if (!dv.available) {
-      const s = get('status');
-      setText(
-        'ov-link',
-        s && !s.enrolled
-          ? t('ov.device.linkNotSignedIn', null, 'Not signed in')
-          : t('ov.device.linkOffline', null, 'service offline'),
-      );
+      setText('ov-link', t('ov.device.linkOffline', null, 'service offline'));
       setText('ov-daemon-version', '—');
       setText('ov-ip', '—');
+      paintExit(null);
       paintDns(null);
       paintCounts(dv);
       paintOverviewInvites();
@@ -213,6 +299,24 @@
     setText('ov-daemon-version', st.version || '—');
     const tempOrgOnline =
       Array.isArray(st.orgs) && st.orgs.some((o) => o && o.temporary && o.connected);
+    if (invitedOnly) {
+      setText(
+        'ov-link',
+        tempOrgOnline || st.connected
+          ? t('ov.device.linkInviteActive', null, 'invite active')
+          : t('ov.device.linkDisconnected', null, 'disconnected'),
+      );
+      setText('ov-ip', '—');
+      paintExit(null);
+      paintDns(null);
+      paintCounts(dv);
+      paintOverviewInvites();
+      const openWebActions = $('ov-open-web-actions');
+      const openWebBtn = $('ov-btn-open-web');
+      if (openWebActions) openWebActions.hidden = true;
+      if (openWebBtn) openWebBtn.hidden = true;
+      return;
+    }
     setText(
       'ov-link',
       st.connected
@@ -233,12 +337,6 @@
     paintDns(st.dns);
     paintCounts(dv);
     paintOverviewInvites();
-    if (!get('status') && invitedOnlyNow()) {
-      const openWebActions = $('ov-open-web-actions');
-      const openWebBtn = $('ov-btn-open-web');
-      if (openWebActions) openWebActions.hidden = true;
-      if (openWebBtn) openWebBtn.hidden = true;
-    }
   }
 
   // S2 — MagicDNS status: hidden unless the overlay publishes a magic
@@ -273,7 +371,7 @@
   function paintCounts(dv) {
     const label = $('ov-counts-label');
     const dd = $('ov-counts');
-    if (invitedOnlyNow()) {
+    if (!signedInNow()) {
       if (label) label.hidden = true;
       if (dd) dd.hidden = true;
       setText('ov-counts', '—');
@@ -1153,7 +1251,7 @@
       return; // never let a probe failure break the overview
     }
     const banner = $('ov-permissions');
-    if (!banner) return;
+    if (!banner || !p) return;
     if (!p.applicable || (p.screen_recording && p.accessibility)) {
       hide(banner);
       return;
@@ -1182,6 +1280,10 @@
   }
 
   async function refreshGrant(force) {
+    if (!signedInNow()) {
+      hide($('ov-grant-system'));
+      return;
+    }
     if (grantBusy || (!force && Date.now() - grantAskedAt < 30000)) return;
     grantAskedAt = Date.now();
     let g;
@@ -1191,7 +1293,7 @@
       return;
     }
     const card = $('ov-grant-system');
-    if (!card) return;
+    if (!card || !g) return;
     card.hidden = !g.offered;
     const btn = $('ov-btn-grant-system');
     if (btn) btn.hidden = !g.signed_in;
@@ -1244,6 +1346,13 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    on('identityReset', resetOverviewState);
+    on('auth', () => {
+      const s = get('status');
+      if (s) paintStatus(s);
+      paintDeviceView(get('deviceView'));
+      void refreshGrant(false);
+    });
     on('status', () => void refreshGrant(false));
     $('ov-btn-grant-system').addEventListener('click', () => void grantSystem());
     window.addEventListener('focus', () => void refreshGrant(true));

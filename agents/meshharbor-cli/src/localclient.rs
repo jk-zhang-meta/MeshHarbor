@@ -2575,7 +2575,47 @@ fn format_egress_status_lines(eg: &tunnel_core::localapi::EgressProbeStatus) -> 
     lines
 }
 
+/// True when the daemon is running in healthy credential-free standby mode
+/// (no personal enrollment, no active organizations/invitations, empty node id,
+/// not connected to any server).
+fn is_standby_status(s: &NodeStatus) -> bool {
+    s.node_id.trim().is_empty()
+        && s.personal_enrolled != Some(true)
+        && s.orgs.is_empty()
+        && !s.connected
+}
+
+fn format_standby_status(s: &NodeStatus) -> String {
+    use std::fmt::Write as _;
+
+    let mode = mode_label(s.mode, s.privileged);
+    let label = if s.name.trim().is_empty() {
+        "MeshHarbor"
+    } else {
+        s.name.as_str()
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "○ {label} (Not signed in)");
+    let _ = writeln!(out, "  status      Not signed in (standby)");
+    let _ = writeln!(out, "  version     {}", s.version);
+    let _ = writeln!(
+        out,
+        "  companion   {}",
+        s.companion_version.as_deref().unwrap_or("none")
+    );
+    let _ = writeln!(out, "  mode        {mode}");
+    let _ = writeln!(
+        out,
+        "  next        Run `mh login` to sign in, or `mh join <code>` to accept an invitation."
+    );
+    out
+}
+
 fn print_status(s: &NodeStatus) {
+    if is_standby_status(s) {
+        print!("{}", format_standby_status(s));
+        return;
+    }
     let mode = mode_label(s.mode, s.privileged);
     println!("{} {}", up_glyph(s.connected), s.name);
     println!("  node id     {}", short_id(&s.node_id));
@@ -4792,5 +4832,38 @@ mod display_name_tests {
         let held_lines = format_egress_status_lines(&held);
         assert!(held_lines[0].contains("physical —"));
         assert!(held_lines[1].contains("cn (auto · VPN excluded (held))"));
+    }
+
+    #[test]
+    fn standby_status_renders_not_signed_in_instead_of_server_disconnected() {
+        let mut standby: NodeStatus =
+            serde_json::from_str(r#"{"node_id":"","name":"workstation","version":"0.6.1","mode":"service","connected":false,"personal_enrolled":false,"orgs":[]}"#)
+                .unwrap();
+        standby.privileged = Some(false);
+        assert!(is_standby_status(&standby));
+
+        let rendered = format_standby_status(&standby);
+        assert!(
+            rendered.contains("Not signed in"),
+            "standby output must display 'Not signed in', got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("disconnected"),
+            "standby output must NOT display 'server disconnected', got:\n{rendered}"
+        );
+        assert!(rendered.contains("workstation"));
+        assert!(rendered.contains("0.6.1"));
+
+        // An enrolled offline daemon is NOT standby.
+        let mut enrolled_offline = standby.clone();
+        enrolled_offline.node_id = "682300000000000000000001".into();
+        enrolled_offline.personal_enrolled = Some(true);
+        assert!(!is_standby_status(&enrolled_offline));
+
+        // An invited-only daemon with an active org is NOT standby.
+        let mut invited_only = standby.clone();
+        invited_only.node_id = "682300000000000000000002".into();
+        invited_only.personal_enrolled = Some(false);
+        assert!(!is_standby_status(&invited_only));
     }
 }

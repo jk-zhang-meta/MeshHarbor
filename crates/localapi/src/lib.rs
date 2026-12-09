@@ -187,6 +187,13 @@ pub struct NodeStatus {
     /// / `ssh-system`). Additive (`None` on older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_privileged: Option<bool>,
+    /// Non-secret fingerprint of the authoritative primary enrollment
+    /// `(agent_id, server_url, agent_token)` loaded on this daemon. Carried
+    /// back by callers in [`Request::SignOutPersonal`] so a stale confirmation
+    /// for account A cannot retire a newer account B installed concurrently
+    /// across processes (even if B re-enrolled the same `agent_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1749,6 +1756,92 @@ pub enum Request {
         #[serde(default)]
         all: bool,
     },
+    /// Retire this device's personal enrollment locally (works offline).
+    /// Active temporary invitations are preserved (promoting one to primary if
+    /// needed); when zero enrollments remain, the daemon transitions into
+    /// credential-free standby keeping LocalAPI reachable.
+    ///
+    /// Optional `expected_*` fields bind the request to the exact primary
+    /// identity the user confirmed; the daemon verifies them under the config
+    /// lock before mutating disk state.
+    SignOutPersonal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_server_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_generation: Option<String>,
+    },
+    /// Update allowed capabilities for one active temporary invitation on the
+    /// daemon's authoritative config. Narrowing is allowed for the console
+    /// user; widening any capability requires full admin/owner scope.
+    EditInviteFeatures {
+        invite_id: String,
+        /// Feature selection: string (`"all"`, `"none"`, `"ssh,files"`) or
+        /// serialized `DeviceAccessFeatures` JSON object.
+        features: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u32>,
+    },
+}
+
+/// Answer to [`Request::SignOutPersonal`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PersonalSignOutResult {
+    /// `true` when the personal enrollment is now retired (or was already absent).
+    pub signed_out: bool,
+    /// `true` when the caller's expected primary identity/generation did not
+    /// match the authoritative enrollment under the daemon's config lock, so
+    /// sign-out was refused without modifying credentials.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    /// `true` when an active temporary invitation was promoted to primary so
+    /// temporary access remains online in invited-only mode.
+    #[serde(default)]
+    pub promoted_temporary: bool,
+    /// `true` when the daemon armed its own supervisor restart to apply the
+    /// new runtime topology (standby or promoted temporary primary).
+    #[serde(default)]
+    pub restart_triggered: bool,
+    /// `true` when the caller must trigger a restart (e.g. Windows Scheduled Task).
+    #[serde(default)]
+    pub restart_needed: bool,
+}
+
+/// Answer to [`Request::EditInviteFeatures`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct EditInviteFeaturesResult {
+    pub invite_id: String,
+    pub features: String,
+    pub features_revision: u32,
+    #[serde(default)]
+    pub revocation_pending: bool,
+    #[serde(default)]
+    pub enrollment_removed: bool,
+    /// `true` when the server acknowledged removal/revocation, but the daemon
+    /// failed to persist the local config retirement. The caller MUST NOT treat
+    /// the enrollment as locally removed and should surface a retryable cleanup
+    /// state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_pending: bool,
+    #[serde(default)]
+    pub restart_triggered: bool,
+    #[serde(default)]
+    pub restart_needed: bool,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Answer to [`Client::leave_invite`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LeaveInviteOutcome {
+    pub left: usize,
+    #[serde(default)]
+    pub signed_out: bool,
+    #[serde(default)]
+    pub restart_triggered: bool,
+    #[serde(default)]
+    pub restart_needed: bool,
 }
 
 /// One active temporary invitation grant held by an enrollment on this daemon.
@@ -2207,7 +2300,15 @@ pub enum Response {
         left: usize,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         signed_out: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restart_triggered: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restart_needed: bool,
     },
+    /// Answer to [`Request::SignOutPersonal`].
+    PersonalSignedOut(PersonalSignOutResult),
+    /// Answer to [`Request::EditInviteFeatures`].
+    InviteFeaturesResult(EditInviteFeaturesResult),
 }
 
 /// FR-85 — options for a LOCAL recording. The microphone and system audio are
@@ -2510,6 +2611,35 @@ impl ClientPeer {
         peer_may_start_keep_busy(self, scope, console_session_id(), own_uid())
     }
 
+    /// May this peer leave (revoke) temporary invitations? The person at the
+    /// console (including the console seat user on a system install's
+    /// [`Scope::Person`] socket) or an administrator/service account on
+    /// [`Scope::Full`].
+    pub fn may_leave_invitations(&self, scope: Scope) -> bool {
+        peer_may_leave_invitations(self, scope, console_session_id(), own_uid())
+    }
+
+    /// May this peer accept a new temporary invitation (`JoinInvite`) or widen
+    /// existing invitation capabilities?
+    /// Requires `Scope::Full` plus administrative/owner privilege. When
+    /// `require_elevated_windows` is `true` (Windows SCM-supervised service /
+    /// attended worker), an unelevated process sharing the worker's user SID is
+    /// NOT sufficient — the caller must be elevated or a service account.
+    pub fn may_join_invitations_for(&self, scope: Scope, require_elevated_windows: bool) -> bool {
+        peer_may_join_invitations(
+            self,
+            scope,
+            own_uid(),
+            own_sid().as_deref(),
+            require_elevated_windows,
+        )
+    }
+
+    /// Back-compatible shorthand for per-user / non-SCM contexts.
+    pub fn may_join_invitations(&self, scope: Scope) -> bool {
+        self.may_join_invitations_for(scope, false)
+    }
+
     /// Whether this peer may act as a privileged owner-level local client
     /// (root/SYSTEM/elevated/daemon's own account).
     pub fn may_connect(&self) -> bool {
@@ -2590,6 +2720,50 @@ pub fn peer_may_start_keep_busy(
         Scope::Person => peer.uid.is_some(),
         Scope::Full => matches!((peer.uid, own_uid), (Some(p), Some(o)) if p == o),
     }
+}
+
+/// The pure decision behind [`ClientPeer::may_leave_invitations`], testable
+/// without an OS. On [`Scope::Person`], the person-at-the-device Unix socket
+/// ACL + `person_peer_ok` already authenticate the console seat user (or root),
+/// and leaving only revokes external temporary access (never grants privilege).
+pub fn peer_may_leave_invitations(
+    peer: &ClientPeer,
+    scope: Scope,
+    console_session: Option<u32>,
+    own_uid: Option<u32>,
+) -> bool {
+    if scope == Scope::Person && peer.uid.is_some() {
+        return true;
+    }
+    peer_is_console_user(peer, console_session, own_uid)
+        || peer.system_account == Some(true)
+        || peer.elevated == Some(true)
+}
+
+/// The pure decision behind [`ClientPeer::may_join_invitations_for`]: requires
+/// [`Scope::Full`] plus administrative/owner privilege:
+/// - **Unix** (`peer.uid.is_some()`): root (`0`) or the daemon's own uid.
+/// - **Windows SCM-supervised service/worker** (`require_elevated_windows = true`):
+///   SYSTEM/service account or an **elevated** administrator ONLY — an
+///   unelevated process sharing the attended worker's interactive user SID is
+///   refused so standard/unelevated code cannot widen capabilities or join
+///   new invitations onto an SCM install.
+/// - **Windows per-user install** (`require_elevated_windows = false`):
+///   SYSTEM, elevated administrator, or the daemon's own account SID.
+pub fn peer_may_join_invitations(
+    peer: &ClientPeer,
+    scope: Scope,
+    own_uid: Option<u32>,
+    own_sid: Option<&str>,
+    require_elevated_windows: bool,
+) -> bool {
+    if scope != Scope::Full {
+        return false;
+    }
+    if peer.uid.is_none() && require_elevated_windows {
+        return peer.system_account == Some(true) || peer.elevated == Some(true);
+    }
+    peer_may_connect(peer, own_uid, own_sid)
 }
 
 /// The pure decision behind [`ClientPeer::is_console_user`], testable
@@ -3272,6 +3446,44 @@ pub trait LocalApiState: Send + Sync {
             message: "leaving invitations over LocalAPI is not supported on this daemon".into(),
         }
     }
+    /// Retire the personal enrollment locally (works offline), preserving
+    /// active temporary invitations or entering standby when none remain.
+    /// When any `expected_*` field is `Some`, the implementation MUST compare
+    /// it against the authoritative primary enrollment under the config lock
+    /// and refuse with `PersonalSignOutResult { signed_out: false, stale: true, .. }`
+    /// on mismatch.
+    async fn sign_out_personal(
+        &self,
+        _expected_agent_id: Option<&str>,
+        _expected_server_url: Option<&str>,
+        _expected_generation: Option<&str>,
+    ) -> Response {
+        Response::Error {
+            message: "signing out over LocalAPI is not supported on this daemon".into(),
+        }
+    }
+    /// Whether Windows peers must be elevated or a service account to accept
+    /// new invitations (`JoinInvite`) or widen existing invitation features.
+    /// True for Windows SCM-supervised installs (including attended user-SID
+    /// workers), false for per-user installs.
+    fn require_elevated_windows_invites(&self) -> bool {
+        false
+    }
+    /// Edit allowed capabilities for an active invitation on the daemon's
+    /// authoritative config. When `allow_widen` is `false`, any capability
+    /// addition relative to the current authoritative grant MUST be refused.
+    async fn edit_invite_features(
+        &self,
+        _invite_id: &str,
+        _features: &serde_json::Value,
+        _expected_revision: Option<u32>,
+        _allow_widen: bool,
+    ) -> Response {
+        Response::Error {
+            message: "editing invitation features over LocalAPI is not supported on this daemon"
+                .into(),
+        }
+    }
 }
 
 /// FR-85 — the refusal a non-console caller gets for a recording verb.
@@ -3391,7 +3603,19 @@ pub fn person_may(req: &Request) -> bool {
         // `Request::Devices`) and the companion's own GPU alert ring.
         | Request::GpuFleet { .. }
         | Request::GpuUsers { .. }
-        | Request::GpuAlerts { .. } => true,
+        | Request::GpuAlerts { .. }
+        // Temporary device invitations & personal sign-out safety surface: the
+        // person sitting at the device can always see active invitations,
+        // narrow permissions (widening is gated inside `edit_invite_features`),
+        // immediately leave invitations, or sign out their own personal
+        // account (all mutating verbs are gated again on the peer in the
+        // dispatcher). Accepting a NEW invitation (`JoinInvite`) stays
+        // `Scope::Full`-only because attaching an external org onto a root
+        // daemon grants remote capabilities and requires administrator privilege.
+        | Request::InvitationsList
+        | Request::LeaveInvite { .. }
+        | Request::SignOutPersonal { .. }
+        | Request::EditInviteFeatures { .. } => true,
         Request::Flows
         | Request::Ping { .. }
         | Request::CreateForward { .. }
@@ -3422,9 +3646,7 @@ pub fn person_may(req: &Request) -> bool {
         | Request::CloseAccess { .. }
         | Request::RestartDaemon { .. }
         | Request::EncoderCaps
-        | Request::InvitationsList
-        | Request::JoinInvite { .. }
-        | Request::LeaveInvite { .. } => false,
+        | Request::JoinInvite { .. } => false,
     }
 }
 
@@ -3538,7 +3760,9 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::GpuUsers { .. }
         | Request::InvitationsList
         | Request::JoinInvite { .. }
-        | Request::LeaveInvite { .. } => Response::Error {
+        | Request::LeaveInvite { .. }
+        | Request::SignOutPersonal { .. }
+        | Request::EditInviteFeatures { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
     }
@@ -3880,11 +4104,13 @@ where
                 }
                 Ok(Request::GpuUsers { org, range }) => state.gpu_users(&org, &range).await,
                 Ok(Request::InvitationsList) => state.invitations_list().await,
-                Ok(Request::JoinInvite { .. } | Request::LeaveInvite { .. })
-                    if !peer.is_console_user()
-                        && peer.system_account != Some(true)
-                        && peer.elevated != Some(true) =>
+                Ok(Request::JoinInvite { .. })
+                    if !peer
+                        .may_join_invitations_for(scope, state.require_elevated_windows_invites()) =>
                 {
+                    not_the_console_user_for_invitations()
+                }
+                Ok(Request::LeaveInvite { .. }) if !peer.may_leave_invitations(scope) => {
                     not_the_console_user_for_invitations()
                 }
                 Ok(Request::JoinInvite {
@@ -3905,6 +4131,36 @@ where
                 Ok(Request::LeaveInvite { invite_id, all }) => {
                     state.leave_invite(invite_id.as_deref(), all).await
                 }
+                Ok(Request::SignOutPersonal { .. }) if !peer.may_leave_invitations(scope) => {
+                    not_the_console_user_for_invitations()
+                }
+                Ok(Request::SignOutPersonal {
+                    expected_agent_id,
+                    expected_server_url,
+                    expected_generation,
+                }) => {
+                    state
+                        .sign_out_personal(
+                            expected_agent_id.as_deref(),
+                            expected_server_url.as_deref(),
+                            expected_generation.as_deref(),
+                        )
+                        .await
+                }
+                Ok(Request::EditInviteFeatures { .. }) if !peer.may_leave_invitations(scope) => {
+                    not_the_console_user_for_invitations()
+                }
+                Ok(Request::EditInviteFeatures {
+                    invite_id,
+                    features,
+                    expected_revision,
+                }) => {
+                    let allow_widen = peer
+                        .may_join_invitations_for(scope, state.require_elevated_windows_invites());
+                    state
+                        .edit_invite_features(&invite_id, &features, expected_revision, allow_widen)
+                        .await
+                }
                 Ok(req) => handle(&req, state),
                 Err(e) => Response::Error {
                     message: format!("bad request: {e}"),
@@ -3922,6 +4178,8 @@ where
                 Response::DaemonRestarting { .. }
                     | Response::JoinInviteResult(_)
                     | Response::LeaveInviteResult { .. }
+                    | Response::PersonalSignedOut(_)
+                    | Response::InviteFeaturesResult(_)
             );
             // A Response always serialises; fall back to an Error line if a
             // custom serializer ever failed, so we never break the frame.
@@ -5608,18 +5866,69 @@ impl Client {
     }
 
     /// Leave one (`invite_id`) or all (`all = true`) temporary invitations
-    /// through the running daemon. Returns `(left, signed_out)`.
+    /// through the running daemon. Returns [`LeaveInviteOutcome`] including
+    /// supervisor/caller restart contract flags.
     pub async fn leave_invite(
         &mut self,
         invite_id: Option<&str>,
         all: bool,
-    ) -> std::io::Result<(usize, bool)> {
+    ) -> std::io::Result<LeaveInviteOutcome> {
         let req = Request::LeaveInvite {
             invite_id: invite_id.map(str::to_string),
             all,
         };
         match self.request(&req).await? {
-            Response::LeaveInviteResult { left, signed_out } => Ok((left, signed_out)),
+            Response::LeaveInviteResult {
+                left,
+                signed_out,
+                restart_triggered,
+                restart_needed,
+            } => Ok(LeaveInviteOutcome {
+                left,
+                signed_out,
+                restart_triggered,
+                restart_needed,
+            }),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Retire this device's personal enrollment locally (works offline),
+    /// preserving any active temporary invitations or entering standby.
+    /// Optional expected primary fields are checked under the daemon's config
+    /// lock so a stale confirmation for account A cannot retire account B.
+    pub async fn sign_out_personal(
+        &mut self,
+        expected_agent_id: Option<&str>,
+        expected_server_url: Option<&str>,
+        expected_generation: Option<&str>,
+    ) -> std::io::Result<PersonalSignOutResult> {
+        let req = Request::SignOutPersonal {
+            expected_agent_id: expected_agent_id.map(str::to_string),
+            expected_server_url: expected_server_url.map(str::to_string),
+            expected_generation: expected_generation.map(str::to_string),
+        };
+        match self.request(&req).await? {
+            Response::PersonalSignedOut(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Update allowed capabilities for one active temporary invitation on the
+    /// daemon's authoritative config.
+    pub async fn edit_invite_features(
+        &mut self,
+        invite_id: &str,
+        features: serde_json::Value,
+        expected_revision: Option<u32>,
+    ) -> std::io::Result<EditInviteFeaturesResult> {
+        let req = Request::EditInviteFeatures {
+            invite_id: invite_id.to_string(),
+            features,
+            expected_revision,
+        };
+        match self.request(&req).await? {
+            Response::InviteFeaturesResult(res) => Ok(res),
             other => Err(unexpected_response(other)),
         }
     }
@@ -6180,6 +6489,7 @@ mod tests {
                 privileged: None,
                 personal_enrolled: None,
                 system_privileged: None,
+                config_generation: None,
                 tenant_id: Some("t1".into()),
                 overlay_ip: Some("100.64.0.2".into()),
                 overlay_ip6: None,
@@ -6811,48 +7121,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invitation_verbs_refuse_person_scope_and_gate_mutations_on_console_or_admin() {
-        for req in [
-            Request::InvitationsList,
-            Request::JoinInvite {
-                code: "12345678".into(),
-                device_name: Some("lab".into()),
-                features: Some(serde_json::json!("ssh,files")),
-                server: None,
-            },
-            Request::LeaveInvite {
-                invite_id: Some("0123456789abcdef01234567".into()),
-                all: false,
-            },
-        ] {
+    async fn invitation_verbs_safety_surface_and_privilege_gates() {
+        let list = Request::InvitationsList;
+        let join = Request::JoinInvite {
+            code: "12345678".into(),
+            device_name: Some("lab".into()),
+            features: Some(serde_json::json!("ssh,files")),
+            server: None,
+        };
+        let leave = Request::LeaveInvite {
+            invite_id: Some("0123456789abcdef01234567".into()),
+            all: false,
+        };
+        for req in [&list, &join, &leave] {
             assert_eq!(
-                serde_json::from_str::<Request>(&serde_json::to_string(&req).unwrap()).unwrap(),
-                req
+                serde_json::from_str::<Request>(&serde_json::to_string(req).unwrap()).unwrap(),
+                *req
             );
-            assert!(!person_may(&req));
-            assert!(matches!(handle(&req, &Mock), Response::Error { .. }));
+            assert!(matches!(handle(req, &Mock), Response::Error { .. }));
+        }
+        // Person socket allows read-only listing and safety kill-switch leave,
+        // while keeping JoinInvite full-scope-only (no unelevated LPE onto root).
+        assert!(person_may(&list));
+        assert!(person_may(&leave));
+        assert!(!person_may(&join));
+
+        // Scope::Person serves InvitationsList to the console seat user, and
+        // refuses JoinInvite with the person-socket boundary error.
+        let seat = ClientPeer {
+            uid: Some(501),
+            ..ClientPeer::UNKNOWN
+        };
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(serve_connection_scoped(
+                server_io,
+                &Mock,
+                seat.clone(),
+                Scope::Person,
+            ));
+            let mut client = Client::new(Box::new(client_io));
+            let resp = client.request(&join).await.unwrap();
+            assert!(
+                is_person_refusal(&resp),
+                "JoinInvite must be refused on Scope::Person, got: {resp:?}"
+            );
+            let list_resp = client.request(&list).await.unwrap();
+            assert!(
+                !is_person_refusal(&list_resp),
+                "InvitationsList must reach state on Scope::Person, got: {list_resp:?}"
+            );
+            let leave_resp = client.request(&leave).await.unwrap();
+            assert!(
+                !is_person_refusal(&leave_resp) && !is_console_refusal(&leave_resp),
+                "LeaveInvite from console seat uid must reach state on Scope::Person, got: {leave_resp:?}"
+            );
+            drop(client);
+            srv.await.unwrap().unwrap();
         }
 
-        // Non-console, non-admin peer on Scope::Full is refused before reaching state.
+        // Unknown/unprivileged peer is refused before reaching state on both scopes.
         let unpriv = ClientPeer::UNKNOWN;
-        for req in [
-            Request::JoinInvite {
-                code: "12345678".into(),
-                device_name: None,
-                features: None,
-                server: None,
-            },
-            Request::LeaveInvite {
-                invite_id: None,
-                all: true,
-            },
+        for (scope, req) in [
+            (Scope::Full, join.clone()),
+            (Scope::Full, leave.clone()),
+            (Scope::Person, leave.clone()),
         ] {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let srv = tokio::spawn(serve_connection_scoped(
                 server_io,
                 &Mock,
                 unpriv.clone(),
-                Scope::Full,
+                scope,
             ));
             let mut client = Client::new(Box::new(client_io));
             let resp = client.request(&req).await.unwrap();
@@ -6860,10 +7200,10 @@ mod tests {
                 Response::Error { message } => {
                     assert!(
                         message.contains("console"),
-                        "expected console/admin refusal, got: {message}"
+                        "expected console/admin refusal on {scope:?}, got: {message}"
                     );
                 }
-                other => panic!("expected Error refusal, got {other:?}"),
+                other => panic!("expected Error refusal on {scope:?}, got {other:?}"),
             }
             drop(client);
             srv.await.unwrap().unwrap();
@@ -8248,6 +8588,11 @@ mod tests {
             // Desktop companion liveness hello/bye from the console user's tray.
             r#"{"t":"companion_hello","d":{"version":"0.4.214","pid":1234}}"#,
             r#"{"t":"companion_bye","d":{"pid":1234}}"#,
+            // Temporary device invitations safety surface: list & leave.
+            r#"{"t":"invitations_list"}"#,
+            r#"{"t":"leave_invite","d":{"all":false}}"#,
+            r#"{"t":"sign_out_personal","d":{"expected_agent_id":"a1","expected_server_url":"https://app.example","expected_generation":"g1"}}"#,
+            r#"{"t":"sign_out_personal","d":{}}"#,
         ];
         for j in allowed {
             let req: Request = serde_json::from_str(j).unwrap();
@@ -8267,10 +8612,172 @@ mod tests {
             Request::RecordingDelete {
                 name: "x.mp4".into(),
             },
+            Request::JoinInvite {
+                code: "1234-5678".into(),
+                device_name: None,
+                features: None,
+                server: None,
+            },
         ];
         for req in refused {
             assert!(!person_may(&req), "the person socket must refuse {req:?}");
         }
+    }
+
+    #[test]
+    fn peer_may_leave_and_join_invitations_gates() {
+        let console_seat = ClientPeer {
+            uid: Some(501),
+            ..ClientPeer::UNKNOWN
+        };
+        // Root daemon (`own_uid = Some(0)`) serving the macOS/Linux person socket:
+        // the seat user (uid 501) may leave on `Scope::Person`, never join there.
+        assert!(peer_may_leave_invitations(
+            &console_seat,
+            Scope::Person,
+            None,
+            Some(0)
+        ));
+        assert!(!peer_may_join_invitations(
+            &console_seat,
+            Scope::Person,
+            Some(0),
+            None,
+            false
+        ));
+        assert!(!peer_may_leave_invitations(
+            &console_seat,
+            Scope::Full,
+            None,
+            Some(0)
+        ));
+        // Unknown peer fails closed on both scopes.
+        assert!(!peer_may_leave_invitations(
+            &ClientPeer::UNKNOWN,
+            Scope::Person,
+            None,
+            Some(0)
+        ));
+        assert!(!peer_may_join_invitations(
+            &ClientPeer::UNKNOWN,
+            Scope::Full,
+            Some(0),
+            None,
+            false
+        ));
+        // Unelevated Windows Interactive User on SYSTEM pipe (`Scope::Full`)
+        // may leave/sign-out at console, but MUST NOT join onto SYSTEM daemon.
+        let win_unelevated = ClientPeer {
+            session_id: Some(1),
+            system_account: Some(false),
+            sid: Some("S-1-5-21-1001".into()),
+            elevated: Some(false),
+            ..ClientPeer::UNKNOWN
+        };
+        assert!(peer_may_leave_invitations(
+            &win_unelevated,
+            Scope::Full,
+            Some(1),
+            None
+        ));
+        assert!(!peer_may_join_invitations(
+            &win_unelevated,
+            Scope::Full,
+            None,
+            Some("S-1-5-18"),
+            false
+        ));
+        // Windows SCM attended worker running under the interactive user's SID:
+        // same-SID unelevated caller MUST BE REFUSED when require_elevated_windows=true,
+        // while a per-user install (require_elevated_windows=false) still allows same-SID.
+        assert!(!peer_may_join_invitations(
+            &win_unelevated,
+            Scope::Full,
+            None,
+            Some("S-1-5-21-1001"),
+            true
+        ));
+        assert!(peer_may_join_invitations(
+            &win_unelevated,
+            Scope::Full,
+            None,
+            Some("S-1-5-21-1001"),
+            false
+        ));
+        // Elevated admin on Windows SCM worker (same SID or SYSTEM) IS allowed to join.
+        let win_elevated = ClientPeer {
+            elevated: Some(true),
+            ..win_unelevated.clone()
+        };
+        assert!(peer_may_join_invitations(
+            &win_elevated,
+            Scope::Full,
+            None,
+            Some("S-1-5-18"),
+            true
+        ));
+        assert!(peer_may_join_invitations(
+            &win_elevated,
+            Scope::Full,
+            None,
+            Some("S-1-5-21-1001"),
+            true
+        ));
+        // SYSTEM account IS allowed on Windows SCM worker.
+        let win_system = ClientPeer {
+            system_account: Some(true),
+            elevated: Some(false),
+            sid: Some("S-1-5-18".into()),
+            ..ClientPeer::UNKNOWN
+        };
+        assert!(peer_may_join_invitations(
+            &win_system,
+            Scope::Full,
+            None,
+            Some("S-1-5-21-1001"),
+            true
+        ));
+        // Root remains allowed on Scope::Full for both join and leave.
+        let root = ClientPeer {
+            uid: Some(0),
+            ..ClientPeer::UNKNOWN
+        };
+        assert!(peer_may_leave_invitations(&root, Scope::Full, None, Some(0)));
+        assert!(peer_may_join_invitations(&root, Scope::Full, Some(0), None, true));
+
+        // LeaveInviteResult backward-compatible deserialization (old daemon omits restart flags).
+        let legacy_leave: Response = serde_json::from_str(
+            r#"{"t":"leave_invite_result","d":{"left":1,"signed_out":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_leave,
+            Response::LeaveInviteResult {
+                left: 1,
+                signed_out: true,
+                restart_triggered: false,
+                restart_needed: false,
+            }
+        ));
+        let modern_leave = Response::LeaveInviteResult {
+            left: 1,
+            signed_out: true,
+            restart_triggered: false,
+            restart_needed: true,
+        };
+        let encoded = serde_json::to_string(&modern_leave).unwrap();
+        assert!(encoded.contains(r#""restart_needed":true"#));
+        assert!(!encoded.contains("restart_triggered"));
+        let decoded: Response = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            Response::LeaveInviteResult {
+                left: 1,
+                signed_out: true,
+                restart_triggered: false,
+                restart_needed: true,
+            }
+        ));
     }
 
     /// FR-92 — the keep-busy verbs and their answer on the wire, and a

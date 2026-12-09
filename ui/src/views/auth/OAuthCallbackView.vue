@@ -19,19 +19,44 @@
 <script setup lang="ts">
 import { appPath } from '@/utils/deployment'
 import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useWsStore } from '@/stores/ws'
 import { useI18n } from 'vue-i18n'
 
+function sanitizeRedirect(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || !trimmed.startsWith('/')) return null
+  if (trimmed.startsWith('//') || trimmed.includes('\\')) return null
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const pathOnly = trimmed.split(/[?#]/, 1)[0]
+  if (pathOnly.includes(':')) return null
+  try {
+    const resolved = new URL(trimmed, 'https://meshharbor.local')
+    if (resolved.origin !== 'https://meshharbor.local') return null
+    return resolved.pathname + resolved.search + resolved.hash
+  } catch {
+    return null
+  }
+}
+
 const { t } = useI18n()
 
+const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const ws = useWsStore()
 const error = ref('')
 
 onMounted(async () => {
+  // Capture any validated redirect query parameter before stripping query/fragment.
+  const searchParams = new URLSearchParams(window.location.search)
+  const routeQueryRedirect = Array.isArray(route.query.redirect)
+    ? route.query.redirect[0]
+    : route.query.redirect
+  const queryRedirect = sanitizeRedirect(searchParams.get('redirect') ?? routeQueryRedirect)
+
   // The token arrives in the URL FRAGMENT, which browsers never put on the
   // wire: it is not in the request line nginx logs, and not in `Referer`.
   // The server still appends `#token=` for older cached bundles; strip the
@@ -59,19 +84,18 @@ onMounted(async () => {
     // the app bar's user menu and `fetchMe()` read.
     await auth.adoptCookieSession()
     ws.connect()
-    // S2: honor a protected deep-link stashed by the router guard
-    // (parity with the password login path).
-    const pendingRedirect = sessionStorage.getItem('pending_redirect')
-    if (
-      // Same-origin paths ONLY: `startsWith('/')` alone also admits the
-      // protocol-relative `//evil.com` / `/\evil.com` open-redirect forms.
-      pendingRedirect &&
-      pendingRedirect.startsWith('/') &&
-      !pendingRedirect.startsWith('//') &&
-      !pendingRedirect.startsWith('/\\')
-    ) {
+    // S2: honor a validated return target carried via the server's CSRF-bound
+    // OAuth callback query, with a safe sessionStorage fallback.
+    let storageRedirect: string | null = null
+    try {
+      storageRedirect = sanitizeRedirect(sessionStorage.getItem('pending_redirect'))
       sessionStorage.removeItem('pending_redirect')
-      router.push(pendingRedirect)
+    } catch {
+      storageRedirect = null
+    }
+    const target = queryRedirect || storageRedirect
+    if (target) {
+      router.push(target)
     } else {
       router.push({ name: 'dashboard' })
     }

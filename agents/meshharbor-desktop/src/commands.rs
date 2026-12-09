@@ -16,13 +16,14 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// What the SPA shows on the status page. Returned from
 /// [`cmd_status`]. All fields are JSON-friendly primitives so the
 /// front-end doesn't need to know about Rust types.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
     pub enrolled: bool,
     pub personal_enrolled: bool,
@@ -30,6 +31,7 @@ pub struct StatusReport {
     pub agent_id: Option<String>,
     pub tenant_id: Option<String>,
     pub server_url: Option<String>,
+    pub config_generation: Option<String>,
     pub device_name: Option<String>,
     pub name_sync: Option<localapi::DeviceNameStatus>,
     pub agent_version: String,
@@ -65,35 +67,29 @@ pub async fn cmd_status() -> StatusReport {
     let mut report = tokio::task::spawn_blocking(status_report)
         .await
         .unwrap_or_else(|_| status_report());
-    // #1701 — the file said "not enrolled"; ask the daemon before believing it.
+    // #1701 — ask the live daemon before believing a missing or stale config file.
     if let Ok(mut client) = localapi::connect().await
         && let Ok(status) = client.status().await
     {
-        let file_was_enrolled = report.enrolled;
-        report.service_running = true;
-        if report.service_kind == "none"
-            && status.system_privileged.or(status.privileged) == Some(true)
-        {
-            report.service_kind = "scmService".to_string();
-        }
-        if let Some(id) = daemon_identity(&status) {
-            apply_daemon_identity(&mut report, id);
-        }
         let invites_info = client.invitations_list().await.ok();
-        apply_daemon_invite_status(
-            &mut report,
-            file_was_enrolled,
-            &status,
-            invites_info.as_ref(),
-        );
-        report.name_sync = status.name_sync;
+        reconcile_status_with_daemon(&mut report, &status, invites_info.as_ref());
     }
     report
 }
 
+/// Whether a live daemon is running in credential-free standby (no active
+/// personal or temporary enrollment).
+pub(crate) fn is_daemon_standby(node: &NodeStatus) -> bool {
+    node.node_id.is_empty() && node.personal_enrolled == Some(false) && node.orgs.is_empty()
+}
+
 /// Whether a live daemon reports invited-only access (no personal enrollment,
-/// or its primary org is marked temporary).
+/// or its primary org is marked temporary). A standby daemon with no active
+/// enrollments is signed out (not invited-only).
 pub(crate) fn is_node_invited_only(node: &NodeStatus) -> bool {
+    if is_daemon_standby(node) {
+        return false;
+    }
     node.personal_enrolled == Some(false)
         || node
             .orgs
@@ -102,10 +98,342 @@ pub(crate) fn is_node_invited_only(node: &NodeStatus) -> bool {
             .is_some_and(|o| o.temporary)
 }
 
-/// Drop all peers when the device is invited-only, and otherwise drop any peer
-/// belonging to a temporary invitation org (`o.temporary == true`).
+/// Tracks a locally retired personal daemon instance when `SignOutPersonal`
+/// persisted retirement to disk but daemon reload failed or outlived the settle
+/// window. While that exact old daemon instance is still answering LocalAPI,
+/// desktop personal access MUST stay closed. Automatically cleared as soon as
+/// a replacement daemon (or `personal_enrolled == Some(false)`) or a new
+/// enrollment is observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetiredPersonalGuard {
+    old_pid: Option<u32>,
+    old_started_at_ms: Option<u64>,
+    old_agent_id: Option<String>,
+}
+
+static RETIRED_PERSONAL_GUARD: LazyLock<Mutex<Option<RetiredPersonalGuard>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Descriptor of an expected post-reload daemon topology so `RELOAD_PENDING`
+/// clears automatically as soon as the replacement daemon confirms the new
+/// state, while staying `true` as long as the old daemon instance answers or
+/// the affected invitation/enrollment topology has not settled yet.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PendingReloadExpectation {
+    old_pid: Option<u32>,
+    old_started_at_ms: Option<u64>,
+    expect_no_personal: bool,
+    expect_standby: bool,
+    expected_agent_id: Option<String>,
+    absent_invite_id: Option<String>,
+    expected_max_invite_count: Option<usize>,
+    expected_invite_revision: Option<(String, u32)>,
+}
+
+static RELOAD_PENDING: AtomicBool = AtomicBool::new(false);
+static PENDING_RELOAD_EXPECTATION: LazyLock<Mutex<Option<PendingReloadExpectation>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub(crate) fn is_reload_pending() -> bool {
+    RELOAD_PENDING.load(Ordering::Acquire)
+}
+
+fn set_reload_pending(expectation: PendingReloadExpectation) {
+    *PENDING_RELOAD_EXPECTATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(expectation);
+    RELOAD_PENDING.store(true, Ordering::Release);
+}
+
+fn clear_reload_pending() -> bool {
+    *PENDING_RELOAD_EXPECTATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    RELOAD_PENDING.swap(false, Ordering::AcqRel)
+}
+
+fn daemon_satisfies_reload_expectation(
+    st: &NodeStatus,
+    invites_info: Option<&localapi::InvitationsInfo>,
+    exp: &PendingReloadExpectation,
+) -> bool {
+    let old_instance = exp.old_pid.map(|pid| (pid, exp.old_started_at_ms));
+    if !daemon_instance_changed(st, old_instance) {
+        return false;
+    }
+    if exp.expect_no_personal && !(is_daemon_standby(st) || st.personal_enrolled == Some(false)) {
+        return false;
+    }
+    if exp.expect_standby {
+        let standby_ok = is_daemon_standby(st)
+            || (st.personal_enrolled == Some(false)
+                && invites_info.is_some_and(|info| info.grants.is_empty()));
+        if !standby_ok {
+            return false;
+        }
+    }
+    if let Some(ref want_aid) = exp.expected_agent_id {
+        if is_daemon_standby(st) || st.personal_enrolled == Some(false) {
+            return false;
+        }
+        if !daemon_identity(st).is_some_and(|id| id.agent_id == *want_aid) {
+            return false;
+        }
+    }
+    if let Some(ref absent_id) = exp.absent_invite_id {
+        if !is_daemon_standby(st) {
+            let Some(info) = invites_info else {
+                return false;
+            };
+            if info.grants.iter().any(|g| g.invite_id == *absent_id) {
+                return false;
+            }
+        }
+    }
+    if let Some(max_count) = exp.expected_max_invite_count {
+        if !is_daemon_standby(st) {
+            let Some(info) = invites_info else {
+                return false;
+            };
+            if info.grants.len() > max_count {
+                return false;
+            }
+        }
+    }
+    if let Some((ref target_id, min_rev)) = exp.expected_invite_revision {
+        if !is_daemon_standby(st) {
+            let Some(info) = invites_info else {
+                return false;
+            };
+            let Some(grant) = info.grants.iter().find(|g| g.invite_id == *target_id) else {
+                return false;
+            };
+            if grant.features_revision < min_rev || grant.revocation_pending {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Automatically clear `RELOAD_PENDING` when a live replacement daemon confirms
+/// the expected post-reload topology (including invitation absence or feature
+/// revision advancement when applicable). Returns `true` iff `RELOAD_PENDING`
+/// transitioned from `true` to `false`.
+pub(crate) fn reconcile_reload_pending_with_daemon_and_invites(
+    node: Option<&NodeStatus>,
+    invites_info: Option<&localapi::InvitationsInfo>,
+) -> bool {
+    if !RELOAD_PENDING.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(st) = node else {
+        return false;
+    };
+    let mut slot = PENDING_RELOAD_EXPECTATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let satisfied = match slot.as_ref() {
+        Some(exp) => daemon_satisfies_reload_expectation(st, invites_info, exp),
+        None => true,
+    };
+    if satisfied {
+        *slot = None;
+        drop(slot);
+        RELOAD_PENDING.swap(false, Ordering::AcqRel)
+    } else {
+        false
+    }
+}
+
+/// Convenience wrapper when only [`NodeStatus`] is available (e.g. tray status
+/// poll); topology expectations that require [`localapi::InvitationsInfo`]
+/// stay pending until confirmed by an invitations-aware reconcile.
+pub(crate) fn reconcile_reload_pending_with_daemon(node: Option<&NodeStatus>) -> bool {
+    reconcile_reload_pending_with_daemon_and_invites(node, None)
+}
+
+fn arm_retired_personal_guard(
+    old_instance: Option<(u32, Option<u64>)>,
+    old_agent_id: Option<String>,
+) {
+    let mut guard = RETIRED_PERSONAL_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(RetiredPersonalGuard {
+        old_pid: old_instance.map(|(pid, _)| pid),
+        old_started_at_ms: old_instance.and_then(|(_, s)| s),
+        old_agent_id: old_agent_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    });
+}
+
+fn clear_retired_personal_guard() {
+    *RETIRED_PERSONAL_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Returns `true` if `node` is still the pre-sign-out daemon instance whose
+/// personal credentials were already retired on disk. If `node` clearly
+/// confirms a new instance or `personal_enrolled == Some(false)`, clears the
+/// guard automatically and returns `false`.
+pub(crate) fn is_retired_daemon_still_alive(node: &NodeStatus) -> bool {
+    let mut guard = RETIRED_PERSONAL_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(ref retired) = *guard else {
+        return false;
+    };
+    if is_daemon_standby(node) || node.personal_enrolled == Some(false) {
+        *guard = None;
+        return false;
+    }
+    if let (Some(old_pid), Some(cur_pid)) = (retired.old_pid, node.pid) {
+        let same_instance = cur_pid == old_pid && node.started_at_ms == retired.old_started_at_ms;
+        if !same_instance {
+            *guard = None;
+            return false;
+        }
+        return true;
+    }
+    if let Some(ref old_aid) = retired.old_agent_id {
+        let cur_aid = node
+            .orgs
+            .iter()
+            .find(|o| o.primary)
+            .and_then(|o| o.agent_id.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(node.node_id.as_str());
+        if cur_aid == old_aid.as_str() {
+            return true;
+        }
+        *guard = None;
+        return false;
+    }
+    true
+}
+
+/// Whether a live daemon is authorized to serve personal-org data (Devices,
+/// Mesh, GPU fleet/users, personal web/globe). Fails closed on standby,
+/// invited-only, empty node identity, or a retiring daemon pending reload.
+pub(crate) fn is_personal_access_allowed(node: &NodeStatus) -> bool {
+    !is_daemon_standby(node)
+        && !node.node_id.is_empty()
+        && !is_node_invited_only(node)
+        && !is_retired_daemon_still_alive(node)
+}
+
+/// Authoritative active personal `device_id` (`agent_id` / `node_id`) from a
+/// live daemon [`NodeStatus`], or `None` when not personally enrolled.
+pub(crate) fn active_personal_device_id(node: &NodeStatus) -> Option<String> {
+    if !is_personal_access_allowed(node) {
+        return None;
+    }
+    node.orgs
+        .iter()
+        .find(|o| o.primary)
+        .and_then(|o| o.agent_id.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let id = node.node_id.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+}
+
+/// Extract active personal `device_id` from a reconciled [`StatusReport`].
+pub(crate) fn status_personal_device_id(status: &StatusReport) -> Option<String> {
+    if !status.personal_enrolled {
+        return None;
+    }
+    status
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Reconcile a file-probed [`StatusReport`] against an authoritative live
+/// daemon [`NodeStatus`] and optional [`localapi::InvitationsInfo`].
+///
+/// - A standby daemon (`node_id.is_empty() && personal_enrolled == Some(false)
+///   && orgs.is_empty()`) clears any stale file-derived enrollment fields.
+/// - A privileged/root daemon (e.g. macOS/Linux system service) or a daemon
+///   whose live identity differs from a stale local file takes precedence so a
+///   leftover `~/.config/meshharbor/config.toml` cannot shadow the live service.
+fn reconcile_status_with_daemon(
+    report: &mut StatusReport,
+    status: &NodeStatus,
+    invites_info: Option<&localapi::InvitationsInfo>,
+) {
+    let _ = reconcile_reload_pending_with_daemon_and_invites(Some(status), invites_info);
+    report.service_running = true;
+    let daemon_is_system = status.system_privileged.or(status.privileged) == Some(true);
+    if report.service_kind == "none" && daemon_is_system {
+        report.service_kind = "scmService".to_string();
+    }
+    if is_daemon_standby(status) {
+        report.enrolled = false;
+        report.personal_enrolled = false;
+        report.has_invitations = invites_info.is_some_and(|i| !i.grants.is_empty());
+        report.agent_id = None;
+        report.tenant_id = None;
+        report.server_url = None;
+        report.config_generation = None;
+        report.name_sync = status.name_sync.clone();
+        return;
+    }
+    if is_retired_daemon_still_alive(status) {
+        // Personal credentials were retired locally, but the old daemon has not
+        // yet finished reloading. Keep personal access strictly closed.
+        let has_inv = invites_info.is_some_and(|i| !i.grants.is_empty())
+            || status.orgs.iter().any(|o| o.temporary);
+        report.personal_enrolled = false;
+        report.has_invitations = has_inv;
+        report.config_generation = None;
+        if !has_inv {
+            report.enrolled = false;
+            report.agent_id = None;
+            report.tenant_id = None;
+            report.server_url = None;
+        }
+        report.name_sync = status.name_sync.clone();
+        return;
+    }
+    let file_was_enrolled = report.enrolled;
+    let mut identity_differs = false;
+    if let Some(id) = daemon_identity(status) {
+        identity_differs = report.agent_id.as_deref() != Some(id.agent_id.as_str())
+            || report.tenant_id.as_deref() != Some(id.tenant_id.as_str());
+        if !report.enrolled {
+            apply_daemon_identity(report, id);
+        } else if daemon_is_system || identity_differs {
+            report.enrolled = true;
+            report.agent_id = Some(id.agent_id);
+            report.tenant_id = Some(id.tenant_id);
+            if id.server_url.is_some() {
+                report.server_url = id.server_url;
+            }
+            if !id.device_name.is_empty() {
+                report.device_name = Some(id.device_name);
+            }
+        }
+    }
+    if status.config_generation.is_some() || daemon_is_system || identity_differs || !file_was_enrolled
+    {
+        report.config_generation = status.config_generation.clone();
+    }
+    apply_daemon_invite_status(report, file_was_enrolled, status, invites_info);
+    report.name_sync = status.name_sync.clone();
+}
+
+/// Drop all peers when the device is invited-only or in standby, and otherwise
+/// drop any peer belonging to a temporary invitation org (`o.temporary == true`).
 fn filter_personal_peers(status: &NodeStatus, peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
-    if is_node_invited_only(status) {
+    if !is_personal_access_allowed(status) {
         return Vec::new();
     }
     let temp_orgs: std::collections::HashSet<&str> = status
@@ -158,13 +486,15 @@ fn apply_daemon_invite_status(
     }
 }
 
-/// The blocking status-probe body — run on the blocking pool by [`cmd_status`],
-/// and directly by the (already-async, user-triggered) enroll commands.
-fn status_report() -> StatusReport {
-    let (service_kind, service_running) = probe_service_state();
-    let is_scm = service_kind == "scmService";
-    let (cfg_path, cfg) = load_optional_config(is_scm);
-    let (personal_enrolled, has_invitations) = match (&cfg_path, &cfg) {
+/// Extract enrollment fields from an optional config file on disk.
+/// A credential-free standby config (`cfg.is_standby()`) is NEVER counted as
+/// enrolled or personally enrolled.
+fn status_fields_from_config(
+    cfg_path: Option<&PathBuf>,
+    raw_cfg: Option<&AgentConfig>,
+) -> (bool, bool, bool, Option<String>, Option<String>, Option<String>) {
+    let active_cfg = raw_cfg.filter(|c| !c.is_standby());
+    let (personal_enrolled, has_invitations) = match (cfg_path, active_cfg) {
         (Some(path), Some(c)) => {
             let markers = meshharbor_node_core::device_invite::read_markers(path);
             let primary_temp = is_marked_temporary(&markers, &c.agent_id, true);
@@ -176,6 +506,30 @@ fn status_report() -> StatusReport {
         }
         _ => (false, false),
     };
+    (
+        active_cfg.is_some(),
+        personal_enrolled,
+        has_invitations,
+        active_cfg
+            .map(|c| c.agent_id.clone())
+            .filter(|s| !s.is_empty()),
+        active_cfg
+            .map(|c| c.tenant_id.clone())
+            .filter(|s| !s.is_empty()),
+        active_cfg
+            .map(|c| c.server_url.clone())
+            .filter(|s| !s.is_empty()),
+    )
+}
+
+/// The blocking status-probe body — run on the blocking pool by [`cmd_status`],
+/// and directly by the (already-async, user-triggered) enroll commands.
+fn status_report() -> StatusReport {
+    let (service_kind, service_running) = probe_service_state();
+    let is_scm = service_kind == "scmService";
+    let (cfg_path, raw_cfg) = load_optional_config(is_scm);
+    let (enrolled, personal_enrolled, has_invitations, agent_id, tenant_id, server_url) =
+        status_fields_from_config(cfg_path.as_ref(), raw_cfg.as_ref());
     // S1b — read BOTH sentinel locations (per-user + machine-global) and
     // parse message/reason; the old path-only read missed a SystemContext
     // host's machine-global sentinel entirely.
@@ -184,16 +538,26 @@ fn status_report() -> StatusReport {
         .as_ref()
         .map(|i| i.path.to_string_lossy().into_owned());
     StatusReport {
-        enrolled: cfg.is_some(),
+        enrolled,
         personal_enrolled,
         has_invitations,
-        agent_id: cfg.as_ref().map(|c| c.agent_id.clone()),
-        tenant_id: cfg.as_ref().map(|c| c.tenant_id.clone()),
-        server_url: cfg.as_ref().map(|c| c.server_url.clone()),
-        device_name: cfg.as_ref().map(|c| c.machine_name.clone()),
+        agent_id,
+        tenant_id,
+        server_url,
+        config_generation: if personal_enrolled {
+            raw_cfg
+                .as_ref()
+                .and_then(|c| c.primary_config_generation())
+        } else {
+            None
+        },
+        device_name: raw_cfg
+            .as_ref()
+            .map(|c| c.machine_name.clone())
+            .filter(|s| !s.is_empty()),
         name_sync: None,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
-        config_schema_version: cfg.as_ref().and_then(|c| c.config_schema_version.clone()),
+        config_schema_version: raw_cfg.as_ref().and_then(|c| c.config_schema_version.clone()),
         service_running,
         service_kind,
         attention,
@@ -453,8 +817,8 @@ pub async fn cmd_device_view() -> DeviceView {
         }
     };
     // Peers are best-effort: a status-ok / peers-fail shouldn't blank the view.
-    // Centrally drop peers when invited-only or belonging to any temporary org.
-    let peers = if is_node_invited_only(&status) {
+    // Centrally drop peers during sign-out, standby, invited-only, or temporary orgs.
+    let peers = if is_sign_out_in_progress() || !is_personal_access_allowed(&status) {
         Vec::new()
     } else {
         match client.peers().await {
@@ -522,23 +886,606 @@ pub async fn cmd_enroll(
     token: String,
     device_name: String,
 ) -> Result<StatusReport, String> {
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
     let _ = enroll_with_token(server, token, device_name, false).await?;
+    clear_retired_personal_guard();
     if localapi::connect().await.is_ok() {
         reload_running_daemon("enrollment changed").await?;
     }
+    clear_reload_pending();
+    bump_auth_epoch();
+    bump_auth_revision();
+    crate::tray::wake_account_watch();
     Ok(cmd_status().await)
 }
 
-/// The device login in progress, between `cmd_login_start` and
-/// `cmd_login_wait`. Holds the device code + PKCE verifier in memory only.
-static LOGIN: tokio::sync::Mutex<Option<meshharbor_node_core::device_login::Pending>> =
-    tokio::sync::Mutex::const_new(None);
+/// Active account-lifecycle operation shown in [`AccountStateSnapshot`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AuthOperationState {
+    pub op_id: u64,
+    pub id: String,
+    pub kind: String,  // "sign_in" | "switch" | "sign_out"
+    pub stage: String, // "awaiting_browser" | "applying"
+}
+
+/// Shared pending browser-approval state so both the Desktop sidebar and the
+/// Tray switch/sign-in flows read one source of truth for the verification code,
+/// manual URL, and whether auto-opening the browser failed.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct PendingBrowserApproval {
+    pub user_code: Option<String>,
+    pub verification_url: Option<String>,
+    pub browser_open_failed: bool,
+}
+
+/// Verified personal account identity shown in [`AccountStateSnapshot`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AccountIdentity {
+    pub email: Option<String>,
+    pub server_url: String,
+    pub tenant_id: String,
+    pub agent_id: String,
+}
+
+/// Token-free account state snapshot returned by [`cmd_account_state`] and
+/// emitted via `"meshharbor:auth-changed"` on every transition boundary.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountStateSnapshot {
+    pub revision: u64,
+    pub auth_epoch: u64,
+    pub phase: String, // "checking" | "ready" | "applying" | "reauthRequired" | "unavailable"
+    pub operation: Option<AuthOperationState>,
+    pub signed_in: bool,
+    pub account: Option<AccountIdentity>,
+    pub config_generation: Option<String>,
+    pub status: StatusReport,
+    pub identity_key: Option<String>, // Some("{server_url}|{tenant_id}|{agent_id}") when signed_in, else None
+    pub pending_user_code: Option<String>,
+    pub pending_verification_url: Option<String>,
+    pub pending_browser_open_failed: bool,
+    pub reload_pending: bool,
+}
+
+struct PendingLogin {
+    pending: meshharbor_node_core::device_login::Pending,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    replace_existing: bool,
+    op_id: u64,
+    op_label: String,
+    kind: String, // "sign_in" | "switch"
+}
+
+static AUTH_REVISION: AtomicU64 = AtomicU64::new(1);
+static AUTH_EPOCH: AtomicU64 = AtomicU64::new(1);
+static AUTH_OP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Monotonic operation ID of the currently valid in-flight browser login/switch
+/// operation (`0` = none). Cleared by cancel/sign-out or replaced by a newer
+/// start so a late browser approval can NEVER enroll or save after sign-out.
+static ACTIVE_LOGIN_OP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_OP: LazyLock<Mutex<Option<AuthOperationState>>> = LazyLock::new(|| Mutex::new(None));
+static PENDING_BROWSER: LazyLock<Mutex<Option<(u64, PendingBrowserApproval)>>> =
+    LazyLock::new(|| Mutex::new(None));
+/// Unified mutex serializing ALL identity-mutating commits (`cmd_sign_out`,
+/// browser login/switch commit, `cmd_leave`, `cmd_join`, `cmd_enroll`,
+/// `cmd_grant_system`).
+static IDENTITY_LIFECYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The device login in progress, between `cmd_login_start` /
+/// `cmd_switch_account_start` and the matching `*_wait`. Holds the device code
+/// + PKCE verifier in memory only, along with a pre-allocated cancel receiver.
+static LOGIN: tokio::sync::Mutex<Option<PendingLogin>> = tokio::sync::Mutex::const_new(None);
 static LOGIN_CANCEL: std::sync::LazyLock<
-    std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    std::sync::Mutex<Option<(u64, tokio::sync::oneshot::Sender<()>)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+pub(crate) fn current_auth_epoch() -> u64 {
+    AUTH_EPOCH.load(Ordering::Acquire)
+}
+
+fn current_auth_revision() -> u64 {
+    AUTH_REVISION.load(Ordering::Acquire)
+}
+
+fn bump_auth_revision() -> u64 {
+    AUTH_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn bump_auth_epoch() -> u64 {
+    AUTH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn next_auth_op_seq() -> u64 {
+    AUTH_OP_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
+pub(crate) fn active_auth_operation() -> Option<AuthOperationState> {
+    ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn clear_active_auth_operation_if(op_id: u64) -> bool {
+    let mut slot = ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|op| op.op_id == op_id) {
+        *slot = None;
+        drop(slot);
+        clear_pending_browser_approval_if(op_id);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn pending_browser_approval() -> PendingBrowserApproval {
+    PENDING_BROWSER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(_, pending)| pending.clone())
+        .unwrap_or_default()
+}
+
+fn set_pending_browser_approval_for(op_id: u64, pending: PendingBrowserApproval) -> bool {
+    let active = ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    if !active.as_ref().is_some_and(|op| op.op_id == op_id) {
+        return false;
+    }
+    *PENDING_BROWSER.lock().unwrap_or_else(|e| e.into_inner()) = Some((op_id, pending));
+    true
+}
+
+fn clear_pending_browser_approval_if(op_id: u64) {
+    let mut slot = PENDING_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|(owner, _)| *owner == op_id) {
+        *slot = None;
+    }
+}
+
+fn clear_pending_browser_approval() {
+    *PENDING_BROWSER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// RAII guard guaranteeing `ACTIVE_OP` (and `PENDING_BROWSER`) is cleared on
+/// EVERY exit path — normal return, `?`, early error return, or panic — ONLY
+/// when `ACTIVE_OP` still belongs to `self.op_id`.
+struct OperationGuard {
+    op_id: u64,
+    armed: bool,
+}
+
+impl OperationGuard {
+    fn acquire(op: AuthOperationState) -> Self {
+        let op_id = op.op_id;
+        *ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner()) = Some(op);
+        clear_pending_browser_approval();
+        Self { op_id, armed: true }
+    }
+
+    /// Adopt ownership of an already-active operation ID (used when
+    /// `wait_browser_auth_impl` takes over from `start_browser_auth_impl`).
+    fn adopt(op_id: u64) -> Self {
+        Self { op_id, armed: true }
+    }
+
+    /// Atomically acquire `ACTIVE_OP` for a browser login/switch flow ONLY if
+    /// no sign-out and no `"applying"` operation is active. If an earlier
+    /// `"awaiting_browser"` login/switch exists, cleanly supersedes only that
+    /// earlier flow (cancelling its token) without disturbing sign-out.
+    fn try_acquire_browser_auth(
+        op: AuthOperationState,
+    ) -> Result<(Self, tokio::sync::oneshot::Receiver<()>), String> {
+        let mut active = ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = active.as_ref() {
+            if cur.kind == "sign_out" {
+                return Err("Sign-out is in progress; please wait.".to_string());
+            }
+            if cur.stage == "applying" {
+                return Err(
+                    "Another account update is already in progress; please wait.".to_string(),
+                );
+            }
+        }
+        let op_id = op.op_id;
+        ACTIVE_LOGIN_OP_SEQ.store(op_id, Ordering::Release);
+        let cancel_rx = allocate_login_cancel_token(op_id);
+        clear_pending_browser_approval();
+        *active = Some(op);
+        Ok((Self { op_id, armed: true }, cancel_rx))
+    }
+
+    /// Update `ACTIVE_OP.stage` in place ONLY when this guard still owns it.
+    #[must_use]
+    fn set_stage(&self, op_label: &str, kind: &str, stage: &str) -> bool {
+        let mut active = ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|cur| cur.op_id == self.op_id) {
+            *active = Some(AuthOperationState {
+                op_id: self.op_id,
+                id: op_label.to_string(),
+                kind: kind.to_string(),
+                stage: stage.to_string(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Disarm without clearing (used when handing an `"awaiting_browser"` op
+    /// off from `start_browser_auth_impl` to `wait_browser_auth_impl`).
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Clear explicitly before building and emitting the final snapshot.
+    /// Returns `true` iff `ACTIVE_OP` still belonged to `self.op_id` and was cleared.
+    fn clear_now(&mut self) -> bool {
+        if self.armed {
+            self.armed = false;
+            clear_active_auth_operation_if(self.op_id)
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            if clear_active_auth_operation_if(self.op_id) {
+                bump_auth_revision();
+                crate::tray::wake_account_watch();
+            }
+        }
+    }
+}
+
+fn invalidate_pending_login_op() {
+    ACTIVE_LOGIN_OP_SEQ.store(0, Ordering::Release);
+    let _ = trigger_login_cancel_for(None);
+}
+
+fn is_login_op_still_active(op_id: u64) -> bool {
+    op_id != 0
+        && ACTIVE_LOGIN_OP_SEQ.load(Ordering::Acquire) == op_id
+        && !is_sign_out_in_progress()
+}
+
+pub(crate) fn is_sign_out_in_progress() -> bool {
+    ACTIVE_OP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|op| op.kind == "sign_out")
+}
+
+/// Allocate a cancel channel bound to `op_id` BEFORE starting a browser login
+/// so a Cancel click arriving before `*_wait` begins is buffered in `cancel_rx`
+/// and never lost, while cancelling any previously superseded awaiting flow.
+fn allocate_login_cancel_token(op_id: u64) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut slot = LOGIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, prev)) = slot.replace((op_id, tx)) {
+        let _ = prev.send(());
+    }
+    rx
+}
+
+fn trigger_login_cancel_for(expected_op_id: Option<u64>) -> bool {
+    let mut slot = LOGIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+    let should_take = match (expected_op_id, slot.as_ref()) {
+        (Some(want), Some((cur, _))) => *cur == want,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if should_take {
+        if let Some((_, tx)) = slot.take() {
+            let _ = tx.send(());
+            return true;
+        }
+    }
+    false
+}
+
+fn clear_login_cancel_if(op_id: u64) {
+    let mut slot = LOGIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|(cur, _)| *cur == op_id) {
+        let _ = slot.take();
+    }
+}
+
+/// Take `LOGIN` ONLY if it holds a pending flow matching `expected_op_id`
+/// (or any pending flow when `expected_op_id` is `None`). Never touches
+/// `ACTIVE_OP` or `PENDING_BROWSER` when empty or mismatched.
+async fn take_pending_login(expected_op_id: Option<u64>) -> Option<PendingLogin> {
+    let mut slot = LOGIN.lock().await;
+    let matches = match (expected_op_id, slot.as_ref()) {
+        (Some(want), Some(entry)) => entry.op_id == want,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if matches { slot.take() } else { None }
+}
+
+async fn wait_or_cancelled<T, E, F>(
+    fut: F,
+    cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    if cancel_rx.try_recv().is_ok() {
+        return Err(meshharbor_node_core::device_login::CANCELLED_ERROR.to_string());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel_rx => Err(meshharbor_node_core::device_login::CANCELLED_ERROR.to_string()),
+        res = fut => res.map_err(|e| format!("{e:#}")),
+    }
+}
+
+pub(crate) fn build_account_state_snapshot_from(
+    status: StatusReport,
+    cached_email: Option<String>,
+    revision: u64,
+    auth_epoch: u64,
+    operation: Option<AuthOperationState>,
+) -> AccountStateSnapshot {
+    build_account_state_snapshot_full(
+        status,
+        cached_email,
+        revision,
+        auth_epoch,
+        operation,
+        PendingBrowserApproval::default(),
+        is_reload_pending(),
+    )
+}
+
+pub(crate) fn build_account_state_snapshot_with_pending(
+    status: StatusReport,
+    cached_email: Option<String>,
+    revision: u64,
+    auth_epoch: u64,
+    operation: Option<AuthOperationState>,
+    pending_browser: PendingBrowserApproval,
+) -> AccountStateSnapshot {
+    build_account_state_snapshot_full(
+        status,
+        cached_email,
+        revision,
+        auth_epoch,
+        operation,
+        pending_browser,
+        is_reload_pending(),
+    )
+}
+
+pub(crate) fn build_account_state_snapshot_full(
+    status: StatusReport,
+    cached_email: Option<String>,
+    revision: u64,
+    auth_epoch: u64,
+    operation: Option<AuthOperationState>,
+    pending_browser: PendingBrowserApproval,
+    reload_pending: bool,
+) -> AccountStateSnapshot {
+    let signing_out = operation.as_ref().is_some_and(|op| op.kind == "sign_out");
+    let awaiting_browser = operation
+        .as_ref()
+        .is_some_and(|op| op.stage == "awaiting_browser");
+    let needs_reauth = needs_reauth_from_attention(
+        status.attention.as_deref(),
+        status.attention_reason.as_deref(),
+    );
+    let signed_in = status.personal_enrolled && !signing_out && !needs_reauth;
+    let phase = if operation.is_some() {
+        "applying".to_string()
+    } else if status.personal_enrolled && needs_reauth {
+        "reauthRequired".to_string()
+    } else {
+        "ready".to_string()
+    };
+
+    let (account, identity_key, config_generation) = if signed_in {
+        let server_url = status
+            .server_url
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let tenant_id = status
+            .tenant_id
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let agent_id = status.agent_id.as_deref().unwrap_or("").trim().to_string();
+        let key = if !server_url.is_empty() && !tenant_id.is_empty() && !agent_id.is_empty() {
+            Some(format!("{server_url}|{tenant_id}|{agent_id}"))
+        } else {
+            None
+        };
+        let identity = AccountIdentity {
+            email: cached_email,
+            server_url,
+            tenant_id,
+            agent_id,
+        };
+        (Some(identity), key, status.config_generation.clone())
+    } else {
+        (None, None, None)
+    };
+
+    let (pending_user_code, pending_verification_url, pending_browser_open_failed) =
+        if awaiting_browser {
+            (
+                pending_browser.user_code,
+                pending_browser.verification_url,
+                pending_browser.browser_open_failed,
+            )
+        } else {
+            (None, None, false)
+        };
+
+    AccountStateSnapshot {
+        revision,
+        auth_epoch,
+        phase,
+        operation,
+        signed_in,
+        account,
+        config_generation,
+        status,
+        identity_key,
+        pending_user_code,
+        pending_verification_url,
+        pending_browser_open_failed,
+        reload_pending,
+    }
+}
+
+const SNAPSHOT_EPOCH_MAX_ATTEMPTS: usize = 4;
+
+async fn build_account_state_snapshot_retry<ReadEpoch, ReadRev, ReadInputs, Fut>(
+    read_epoch: ReadEpoch,
+    read_revision: ReadRev,
+    mut read_inputs: ReadInputs,
+) -> AccountStateSnapshot
+where
+    ReadEpoch: Fn() -> u64,
+    ReadRev: Fn() -> u64,
+    ReadInputs: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = (
+            StatusReport,
+            Option<String>,
+            Option<AuthOperationState>,
+            PendingBrowserApproval,
+            bool,
+        ),
+    >,
+{
+    for attempt in 0..SNAPSHOT_EPOCH_MAX_ATTEMPTS {
+        let epoch_before = read_epoch();
+        let rev_before = read_revision();
+        let (status, email, op, pending_browser, reload_pending) = read_inputs().await;
+        let epoch_after = read_epoch();
+        let rev_after = read_revision();
+        if epoch_after == epoch_before && rev_after == rev_before {
+            return build_account_state_snapshot_full(
+                status,
+                email,
+                rev_before,
+                epoch_before,
+                op,
+                pending_browser,
+                reload_pending,
+            );
+        }
+        tracing::debug!(
+            epoch_before,
+            epoch_after,
+            rev_before,
+            rev_after,
+            attempt,
+            "auth epoch or revision changed mid-snapshot; retrying"
+        );
+        if attempt + 1 == SNAPSHOT_EPOCH_MAX_ATTEMPTS {
+            // Never stamp stale pre-transition data with a newer epoch or revision.
+            return build_account_state_snapshot_full(
+                status,
+                email,
+                rev_before,
+                epoch_before,
+                op,
+                pending_browser,
+                reload_pending,
+            );
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) async fn build_account_state_snapshot() -> AccountStateSnapshot {
+    build_account_state_snapshot_retry(current_auth_epoch, current_auth_revision, || async {
+        let status = cmd_status().await;
+        let op = active_auth_operation();
+        let pending_browser = pending_browser_approval();
+        let reload_pending = is_reload_pending();
+        let signing_out = op.as_ref().is_some_and(|o| o.kind == "sign_out");
+        let active_device_id = status_personal_device_id(&status);
+        let email = if status.personal_enrolled && !signing_out {
+            if let Some(srv) = status.server_url.as_deref() {
+                match crate::user_account::cached_email_for(
+                    Some(srv),
+                    active_device_id.as_deref(),
+                ) {
+                    Some(email) => Some(email),
+                    None => {
+                        crate::user_account::peek_cached_email(srv, active_device_id.as_deref())
+                            .await
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (status, email, op, pending_browser, reload_pending)
+    })
+    .await
+}
+
+pub(crate) fn emit_auth_changed<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    snapshot: &AccountStateSnapshot,
+) {
+    use tauri::Emitter;
+    let _ = app.emit("meshharbor:auth-changed", snapshot);
+}
+
+/// Called by the tray account watcher when an external identity or account-mode
+/// change (e.g. CLI `mh login`, `mh logout`, standby <-> invited-only, or
+/// service restart into a different identity) is detected.
+/// Always tears down old auth webviews, bumps epoch & revision, and invalidates
+/// any desktop vault session that does not match the newly active identity.
+pub(crate) async fn notify_external_auth_change<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    bump_auth_epoch();
+    bump_auth_revision();
+    crate::account_window::close_all_auth_windows(app);
+    let live_status = cmd_status().await;
+    let active_device_id = status_personal_device_id(&live_status);
+    crate::user_account::invalidate_if_identity_mismatch(
+        live_status.server_url.as_deref(),
+        active_device_id.as_deref(),
+    )
+    .await;
+    let snapshot = build_account_state_snapshot().await;
+    emit_auth_changed(app, &snapshot);
+}
+
+/// Called by the tray account watcher when non-identity invitation state
+/// changes (e.g. a secondary invitation added/removed while the same personal
+/// account remains signed in) so the UI refreshes immediately without tearing
+/// down the active personal account's webviews or vault session.
+pub(crate) async fn notify_external_invitation_change<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) {
+    bump_auth_revision();
+    let snapshot = build_account_state_snapshot().await;
+    emit_auth_changed(app, &snapshot);
+}
+
+#[tauri::command]
+pub async fn cmd_account_state() -> AccountStateSnapshot {
+    build_account_state_snapshot().await
+}
 
 #[derive(Debug, Serialize)]
 pub struct LoginStarted {
+    pub op_id: u64,
     pub user_code: String,
     pub url: String,
     pub opened: bool,
@@ -561,6 +1508,9 @@ pub(crate) fn invitations_at(path: &PathBuf) -> Option<Invitations> {
         return None;
     }
     let cfg = meshharbor_node_core::config::load(path).ok()?;
+    if cfg.is_standby() {
+        return None;
+    }
     let markers = device_invite::read_markers(path);
     let own_account =
         !(markers.contains_key(&cfg.agent_id) || markers.contains_key(device_invite::PRIMARY_KEY));
@@ -612,6 +1562,17 @@ fn format_localapi_error(e: &impl std::fmt::Display) -> String {
         .to_string()
 }
 
+fn format_join_localapi_error(e: &impl std::fmt::Display, code: &str) -> String {
+    let msg = format_localapi_error(e);
+    if msg.contains("person-at-the-device socket") {
+        let clean_code = code.trim();
+        return format!(
+            "Administrator rights are required to accept an invitation on a system-installed device. Run `sudo mh join {clean_code}` in a terminal."
+        );
+    }
+    msg
+}
+
 pub(crate) fn invitations_from_localapi(info: localapi::InvitationsInfo) -> Invitations {
     let mut grants: Vec<(String, meshharbor_node_core::device_invite::GrantInfo)> = info
         .grants
@@ -643,7 +1604,14 @@ pub(crate) fn invitations_from_localapi(info: localapi::InvitationsInfo) -> Invi
 pub async fn cmd_invitations() -> Result<Option<Invitations>, String> {
     if let Ok(mut client) = localapi::connect().await {
         match client.invitations_list().await {
-            Ok(info) => return Ok(Some(invitations_from_localapi(info))),
+            Ok(info) => {
+                if is_reload_pending()
+                    && let Ok(st) = client.status().await
+                {
+                    let _ = reconcile_reload_pending_with_daemon_and_invites(Some(&st), Some(&info));
+                }
+                return Ok(Some(invitations_from_localapi(info)));
+            }
             Err(e) if is_unknown_variant_error(&e) => {
                 tracing::debug!(
                     error = %e,
@@ -658,31 +1626,163 @@ pub async fn cmd_invitations() -> Result<Option<Invitations>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Structured JSON result of [`cmd_invite_features`], exposing both
+/// `enrollment_removed` and retryable `cleanup_pending` (when the server
+/// acknowledged revocation/removal but local config retirement failed).
+#[derive(Debug, Clone, Serialize)]
+pub struct InviteFeaturesOutcome {
+    pub invite_id: String,
+    pub features: String,
+    pub features_revision: u32,
+    pub revocation_pending: bool,
+    pub enrollment_removed: bool,
+    pub cleanup_pending: bool,
+    pub restart_triggered: bool,
+    pub reload_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_error: Option<String>,
+    pub message: String,
+}
+
 #[tauri::command]
 pub async fn cmd_invite_features(
+    app: tauri::AppHandle,
     invite_id: String,
     features: String,
     expected_revision: u32,
-) -> Result<String, String> {
+) -> Result<InviteFeaturesOutcome, String> {
     if invite_id.len() != 24 || !invite_id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("not an invitation id".into());
     }
     let selection = meshharbor_node_core::device_invite::parse_features(&features)
         .map_err(|e| e.to_string())?;
-    let selection = meshharbor_node_core::device_invite::feature_names(&selection);
-    tokio::task::spawn_blocking(move || {
+    let features_val = serde_json::to_value(&selection).map_err(|e| e.to_string())?;
+    if let Ok(mut client) = localapi::connect().await {
+        let old_instance = client
+            .status()
+            .await
+            .ok()
+            .and_then(|st| st.pid.map(|p| (p, st.started_at_ms)));
+        match client
+            .edit_invite_features(&invite_id, features_val, Some(expected_revision))
+            .await
+        {
+            Ok(res) => {
+                drop(client);
+                let mut reload_pending = false;
+                let mut reload_error = None;
+                let mut restart_triggered = res.restart_triggered;
+                let reload_exp = PendingReloadExpectation {
+                    old_pid: old_instance.map(|(p, _)| p),
+                    old_started_at_ms: old_instance.and_then(|(_, s)| s),
+                    absent_invite_id: res.enrollment_removed.then(|| res.invite_id.clone()),
+                    expected_invite_revision: (!res.enrollment_removed)
+                        .then(|| (res.invite_id.clone(), res.features_revision)),
+                    ..PendingReloadExpectation::default()
+                };
+                if res.restart_needed {
+                    set_reload_pending(reload_exp.clone());
+                    match reload_running_daemon("applying invitation feature changes").await {
+                        Ok(()) => {
+                            restart_triggered = true;
+                            if let Err(err) =
+                                wait_after_leave_invite_verified(false, true, &reload_exp).await
+                            {
+                                reload_pending = true;
+                                reload_error = Some(err);
+                            } else {
+                                clear_reload_pending();
+                            }
+                        }
+                        Err(err) => {
+                            reload_pending = true;
+                            reload_error = Some(err);
+                        }
+                    }
+                } else if res.restart_triggered {
+                    set_reload_pending(reload_exp.clone());
+                    if let Err(err) =
+                        wait_after_leave_invite_verified(false, true, &reload_exp).await
+                    {
+                        reload_pending = true;
+                        reload_error = Some(err);
+                    } else {
+                        clear_reload_pending();
+                    }
+                } else {
+                    clear_reload_pending();
+                }
+                if res.enrollment_removed || res.restart_triggered || res.restart_needed {
+                    bump_auth_epoch();
+                }
+                bump_auth_revision();
+                crate::tray::wake_account_watch();
+                let snap = build_account_state_snapshot().await;
+                emit_auth_changed(&app, &snap);
+                let message = if !res.message.is_empty() {
+                    res.message
+                } else {
+                    res.features.clone()
+                };
+                return Ok(InviteFeaturesOutcome {
+                    invite_id: res.invite_id,
+                    features: res.features,
+                    features_revision: res.features_revision,
+                    revocation_pending: res.revocation_pending,
+                    enrollment_removed: res.enrollment_removed,
+                    cleanup_pending: res.cleanup_pending,
+                    restart_triggered,
+                    reload_pending,
+                    reload_error,
+                    message,
+                });
+            }
+            Err(e) if is_unknown_variant_error(&e) => {
+                tracing::debug!(
+                    error = %e,
+                    "daemon predates LocalAPI EditInviteFeatures; falling back to CLI"
+                );
+            }
+            Err(e) => return Err(format_localapi_error(&e)),
+        }
+    }
+    let selection_str = meshharbor_node_core::device_invite::feature_names(&selection);
+    let invite_id_for_cli = invite_id.clone();
+    let selection_for_cli = selection_str.clone();
+    let stdout = tokio::task::spawn_blocking(move || {
         run_daemon_verb(&[
             "invite-features",
             "--invite",
-            &invite_id,
+            &invite_id_for_cli,
             "--features",
-            &selection,
+            &selection_for_cli,
             "--expected-revision",
             &expected_revision.to_string(),
         ])
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    bump_auth_revision();
+    crate::tray::wake_account_watch();
+    let snap = build_account_state_snapshot().await;
+    emit_auth_changed(&app, &snap);
+    let trimmed = stdout.trim().to_string();
+    Ok(InviteFeaturesOutcome {
+        invite_id,
+        features: selection_str.clone(),
+        features_revision: expected_revision,
+        revocation_pending: false,
+        enrollment_removed: false,
+        cleanup_pending: false,
+        restart_triggered: false,
+        reload_pending: false,
+        reload_error: None,
+        message: if !trimmed.is_empty() {
+            trimmed
+        } else {
+            selection_str
+        },
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -796,11 +1896,13 @@ pub struct JoinOutcome {
 /// verb (`unknown variant`).
 #[tauri::command]
 pub async fn cmd_join(
+    app: tauri::AppHandle,
     code: String,
     device_name: String,
     features: String,
     server: Option<String>,
 ) -> Result<JoinOutcome, String> {
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
     let parsed_features = meshharbor_node_core::device_invite::parse_features(&features)
         .map_err(|e| e.to_string())?;
     let features_str = meshharbor_node_core::device_invite::feature_names(&parsed_features);
@@ -826,6 +1928,7 @@ pub async fn cmd_join(
             .await
         {
             Ok(res) => {
+                drop(client);
                 let mut service_started = true;
                 let mut service_error: Option<String> = None;
                 let mut restart_triggered = res.restart_triggered;
@@ -838,14 +1941,18 @@ pub async fn cmd_join(
                         }
                     }
                 }
-                let mut report = cmd_status().await;
-                report.enrolled = true;
-                report.has_invitations = true;
-                if report.agent_id.is_none() && !res.agent_id.is_empty() {
-                    report.agent_id = Some(res.agent_id.clone());
+                bump_auth_epoch();
+                bump_auth_revision();
+                crate::tray::wake_account_watch();
+                let mut snap = build_account_state_snapshot().await;
+                snap.status.enrolled = true;
+                snap.status.has_invitations = true;
+                if snap.status.agent_id.is_none() && !res.agent_id.is_empty() {
+                    snap.status.agent_id = Some(res.agent_id.clone());
                 }
+                emit_auth_changed(&app, &snap);
                 return Ok(JoinOutcome {
-                    status: report,
+                    status: snap.status,
                     saved: true,
                     service_started,
                     service_error,
@@ -864,7 +1971,7 @@ pub async fn cmd_join(
                     "daemon predates LocalAPI JoinInvite; falling back to CLI"
                 );
             }
-            Err(e) => return Err(format_localapi_error(&e)),
+            Err(e) => return Err(format_join_localapi_error(&e, &code)),
         }
     }
 
@@ -903,7 +2010,12 @@ pub async fn cmd_join(
     };
 
     if ok {
-        let status = cmd_status().await;
+        bump_auth_epoch();
+        bump_auth_revision();
+        crate::tray::wake_account_watch();
+        let snap = build_account_state_snapshot().await;
+        emit_auth_changed(&app, &snap);
+        let status = snap.status;
         if let Some(m) = extract_marker("MESHHARBOR_JOIN_OK_JSON:") {
             return Ok(JoinOutcome {
                 status,
@@ -938,9 +2050,13 @@ pub async fn cmd_join(
         // The invite code was redeemed and persisted locally; ONLY service
         // startup failed. Return structured metadata so the UI never asks the
         // user to retry the spent code and binds its tracker to the exact invite.
-        let status = cmd_status().await;
+        bump_auth_epoch();
+        bump_auth_revision();
+        crate::tray::wake_account_watch();
+        let snap = build_account_state_snapshot().await;
+        emit_auth_changed(&app, &snap);
         return Ok(JoinOutcome {
-            status,
+            status: snap.status,
             saved: true,
             service_started: false,
             service_error: s_field(&m, "service_error")
@@ -966,55 +2082,421 @@ pub async fn cmd_join(
     Err(err_line)
 }
 
-/// Bounded settle after LocalAPI `LeaveInvite`:
-/// - When `signed_out` is `true`, wait until the dying daemon unbinds its
-///   LocalAPI endpoint so `cmd_status()` won't read stale in-memory state.
-/// - When `signed_out` is `false`, pause briefly and wait if the socket cycles
-///   during an in-process daemon restart so follow-up calls avoid transient EOF.
-async fn wait_after_leave_invite(signed_out: bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    if signed_out {
-        while Instant::now() < deadline {
-            if localapi::connect().await.is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+/// Structured result of [`cmd_leave`], exposing honest `reload_pending` status
+/// and the refreshed [`AccountStateSnapshot`].
+#[derive(Debug, Clone, Serialize)]
+pub struct LeaveInviteResponse {
+    pub left: usize,
+    pub signed_out: bool,
+    pub reload_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_error: Option<String>,
+    pub snapshot: AccountStateSnapshot,
+}
+
+fn daemon_instance_changed(
+    st: &NodeStatus,
+    old_instance: Option<(u32, Option<u64>)>,
+) -> bool {
+    match (old_instance, st.pid) {
+        (Some((old_pid, old_started)), Some(cur_pid)) => {
+            cur_pid != old_pid || st.started_at_ms != old_started
         }
-        return;
+        _ => true,
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+/// Bounded settle after LocalAPI `LeaveInvite` or `EditInviteFeatures`:
+/// Verifies the replacement daemon actually started (PID/start-time changed)
+/// AND confirmed the expected invitation/standby topology via both `status`
+/// and `invitations_list`, rather than silently succeeding on a PID change
+/// alone while the affected invitation still shows the old state.
+async fn wait_after_leave_invite_verified(
+    signed_out: bool,
+    restart_expected: bool,
+    expectation: &PendingReloadExpectation,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    if restart_expected {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    } else {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
     while Instant::now() < deadline {
-        if let Ok(mut client) = localapi::connect().await
-            && client.status().await.is_ok()
-        {
-            return;
+        match localapi::connect().await {
+            Ok(mut client) => {
+                if let Ok(st) = client.status().await {
+                    let invites = client.invitations_list().await.ok();
+                    if daemon_satisfies_reload_expectation(&st, invites.as_ref(), expectation) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(_) if signed_out && !restart_expected => return Ok(()),
+            Err(_) => {}
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    Err(
+        "The invitation change was saved locally, but the device service has not finished reloading yet."
+            .to_string(),
+    )
+}
+
+fn is_localapi_transport_disconnect(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        e.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+    ) {
+        return true;
+    }
+    let msg = e.to_string().to_ascii_lowercase();
+    if msg.starts_with("localapi error:") {
+        return false;
+    }
+    msg.contains("unexpected eof")
+        || msg.contains("broken pipe")
+        || msg.contains("pipe has been ended")
+        || msg.contains("connection reset")
+        || msg.contains("early eof")
+}
+
+/// Pure predicate checking whether a lost `LeaveInvite` RPC reply (e.g.
+/// `FatalGoodbye` exiting the worker before flushing the LocalAPI response)
+/// actually committed on the daemon or disk.
+fn lost_leave_target_confirmed_gone(
+    target_invite_id: Option<&str>,
+    pre_invite_count: Option<usize>,
+    post_standby: bool,
+    post_invite_ids: Option<&[String]>,
+) -> bool {
+    if post_standby {
+        return true;
+    }
+    let Some(ids) = post_invite_ids else {
+        return false;
+    };
+    match target_invite_id {
+        Some(target) => !ids.iter().any(|id| id == target),
+        None => match pre_invite_count {
+            Some(before) => ids.len() < before || ids.is_empty(),
+            None => ids.is_empty(),
+        },
+    }
+}
+
+async fn probe_daemon_leave_state() -> (Option<NodeStatus>, Option<Vec<String>>) {
+    match localapi::connect().await {
+        Ok(mut client) => {
+            let st = client.status().await.ok();
+            let ids = client
+                .invitations_list()
+                .await
+                .ok()
+                .map(|info| info.grants.into_iter().map(|g| g.invite_id).collect());
+            (st, ids)
+        }
+        Err(_) => (None, None),
+    }
+}
+
+/// Disk-side snapshot for reconciling a lost `LeaveInvite` reply:
+/// `(disk_standby, disk_invite_ids, disk_personal, is_scheduled_task)`.
+fn probe_disk_leave_state() -> (bool, Option<Vec<String>>, bool, bool) {
+    let service_kind = probe_service_state().0;
+    let is_scm = service_kind == "scmService";
+    let is_scheduled_task = service_kind == "scheduledTask";
+    let Ok(path) = active_config_path(is_scm) else {
+        return (false, None, false, is_scheduled_task);
+    };
+    if !path.exists() {
+        return (true, Some(Vec::new()), false, is_scheduled_task);
+    }
+    let Some(cfg) = config::read_if_present(&path) else {
+        // Unreadable (e.g. root/SYSTEM-owned config): unknown on disk.
+        return (false, None, false, is_scheduled_task);
+    };
+    if cfg.is_standby() {
+        return (true, Some(Vec::new()), false, is_scheduled_task);
+    }
+    let inv = invitations_at(&path);
+    let personal = inv.as_ref().is_some_and(|i| i.own_account);
+    let ids = inv.map(|i| i.grants.into_iter().map(|(_, g)| g.invite_id).collect());
+    (false, ids, personal, is_scheduled_task)
 }
 
 /// End one invitation's access now via LocalAPI `LeaveInvite` (falling back to
 /// `meshharbord leave` only when the daemon is unreachable or predates the
 /// verb), or, with no id, the machine's only one.
 #[tauri::command]
-pub async fn cmd_leave(invite_id: Option<String>) -> Result<(), String> {
+pub async fn cmd_leave(
+    app: tauri::AppHandle,
+    invite_id: Option<String>,
+) -> Result<LeaveInviteResponse, String> {
     if let Some(id) = &invite_id
         && (id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err("not an invitation id".into());
     }
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+    let (old_instance, pre_invite_count) = match localapi::connect().await {
+        Ok(mut c) => {
+            let old = c
+                .status()
+                .await
+                .ok()
+                .and_then(|st| st.pid.map(|p| (p, st.started_at_ms)));
+            let cnt = c.invitations_list().await.ok().map(|i| i.grants.len());
+            (old, cnt)
+        }
+        Err(_) => (None, None),
+    };
+
     if let Ok(mut client) = localapi::connect().await {
         match client.leave_invite(invite_id.as_deref(), false).await {
-            Ok((_left, signed_out)) => {
+            Ok(outcome) => {
                 drop(client);
-                wait_after_leave_invite(signed_out).await;
-                return Ok(());
+                let mut reload_pending = false;
+                let mut reload_error: Option<String> = None;
+                let restart_expected = outcome.restart_needed || outcome.restart_triggered;
+                let reload_exp = PendingReloadExpectation {
+                    old_pid: restart_expected
+                        .then(|| old_instance.map(|(p, _)| p))
+                        .flatten(),
+                    old_started_at_ms: restart_expected
+                        .then(|| old_instance.and_then(|(_, s)| s))
+                        .flatten(),
+                    expect_no_personal: outcome.signed_out,
+                    expect_standby: outcome.signed_out,
+                    absent_invite_id: invite_id.clone(),
+                    expected_max_invite_count: if invite_id.is_none() && !outcome.signed_out {
+                        pre_invite_count.map(|c| c.saturating_sub(outcome.left.max(1)))
+                    } else {
+                        None
+                    },
+                    ..PendingReloadExpectation::default()
+                };
+                if outcome.restart_needed {
+                    set_reload_pending(reload_exp.clone());
+                    match reload_running_daemon("invitation removed").await {
+                        Ok(()) => {
+                            if let Err(err) = wait_after_leave_invite_verified(
+                                outcome.signed_out,
+                                true,
+                                &reload_exp,
+                            )
+                            .await
+                            {
+                                reload_pending = true;
+                                reload_error = Some(err);
+                            } else {
+                                clear_reload_pending();
+                            }
+                        }
+                        Err(err) => {
+                            reload_pending = true;
+                            reload_error = Some(err);
+                        }
+                    }
+                } else if outcome.restart_triggered {
+                    set_reload_pending(reload_exp.clone());
+                    if let Err(err) =
+                        wait_after_leave_invite_verified(outcome.signed_out, true, &reload_exp)
+                            .await
+                    {
+                        reload_pending = true;
+                        reload_error = Some(err);
+                    } else {
+                        clear_reload_pending();
+                    }
+                } else if let Err(err) =
+                    wait_after_leave_invite_verified(outcome.signed_out, false, &reload_exp).await
+                {
+                    set_reload_pending(reload_exp);
+                    reload_pending = true;
+                    reload_error = Some(err);
+                } else {
+                    clear_reload_pending();
+                }
+
+                bump_auth_epoch();
+                bump_auth_revision();
+                crate::tray::wake_account_watch();
+                let snapshot = build_account_state_snapshot().await;
+                emit_auth_changed(&app, &snapshot);
+                return Ok(LeaveInviteResponse {
+                    left: outcome.left,
+                    signed_out: outcome.signed_out,
+                    reload_pending,
+                    reload_error,
+                    snapshot,
+                });
             }
             Err(e) if is_unknown_variant_error(&e) => {
                 tracing::debug!(
                     error = %e,
                     "daemon predates LocalAPI LeaveInvite; falling back to CLI"
                 );
+            }
+            Err(e) if is_localapi_transport_disconnect(&e) => {
+                // FatalGoodbye can exit the worker before flushing the LocalAPI
+                // reply. Reconcile against disk/daemon and drive caller restart
+                // (especially Windows Scheduled Task) before surfacing an error.
+                drop(client);
+                let orig_err = format_localapi_error(&e);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let (disk_standby, disk_ids, disk_personal, is_scheduled_task) =
+                    tokio::task::spawn_blocking(probe_disk_leave_state)
+                        .await
+                        .unwrap_or((false, None, false, false));
+                let (mut live_st, mut live_ids) = probe_daemon_leave_state().await;
+
+                let mut reload_pending = false;
+                let mut reload_error: Option<String> = None;
+                let mut reload_exp = PendingReloadExpectation {
+                    old_pid: old_instance.map(|(p, _)| p),
+                    old_started_at_ms: old_instance.and_then(|(_, s)| s),
+                    absent_invite_id: invite_id.clone(),
+                    expected_max_invite_count: if invite_id.is_none() {
+                        pre_invite_count.map(|c| c.saturating_sub(1))
+                    } else {
+                        None
+                    },
+                    ..PendingReloadExpectation::default()
+                };
+
+                let disk_gone = lost_leave_target_confirmed_gone(
+                    invite_id.as_deref(),
+                    pre_invite_count,
+                    disk_standby,
+                    disk_ids.as_deref(),
+                );
+                let need_relaunch = match live_st.as_ref() {
+                    None => true,
+                    Some(st) => !daemon_instance_changed(st, old_instance),
+                };
+
+                if need_relaunch {
+                    if let Some((old_pid, old_started)) = old_instance {
+                        if live_st.is_some() && disk_gone {
+                            set_reload_pending(reload_exp.clone());
+                            if let Err(err) = reload_running_daemon("invitation removed").await {
+                                reload_pending = true;
+                                reload_error = Some(err);
+                            }
+                        } else if live_st.is_none() {
+                            set_reload_pending(reload_exp.clone());
+                            let start = || async {
+                                tokio::task::spawn_blocking(run_service_start)
+                                    .await
+                                    .map_err(|err| format!("service start task: {err}"))?
+                            };
+                            if let Err(err) = localapi::wait_for_restart(
+                                localapi::DaemonInstance::leaving(
+                                    old_pid,
+                                    old_started.unwrap_or(0),
+                                ),
+                                is_scheduled_task,
+                                start,
+                                Duration::from_secs(12),
+                            )
+                            .await
+                            {
+                                reload_pending = true;
+                                reload_error = Some(err);
+                            }
+                        }
+                    } else if live_st.is_none() && disk_gone && is_scheduled_task {
+                        set_reload_pending(reload_exp.clone());
+                        if let Err(err) = tokio::task::spawn_blocking(run_service_start)
+                            .await
+                            .map_err(|err| format!("service start task: {err}"))
+                            .and_then(|r| r)
+                        {
+                            reload_pending = true;
+                            reload_error = Some(err);
+                        }
+                    }
+                    let (st2, ids2) = probe_daemon_leave_state().await;
+                    live_st = st2;
+                    live_ids = ids2;
+                }
+
+                let live_gone = live_st.as_ref().is_some_and(|st| {
+                    lost_leave_target_confirmed_gone(
+                        invite_id.as_deref(),
+                        pre_invite_count,
+                        is_daemon_standby(st),
+                        live_ids.as_deref(),
+                    )
+                });
+                let (disk_standby2, disk_ids2, disk_personal2, _) = if !live_gone && !disk_gone {
+                    tokio::task::spawn_blocking(probe_disk_leave_state)
+                        .await
+                        .unwrap_or((disk_standby, disk_ids, disk_personal, is_scheduled_task))
+                } else {
+                    (disk_standby, disk_ids, disk_personal, is_scheduled_task)
+                };
+                let disk_gone_final = disk_gone
+                    || lost_leave_target_confirmed_gone(
+                        invite_id.as_deref(),
+                        pre_invite_count,
+                        disk_standby2,
+                        disk_ids2.as_deref(),
+                    );
+
+                if live_gone || disk_gone_final {
+                    let signed_out = if let Some(ref st) = live_st {
+                        is_daemon_standby(st)
+                            || (st.personal_enrolled == Some(false)
+                                && live_ids.as_ref().is_some_and(|ids| ids.is_empty()))
+                    } else {
+                        disk_standby2
+                            || (!disk_personal2
+                                && disk_ids2.as_ref().is_some_and(|ids| ids.is_empty()))
+                    };
+
+                    if live_gone
+                        && live_st
+                            .as_ref()
+                            .is_some_and(|st| daemon_instance_changed(st, old_instance))
+                    {
+                        reload_pending = false;
+                        reload_error = None;
+                        clear_reload_pending();
+                    } else if !reload_pending {
+                        if signed_out {
+                            reload_exp.expect_no_personal = true;
+                            reload_exp.expect_standby = true;
+                        }
+                        set_reload_pending(reload_exp);
+                        reload_pending = true;
+                        reload_error = Some(
+                            "The invitation was removed locally, but the device service has not finished reloading yet."
+                                .to_string(),
+                        );
+                    }
+
+                    bump_auth_epoch();
+                    bump_auth_revision();
+                    crate::tray::wake_account_watch();
+                    let snapshot = build_account_state_snapshot().await;
+                    emit_auth_changed(&app, &snapshot);
+                    return Ok(LeaveInviteResponse {
+                        left: 1,
+                        signed_out,
+                        reload_pending,
+                        reload_error,
+                        snapshot,
+                    });
+                }
+
+                clear_reload_pending();
+                return Err(orig_err);
             }
             Err(e) => return Err(format_localapi_error(&e)),
         }
@@ -1024,87 +2506,1364 @@ pub async fn cmd_leave(invite_id: Option<String>) -> Result<(), String> {
         None => run_daemon_verb(&["leave"]),
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map(|_| ())
+    .map_err(|e| e.to_string())??;
+
+    bump_auth_epoch();
+    bump_auth_revision();
+    crate::tray::wake_account_watch();
+    let snapshot = build_account_state_snapshot().await;
+    emit_auth_changed(&app, &snapshot);
+    let signed_out = !snapshot.status.enrolled && !snapshot.status.has_invitations;
+    Ok(LeaveInviteResponse {
+        left: 1,
+        signed_out,
+        reload_pending: false,
+        reload_error: None,
+        snapshot,
+    })
 }
 
-/// Sign in with an account (`mh login` in the app): start a device login and
-/// open its approval page in the browser.
-#[tauri::command]
-pub async fn cmd_login_start(server: String, device_name: String) -> Result<LoginStarted, String> {
+/// Resolve server URL and personal enrollment state for login/switch.
+/// When a live daemon is reachable, prefer its authoritative primary org
+/// server URL (or default server in standby) over any stale local config file.
+fn resolve_login_server_and_personal(
+    explicit_server: &str,
+    file_server: Option<String>,
+    file_personal: bool,
+    live_node: Option<&NodeStatus>,
+) -> (String, bool) {
     use meshharbor_node_core::device_login;
-    let live_node = daemon_node_status().await;
-    // Resolve the active service flavour once on the blocking pool so neither
-    // a stale cross-flavour Windows config nor an invitation-only (SIAT) active
-    // config can misclassify `purpose` as `UserSession` and skip conversion.
-    let (file_server, file_personal, can_elevate, needs_reauth) =
-        tokio::task::spawn_blocking(move || {
-            let is_scm = probe_service_state().0 == "scmService";
-            let active_path = active_config_path(is_scm).ok();
-            let disk_server = active_path
-                .as_ref()
-                .and_then(|path| config::load(path).ok())
-                .map(|cfg| cfg.server_url.trim().trim_end_matches('/').to_string())
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
-            let personally_enrolled = has_personal_enrollment_for(is_scm);
-            let can_elevate = meshharbor_node_core::personal_system::can_current_user_elevate();
-            let attention_info = notify::read_any_attention();
-            let needs_reauth = needs_reauth_from_attention(
-                attention_info.as_ref().map(|_| "attention"),
-                attention_info.as_ref().and_then(|i| i.reason.as_deref()),
-            );
-            (disk_server, personally_enrolled, can_elevate, needs_reauth)
-        })
-        .await
-        .map_err(|e| format!("task join: {e}"))?;
-
-    let resolved_server = if !server.trim().is_empty() {
-        server
-    } else if let Some(s) = file_server {
-        s
-    } else if let Some(s) = live_node
-        .as_ref()
+    let daemon_server = live_node
         .and_then(|n| n.orgs.iter().find(|o| o.primary))
         .map(|o| o.server_url.trim().trim_end_matches('/').to_string())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-    {
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+    let daemon_authoritative = live_node.is_some_and(|n| {
+        is_daemon_standby(n) || n.system_privileged.or(n.privileged) == Some(true)
+    });
+
+    let resolved_server = if !explicit_server.trim().is_empty() {
+        explicit_server.trim().trim_end_matches('/').to_string()
+    } else if let Some(s) = daemon_server {
+        s
+    } else if daemon_authoritative {
+        device_login::DEFAULT_SERVER.to_string()
+    } else if let Some(s) = file_server {
         s
     } else {
         device_login::DEFAULT_SERVER.to_string()
     };
 
     let personally_enrolled = live_node
-        .as_ref()
         .and_then(|n| n.personal_enrolled)
-        .unwrap_or(file_personal);
+        .unwrap_or(if daemon_authoritative {
+            false
+        } else {
+            file_personal
+        });
+
+    (resolved_server, personally_enrolled)
+}
+
+/// Shared purpose decision for Sign in vs Switch account.
+/// Switch account ALWAYS uses `Purpose::EnrollmentAndUserSession` (never `UserSession`).
+pub(crate) fn auth_start_purpose(
+    is_switch: bool,
+    personally_enrolled: bool,
+    needs_reauth: bool,
+    system_privileged: bool,
+    can_elevate: bool,
+) -> meshharbor_node_core::device_login::Purpose {
+    if is_switch {
+        meshharbor_node_core::device_login::Purpose::EnrollmentAndUserSession
+    } else {
+        login_purpose_for_system_personal_state(
+            personally_enrolled && !needs_reauth,
+            system_privileged,
+            can_elevate,
+        )
+    }
+}
+
+/// Structured JSON outcome of [`cmd_sign_out`].
+#[derive(Debug, Clone, Serialize)]
+pub struct SignOutOutcome {
+    pub signed_out: bool,
+    pub stale: bool,
+    pub reload_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_error: Option<String>,
+    pub snapshot: AccountStateSnapshot,
+}
+
+/// Pure stale-confirmation check evaluated under [`IDENTITY_LIFECYCLE_LOCK`]
+/// before sign-out mutates any state: rejects an old confirmation dialog if
+/// `expected_epoch`, `expected_device_id`, `expected_server_url`, or
+/// `expected_generation` no longer matches the currently enrolled personal
+/// account.
+pub(crate) fn sign_out_guard_is_stale_with(
+    expected_epoch: Option<u64>,
+    current_epoch: u64,
+    expected_device_id: Option<&str>,
+    current_device_id: Option<&str>,
+    expected_server_url: Option<&str>,
+    current_server_url: Option<&str>,
+    expected_generation: Option<&str>,
+    current_generation: Option<&str>,
+) -> bool {
+    if let Some(exp) = expected_epoch
+        && exp != current_epoch
+    {
+        return true;
+    }
+    if let Some(exp_id) = expected_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let cur_id = current_device_id.map(str::trim).filter(|s| !s.is_empty());
+        if cur_id != Some(exp_id) {
+            return true;
+        }
+    }
+    if let Some(exp_srv) = expected_server_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let cur_srv = current_server_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(canonical_server_for_match);
+        if cur_srv.as_deref() != Some(canonical_server_for_match(exp_srv).as_str()) {
+            return true;
+        }
+    }
+    if let Some(exp_gen) = expected_generation.map(str::trim).filter(|s| !s.is_empty()) {
+        let cur_gen = current_generation.map(str::trim).filter(|s| !s.is_empty());
+        if cur_gen != Some(exp_gen) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn sign_out_guard_is_stale(
+    expected_epoch: Option<u64>,
+    current_epoch: u64,
+    expected_device_id: Option<&str>,
+    current_device_id: Option<&str>,
+) -> bool {
+    sign_out_guard_is_stale_with(
+        expected_epoch,
+        current_epoch,
+        expected_device_id,
+        current_device_id,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Pure predicate verifying whether a daemon [`NodeStatus`] has actually
+/// confirmed sign-out retirement. When `restart_expected` is `true` and
+/// `old_instance` is known, the pre-restart daemon (same PID + start timestamp)
+/// NEVER satisfies the predicate — the replacement daemon must confirm
+/// `personal_enrolled == Some(false)` or standby.
+pub(crate) fn daemon_confirmed_sign_out(
+    st: &NodeStatus,
+    restart_expected: bool,
+    old_instance: Option<(u32, Option<u64>)>,
+) -> bool {
+    let retired_topology = is_daemon_standby(st) || st.personal_enrolled == Some(false);
+    if !retired_topology {
+        return false;
+    }
+    if restart_expected {
+        daemon_instance_changed(st, old_instance)
+    } else {
+        true
+    }
+}
+
+/// Wait up to 8 s after `SignOutPersonal` for the replacement daemon to confirm
+/// `personal_enrolled == Some(false)` (standby or promoted temporary invite).
+/// NEVER silently succeeds on timeout or while the old daemon still answers.
+async fn wait_after_sign_out_verified(
+    restart_expected: bool,
+    old_instance: Option<(u32, Option<u64>)>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    if restart_expected {
+        // Give the old daemon a brief moment to begin tearing down before probing.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    while Instant::now() < deadline {
+        match daemon_node_status().await {
+            Some(st) if daemon_confirmed_sign_out(&st, restart_expected, old_instance) => {
+                return Ok(());
+            }
+            None if !restart_expected => return Ok(()),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    Err(
+        "Personal credentials were retired locally, but the device service has not finished reloading yet."
+            .to_string(),
+    )
+}
+
+/// Unified sign-out coordinator shared by Desktop UI (`cmd_sign_out`) and Tray.
+pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    expected_epoch: Option<u64>,
+    expected_device_id: Option<String>,
+    expected_server_url: Option<String>,
+    expected_generation: Option<String>,
+) -> Result<SignOutOutcome, String> {
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+
+    // Stale-confirmation guard: refuse to sign out a newer account if the dialog
+    // was opened for a previous epoch, device_id, server_url, or generation.
+    let cur_epoch = current_auth_epoch();
+    let initial_status = cmd_status().await;
+    let live_node = daemon_node_status().await;
+    let cur_device_id = status_personal_device_id(&initial_status);
+    let cur_server_url = initial_status.server_url.clone();
+    let cur_generation = live_node
+        .as_ref()
+        .and_then(|st| st.config_generation.clone())
+        .or_else(|| initial_status.config_generation.clone());
+
+    if sign_out_guard_is_stale_with(
+        expected_epoch,
+        cur_epoch,
+        expected_device_id.as_deref(),
+        cur_device_id.as_deref(),
+        expected_server_url.as_deref(),
+        cur_server_url.as_deref(),
+        expected_generation.as_deref(),
+        cur_generation.as_deref(),
+    ) {
+        let fresh_snapshot = build_account_state_snapshot().await;
+        return Ok(SignOutOutcome {
+            signed_out: false,
+            stale: true,
+            reload_pending: false,
+            reload_error: None,
+            snapshot: fresh_snapshot,
+        });
+    }
+
+    // Resolve the exact primary identity tuple to send over LocalAPI so the
+    // daemon verifies it under its own config lock before retiring anything.
+    let wire_agent_id = expected_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| cur_device_id.clone());
+    let wire_server_url = expected_server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| cur_server_url.clone());
+    let wire_generation = expected_generation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| cur_generation.clone());
+
+    let server_hint = cur_server_url.clone();
+    let old_agent_id = cur_device_id.clone();
+    let old_instance = live_node
+        .as_ref()
+        .and_then(|st| st.pid.map(|p| (p, st.started_at_ms)));
+
+    // 1. Mark sign_out applying under an RAII drop guard (blocking concurrent
+    //    browser login starts), WITHOUT bumping AUTH_EPOCH, closing windows, or
+    //    clearing the vault until the daemon confirms the request is NOT stale.
+    let op_id = next_auth_op_seq();
+    let op = AuthOperationState {
+        op_id,
+        id: format!("sign_out-{op_id}"),
+        kind: "sign_out".to_string(),
+        stage: "applying".to_string(),
+    };
+    let mut op_guard = OperationGuard::acquire(op.clone());
+    let rev = bump_auth_revision();
+    let applying =
+        build_account_state_snapshot_from(initial_status.clone(), None, rev, cur_epoch, Some(op.clone()));
+    emit_auth_changed(app, &applying);
+    crate::tray::wake_account_watch();
+
+    // 2. Retire the personal device enrollment in the daemon via LocalAPI,
+    //    carrying expected (agent_id, server_url, config_generation) on the wire.
+    enum DaemonRetirement {
+        Stale,
+        Committed {
+            restart_needed: bool,
+            restart_triggered: bool,
+            already_confirmed: bool,
+            initial_reload_error: Option<String>,
+        },
+        Failed(String),
+    }
+
+    let daemon_retirement = match localapi::connect().await {
+        Ok(mut client) => match client
+            .sign_out_personal(
+                wire_agent_id.as_deref(),
+                wire_server_url.as_deref(),
+                wire_generation.as_deref(),
+            )
+            .await
+        {
+            Ok(res) if res.stale => {
+                drop(client);
+                DaemonRetirement::Stale
+            }
+            Ok(res) => {
+                drop(client);
+                DaemonRetirement::Committed {
+                    restart_needed: res.restart_needed,
+                    restart_triggered: res.restart_triggered,
+                    already_confirmed: false,
+                    initial_reload_error: None,
+                }
+            }
+            Err(e) if is_unknown_variant_error(&e) => DaemonRetirement::Failed(
+                "Your MeshHarbor device service is outdated and does not support signing out. Please update the service and try again."
+                    .to_string(),
+            ),
+            Err(e) => {
+                // If the pipe closed mid-reply while the daemon restarted into
+                // standby / invited-only, verify whether retirement committed.
+                drop(client);
+                let err_msg = format_localapi_error(&e);
+                match wait_after_sign_out_verified(true, old_instance).await {
+                    Ok(()) => DaemonRetirement::Committed {
+                        restart_needed: false,
+                        restart_triggered: false,
+                        already_confirmed: true,
+                        initial_reload_error: None,
+                    },
+                    Err(_) => {
+                        let still_on_disk = tokio::task::spawn_blocking(|| {
+                            let is_scm = probe_service_state().0 == "scmService";
+                            has_personal_enrollment_for(is_scm)
+                        })
+                        .await
+                        .unwrap_or(true);
+                        if !still_on_disk {
+                            // Retirement persisted to disk, but daemon reload hasn't settled yet.
+                            DaemonRetirement::Committed {
+                                restart_needed: false,
+                                restart_triggered: false,
+                                already_confirmed: false,
+                                initial_reload_error: Some(err_msg),
+                            }
+                        } else {
+                            DaemonRetirement::Failed(err_msg)
+                        }
+                    }
+                }
+            }
+        },
+        Err(_) => {
+            let has_personal_on_disk = tokio::task::spawn_blocking(|| {
+                let is_scm = probe_service_state().0 == "scmService";
+                has_personal_enrollment_for(is_scm)
+            })
+            .await
+            .unwrap_or(false);
+            if has_personal_on_disk {
+                DaemonRetirement::Failed(
+                    "The MeshHarbor device service is not running. Start the service to sign out and disconnect this device."
+                        .to_string(),
+                )
+            } else {
+                DaemonRetirement::Committed {
+                    restart_needed: false,
+                    restart_triggered: false,
+                    already_confirmed: true,
+                    initial_reload_error: None,
+                }
+            }
+        }
+    };
+
+    let (restart_needed, restart_triggered, already_confirmed, mut reload_error) =
+        match daemon_retirement {
+            DaemonRetirement::Stale => {
+                // Stale across processes (account B already active): do NOT arm
+                // RETIRED_PERSONAL_GUARD, do NOT clear B's vault, do NOT close
+                // B's auth windows, and do NOT bump AUTH_EPOCH!
+                op_guard.clear_now();
+                bump_auth_revision();
+                let fresh_snapshot = build_account_state_snapshot().await;
+                emit_auth_changed(app, &fresh_snapshot);
+                crate::tray::wake_account_watch();
+                return Ok(SignOutOutcome {
+                    signed_out: false,
+                    stale: true,
+                    reload_pending: false,
+                    reload_error: None,
+                    snapshot: fresh_snapshot,
+                });
+            }
+            DaemonRetirement::Committed {
+                restart_needed,
+                restart_triggered,
+                already_confirmed,
+                initial_reload_error,
+            } => (
+                restart_needed,
+                restart_triggered,
+                already_confirmed,
+                initial_reload_error,
+            ),
+            DaemonRetirement::Failed(err) => {
+                op_guard.clear_now();
+                bump_auth_revision();
+                let reconciled = build_account_state_snapshot().await;
+                emit_auth_changed(app, &reconciled);
+                crate::tray::wake_account_watch();
+                return Err(err);
+            }
+        };
+
+    // 3. Daemon committed retirement: IMMEDIATELY cancel any pending login and
+    //    reconcile desktop state BEFORE and INDEPENDENT OF any caller-driven
+    //    restart so a restart failure can NEVER leave retired credentials,
+    //    vault sessions, or webview windows active.
+    invalidate_pending_login_op();
+    let _ = LOGIN.lock().await.take();
+    arm_retired_personal_guard(old_instance, old_agent_id);
+    if !already_confirmed {
+        set_reload_pending(PendingReloadExpectation {
+            old_pid: old_instance.map(|(p, _)| p),
+            old_started_at_ms: old_instance.and_then(|(_, s)| s),
+            expect_no_personal: true,
+            ..PendingReloadExpectation::default()
+        });
+    }
+    let epoch = bump_auth_epoch();
+    crate::account_window::close_all_auth_windows(app);
+    let _ = crate::user_account::sign_out_any_known_server(server_hint.as_deref()).await;
+    let rev_committed = bump_auth_revision();
+    let immediate = build_account_state_snapshot_from(
+        initial_status,
+        None,
+        rev_committed,
+        epoch,
+        Some(op),
+    );
+    emit_auth_changed(app, &immediate);
+    crate::tray::wake_account_watch();
+
+    // 4. Perform caller-driven restart (if needed) and verify replacement
+    //    daemon confirmation without letting restart errors skip cleanup.
+    let mut reload_pending = reload_error.is_some();
+    if !already_confirmed && !reload_pending {
+        if restart_needed {
+            match reload_running_daemon("personal account signed out").await {
+                Ok(()) => {
+                    if let Err(err) = wait_after_sign_out_verified(true, old_instance).await {
+                        reload_pending = true;
+                        reload_error = Some(err);
+                    }
+                }
+                Err(err) => {
+                    reload_pending = true;
+                    reload_error = Some(err);
+                }
+            }
+        } else if restart_triggered {
+            if let Err(err) = wait_after_sign_out_verified(true, old_instance).await {
+                reload_pending = true;
+                reload_error = Some(err);
+            }
+        } else if let Err(err) = wait_after_sign_out_verified(false, old_instance).await {
+            reload_pending = true;
+            reload_error = Some(err);
+        }
+    }
+
+    if !reload_pending {
+        clear_retired_personal_guard();
+        clear_reload_pending();
+    }
+
+    // 5. Clear active op (before emitting final snapshot), bump revision,
+    //    wake Tray, emit final snapshot, and report reload_pending honestly.
+    op_guard.clear_now();
+    bump_auth_revision();
+    crate::tray::wake_account_watch();
+    let final_snapshot = build_account_state_snapshot().await;
+    emit_auth_changed(app, &final_snapshot);
+    Ok(SignOutOutcome {
+        signed_out: true,
+        stale: false,
+        reload_pending,
+        reload_error,
+        snapshot: final_snapshot,
+    })
+}
+
+#[tauri::command]
+pub async fn cmd_sign_out(
+    app: tauri::AppHandle,
+    expected_epoch: Option<u64>,
+    expected_device_id: Option<String>,
+    expected_server_url: Option<String>,
+    expected_generation: Option<String>,
+) -> Result<SignOutOutcome, String> {
+    sign_out_impl(
+        &app,
+        expected_epoch,
+        expected_device_id,
+        expected_server_url,
+        expected_generation,
+    )
+    .await
+}
+
+async fn start_browser_auth_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    server: String,
+    device_name: String,
+    is_switch: bool,
+) -> Result<LoginStarted, String> {
+    use meshharbor_node_core::device_login;
+    if is_sign_out_in_progress() {
+        return Err("Sign-out is in progress; please wait.".to_string());
+    }
+    if active_auth_operation().is_some_and(|op| op.stage == "applying") {
+        return Err("Another account update is already in progress; please wait.".to_string());
+    }
+
+    let live_node = daemon_node_status().await;
+    // Resolve the active service flavour once on the blocking pool so neither
+    // a stale cross-flavour Windows config nor an invitation-only (SIAT) active
+    // config can misclassify `purpose` as `UserSession` and skip conversion.
+    let (file_server, file_personal, file_has_invitations, can_elevate, needs_reauth) =
+        tokio::task::spawn_blocking(move || {
+            let is_scm = probe_service_state().0 == "scmService";
+            let active_path = active_config_path(is_scm).ok();
+            let disk_server = active_path
+                .as_ref()
+                .and_then(|path| config::load(path).ok())
+                .filter(|cfg| !cfg.is_standby())
+                .map(|cfg| cfg.server_url.trim().trim_end_matches('/').to_string())
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+            let personally_enrolled = has_personal_enrollment_for(is_scm);
+            let file_has_invitations = active_path
+                .as_ref()
+                .and_then(invitations_at)
+                .is_some_and(|inv| !inv.grants.is_empty());
+            let can_elevate = meshharbor_node_core::personal_system::can_current_user_elevate();
+            let attention_info = notify::read_any_attention();
+            let needs_reauth = needs_reauth_from_attention(
+                attention_info.as_ref().map(|_| "attention"),
+                attention_info.as_ref().and_then(|i| i.reason.as_deref()),
+            );
+            (
+                disk_server,
+                personally_enrolled,
+                file_has_invitations,
+                can_elevate,
+                needs_reauth,
+            )
+        })
+        .await
+        .map_err(|e| format!("task join: {e}"))?;
+
+    let (resolved_server, personally_enrolled) = resolve_login_server_and_personal(
+        &server,
+        file_server,
+        file_personal,
+        live_node.as_ref(),
+    );
     let system_privileged = live_node
         .as_ref()
         .and_then(|n| n.system_privileged.or(n.privileged))
         .unwrap_or(false);
+    let invited_only = live_node.as_ref().is_some_and(is_node_invited_only)
+        || (!personally_enrolled && file_has_invitations);
 
-    let purpose = login_purpose_for_system_personal_state(
-        personally_enrolled && !needs_reauth,
+    let purpose = auth_start_purpose(
+        is_switch,
+        personally_enrolled,
+        needs_reauth,
         system_privileged,
         can_elevate,
     );
-    let pending = device_login::start_with_purpose(&resolved_server, device_name.trim(), purpose)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let replace_existing = if invited_only {
+        false
+    } else {
+        is_switch || needs_reauth || personally_enrolled
+    };
+
+    let kind = if is_switch { "switch" } else { "sign_in" }.to_string();
+    let op_id = next_auth_op_seq();
+    let op_label = format!("{kind}-{op_id}");
+
+    // Atomically claim ACTIVE_OP and pre-allocate the cancel token (refusing
+    // cleanly if a sign-out or applying op started while probing above).
+    let (mut op_guard, mut cancel_rx) =
+        OperationGuard::try_acquire_browser_auth(AuthOperationState {
+            op_id,
+            id: op_label.clone(),
+            kind: kind.clone(),
+            stage: "awaiting_browser".to_string(),
+        })?;
+    // Any previously waiting PendingLogin was superseded by this newer flow.
+    let _ = LOGIN.lock().await.take();
+
+    bump_auth_revision();
+    let started_snapshot = build_account_state_snapshot().await;
+    emit_auth_changed(app, &started_snapshot);
+    crate::tray::wake_account_watch();
+
+    let pending = match wait_or_cancelled(
+        device_login::start_with_purpose(&resolved_server, device_name.trim(), purpose),
+        &mut cancel_rx,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            clear_login_cancel_if(op_id);
+            let _ = ACTIVE_LOGIN_OP_SEQ.compare_exchange(
+                op_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if op_guard.clear_now() {
+                bump_auth_revision();
+                let snap = build_account_state_snapshot().await;
+                emit_auth_changed(app, &snap);
+                crate::tray::wake_account_watch();
+            }
+            return Err(err);
+        }
+    };
+
+    // Abort cleanly if a sign-out or newer login superseded this start while
+    // contacting the server.
+    if !is_login_op_still_active(op_id) || cancel_rx.try_recv().is_ok() {
+        clear_login_cancel_if(op_id);
+        let _ = op_guard.clear_now();
+        return Err(device_login::CANCELLED_ERROR.to_string());
+    }
+
     let opened = device_login::open_browser(&pending.verification_uri_complete);
     let out = LoginStarted {
+        op_id,
         user_code: pending.user_code.clone(),
         url: pending.verification_uri_complete.clone(),
         opened,
     };
-    if let Some(prev_cancel) = LOGIN_CANCEL
+
+    {
+        let mut login_slot = LOGIN.lock().await;
+        if !is_login_op_still_active(op_id) || cancel_rx.try_recv().is_ok() {
+            clear_login_cancel_if(op_id);
+            let _ = op_guard.clear_now();
+            return Err(device_login::CANCELLED_ERROR.to_string());
+        }
+        let _ = set_pending_browser_approval_for(
+            op_id,
+            PendingBrowserApproval {
+                user_code: Some(pending.user_code.clone()),
+                verification_url: Some(pending.verification_uri_complete.clone()),
+                browser_open_failed: !opened,
+            },
+        );
+        *login_slot = Some(PendingLogin {
+            pending,
+            cancel_rx,
+            replace_existing,
+            op_id,
+            op_label,
+            kind,
+        });
+    }
+
+    // Hand operation ownership to `wait_browser_auth_impl` and broadcast the
+    // verification code + manual URL + browser-open-failed status so both
+    // sidebar and tray share one source of truth.
+    op_guard.disarm();
+    bump_auth_revision();
+    let ready_browser_snap = build_account_state_snapshot().await;
+    emit_auth_changed(app, &ready_browser_snap);
+    crate::tray::wake_account_watch();
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PreEnrollIdentity {
+    agent_id: Option<String>,
+    tenant_id: Option<String>,
+    server_url: Option<String>,
+    config_generation: Option<String>,
+    disk_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct EnrollCommitOutcome {
+    notice: Option<String>,
+    reload_pending: bool,
+    reload_error: Option<String>,
+    committed_agent_id: Option<String>,
+}
+
+fn primary_disk_fingerprint(cfg: &AgentConfig) -> Option<String> {
+    if cfg.is_standby() || cfg.agent_token.trim().is_empty() {
+        return None;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    cfg.agent_id.trim().hash(&mut hasher);
+    cfg.tenant_id.trim().hash(&mut hasher);
+    canonical_server_for_match(&cfg.server_url).hash(&mut hasher);
+    cfg.agent_token.trim().hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+fn probe_disk_personal_identity() -> PreEnrollIdentity {
+    let is_scm = probe_service_state().0 == "scmService";
+    let (_, raw_cfg) = load_optional_config(is_scm);
+    let active_cfg = raw_cfg.as_ref().filter(|c| !c.is_standby());
+    PreEnrollIdentity {
+        agent_id: active_cfg
+            .map(|c| c.agent_id.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        tenant_id: active_cfg
+            .map(|c| c.tenant_id.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        server_url: active_cfg
+            .map(|c| canonical_server_for_match(&c.server_url))
+            .filter(|s| !s.is_empty()),
+        config_generation: active_cfg.and_then(|c| c.primary_config_generation()),
+        disk_fingerprint: active_cfg.and_then(primary_disk_fingerprint),
+    }
+}
+
+async fn probe_personal_identity_snapshot() -> PreEnrollIdentity {
+    let mut id = tokio::task::spawn_blocking(probe_disk_personal_identity)
+        .await
+        .unwrap_or_default();
+    if let Some(st) = daemon_node_status().await {
+        if !is_daemon_standby(&st) && st.personal_enrolled != Some(false) {
+            if let Some(did) = daemon_identity(&st) {
+                if id.agent_id.is_none() {
+                    id.agent_id = Some(did.agent_id);
+                }
+                if id.tenant_id.is_none() {
+                    id.tenant_id = Some(did.tenant_id);
+                }
+                if id.server_url.is_none() {
+                    id.server_url = did.server_url.map(|s| canonical_server_for_match(&s));
+                }
+            }
+            if st.config_generation.is_some() {
+                id.config_generation = st.config_generation;
+            }
+        }
+    }
+    id
+}
+
+/// Pure detector: returns `true` when post-enroll disk/daemon state proves a
+/// new personal enrollment (account B) was committed relative to pre-switch A.
+fn identity_changed_after_enroll(before: &PreEnrollIdentity, after: &PreEnrollIdentity) -> bool {
+    let after_has_identity = after.agent_id.is_some()
+        || after.config_generation.is_some()
+        || after.disk_fingerprint.is_some();
+    if !after_has_identity {
+        return false;
+    }
+    if after.disk_fingerprint.is_some() && after.disk_fingerprint != before.disk_fingerprint {
+        return true;
+    }
+    if after.config_generation.is_some() && after.config_generation != before.config_generation {
+        return true;
+    }
+    if after.agent_id.is_some() && after.agent_id != before.agent_id {
+        return true;
+    }
+    if after.tenant_id.is_some() && after.tenant_id != before.tenant_id {
+        return true;
+    }
+    false
+}
+
+/// Pure/testable reconciliation helper executed as soon as account B's
+/// enrollment commits to disk — BEFORE waiting for daemon reload or returning
+/// any reload error — so `AUTH_EPOCH` is advanced FIRST (rejecting any queued
+/// main-thread window opens for account A), and account A's auth windows,
+/// vault session, and bindings are ALWAYS torn down while `reload_pending` is
+/// armed until the replacement daemon confirms B.
+async fn reconcile_committed_switch_with<CloseWin, ClearVault, ClearVaultFut, ClearRetired, MarkReload, BumpEpoch>(
+    reload_pending: bool,
+    close_windows: CloseWin,
+    clear_old_vault: ClearVault,
+    clear_retired_guard: ClearRetired,
+    mark_reload_pending: MarkReload,
+    bump_epoch: BumpEpoch,
+) where
+    CloseWin: FnOnce(),
+    ClearVault: FnOnce() -> ClearVaultFut,
+    ClearVaultFut: std::future::Future<Output = ()>,
+    ClearRetired: FnOnce(),
+    MarkReload: FnOnce(bool),
+    BumpEpoch: FnOnce(),
+{
+    bump_epoch();
+    close_windows();
+    clear_old_vault().await;
+    clear_retired_guard();
+    mark_reload_pending(reload_pending);
+}
+
+/// Atomically verify and claim ownership of `"applying"` stage for `op_id`.
+/// Returns `false` if this login/switch operation was cancelled, superseded by
+/// a newer operation or sign-out, or lost `ACTIVE_OP` ownership before
+/// `set_stage("applying")` succeeded.
+fn try_enter_browser_auth_applying(
+    op_guard: &OperationGuard,
+    op_id: u64,
+    op_label: &str,
+    kind: &str,
+    cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
+) -> bool {
+    if !is_login_op_still_active(op_id) || cancel_rx.try_recv().is_ok() {
+        return false;
+    }
+    if !op_guard.set_stage(op_label, kind, "applying") {
+        return false;
+    }
+    if !is_login_op_still_active(op_id) || cancel_rx.try_recv().is_ok() {
+        return false;
+    }
+    true
+}
+
+/// Execute `persist_enroll` and — IMMEDIATELY after persistence succeeds — run
+/// `on_committed` BEFORE `wait_for_reload` begins, so old-account teardown
+/// (epoch bump, window close, vault invalidation, `RELOAD_PENDING` arming,
+/// snapshot emit) NEVER waits for a multi-second daemon reload/settle poll.
+async fn run_enroll_commit_then_reload<PersistRes, PersistFut, OnCommitFut, ReloadFut>(
+    persist_enroll: impl FnOnce() -> PersistFut,
+    on_committed: impl FnOnce(Option<String>) -> OnCommitFut,
+    wait_for_reload: impl FnOnce(PersistRes) -> ReloadFut,
+) -> Result<EnrollCommitOutcome, String>
+where
+    PersistFut: std::future::Future<Output = Result<(PersistRes, Option<String>), String>>,
+    OnCommitFut: std::future::Future<Output = ()>,
+    ReloadFut: std::future::Future<Output = EnrollCommitOutcome>,
+{
+    let (persist_res, committed_agent_id) = persist_enroll().await?;
+    on_committed(committed_agent_id).await;
+    Ok(wait_for_reload(persist_res).await)
+}
+
+async fn wait_browser_auth_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    device_name: String,
+    expected_op_id: Option<u64>,
+) -> Result<AccountStateSnapshot, String> {
+    let mut entry = match take_pending_login(expected_op_id).await {
+        Some(entry) => entry,
+        None => {
+            // NEVER touch ACTIVE_OP or PENDING_BROWSER when the slot is empty
+            // or holds a different op_id — a stale waiter must not clear an
+            // active sign-out or a newer login flow!
+            let msg = if expected_op_id.is_some() {
+                meshharbor_node_core::device_login::CANCELLED_ERROR.to_string()
+            } else {
+                "No sign-in is in progress".to_string()
+            };
+            return Err(msg);
+        }
+    };
+
+    // Adopt ownership of `entry.op_id` immediately so any early abort/drop only
+    // clears ACTIVE_OP if it still belongs to `entry.op_id`.
+    let mut op_guard = OperationGuard::adopt(entry.op_id);
+
+    let approved = match wait_or_cancelled(entry.pending.wait(), &mut entry.cancel_rx).await {
+        Ok(approved) => approved,
+        Err(err) => {
+            clear_login_cancel_if(entry.op_id);
+            let _ = ACTIVE_LOGIN_OP_SEQ.compare_exchange(
+                entry.op_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if op_guard.clear_now() {
+                bump_auth_revision();
+                let snap = build_account_state_snapshot().await;
+                emit_auth_changed(app, &snap);
+                crate::tray::wake_account_watch();
+            }
+            return Err(err);
+        }
+    };
+    clear_login_cancel_if(entry.op_id);
+
+    // Serialize the entire identity-mutating commit under IDENTITY_LIFECYCLE_LOCK
+    // and verify this operation was NOT cancelled or superseded by a sign-out or
+    // newer switch while awaiting browser approval, waiting for the lock, or
+    // transitioning `ACTIVE_OP` to `"applying"`.
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+    if !try_enter_browser_auth_applying(
+        &op_guard,
+        entry.op_id,
+        &entry.op_label,
+        &entry.kind,
+        &mut entry.cancel_rx,
+    ) {
+        if let Some(session) = approved.native_session {
+            let srv = entry.pending.server_url.clone();
+            let token = session.access_token;
+            tauri::async_runtime::spawn(async move {
+                let _ = meshharbor_node_core::user_session::revoke(&srv, &token).await;
+            });
+        }
+        let _ = ACTIVE_LOGIN_OP_SEQ.compare_exchange(
+            entry.op_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if op_guard.clear_now() {
+            bump_auth_revision();
+            let snap = build_account_state_snapshot().await;
+            emit_auth_changed(app, &snap);
+            crate::tray::wake_account_watch();
+        }
+        return Err(meshharbor_node_core::device_login::CANCELLED_ERROR.to_string());
+    }
+
+    // Clear pending browser-approval fields now that ownership of `"applying"`
+    // has been confirmed.
+    clear_pending_browser_approval_if(entry.op_id);
+    bump_auth_revision();
+    let applying_snap = build_account_state_snapshot().await;
+    emit_auth_changed(app, &applying_snap);
+    crate::tray::wake_account_watch();
+
+    let pre_enroll = probe_personal_identity_snapshot().await;
+    let old_instance = daemon_node_status()
+        .await
+        .and_then(|st| st.pid.map(|p| (p, st.started_at_ms)));
+    let old_server_hint = cmd_status().await.server_url;
+    let server_for_enroll = entry.pending.server_url.clone();
+    let server_for_save = entry.pending.server_url.clone();
+    let server_for_revoke = entry.pending.server_url.clone();
+    let expected_tenant = (!approved.tenant_id.trim().is_empty())
+        .then(|| approved.tenant_id.trim().to_string());
+    let replace = entry.replace_existing;
+
+    #[derive(Clone, Default)]
+    struct SwitchCommitState {
+        committed: bool,
+        teardown_ran: bool,
+        reload_pending: bool,
+        reload_error: Option<String>,
+        committed_agent_id: Option<String>,
+    }
+
+    let commit_state = std::sync::Arc::new(Mutex::new(SwitchCommitState::default()));
+    let commit_state_enroll = commit_state.clone();
+    let commit_state_save = commit_state.clone();
+    let pre_enroll_for_enroll = pre_enroll.clone();
+    let pre_agent_id_for_save = pre_enroll.agent_id.clone();
+    let app_for_teardown = app.clone();
+    let old_hint_for_teardown = old_server_hint.clone();
+    let new_server_for_teardown = entry.pending.server_url.clone();
+
+    let finalize_res = finalize_approved_login(
+        entry.pending.purpose,
+        approved,
+        move |enrollment_token| async move {
+            let can_elevate = tokio::task::spawn_blocking(
+                meshharbor_node_core::personal_system::can_current_user_elevate,
+            )
+            .await
+            .map_err(|e| format!("Privilege check task failed: {e}"))?;
+
+            // Run old-account A teardown IMMEDIATELY after B's config is
+            // persisted — BEFORE any multi-second daemon reload/settle poll!
+            let app_commit = app_for_teardown.clone();
+            let old_hint_commit = old_hint_for_teardown.clone();
+            let new_server_commit = new_server_for_teardown.clone();
+            let commit_state_hook = commit_state_enroll.clone();
+            let on_committed = move |committed_aid: Option<String>| async move {
+                {
+                    let mut st = commit_state_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.committed = true;
+                    st.teardown_ran = true;
+                    st.reload_pending = true;
+                    st.committed_agent_id = committed_aid.clone();
+                }
+                reconcile_committed_switch_with(
+                    true,
+                    || crate::account_window::close_all_auth_windows(&app_commit),
+                    || async move {
+                        let _ = crate::user_account::sign_out_any_known_server(
+                            old_hint_commit
+                                .as_deref()
+                                .or(Some(new_server_commit.as_str())),
+                        )
+                        .await;
+                        let _ = crate::user_account::sign_out_any_known_server(Some(
+                            &new_server_commit,
+                        ))
+                        .await;
+                    },
+                    clear_retired_personal_guard,
+                    |pending| {
+                        if pending {
+                            set_reload_pending(PendingReloadExpectation {
+                                old_pid: old_instance.map(|(p, _)| p),
+                                old_started_at_ms: old_instance.and_then(|(_, s)| s),
+                                expect_no_personal: false,
+                                expected_agent_id: committed_aid,
+                                ..PendingReloadExpectation::default()
+                            });
+                        } else {
+                            let _ = clear_reload_pending();
+                        }
+                    },
+                    || {
+                        bump_auth_epoch();
+                    },
+                )
+                .await;
+                bump_auth_revision();
+                let snap = build_account_state_snapshot().await;
+                emit_auth_changed(&app_commit, &snap);
+                crate::tray::wake_account_watch();
+            };
+
+            let enroll_res = if can_elevate {
+                promote_personal_device_to_system_with(
+                    server_for_enroll,
+                    enrollment_token,
+                    device_name,
+                    replace,
+                    expected_tenant,
+                    on_committed,
+                )
+                .await
+            } else {
+                enroll_personal_device_user_mode_with(
+                    server_for_enroll,
+                    enrollment_token,
+                    device_name,
+                    replace,
+                    on_committed,
+                )
+                .await
+            };
+
+            let outcome = match enroll_res {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    // Re-probe disk/daemon identity to check whether B's
+                    // enrollment was already persisted before the error!
+                    let post_enroll = probe_personal_identity_snapshot().await;
+                    if identity_changed_after_enroll(&pre_enroll_for_enroll, &post_enroll) {
+                        EnrollCommitOutcome {
+                            notice: None,
+                            reload_pending: true,
+                            reload_error: Some(err),
+                            committed_agent_id: post_enroll.agent_id,
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
+
+            let teardown_already_ran = {
+                let mut st = commit_state_enroll
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.committed = true;
+                st.reload_pending = outcome.reload_pending;
+                st.reload_error = outcome.reload_error.clone();
+                if outcome.committed_agent_id.is_some() {
+                    st.committed_agent_id = outcome.committed_agent_id.clone();
+                }
+                st.teardown_ran
+            };
+
+            let committed_aid = commit_state_enroll
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .committed_agent_id
+                .clone();
+
+            if !teardown_already_ran {
+                // Fallback when `persist_enroll` returned an error AFTER B was
+                // written on disk (before `on_committed` fired): run full
+                // old-account teardown now before saving B's vault or returning!
+                reconcile_committed_switch_with(
+                    outcome.reload_pending,
+                    || crate::account_window::close_all_auth_windows(&app_for_teardown),
+                    || async move {
+                        let _ = crate::user_account::sign_out_any_known_server(
+                            old_hint_for_teardown
+                                .as_deref()
+                                .or(Some(new_server_for_teardown.as_str())),
+                        )
+                        .await;
+                        let _ = crate::user_account::sign_out_any_known_server(Some(
+                            &new_server_for_teardown,
+                        ))
+                        .await;
+                    },
+                    clear_retired_personal_guard,
+                    |pending| {
+                        if pending {
+                            set_reload_pending(PendingReloadExpectation {
+                                old_pid: old_instance.map(|(p, _)| p),
+                                old_started_at_ms: old_instance.and_then(|(_, s)| s),
+                                expect_no_personal: false,
+                                expected_agent_id: committed_aid,
+                                ..PendingReloadExpectation::default()
+                            });
+                        } else {
+                            let _ = clear_reload_pending();
+                        }
+                    },
+                    || {
+                        bump_auth_epoch();
+                    },
+                )
+                .await;
+            } else if outcome.reload_pending {
+                set_reload_pending(PendingReloadExpectation {
+                    old_pid: old_instance.map(|(p, _)| p),
+                    old_started_at_ms: old_instance.and_then(|(_, s)| s),
+                    expect_no_personal: false,
+                    expected_agent_id: committed_aid,
+                    ..PendingReloadExpectation::default()
+                });
+            } else {
+                let _ = clear_reload_pending();
+            }
+
+            Ok(())
+        },
+        move |session| async move {
+            let (reload_pending, committed_aid) = {
+                let st = commit_state_save.lock().unwrap_or_else(|e| e.into_inner());
+                (st.reload_pending, st.committed_agent_id.clone())
+            };
+            let bound_device_id = if let Some(aid) = committed_aid {
+                Some(aid)
+            } else if reload_pending {
+                // Reload is still pending: never bind B's vault to A's stale daemon agent_id.
+                let live_aid = daemon_node_status()
+                    .await
+                    .and_then(|st| active_personal_device_id(&st))
+                    .filter(|id| Some(id.as_str()) != pre_agent_id_for_save.as_deref());
+                match live_aid {
+                    Some(id) => Some(id),
+                    None => status_personal_device_id(&cmd_status().await)
+                        .filter(|id| Some(id.as_str()) != pre_agent_id_for_save.as_deref()),
+                }
+            } else {
+                let live_aid = daemon_node_status()
+                    .await
+                    .and_then(|st| active_personal_device_id(&st));
+                match live_aid {
+                    Some(id) => Some(id),
+                    None => status_personal_device_id(&cmd_status().await),
+                }
+            };
+            crate::user_account::save_login(server_for_save, session, bound_device_id).await
+        },
+        move |access_token| async move {
+            meshharbor_node_core::user_session::revoke(&server_for_revoke, &access_token)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        },
+    )
+    .await;
+
+    let _ = ACTIVE_LOGIN_OP_SEQ.compare_exchange(
+        entry.op_id,
+        0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+
+    let commit = commit_state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        let _ = prev_cancel.send(());
+        .clone();
+
+    if let Err(err) = finalize_res {
+        if commit.committed {
+            bump_auth_epoch();
+            crate::account_window::close_all_auth_windows(app);
+        }
+        let _ = op_guard.clear_now();
+        bump_auth_revision();
+        let snap = build_account_state_snapshot().await;
+        emit_auth_changed(app, &snap);
+        crate::tray::wake_account_watch();
+        return Err(err);
     }
-    *LOGIN.lock().await = Some(pending);
-    Ok(out)
+
+    if commit.reload_pending {
+        // B committed on disk, A was torn down, B's vault was written, and
+        // RELOAD_PENDING is set. Emit the fresh snapshot with
+        // `reload_pending: true` BEFORE propagating the reload error!
+        let _ = op_guard.clear_now();
+        bump_auth_revision();
+        crate::tray::wake_account_watch();
+        let snap = build_account_state_snapshot().await;
+        emit_auth_changed(app, &snap);
+        return Err(commit.reload_error.unwrap_or_else(|| {
+            "Account enrollment committed locally, but the device service has not finished reloading yet."
+                .to_string()
+        }));
+    }
+
+    // Commit: bump epoch FIRST, then close any old-account web/account windows,
+    // bump revision, wake tray, and emit the committed snapshot.
+    clear_retired_personal_guard();
+    let _ = clear_reload_pending();
+    bump_auth_epoch();
+    crate::account_window::close_all_auth_windows(app);
+    let _ = op_guard.clear_now();
+    bump_auth_revision();
+    crate::tray::wake_account_watch();
+    let committed = build_account_state_snapshot().await;
+    emit_auth_changed(app, &committed);
+    Ok(committed)
+}
+
+pub(crate) async fn login_start_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    server: String,
+    device_name: String,
+) -> Result<LoginStarted, String> {
+    start_browser_auth_impl(app, server, device_name, false).await
+}
+
+pub(crate) async fn login_wait_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    device_name: String,
+    op_id: Option<u64>,
+) -> Result<StatusReport, String> {
+    wait_browser_auth_impl(app, device_name, op_id)
+        .await
+        .map(|snap| snap.status)
+}
+
+pub(crate) async fn login_cancel_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    op_id: Option<u64>,
+) -> Result<(), String> {
+    // If cancelling a specific op_id, never disturb a sign-out or a newer flow!
+    if let Some(target_id) = op_id {
+        if is_sign_out_in_progress() {
+            return Ok(());
+        }
+        let _ = ACTIVE_LOGIN_OP_SEQ.compare_exchange(
+            target_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let _ = trigger_login_cancel_for(Some(target_id));
+        {
+            let mut slot = LOGIN.lock().await;
+            if slot.as_ref().is_some_and(|e| e.op_id == target_id) {
+                let _ = slot.take();
+            }
+        }
+        let cleared = {
+            let mut active = ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner());
+            if active
+                .as_ref()
+                .is_some_and(|op| op.op_id == target_id && op.stage == "awaiting_browser")
+            {
+                *active = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            clear_pending_browser_approval_if(target_id);
+            bump_auth_revision();
+            let snap = build_account_state_snapshot().await;
+            emit_auth_changed(app, &snap);
+        }
+        crate::tray::wake_account_watch();
+        return Ok(());
+    }
+
+    if is_sign_out_in_progress() {
+        return Ok(());
+    }
+    invalidate_pending_login_op();
+    let _ = LOGIN.lock().await.take();
+    let cleared = {
+        let mut active = ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|op| op.stage == "awaiting_browser")
+        {
+            *active = None;
+            true
+        } else {
+            false
+        }
+    };
+    if cleared {
+        clear_pending_browser_approval();
+        bump_auth_revision();
+        let snap = build_account_state_snapshot().await;
+        emit_auth_changed(app, &snap);
+    }
+    crate::tray::wake_account_watch();
+    Ok(())
+}
+
+pub(crate) async fn switch_account_start_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    device_name: String,
+) -> Result<LoginStarted, String> {
+    start_browser_auth_impl(app, String::new(), device_name, true).await
+}
+
+pub(crate) async fn switch_account_wait_impl<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    device_name: String,
+    op_id: Option<u64>,
+) -> Result<AccountStateSnapshot, String> {
+    wait_browser_auth_impl(app, device_name, op_id).await
+}
+
+/// Sign in with an account (`mh login` in the app): start a device login and
+/// open its approval page in the browser.
+#[tauri::command]
+pub async fn cmd_login_start(
+    app: tauri::AppHandle,
+    server: String,
+    device_name: String,
+) -> Result<LoginStarted, String> {
+    login_start_impl(&app, server, device_name).await
 }
 
 /// Wait for the browser approval, then enroll exactly as `cmd_enroll` does.
@@ -1186,71 +3945,37 @@ where
 }
 
 #[tauri::command]
-pub async fn cmd_login_cancel() -> Result<(), String> {
-    let _ = LOGIN.lock().await.take();
-    if let Some(tx) = LOGIN_CANCEL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        let _ = tx.send(());
-    }
-    Ok(())
+pub async fn cmd_login_cancel(
+    app: tauri::AppHandle,
+    op_id: Option<u64>,
+) -> Result<(), String> {
+    login_cancel_impl(&app, op_id).await
 }
 
 #[tauri::command]
-pub async fn cmd_login_wait(device_name: String) -> Result<StatusReport, String> {
-    let pending = LOGIN
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| "No sign-in is in progress".to_string())?;
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    {
-        let mut slot = LOGIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = slot.replace(cancel_tx) {
-            let _ = prev.send(());
-        }
-    }
-    let approved = tokio::select! {
-        res = pending.wait() => res.map_err(|e| format!("{e:#}"))?,
-        _ = cancel_rx => {
-            return Err(meshharbor_node_core::device_login::CANCELLED_ERROR.to_string());
-        }
-    };
-    let _ = LOGIN_CANCEL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    let server_for_enroll = pending.server_url.clone();
-    let server_for_save = pending.server_url.clone();
-    let server_for_revoke = pending.server_url.clone();
-    finalize_approved_login(
-        pending.purpose,
-        approved,
-        move |enrollment_token| async move {
-            let can_elevate = tokio::task::spawn_blocking(
-                meshharbor_node_core::personal_system::can_current_user_elevate,
-            )
-            .await
-            .map_err(|e| format!("Privilege check task failed: {e}"))?;
-            if can_elevate {
-                promote_personal_device_to_system(server_for_enroll, enrollment_token, device_name)
-                    .await
-            } else {
-                enroll_personal_device_user_mode(server_for_enroll, enrollment_token, device_name)
-                    .await
-            }
-        },
-        move |session| crate::user_account::save_login(server_for_save, session),
-        move |access_token| async move {
-            meshharbor_node_core::user_session::revoke(&server_for_revoke, &access_token)
-                .await
-                .map_err(|e| format!("{e:#}"))
-        },
-    )
-    .await?;
-    Ok(cmd_status().await)
+pub async fn cmd_login_wait(
+    app: tauri::AppHandle,
+    device_name: String,
+    op_id: Option<u64>,
+) -> Result<StatusReport, String> {
+    login_wait_impl(&app, device_name, op_id).await
+}
+
+#[tauri::command]
+pub async fn cmd_switch_account_start(
+    app: tauri::AppHandle,
+    device_name: String,
+) -> Result<LoginStarted, String> {
+    switch_account_start_impl(&app, device_name).await
+}
+
+#[tauri::command]
+pub async fn cmd_switch_account_wait(
+    app: tauri::AppHandle,
+    device_name: String,
+    op_id: Option<u64>,
+) -> Result<AccountStateSnapshot, String> {
+    switch_account_wait_impl(&app, device_name, op_id).await
 }
 
 // ─── FR-133: a device changes hands ─────────────────────────────────────
@@ -1259,6 +3984,7 @@ pub(crate) use meshharbor_node_core::device_move::MoveOffer;
 
 /// The offer's decision, over what was read: `None` asks nothing. Pure, so
 /// "a member of the device's organization is never asked" is a unit test.
+#[allow(dead_code)]
 pub(crate) fn move_offer_from(
     live: &NodeStatus,
     session_server: &str,
@@ -1289,6 +4015,7 @@ pub(crate) fn move_offer_from(
 /// After a sign-in: is there a move to offer? `None` when this is not a
 /// personal permanent device, the account is a member of the device's
 /// organization, or membership could not be read.
+#[allow(dead_code)]
 pub(crate) async fn move_offer_after_sign_in() -> Option<MoveOffer> {
     let live = daemon_node_status().await?;
     if live.personal_enrolled != Some(true) || live.ephemeral {
@@ -1301,7 +4028,14 @@ pub(crate) async fn move_offer_after_sign_in() -> Option<MoveOffer> {
         .and_then(|o| o.tenant_id.clone())
         .or_else(|| live.tenant_id.clone())?;
     let server = server_origin().await.ok()?;
-    let member = match crate::user_account::is_member_of(&server, &tenant).await {
+    let active_device_id = active_personal_device_id(&live);
+    let member = match crate::user_account::is_member_of(
+        &server,
+        active_device_id.as_deref(),
+        &tenant,
+    )
+    .await
+    {
         Ok(m) => Some(m),
         Err(e) => {
             tracing::info!(error = %e, "fr-133: membership unknown; not offering a move");
@@ -1340,25 +4074,40 @@ pub(crate) async fn move_offer_after_sign_in() -> Option<MoveOffer> {
 /// Move: start an ENROLLMENT device login, so the person approves this device
 /// into one of their own organizations (`MANAGE_AGENTS` there). It shares the
 /// sign-in slot, so the tray's cancel ends it the same way.
+#[allow(dead_code)]
 pub(crate) async fn move_start(
     offer: &MoveOffer,
     device_name: &str,
 ) -> Result<LoginStarted, String> {
-    let pending = meshharbor_node_core::device_login::start_with_purpose(
-        &offer.server,
-        device_name.trim(),
-        meshharbor_node_core::device_login::Purpose::Enrollment,
+    let op_id = next_auth_op_seq();
+    let op_label = format!("switch-{op_id}");
+    ACTIVE_LOGIN_OP_SEQ.store(op_id, Ordering::Release);
+    let mut cancel_rx = allocate_login_cancel_token(op_id);
+    let pending = wait_or_cancelled(
+        meshharbor_node_core::device_login::start_with_purpose(
+            &offer.server,
+            device_name.trim(),
+            meshharbor_node_core::device_login::Purpose::Enrollment,
+        ),
+        &mut cancel_rx,
     )
-    .await
-    .map_err(|e| format!("{e:#}"))?;
+    .await?;
     let opened =
         meshharbor_node_core::device_login::open_browser(&pending.verification_uri_complete);
     let out = LoginStarted {
+        op_id,
         user_code: pending.user_code.clone(),
         url: pending.verification_uri_complete.clone(),
         opened,
     };
-    *LOGIN.lock().await = Some(pending);
+    *LOGIN.lock().await = Some(PendingLogin {
+        pending,
+        cancel_rx,
+        replace_existing: true,
+        op_id,
+        op_label,
+        kind: "switch".to_string(),
+    });
     Ok(out)
 }
 
@@ -1366,72 +4115,118 @@ pub(crate) async fn move_start(
 /// approved organization (`replace`) and remove the old organization's row
 /// (`device_move`, in the daemon's enroll path or here). Answers the notice
 /// when the old organization still lists the device.
+#[allow(dead_code)]
 pub(crate) async fn move_wait(device_name: String) -> Result<Option<String>, String> {
-    let pending = LOGIN
+    let mut entry = LOGIN
         .lock()
         .await
         .take()
         .ok_or_else(|| "No move is in progress".to_string())?;
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    {
-        let mut slot = LOGIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = slot.replace(cancel_tx) {
-            let _ = prev.send(());
-        }
+    let approved = wait_or_cancelled(entry.pending.wait(), &mut entry.cancel_rx).await?;
+    clear_login_cancel_if(entry.op_id);
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
+    if !is_login_op_still_active(entry.op_id) || entry.cancel_rx.try_recv().is_ok() {
+        return Err(meshharbor_node_core::device_login::CANCELLED_ERROR.to_string());
     }
-    let approved = tokio::select! {
-        res = pending.wait() => res.map_err(|e| format!("{e:#}"))?,
-        _ = cancel_rx => {
-            return Err(meshharbor_node_core::device_login::CANCELLED_ERROR.to_string());
-        }
-    };
-    let _ = LOGIN_CANCEL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    let _ = ACTIVE_LOGIN_OP_SEQ.compare_exchange(
+        entry.op_id,
+        0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    let expected_tenant = (!approved.tenant_id.trim().is_empty())
+        .then(|| approved.tenant_id.trim().to_string());
     let can_elevate = tokio::task::spawn_blocking(
         meshharbor_node_core::personal_system::can_current_user_elevate,
     )
     .await
     .map_err(|e| format!("Privilege check task failed: {e}"))?;
-    if can_elevate {
+    let outcome = if can_elevate {
         promote_personal_device_to_system_with(
-            pending.server_url.clone(),
+            entry.pending.server_url.clone(),
             approved.enrollment_token,
             device_name,
             true,
+            expected_tenant,
+            |_| async {},
         )
-        .await
+        .await?
     } else {
         enroll_personal_device_user_mode_with(
-            pending.server_url.clone(),
+            entry.pending.server_url.clone(),
             approved.enrollment_token,
             device_name,
             true,
+            |_| async {},
         )
-        .await
+        .await?
+    };
+    if outcome.reload_pending {
+        return Err(outcome.reload_error.unwrap_or_else(|| {
+            "Move committed locally, but the device service has not finished reloading yet."
+                .to_string()
+        }));
     }
+    Ok(outcome.notice)
 }
 
-async fn promote_personal_device_to_system(
-    server: String,
-    enrollment_token: String,
-    device_name: String,
-) -> Result<(), String> {
-    promote_personal_device_to_system_with(server, enrollment_token, device_name, false)
-        .await
-        .map(|_| ())
+/// Whether `st` proves the daemon has settled on the newly enrolled personal
+/// identity rather than answering from a stale pre-restart process.
+fn daemon_settled_after_enroll(
+    st: &NodeStatus,
+    require_system_privileged: bool,
+    old_pid_start: Option<(u32, Option<u64>)>,
+    old_identity: Option<&(Option<String>, String)>,
+    expected_tenant_id: Option<&str>,
+) -> bool {
+    if st.node_id.is_empty() || st.personal_enrolled == Some(false) {
+        return false;
+    }
+    if require_system_privileged && st.system_privileged.or(st.privileged) != Some(true) {
+        return false;
+    }
+    let cur_tid = st
+        .orgs
+        .iter()
+        .find(|o| o.primary)
+        .and_then(|o| o.tenant_id.as_deref())
+        .or(st.tenant_id.as_deref());
+    if let Some(want_tid) = expected_tenant_id.map(str::trim).filter(|s| !s.is_empty())
+        && cur_tid != Some(want_tid)
+    {
+        return false;
+    }
+    if let Some(old_id) = old_identity {
+        let cur_id = (cur_tid.map(str::to_string), st.node_id.clone());
+        let identity_changed = &cur_id != old_id;
+        let cur_pid_start = st.pid.map(|p| (p, st.started_at_ms));
+        let process_changed = match (old_pid_start, cur_pid_start) {
+            (Some(old_ps), Some(cur_ps)) => old_ps != cur_ps,
+            _ => false,
+        };
+        if !identity_changed && !process_changed {
+            return false;
+        }
+    }
+    true
 }
 
-/// [`promote_personal_device_to_system`], with `replace` (FR-133: a move
-/// rebinds the PRIMARY enrollment), answering the helper's notice when the
-/// old organization still lists the device.
-async fn promote_personal_device_to_system_with(
+/// Promote or replace the device's personal enrollment on the root / SYSTEM
+/// service, answering the helper's notice when the old organization still lists
+/// the device. Invokes `on_committed` IMMEDIATELY after the elevated helper
+/// persists the new system config — BEFORE stopping the old per-user service
+/// or entering the multi-second reload settle poll!
+async fn promote_personal_device_to_system_with<OnCommitFut>(
     server: String,
     enrollment_token: String,
     device_name: String,
     replace: bool,
-) -> Result<Option<String>, String> {
+    expected_tenant_id: Option<String>,
+    on_committed: impl FnOnce(Option<String>) -> OnCommitFut,
+) -> Result<EnrollCommitOutcome, String>
+where
+    OnCommitFut: std::future::Future<Output = ()>,
+{
     use meshharbor_node_core::personal_system;
     let trimmed_token = enrollment_token.trim().to_string();
     if trimmed_token.is_empty() {
@@ -1446,98 +4241,145 @@ async fn promote_personal_device_to_system_with(
         }
     };
 
-    // The unprivileged daemon answering LocalAPI now. After the promotion it must
-    // LEAVE: it keeps the LocalAPI pipe, so the new SYSTEM service cannot bind it
-    // and this app goes on talking to the old daemon (field 11-18: the
-    // service was up and anchored, yet the grant reported a failure).
-    let old_daemon = daemon_node_status()
-        .await
+    // Snapshot the pre-enrollment daemon process & identity so the settle poll
+    // verifies the newly committed daemon instead of returning on a stale one.
+    let before_daemon = daemon_node_status().await;
+    let old_daemon = before_daemon
+        .as_ref()
         .filter(|st| st.system_privileged.or(st.privileged) != Some(true))
         .and_then(|st| st.pid.map(|pid| (pid, st.started_at_ms)));
+    let old_pid_start = before_daemon
+        .as_ref()
+        .and_then(|st| st.pid.map(|pid| (pid, st.started_at_ms)));
+    let old_identity = before_daemon
+        .as_ref()
+        .filter(|st| !st.node_id.is_empty())
+        .map(|st| {
+            let tid = st
+                .orgs
+                .iter()
+                .find(|o| o.primary)
+                .and_then(|o| o.tenant_id.clone())
+                .or_else(|| st.tenant_id.clone());
+            (tid, st.node_id.clone())
+        });
 
-    let notice = tokio::task::spawn_blocking(move || {
-        let exe = agent_exe_path()?;
-        let user_cfg = config::default_config_path().ok();
-        // FR-133 — check a per-user config and its sibling two-factor state
-        // before launching the elevated system helper (whose target_path is
-        // the system directory and would not see a user-mode two-factor.json).
-        if let Some(ref p) = user_cfg
-            && let Ok(cfg) = config::load(p)
-            && meshharbor_node_core::device_move::is_cross_org_replace(
-                &cfg,
-                &server,
-                &trimmed_token,
-                replace,
-            )
-            && let Some(why) = meshharbor_node_core::device_move::move_refusal(&cfg, p)
-        {
-            return Err(why);
-        }
-        let req = personal_system::SystemEnrollRequest::from_user_config_path(
-            server,
-            trimmed_token,
-            resolved_name,
-            replace,
-            user_cfg.as_deref(),
-        )
-        .map_err(|e| format!("reading existing user config before system promotion: {e}"))?;
-        let notice = personal_system::invoke_elevated_enroll_system_noticed(&exe, &req, false)?;
-        if !personal_system::is_process_elevated() {
-            // Stop the per-user daemon of the USER config through its own stop event
-            // (this process shares its session). The elevated side can only name the
-            // system config, whose event no per-user daemon holds.
-            if let Some(ref p) = user_cfg {
-                let _ = no_window_command(&exe)
-                    .arg("--config")
-                    .arg(p)
-                    .args(["service", "stop"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-            let _ = no_window_command(&exe)
-                .args(["service", "uninstall"])
-                .stdin(std::process::Stdio::null())
-                .status();
-            if let Some(ref p) = user_cfg {
-                personal_system::retire_migrated_user_config(p);
-            }
-        }
-        Ok::<Option<String>, String>(notice)
-    })
-    .await
-    .map_err(|e| format!("System promotion task failed: {e}"))??;
+    run_enroll_commit_then_reload(
+        move || async move {
+            let (notice, exe, user_cfg) = tokio::task::spawn_blocking(move || {
+                let exe = agent_exe_path()?;
+                let user_cfg = config::default_config_path().ok();
+                // FR-133 — check a per-user config and its sibling two-factor state
+                // before launching the elevated system helper (whose target_path is
+                // the system directory and would not see a user-mode two-factor.json).
+                if let Some(ref p) = user_cfg
+                    && let Ok(cfg) = config::load(p)
+                    && meshharbor_node_core::device_move::is_cross_org_replace(
+                        &cfg,
+                        &server,
+                        &trimmed_token,
+                        replace,
+                    )
+                    && let Some(why) = meshharbor_node_core::device_move::move_refusal(&cfg, p)
+                {
+                    return Err(why);
+                }
+                let req = personal_system::SystemEnrollRequest::from_user_config_path(
+                    server,
+                    trimmed_token,
+                    resolved_name,
+                    replace,
+                    user_cfg.as_deref(),
+                )
+                .map_err(|e| format!("reading existing user config before system promotion: {e}"))?;
+                let notice =
+                    personal_system::invoke_elevated_enroll_system_noticed(&exe, &req, false)?;
+                Ok::<(Option<String>, PathBuf, Option<PathBuf>), String>((notice, exe, user_cfg))
+            })
+            .await
+            .map_err(|e| format!("System promotion task failed: {e}"))??;
+            Ok(((notice, exe, user_cfg), None))
+        },
+        on_committed,
+        move |(notice, exe, user_cfg)| async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if !personal_system::is_process_elevated() {
+                    // Stop the per-user daemon of the USER config through its own stop event
+                    // (this process shares its session). The elevated side can only name the
+                    // system config, whose event no per-user daemon holds.
+                    if let Some(ref p) = user_cfg {
+                        let _ = no_window_command(&exe)
+                            .arg("--config")
+                            .arg(p)
+                            .args(["service", "stop"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    let _ = no_window_command(&exe)
+                        .args(["service", "uninstall"])
+                        .stdin(std::process::Stdio::null())
+                        .status();
+                    if let Some(ref p) = user_cfg {
+                        personal_system::retire_migrated_user_config(p);
+                    }
+                }
+            })
+            .await;
 
-    // Wait for the root/SYSTEM service to answer LocalAPI. On Windows it retries
-    // binding the pipe every 30 s, so the budget covers one missed bind plus the
-    // old daemon's 15 s clean-stop grace.
-    for i in 0..150 {
-        match daemon_node_status().await {
-            Some(st)
-                if !st.node_id.is_empty()
-                    && st.system_privileged.or(st.privileged) == Some(true) =>
-            {
-                return Ok(notice);
+            // Wait for the root/SYSTEM service to answer LocalAPI with the new
+            // enrollment identity (not the stale pre-restart daemon). On Windows it
+            // retries binding the pipe every 30 s, so the budget covers one missed
+            // bind plus the old daemon's 15 s clean-stop grace.
+            for i in 0..150 {
+                match daemon_node_status().await {
+                    Some(st)
+                        if daemon_settled_after_enroll(
+                            &st,
+                            true,
+                            old_pid_start,
+                            old_identity.as_ref(),
+                            expected_tenant_id.as_deref(),
+                        ) =>
+                    {
+                        let committed_agent_id = active_personal_device_id(&st);
+                        return EnrollCommitOutcome {
+                            notice,
+                            reload_pending: false,
+                            reload_error: None,
+                            committed_agent_id,
+                        };
+                    }
+                    // Still the SAME unprivileged process (pid + start time) 20 s on: its
+                    // clean stop did not take, so end it. The match proves it is the
+                    // process holding the pipe, never a recycled pid.
+                    Some(st)
+                        if i >= 40
+                            && st.pid.is_some()
+                            && st.pid.map(|p| (p, st.started_at_ms)) == old_daemon =>
+                    {
+                        end_stale_daemon(st.pid.unwrap_or_default());
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
-            // Still the SAME unprivileged process (pid + start time) 20 s on: its
-            // clean stop did not take, so end it. The match proves it is the
-            // process holding the pipe, never a recycled pid.
-            Some(st)
-                if i >= 40
-                    && st.pid.is_some()
-                    && st.pid.map(|p| (p, st.started_at_ms)) == old_daemon =>
-            {
-                end_stale_daemon(st.pid.unwrap_or_default());
+            // The elevated helper already returned Ok and wrote B's system config; the
+            // replacement daemon merely timed out becoming reachable. Return committed
+            // with `reload_pending: true`.
+            EnrollCommitOutcome {
+                notice,
+                reload_pending: true,
+                reload_error: Some(
+                    "System service was configured, but did not become reachable with Administrator / root privileges in time."
+                        .to_string(),
+                ),
+                committed_agent_id: None,
             }
-            _ => {}
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    Err(
-        "System service was configured, but did not become reachable with Administrator / root privileges in time."
-            .to_string(),
+        },
     )
+    .await
 }
 
 /// End a per-user daemon that outlived its promotion. Same user, so no elevation.
@@ -1615,8 +4457,11 @@ pub async fn cmd_system_grant_state() -> SystemGrantState {
     if !can {
         return SystemGrantState::default();
     }
+    let active_device_id = active_personal_device_id(&live);
     let signed_in = match server_origin().await {
-        Ok(server) => crate::user_account::has_saved_session(&server).await,
+        Ok(server) => {
+            crate::user_account::has_saved_session(&server, active_device_id.as_deref()).await
+        }
         Err(_) => false,
     };
     SystemGrantState {
@@ -1632,6 +4477,7 @@ pub async fn cmd_system_grant_state() -> SystemGrantState {
 /// [`crate::user_account::NO_ACCOUNT_SESSION`] when nobody is signed in here.
 #[tauri::command]
 pub async fn cmd_grant_system() -> Result<StatusReport, String> {
+    let _lifecycle = IDENTITY_LIFECYCLE_LOCK.lock().await;
     let live = daemon_node_status()
         .await
         .ok_or("The MeshHarbor service is not answering; start it and try again.")?;
@@ -1647,19 +4493,53 @@ pub async fn cmd_grant_system() -> Result<StatusReport, String> {
         return Err("This operating-system account has no administrator rights.".into());
     }
     let server = server_origin().await?;
-    let token = crate::user_account::mint_promotion_token(&server, &tenant).await?;
-    promote_personal_device_to_system(server, token, name).await?;
+    let active_device_id = active_personal_device_id(&live);
+    let token = crate::user_account::mint_promotion_token(
+        &server,
+        active_device_id.as_deref(),
+        &tenant,
+    )
+    .await?;
+    let live_pid = live.pid;
+    let live_started = live.started_at_ms;
+    let outcome = promote_personal_device_to_system_with(
+        server,
+        token,
+        name,
+        false,
+        Some(tenant),
+        move |committed_aid| async move {
+            set_reload_pending(PendingReloadExpectation {
+                old_pid: live_pid,
+                old_started_at_ms: live_started,
+                expected_agent_id: committed_aid,
+                ..PendingReloadExpectation::default()
+            });
+            bump_auth_epoch();
+            bump_auth_revision();
+            crate::tray::wake_account_watch();
+        },
+    )
+    .await?;
+    if outcome.reload_pending {
+        set_reload_pending(PendingReloadExpectation {
+            old_pid: live.pid,
+            old_started_at_ms: live.started_at_ms,
+            expected_agent_id: outcome.committed_agent_id,
+            ..PendingReloadExpectation::default()
+        });
+        bump_auth_epoch();
+        bump_auth_revision();
+        crate::tray::wake_account_watch();
+        return Err(outcome.reload_error.unwrap_or_else(|| {
+            "System service was configured, but did not finish reloading yet.".to_string()
+        }));
+    }
+    let _ = clear_reload_pending();
+    bump_auth_epoch();
+    bump_auth_revision();
+    crate::tray::wake_account_watch();
     Ok(cmd_status().await)
-}
-
-async fn enroll_personal_device_user_mode(
-    server: String,
-    enrollment_token: String,
-    device_name: String,
-) -> Result<(), String> {
-    enroll_personal_device_user_mode_with(server, enrollment_token, device_name, false)
-        .await
-        .map(|_| ())
 }
 
 /// Ask a running daemon to reload its config via supervisor restart and wait
@@ -1686,13 +4566,19 @@ async fn reload_running_daemon(reason: &str) -> Result<(), String> {
 }
 
 /// [`enroll_personal_device_user_mode`] with `replace` (FR-133's move),
-/// answering the notice when the old organization still lists the device.
-async fn enroll_personal_device_user_mode_with(
+/// answering the notice and commit/reload status when the old organization
+/// still lists the device. Invokes `on_committed` IMMEDIATELY after B's config
+/// is persisted — BEFORE triggering or waiting for daemon reload!
+async fn enroll_personal_device_user_mode_with<OnCommitFut>(
     server: String,
     enrollment_token: String,
     device_name: String,
     replace: bool,
-) -> Result<Option<String>, String> {
+    on_committed: impl FnOnce(Option<String>) -> OnCommitFut,
+) -> Result<EnrollCommitOutcome, String>
+where
+    OnCommitFut: std::future::Future<Output = ()>,
+{
     let resolved_name = {
         let t = device_name.trim();
         if t.is_empty() {
@@ -1701,17 +4587,43 @@ async fn enroll_personal_device_user_mode_with(
             t.to_string()
         }
     };
-    let (_, notice) =
-        enroll_with_token_opts(server, enrollment_token, resolved_name, true, replace).await?;
-    if localapi::connect().await.is_ok() {
-        reload_running_daemon("personal account enrollment changed").await?;
-    } else {
-        tokio::task::spawn_blocking(|| run_service_start().or_else(|_| run_service_install()))
-            .await
-            .map_err(|e| format!("Service start task: {e}"))?
-            .map_err(|e| format!("Service start failed: {e}"))?;
-    }
-    Ok(notice)
+    run_enroll_commit_then_reload(
+        move || async move {
+            let (saved_report, notice) =
+                enroll_with_token_opts(server, enrollment_token, resolved_name, true, replace)
+                    .await?;
+            let committed_agent_id = saved_report.agent_id;
+            Ok(((committed_agent_id.clone(), notice), committed_agent_id))
+        },
+        on_committed,
+        move |(committed_agent_id, notice)| async move {
+            let reload_res = if localapi::connect().await.is_ok() {
+                reload_running_daemon("personal account enrollment changed").await
+            } else {
+                tokio::task::spawn_blocking(|| {
+                    run_service_start().or_else(|_| run_service_install())
+                })
+                .await
+                .map_err(|e| format!("Service start task: {e}"))
+                .and_then(|r| r.map_err(|e| format!("Service start failed: {e}")))
+            };
+            match reload_res {
+                Ok(()) => EnrollCommitOutcome {
+                    notice,
+                    reload_pending: false,
+                    reload_error: None,
+                    committed_agent_id,
+                },
+                Err(err) => EnrollCommitOutcome {
+                    notice,
+                    reload_pending: true,
+                    reload_error: Some(err),
+                    committed_agent_id,
+                },
+            }
+        },
+    )
+    .await
 }
 
 async fn enroll_with_token(
@@ -2555,6 +5467,15 @@ pub const WEB_WINDOW_LABEL: &str = "meshharbor-web";
 #[cfg(windows)]
 static WEB_WINDOW_ORIGIN: Mutex<Option<tauri::Url>> = Mutex::new(None);
 
+/// Clear any cached origin policy for the embedded web window (called on
+/// sign-out and account switch when auth windows are closed).
+pub(crate) fn clear_web_window_origin() {
+    #[cfg(windows)]
+    if let Ok(mut guard) = WEB_WINDOW_ORIGIN.lock() {
+        *guard = None;
+    }
+}
+
 /// S7 — open (or focus + navigate) the embedded WebView2 window on the
 /// MeshHarbor web app. The URL is an EXTERNAL origin, which Tauri keeps
 /// outside the app's capability set — the page gets no `__TAURI__` IPC,
@@ -2692,18 +5613,31 @@ fn open_web_or_browser<R: tauri::Runtime>(
 pub(crate) async fn open_authenticated_web<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     server: &str,
+    expected_device_id: Option<&str>,
     target: meshharbor_node_core::user_session::WebTarget,
 ) -> Result<WebSurface, String> {
-    let launch = crate::user_account::prepare(server, target).await?;
+    if is_sign_out_in_progress() {
+        return Err("Sign-out is in progress.".to_string());
+    }
+    let epoch_before = current_auth_epoch();
+    let launch = crate::user_account::prepare(server, expected_device_id, target).await?;
+    if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+        return Err("Account state changed before the web session could open.".to_string());
+    }
     let app2 = app.clone();
-    // Windows creates a window, which is main-thread-only there.
+    // Windows creates a window, which is main-thread-only there. Recheck the
+    // auth epoch INSIDE the main-thread closure right before building/showing
+    // the webview so a queued open can never outlive sign-out or switch teardown.
     #[cfg(windows)]
     {
         let server = server.to_owned();
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.run_on_main_thread(move || {
-            let result =
-                open_web_window_for_server(&app2, &launch, &server).map(|()| WebSurface::Window);
+            let result = if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+                Err("Account state changed before the web session could open.".to_string())
+            } else {
+                open_web_window_for_server(&app2, &launch, &server).map(|()| WebSurface::Window)
+            };
             let _ = tx.send(result);
         })
         .map_err(|_| "Cannot schedule the account window")?;
@@ -2713,9 +5647,16 @@ pub(crate) async fn open_authenticated_web<R: tauri::Runtime>(
     // never on the UI thread.
     #[cfg(not(windows))]
     {
-        tokio::task::spawn_blocking(move || open_web_or_browser(&app2, &launch))
-            .await
-            .map_err(|_| "Account window task ended")?
+        tokio::task::spawn_blocking(move || {
+            if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+                return Err(
+                    "Account state changed before the web session could open.".to_string()
+                );
+            }
+            open_web_or_browser(&app2, &launch)
+        })
+        .await
+        .map_err(|_| "Account window task ended")?
     }
 }
 
@@ -2724,6 +5665,7 @@ pub(crate) async fn open_account_viewer_link<R: tauri::Runtime>(
     server: &str,
     url: &str,
 ) -> Result<(), String> {
+    let active_device_id = ensure_personal_web_access_live().await?;
     let base =
         meshharbor_node_core::user_session::trusted_base(server).map_err(|e| e.to_string())?;
     let link: tauri::Url = url.parse().map_err(|_| "Invalid account viewer link")?;
@@ -2745,6 +5687,7 @@ pub(crate) async fn open_account_viewer_link<R: tauri::Runtime>(
         ["tenant", tenant, "agent", agent, "remote"] => open_authenticated_web(
             app,
             server,
+            active_device_id.as_deref(),
             meshharbor_node_core::user_session::WebTarget::Remote {
                 tenant_id: (*tenant).into(),
                 agent_id: (*agent).into(),
@@ -2755,6 +5698,7 @@ pub(crate) async fn open_account_viewer_link<R: tauri::Runtime>(
         ["device-shares", share_id, "remote"] => open_authenticated_web(
             app,
             server,
+            active_device_id.as_deref(),
             meshharbor_node_core::user_session::WebTarget::DeviceShareRemote {
                 share_id: (*share_id).into(),
             },
@@ -2792,10 +5736,31 @@ struct EnrollmentSources {
 /// does not run on this config, so a file it cannot read is not the "host
 /// must be re-enrolled" emergency `config::load` reports.
 async fn enrollment_sources() -> EnrollmentSources {
+    let live_status = daemon_node_status().await;
+    if let Some(ref live) = live_status {
+        if is_daemon_standby(live) {
+            return EnrollmentSources {
+                cfg: None,
+                file_exists: false,
+                orgs: Vec::new(),
+            };
+        }
+        if cfg!(not(windows)) && live.system_privileged.or(live.privileged) == Some(true) {
+            return EnrollmentSources {
+                cfg: None,
+                file_exists: true,
+                orgs: live.orgs.clone(),
+            };
+        }
+    }
     let (cfg, file_exists) = tokio::task::spawn_blocking(|| {
         let is_scm = probe_service_state().0 == "scmService";
         match active_config_path(is_scm) {
-            Ok(path) => (config::read_if_present(&path), path.exists()),
+            Ok(path) => match config::read_if_present(&path) {
+                Some(cfg) if cfg.is_standby() => (None, false),
+                Some(cfg) => (Some(cfg), true),
+                None => (None, path.exists()),
+            },
             Err(_) => (None, false),
         }
     })
@@ -2804,10 +5769,7 @@ async fn enrollment_sources() -> EnrollmentSources {
     let orgs = if cfg.is_some() {
         Vec::new()
     } else {
-        match localapi::connect().await {
-            Ok(mut client) => client.status().await.map(|s| s.orgs).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
+        live_status.map(|s| s.orgs).unwrap_or_default()
     };
     EnrollmentSources {
         cfg,
@@ -2845,8 +5807,9 @@ fn primary_server_from(
     Ok(server)
 }
 
-/// S7 — open the MeshHarbor web app (this device's configured server) in
-pub(crate) async fn ensure_personal_web_access_live() -> Result<(), String> {
+/// S7 — verify personal web access is currently allowed and return the active
+/// personal `device_id` (`agent_id` / `node_id`) for vault identity binding.
+pub(crate) async fn ensure_personal_web_access_live() -> Result<Option<String>, String> {
     let primary_temp = tokio::task::spawn_blocking(active_primary_is_temporary)
         .await
         .unwrap_or(false);
@@ -2854,18 +5817,21 @@ pub(crate) async fn ensure_personal_web_access_live() -> Result<(), String> {
     if let Ok(mut client) = localapi::connect().await {
         let status = client.status().await.map_err(|e| format!("status: {e}"))?;
         ensure_personal_web_access(Some(&status), primary_temp)?;
+        return Ok(active_personal_device_id(&status));
     }
-    Ok(())
+    let st = cmd_status().await;
+    Ok(status_personal_device_id(&st))
 }
 
 /// the embedded window / browser.
 #[tauri::command]
 pub async fn cmd_open_meshharbor(app: tauri::AppHandle) -> Result<(), String> {
-    ensure_personal_web_access_live().await?;
+    let active_device_id = ensure_personal_web_access_live().await?;
     let url = server_origin().await?;
     open_authenticated_web(
         &app,
         &url,
+        active_device_id.as_deref(),
         meshharbor_node_core::user_session::WebTarget::Dashboard,
     )
     .await
@@ -2873,13 +5839,23 @@ pub async fn cmd_open_meshharbor(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 const INVITED_ONLY_WEB_ERR: &str = "This device is connected through temporary invitation access only. Sign in with your own MeshHarbor account first.";
+const NOT_SIGNED_IN_PERSONAL_ERR: &str =
+    "This device is not signed in to a personal MeshHarbor account.";
 
 fn ensure_personal_web_access(
     live_status: Option<&NodeStatus>,
     primary_marked_temporary: bool,
 ) -> Result<(), String> {
+    if is_sign_out_in_progress() {
+        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+    }
     if primary_marked_temporary || live_status.is_some_and(is_node_invited_only) {
         return Err(INVITED_ONLY_WEB_ERR.to_string());
+    }
+    if live_status.is_some_and(|st| {
+        is_daemon_standby(st) || st.node_id.is_empty() || is_retired_daemon_still_alive(st)
+    }) {
+        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
     }
     Ok(())
 }
@@ -2888,6 +5864,9 @@ fn primary_config_is_temporary_at(path: &Path) -> bool {
     let Some(cfg) = config::read_if_present(&path.to_path_buf()) else {
         return false;
     };
+    if cfg.is_standby() {
+        return false;
+    }
     let markers = meshharbor_node_core::device_invite::read_markers(path);
     is_marked_temporary(&markers, &cfg.agent_id, true)
 }
@@ -2946,6 +5925,10 @@ pub(crate) async fn open_network_globe_impl<R: tauri::Runtime>(
     lang: Option<String>,
     theme: Option<String>,
 ) -> Result<WebSurface, String> {
+    if is_sign_out_in_progress() {
+        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+    }
+    let epoch_before = current_auth_epoch();
     let live_status = match localapi::connect().await {
         Ok(mut client) => Some(
             client
@@ -2974,13 +5957,19 @@ pub(crate) async fn open_network_globe_impl<R: tauri::Runtime>(
         fallback_lang,
         theme.as_deref(),
     )?;
+    if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+    }
     let app2 = app.clone();
     #[cfg(windows)]
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.run_on_main_thread(move || {
-            let result = open_web_window_for_server(&app2, &url, &server_origin)
-                .map(|()| WebSurface::Window);
+            let result = if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+                Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string())
+            } else {
+                open_web_window_for_server(&app2, &url, &server_origin).map(|()| WebSurface::Window)
+            };
             let _ = tx.send(result);
         })
         .map_err(|_| "Cannot schedule the globe window".to_string())?;
@@ -2990,9 +5979,14 @@ pub(crate) async fn open_network_globe_impl<R: tauri::Runtime>(
     #[cfg(not(windows))]
     {
         let _ = &server_origin;
-        tokio::task::spawn_blocking(move || open_web_or_browser(&app2, &url))
-            .await
-            .map_err(|_| "Globe window task ended".to_string())?
+        tokio::task::spawn_blocking(move || {
+            if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+                return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+            }
+            open_web_or_browser(&app2, &url)
+        })
+        .await
+        .map_err(|_| "Globe window task ended".to_string())?
     }
 }
 
@@ -3016,6 +6010,8 @@ pub async fn cmd_open_account(
     if window.label() != "main" {
         return Err("Only the local desktop window may open the account centre".into());
     }
+    let epoch_before = current_auth_epoch();
+    let active_device_id = ensure_personal_web_access_live().await?;
     let src = enrollment_sources().await;
     let server = account_centre_from(src.cfg.as_ref(), src.file_exists, &src.orgs)?;
     let target = match section.as_str() {
@@ -3024,8 +6020,11 @@ pub async fn cmd_open_account(
         "received" => meshharbor_node_core::user_session::WebTarget::DeviceSharesReceived,
         _ => return Err("Unknown personal account section".into()),
     };
-    let launch = crate::user_account::prepare(&server, target).await?;
-    crate::account_window::open_authorized(&app, &server, &launch)
+    let launch = crate::user_account::prepare(&server, active_device_id.as_deref(), target).await?;
+    if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+    }
+    crate::account_window::open_authorized_for_epoch(&app, &server, &launch, epoch_before).await
 }
 
 /// S2/S7 — open the remote-control viewer for one of the agent-backed
@@ -3048,6 +6047,7 @@ pub async fn cmd_open_remote(
     agent_id: String,
     org: Option<String>,
 ) -> Result<WebSurface, String> {
+    let active_device_id = ensure_personal_web_access_live().await?;
     let aid = agent_id.trim().to_ascii_lowercase();
     if aid.len() != 24 || !aid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid agent id".to_string());
@@ -3056,6 +6056,7 @@ pub async fn cmd_open_remote(
     open_authenticated_web(
         &app,
         &server,
+        active_device_id.as_deref(),
         meshharbor_node_core::user_session::WebTarget::Remote {
             tenant_id,
             agent_id: aid,
@@ -5093,6 +8094,35 @@ fn directory_failure(surface: &'static str, stage: &str, e: localapi::DirectoryE
     })
 }
 
+fn unauthorized_directory_failure(surface: &'static str) -> String {
+    directory_failure(
+        surface,
+        "auth",
+        localapi::DirectoryError::Upstream {
+            code: "unauthorized".into(),
+            message: NOT_SIGNED_IN_PERSONAL_ERR.to_string(),
+            status: Some(401),
+        },
+    )
+}
+
+async fn ensure_personal_directory_access(
+    client: &mut localapi::Client,
+    surface: &'static str,
+) -> Result<(), String> {
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(surface));
+    }
+    let status = client
+        .status()
+        .await
+        .map_err(|e| directory_failure(surface, "status", e.into()))?;
+    if !is_personal_access_allowed(&status) {
+        return Err(unauthorized_directory_failure(surface));
+    }
+    Ok(())
+}
+
 /// FR-84 D5c — one page of the devices THIS device's private network lets
 /// it see, itself included, as the org's server lists them (asked by the
 /// daemon with the org's agent token — the companion never holds one).
@@ -5112,9 +8142,13 @@ pub async fn cmd_devices(
     dir: Option<String>,
 ) -> Result<localapi::DevicesPage, String> {
     const SURFACE: &str = "devices";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
     let mut client = localapi::connect()
         .await
         .map_err(|e| directory_failure(SURFACE, "connect", e.into()))?;
+    ensure_personal_directory_access(&mut client, SURFACE).await?;
     let query = localapi::DevicesQuery {
         page: page.unwrap_or(0),
         per_page: per_page.unwrap_or(0),
@@ -5136,9 +8170,13 @@ pub async fn cmd_devices(
 #[tauri::command]
 pub async fn cmd_mesh(org: Option<String>) -> Result<localapi::MeshView, String> {
     const SURFACE: &str = "mesh";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
     let mut client = localapi::connect()
         .await
         .map_err(|e| directory_failure(SURFACE, "connect", e.into()))?;
+    ensure_personal_directory_access(&mut client, SURFACE).await?;
     match client.mesh(org.as_deref().unwrap_or("")).await {
         Ok(v) => {
             refresh_ok(SURFACE);
@@ -5158,9 +8196,13 @@ pub async fn cmd_gpu_fleet(
     interval_ms: Option<u32>,
 ) -> Result<localapi::GpuFleetPage, String> {
     const SURFACE: &str = "gpu_fleet";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
     let mut client = localapi::connect()
         .await
         .map_err(|e| directory_failure(SURFACE, "connect", e.into()))?;
+    ensure_personal_directory_access(&mut client, SURFACE).await?;
     let host_list = hosts.unwrap_or_default();
     match client
         .gpu_fleet_with_interval(
@@ -5187,9 +8229,13 @@ pub async fn cmd_gpu_users(
     range: Option<String>,
 ) -> Result<localapi::GpuUsersPage, String> {
     const SURFACE: &str = "gpu_users";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
     let mut client = localapi::connect()
         .await
         .map_err(|e| directory_failure(SURFACE, "connect", e.into()))?;
+    ensure_personal_directory_access(&mut client, SURFACE).await?;
     let range = range.unwrap_or_else(|| "24h".to_string());
     match client.gpu_users(org.as_deref().unwrap_or(""), &range).await {
         Ok(page) => {
@@ -5204,6 +8250,10 @@ pub async fn cmd_gpu_users(
 /// rules) for the primary organization in the user's browser.
 #[tauri::command]
 pub async fn cmd_open_gpu_web(app: tauri::AppHandle) -> Result<(), String> {
+    if is_sign_out_in_progress() {
+        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+    }
+    let epoch_before = current_auth_epoch();
     let primary_temp = tokio::task::spawn_blocking(active_primary_is_temporary)
         .await
         .unwrap_or(false);
@@ -5214,6 +8264,9 @@ pub async fn cmd_open_gpu_web(app: tauri::AppHandle) -> Result<(), String> {
     let status = client.status().await.map_err(|e| format!("status: {e}"))?;
     ensure_personal_web_access(Some(&status), primary_temp)?;
     let server = server_origin().await?;
+    if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+        return Err(NOT_SIGNED_IN_PERSONAL_ERR.to_string());
+    }
     let base = server.trim_end_matches('/');
     let url = match status.tenant_id.filter(|s| !s.trim().is_empty()) {
         Some(tid) => format!("{base}/tenant/{tid}/gpu"),
@@ -5373,20 +8426,33 @@ fn refresh_ok(surface: &'static str) {
 /// Snapshot of the active service flavour's enrollment, invitations, and server
 /// origin for the tray account watcher (single service-state probe on the
 /// blocking pool so active per-user vs SCM configurations never mix).
-pub(crate) fn active_account_probe() -> (bool, Option<Invitations>, String) {
-    let is_scm = probe_service_state().0 == "scmService";
-    let path = active_config_path(is_scm).ok();
+pub(crate) fn active_account_probe_at(
+    path: Option<&PathBuf>,
+) -> (bool, Option<Invitations>, String) {
     // A probe, every few seconds: on a machine whose config the companion
     // cannot read, `config::load` logged "the host must be re-enrolled" each
-    // time (field: fifteen lines a minute).
-    let cfg = path.as_ref().and_then(config::read_if_present);
+    // time (field: fifteen lines a minute). Exclude standby configs so a
+    // credential-free standby file on disk is NEVER counted as enrolled.
+    let cfg = path
+        .and_then(config::read_if_present)
+        .filter(|c| !c.is_standby());
     let enrolled = cfg.is_some();
-    let invites = path.as_ref().and_then(invitations_at);
+    let invites = if enrolled {
+        path.and_then(invitations_at)
+    } else {
+        None
+    };
     let server = cfg
         .map(|c| c.server_url.trim().trim_end_matches('/').to_string())
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
         .unwrap_or_else(|| meshharbor_node_core::device_login::DEFAULT_SERVER.to_string());
     (enrolled, invites, server)
+}
+
+pub(crate) fn active_account_probe() -> (bool, Option<Invitations>, String) {
+    let is_scm = probe_service_state().0 == "scmService";
+    let path = active_config_path(is_scm).ok();
+    active_account_probe_at(path.as_ref())
 }
 
 /// Whether `path` holds a personal (non-invitation) primary enrollment.
@@ -5400,6 +8466,9 @@ pub(crate) fn has_personal_enrollment_at(path: &PathBuf) -> bool {
     let Ok(cfg) = config::load(path) else {
         return false;
     };
+    if cfg.is_standby() {
+        return false;
+    }
     if cfg.server_url.trim().is_empty()
         || cfg.tenant_id.trim().is_empty()
         || cfg.agent_token.trim().is_empty()
@@ -5855,6 +8924,7 @@ mod tests {
             agent_id: enrolled.then(|| "from-file".to_string()),
             tenant_id: enrolled.then(|| "tenant-from-file".to_string()),
             server_url: enrolled.then(|| "https://file.example".to_string()),
+            config_generation: None,
             device_name: enrolled.then(|| "file-name".to_string()),
             name_sync: None,
             agent_version: "0.4.104".to_string(),
@@ -7295,6 +10365,7 @@ mod system_login_purpose_tests {
             agent_id: Some("65f000000000000000000099".into()),
             tenant_id: Some("65f000000000000000000001".into()),
             server_url: Some("https://mesh.example".into()),
+            config_generation: None,
             device_name: Some("root-box".into()),
             name_sync: None,
             agent_version: "0.5.4".into(),
@@ -7705,5 +10776,1522 @@ mod system_login_purpose_tests {
             !markers_after.contains_key(personal_agent_id),
             "personal primary must not be marked temporary"
         );
+    }
+
+    #[test]
+    fn account_state_snapshot_shape_identity_key_and_phases() {
+        let mut st = StatusReport {
+            enrolled: true,
+            personal_enrolled: true,
+            has_invitations: false,
+            agent_id: Some("65f000000000000000000099".into()),
+            tenant_id: Some("65f000000000000000000001".into()),
+            server_url: Some("https://mesh.example/".into()),
+            config_generation: Some("gen-alpha".into()),
+            device_name: Some("workstation".into()),
+            name_sync: None,
+            agent_version: "0.5.7".into(),
+            config_schema_version: None,
+            service_running: true,
+            service_kind: "scmService".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        };
+
+        let ready = build_account_state_snapshot_from(
+            st.clone(),
+            Some("alice@example.com".into()),
+            7,
+            3,
+            None,
+        );
+        assert!(ready.signed_in);
+        assert_eq!(ready.phase, "ready");
+        assert_eq!(ready.revision, 7);
+        assert_eq!(ready.auth_epoch, 3);
+        assert_eq!(
+            ready.identity_key.as_deref(),
+            Some("https://mesh.example|65f000000000000000000001|65f000000000000000000099")
+        );
+        let acct = ready.account.as_ref().expect("account present");
+        assert_eq!(acct.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(acct.server_url, "https://mesh.example");
+        assert_eq!(acct.tenant_id, "65f000000000000000000001");
+        assert_eq!(acct.agent_id, "65f000000000000000000099");
+
+        // Verify frozen JSON wire shape.
+        let json = serde_json::to_value(&ready).unwrap();
+        assert_eq!(json["revision"], 7);
+        assert_eq!(json["auth_epoch"], 3);
+        assert_eq!(json["phase"], "ready");
+        assert_eq!(json["signed_in"], true);
+        assert_eq!(
+            json["identity_key"],
+            "https://mesh.example|65f000000000000000000001|65f000000000000000000099"
+        );
+        assert_eq!(json["account"]["email"], "alice@example.com");
+
+        // During sign-out: signed_in flips false immediately and identity_key clears.
+        let signing_out = build_account_state_snapshot_from(
+            st.clone(),
+            Some("alice@example.com".into()),
+            8,
+            4,
+            Some(AuthOperationState {
+                op_id: 1,
+                id: "sign_out-1".into(),
+                kind: "sign_out".into(),
+                stage: "applying".into(),
+            }),
+        );
+        assert!(!signing_out.signed_in);
+        assert_eq!(signing_out.phase, "applying");
+        assert!(signing_out.account.is_none());
+        assert!(signing_out.identity_key.is_none());
+        assert_eq!(
+            signing_out.operation.as_ref().map(|o| o.kind.as_str()),
+            Some("sign_out")
+        );
+
+        // Attention sentinel requiring reauth -> phase == "reauthRequired", signed_in == false.
+        st.attention = Some("/var/lib/meshharbor/ATTENTION".into());
+        st.attention_reason = Some("revoked".into());
+        let reauth = build_account_state_snapshot_from(st, None, 9, 4, None);
+        assert!(!reauth.signed_in);
+        assert_eq!(reauth.phase, "reauthRequired");
+        assert!(reauth.account.is_none());
+        assert!(reauth.identity_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn standby_node_status_clears_enrollment_and_reports_signed_out() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        let standby: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "",
+            "name": "standby-box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+        assert!(is_daemon_standby(&standby));
+        assert!(!is_node_invited_only(&standby));
+        assert!(!is_personal_access_allowed(&standby));
+        assert!(ensure_personal_web_access(Some(&standby), false).is_err());
+
+        // Even if a stale file existed on disk, standby clears all enrollment fields.
+        let mut report = StatusReport {
+            enrolled: true,
+            personal_enrolled: true,
+            has_invitations: false,
+            agent_id: Some("stale-agent".into()),
+            tenant_id: Some("stale-tenant".into()),
+            server_url: Some("https://stale.example".into()),
+            config_generation: Some("stale-gen".into()),
+            device_name: Some("stale-box".into()),
+            name_sync: None,
+            agent_version: "0.5.7".into(),
+            config_schema_version: None,
+            service_running: false,
+            service_kind: "none".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        };
+        reconcile_status_with_daemon(&mut report, &standby, None);
+        assert!(report.service_running);
+        assert!(!report.enrolled);
+        assert!(!report.personal_enrolled);
+        assert_eq!(report.agent_id, None);
+        assert_eq!(report.tenant_id, None);
+        assert_eq!(report.server_url, None);
+
+        let snap = build_account_state_snapshot_from(report, None, 10, 5, None);
+        assert!(!snap.signed_in);
+        assert!(snap.account.is_none());
+        assert!(snap.identity_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn pre_wait_cancel_token_immediately_cancels_before_polling() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        // Simulate clicking Cancel BEFORE `wait` starts polling.
+        tx.send(()).unwrap();
+        let res: Result<(), String> = wait_or_cancelled(
+            async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<(), std::io::Error>(())
+            },
+            &mut rx,
+        )
+        .await;
+        assert_eq!(
+            res.unwrap_err(),
+            meshharbor_node_core::device_login::CANCELLED_ERROR
+        );
+    }
+
+    #[test]
+    fn switch_account_always_requests_enrollment_and_user_session_and_settle_rejects_stale_daemon()
+    {
+        use meshharbor_node_core::device_login::Purpose;
+
+        // Normal login when already personally enrolled & privileged uses UserSession.
+        assert_eq!(
+            auth_start_purpose(false, true, false, true, true),
+            Purpose::UserSession
+        );
+        // Switch account ALWAYS uses EnrollmentAndUserSession regardless of current state.
+        assert_eq!(
+            auth_start_purpose(true, true, false, true, true),
+            Purpose::EnrollmentAndUserSession
+        );
+        assert_eq!(
+            auth_start_purpose(true, true, false, false, false),
+            Purpose::EnrollmentAndUserSession
+        );
+
+        let old_daemon: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000011",
+            "name": "box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "system_privileged": true,
+            "personal_enrolled": true,
+            "tenant_id": "65f00000000000000000000a",
+            "pid": 1234,
+            "started_at_ms": 1000,
+            "connected": true,
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f00000000000000000000a",
+                "agent_id": "65f000000000000000000011",
+                "primary": true,
+                "enabled": true,
+                "connected": true
+            }]
+        }))
+        .unwrap();
+        let old_id = (
+            Some("65f00000000000000000000a".to_string()),
+            "65f000000000000000000011".to_string(),
+        );
+        // Stale pre-restart daemon must NOT pass the settle predicate.
+        assert!(!daemon_settled_after_enroll(
+            &old_daemon,
+            true,
+            Some((1234, Some(1000))),
+            Some(&old_id),
+            Some("65f00000000000000000000b"),
+        ));
+        assert!(!daemon_settled_after_enroll(
+            &old_daemon,
+            true,
+            Some((1234, Some(1000))),
+            Some(&old_id),
+            None,
+        ));
+
+        // New daemon with switched tenant + node_id passes cleanly.
+        let mut new_daemon = old_daemon.clone();
+        new_daemon.node_id = "65f000000000000000000022".into();
+        new_daemon.tenant_id = Some("65f00000000000000000000b".into());
+        new_daemon.orgs[0].tenant_id = Some("65f00000000000000000000b".into());
+        new_daemon.orgs[0].agent_id = Some("65f000000000000000000022".into());
+        new_daemon.pid = Some(5678);
+        new_daemon.started_at_ms = Some(2000);
+        assert!(daemon_settled_after_enroll(
+            &new_daemon,
+            true,
+            Some((1234, Some(1000))),
+            Some(&old_id),
+            Some("65f00000000000000000000b"),
+        ));
+    }
+
+    #[test]
+    fn authoritative_live_daemon_overrides_stale_file_server_and_personal_flag() {
+        let root_daemon: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000099",
+            "name": "mac-root",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": true,
+            "tenant_id": "65f000000000000000000001",
+            "connected": true,
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://prod.meshharbor.example/",
+                "tenant_id": "65f000000000000000000001",
+                "agent_id": "65f000000000000000000099",
+                "primary": true,
+                "enabled": true,
+                "connected": true
+            }]
+        }))
+        .unwrap();
+        let (srv, personal) = resolve_login_server_and_personal(
+            "",
+            Some("https://stale-user-file.example".into()),
+            false,
+            Some(&root_daemon),
+        );
+        assert_eq!(srv, "https://prod.meshharbor.example");
+        assert!(personal);
+
+        let standby: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "",
+            "name": "mac-root",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+        let (srv_standby, personal_standby) = resolve_login_server_and_personal(
+            "",
+            Some("https://stale-user-file.example".into()),
+            true,
+            Some(&standby),
+        );
+        assert_eq!(srv_standby, meshharbor_node_core::device_login::DEFAULT_SERVER);
+        assert!(!personal_standby);
+    }
+
+    #[tokio::test]
+    async fn operation_guard_clears_active_operation_on_early_error_return() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        clear_pending_browser_approval();
+        *ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        fn failing_sign_out_step() -> Result<(), &'static str> {
+            let op_id = next_auth_op_seq();
+            let _guard = OperationGuard::acquire(AuthOperationState {
+                op_id,
+                id: format!("sign_out-{op_id}"),
+                kind: "sign_out".into(),
+                stage: "applying".into(),
+            });
+            assert!(set_pending_browser_approval_for(
+                op_id,
+                PendingBrowserApproval {
+                    user_code: Some("ABCD-EFGH".into()),
+                    verification_url: Some("https://mesh.example/device".into()),
+                    browser_open_failed: true,
+                }
+            ));
+            assert!(is_sign_out_in_progress());
+            Err("simulated restart error")?;
+            Ok(())
+        }
+
+        let res = failing_sign_out_step();
+        assert_eq!(res.unwrap_err(), "simulated restart error");
+        assert!(
+            active_auth_operation().is_none(),
+            "OperationGuard must clear ACTIVE_OP on early `?` error exit"
+        );
+        assert!(!is_sign_out_in_progress());
+        assert_eq!(pending_browser_approval(), PendingBrowserApproval::default());
+    }
+
+    #[test]
+    fn sign_out_guard_rejects_stale_epoch_and_mismatched_device_id() {
+        // Matching epoch and device_id -> allowed.
+        assert!(!sign_out_guard_is_stale(
+            Some(5),
+            5,
+            Some("dev-A"),
+            Some("dev-A"),
+        ));
+        // Unconstrained (e.g. tray sign-out) -> allowed.
+        assert!(!sign_out_guard_is_stale(None, 5, None, Some("dev-A")));
+        // Stale epoch (dialog opened at epoch 4, now epoch 5) -> rejected.
+        assert!(sign_out_guard_is_stale(
+            Some(4),
+            5,
+            Some("dev-A"),
+            Some("dev-A"),
+        ));
+        // Mismatched device_id (dialog opened for A, switched to B) -> rejected.
+        assert!(sign_out_guard_is_stale(
+            Some(5),
+            5,
+            Some("dev-A"),
+            Some("dev-B"),
+        ));
+        // Expected device_id present, but no current personal device -> rejected.
+        assert!(sign_out_guard_is_stale(Some(5), 5, Some("dev-A"), None));
+    }
+
+    #[test]
+    fn daemon_confirmed_sign_out_rejects_same_pid_during_armed_restart() {
+        let mut old_daemon: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "",
+            "name": "box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "pid": 4242,
+            "started_at_ms": 1000,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+        // Same PID + start timestamp while a restart is armed must NOT pass.
+        assert!(!daemon_confirmed_sign_out(
+            &old_daemon,
+            true,
+            Some((4242, Some(1000))),
+        ));
+        // Without a restart expected, same PID reporting standby is accepted.
+        assert!(daemon_confirmed_sign_out(
+            &old_daemon,
+            false,
+            Some((4242, Some(1000))),
+        ));
+        // Replacement daemon (new PID) reporting standby passes cleanly.
+        old_daemon.pid = Some(9999);
+        old_daemon.started_at_ms = Some(2000);
+        assert!(daemon_confirmed_sign_out(
+            &old_daemon,
+            true,
+            Some((4242, Some(1000))),
+        ));
+        // Replacement daemon still reporting personal_enrolled=true must fail.
+        old_daemon.personal_enrolled = Some(true);
+        old_daemon.node_id = "65f000000000000000000011".into();
+        assert!(!daemon_confirmed_sign_out(
+            &old_daemon,
+            true,
+            Some((4242, Some(1000))),
+        ));
+    }
+
+    #[test]
+    fn standby_config_on_disk_is_excluded_from_disk_only_enrolled_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "",
+            "agent_token": "",
+            "agent_id": "",
+            "tenant_id": "",
+            "machine_id": "m-standby",
+            "machine_name": "standby-box"
+        }))
+        .unwrap();
+        cfg.clear_for_standby();
+        assert!(cfg.is_standby());
+        config::save(&cfg_path, &cfg).unwrap();
+
+        let (enrolled_probe, invites_probe, server_probe) =
+            active_account_probe_at(Some(&cfg_path));
+        assert!(
+            !enrolled_probe,
+            "standby config on disk must NOT be reported as enrolled"
+        );
+        assert!(invites_probe.is_none());
+        assert_eq!(
+            server_probe,
+            meshharbor_node_core::device_login::DEFAULT_SERVER
+        );
+
+        assert!(
+            invitations_at(&cfg_path).is_none(),
+            "invitations_at must return None for standby config"
+        );
+        assert!(
+            !has_personal_enrollment_at(&cfg_path),
+            "has_personal_enrollment_at must return false for standby config"
+        );
+
+        let (enrolled, personal, has_inv, aid, tid, srv) =
+            status_fields_from_config(Some(&cfg_path), Some(&cfg));
+        assert!(!enrolled);
+        assert!(!personal);
+        assert!(!has_inv);
+        assert!(aid.is_none());
+        assert!(tid.is_none());
+        assert!(srv.is_none());
+    }
+
+    #[tokio::test]
+    async fn monotonic_snapshot_retries_when_epoch_advances_across_await() {
+        use std::sync::atomic::AtomicUsize;
+
+        let epoch = std::sync::Arc::new(AtomicU64::new(10));
+        let rev = std::sync::Arc::new(AtomicU64::new(100));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let make_status = |agent_id: &str| StatusReport {
+            enrolled: true,
+            personal_enrolled: true,
+            has_invitations: false,
+            agent_id: Some(agent_id.into()),
+            tenant_id: Some("65f000000000000000000001".into()),
+            server_url: Some("https://mesh.example".into()),
+            config_generation: Some(format!("gen-{agent_id}")),
+            device_name: Some("box".into()),
+            name_sync: None,
+            agent_version: "0.5.7".into(),
+            config_schema_version: None,
+            service_running: true,
+            service_kind: "scmService".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        };
+
+        let e_read = epoch.clone();
+        let r_read = rev.clone();
+        let e_mut = epoch.clone();
+        let r_mut = rev.clone();
+        let c_mut = calls.clone();
+
+        let snap = build_account_state_snapshot_retry(
+            move || e_read.load(Ordering::Acquire),
+            move || r_read.load(Ordering::Acquire),
+            move || {
+                let attempt = c_mut.fetch_add(1, Ordering::AcqRel);
+                let e_inner = e_mut.clone();
+                let r_inner = r_mut.clone();
+                let st = if attempt == 0 {
+                    // Simulate A's stale data while epoch advances to B mid-await!
+                    e_inner.store(11, Ordering::Release);
+                    r_inner.store(101, Ordering::Release);
+                    make_status("agent-A")
+                } else {
+                    // Second attempt reads B's fresh data at stable epoch 11.
+                    make_status("agent-B")
+                };
+                async move {
+                    let email = if attempt == 0 {
+                        Some("alice@example.com".into())
+                    } else {
+                        Some("bob@example.com".into())
+                    };
+                    (st, email, None, PendingBrowserApproval::default(), false)
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(snap.auth_epoch, 11);
+        assert_eq!(snap.revision, 101);
+        assert_eq!(
+            snap.account.as_ref().map(|a| a.agent_id.as_str()),
+            Some("agent-B"),
+            "A's stale data must NEVER be stamped with B's epoch & revision"
+        );
+        assert_eq!(
+            snap.account.as_ref().and_then(|a| a.email.as_deref()),
+            Some("bob@example.com")
+        );
+    }
+
+    #[test]
+    fn snapshot_exposes_pending_browser_fields_and_invite_features_exposes_cleanup_pending() {
+        let st = StatusReport {
+            enrolled: true,
+            personal_enrolled: true,
+            has_invitations: false,
+            agent_id: Some("65f000000000000000000099".into()),
+            tenant_id: Some("65f000000000000000000001".into()),
+            server_url: Some("https://mesh.example".into()),
+            config_generation: Some("gen-99".into()),
+            device_name: Some("box".into()),
+            name_sync: None,
+            agent_version: "0.5.7".into(),
+            config_schema_version: None,
+            service_running: true,
+            service_kind: "scmService".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        };
+        let snap = build_account_state_snapshot_with_pending(
+            st,
+            Some("alice@example.com".into()),
+            12,
+            6,
+            Some(AuthOperationState {
+                op_id: 1,
+                id: "switch-1".into(),
+                kind: "switch".into(),
+                stage: "awaiting_browser".into(),
+            }),
+            PendingBrowserApproval {
+                user_code: Some("WXYZ-1234".into()),
+                verification_url: Some("https://mesh.example/device?code=WXYZ-1234".into()),
+                browser_open_failed: true,
+            },
+        );
+        let j = serde_json::to_value(&snap).unwrap();
+        assert_eq!(j["pending_user_code"], "WXYZ-1234");
+        assert_eq!(
+            j["pending_verification_url"],
+            "https://mesh.example/device?code=WXYZ-1234"
+        );
+        assert_eq!(j["pending_browser_open_failed"], true);
+
+        let inv_res = InviteFeaturesOutcome {
+            invite_id: "65f000000000000000000001".into(),
+            features: String::new(),
+            features_revision: 3,
+            revocation_pending: false,
+            enrollment_removed: false,
+            cleanup_pending: true,
+            restart_triggered: false,
+            reload_pending: false,
+            reload_error: None,
+            message: "retry cleanup".into(),
+        };
+        let ij = serde_json::to_value(&inv_res).unwrap();
+        assert_eq!(ij["cleanup_pending"], true);
+        assert_eq!(ij["enrollment_removed"], false);
+    }
+
+    static COORD_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+        LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    fn sample_status(agent_id: &str, config_generation: Option<&str>) -> StatusReport {
+        StatusReport {
+            enrolled: true,
+            personal_enrolled: true,
+            has_invitations: false,
+            agent_id: Some(agent_id.into()),
+            tenant_id: Some("65f000000000000000000001".into()),
+            server_url: Some("https://mesh.example".into()),
+            config_generation: config_generation.map(str::to_string),
+            device_name: Some("box".into()),
+            name_sync: None,
+            agent_version: "0.5.7".into(),
+            config_schema_version: None,
+            service_running: true,
+            service_kind: "scmService".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_waiter_with_empty_slot_or_wrong_op_id_does_not_clear_sign_out() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        *LOGIN.lock().await = None;
+        clear_pending_browser_approval();
+
+        let sign_out_id = next_auth_op_seq();
+        let mut sign_out_guard = OperationGuard::acquire(AuthOperationState {
+            op_id: sign_out_id,
+            id: format!("sign_out-{sign_out_id}"),
+            kind: "sign_out".into(),
+            stage: "applying".into(),
+        });
+        assert!(is_sign_out_in_progress());
+
+        // Empty LOGIN slot with wrong op_id or None must NOT clear active sign-out!
+        assert!(take_pending_login(Some(sign_out_id + 99)).await.is_none());
+        assert!(take_pending_login(None).await.is_none());
+        assert!(
+            is_sign_out_in_progress(),
+            "stale waiter on empty slot must NEVER clear an active sign-out"
+        );
+        assert_eq!(
+            active_auth_operation().map(|op| op.op_id),
+            Some(sign_out_id)
+        );
+
+        // Starting a browser auth flow while sign-out is active MUST be refused cleanly.
+        let login_id = next_auth_op_seq();
+        let err = OperationGuard::try_acquire_browser_auth(AuthOperationState {
+            op_id: login_id,
+            id: format!("sign_in-{login_id}"),
+            kind: "sign_in".into(),
+            stage: "awaiting_browser".into(),
+        })
+        .err()
+        .expect("browser auth must be refused while sign-out is in progress");
+        assert!(err.contains("Sign-out"));
+        assert!(is_sign_out_in_progress());
+        assert_eq!(
+            active_auth_operation().map(|op| op.op_id),
+            Some(sign_out_id)
+        );
+
+        assert!(sign_out_guard.clear_now());
+        assert!(!is_sign_out_in_progress());
+    }
+
+    #[tokio::test]
+    async fn operation_guard_drop_for_older_op_does_not_clear_newer_owner() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        clear_pending_browser_approval();
+        *ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let op1 = next_auth_op_seq();
+        let op2 = next_auth_op_seq();
+
+        let (guard1, mut cancel1) = OperationGuard::try_acquire_browser_auth(AuthOperationState {
+            op_id: op1,
+            id: format!("sign_in-{op1}"),
+            kind: "sign_in".into(),
+            stage: "awaiting_browser".into(),
+        })
+        .expect("first login acquires ACTIVE_OP");
+        assert!(set_pending_browser_approval_for(
+            op1,
+            PendingBrowserApproval {
+                user_code: Some("OLD1-CODE".into()),
+                verification_url: Some("https://mesh.example/old".into()),
+                browser_open_failed: false,
+            }
+        ));
+
+        // Second login start while first awaits supersedes ONLY the first and cancels it.
+        let (mut guard2, mut cancel2) =
+            OperationGuard::try_acquire_browser_auth(AuthOperationState {
+                op_id: op2,
+                id: format!("switch-{op2}"),
+                kind: "switch".into(),
+                stage: "awaiting_browser".into(),
+            })
+            .expect("second login supersedes awaiting first login");
+        assert!(
+            cancel1.try_recv().is_ok(),
+            "first awaiting login must be cancelled when superseded"
+        );
+        assert!(
+            cancel2.try_recv().is_err(),
+            "second login must remain active"
+        );
+        assert!(set_pending_browser_approval_for(
+            op2,
+            PendingBrowserApproval {
+                user_code: Some("NEW2-CODE".into()),
+                verification_url: Some("https://mesh.example/new".into()),
+                browser_open_failed: true,
+            }
+        ));
+
+        // Cancelling older op1 must NOT cancel op2!
+        assert!(!trigger_login_cancel_for(Some(op1)));
+        assert!(cancel2.try_recv().is_err());
+
+        // Dropping older guard1 must NOT clear op2's ACTIVE_OP or PENDING_BROWSER!
+        drop(guard1);
+        assert_eq!(active_auth_operation().map(|op| op.op_id), Some(op2));
+        assert_eq!(
+            pending_browser_approval().user_code.as_deref(),
+            Some("NEW2-CODE")
+        );
+
+        // Now sign-out acquires ACTIVE_OP; dropping guard2 must NOT clear sign-out!
+        let op3 = next_auth_op_seq();
+        let mut sign_out_guard = OperationGuard::acquire(AuthOperationState {
+            op_id: op3,
+            id: format!("sign_out-{op3}"),
+            kind: "sign_out".into(),
+            stage: "applying".into(),
+        });
+        assert!(!guard2.clear_now());
+        drop(guard2);
+        assert!(is_sign_out_in_progress());
+        assert_eq!(active_auth_operation().map(|op| op.op_id), Some(op3));
+
+        assert!(sign_out_guard.clear_now());
+        assert!(active_auth_operation().is_none());
+    }
+
+    #[tokio::test]
+    async fn reconcile_committed_switch_tears_down_old_account_and_marks_reload_pending_on_reload_error()
+    {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        let _ = clear_reload_pending();
+        clear_retired_personal_guard();
+
+        let before = PreEnrollIdentity {
+            agent_id: Some("agent-A".into()),
+            tenant_id: Some("tenant-A".into()),
+            server_url: Some("https://mesh.example".into()),
+            config_generation: Some("gen-A".into()),
+            disk_fingerprint: Some("fp-A".into()),
+        };
+        let unchanged = before.clone();
+        assert!(!identity_changed_after_enroll(&before, &unchanged));
+
+        let committed_b = PreEnrollIdentity {
+            agent_id: Some("agent-B".into()),
+            tenant_id: Some("tenant-B".into()),
+            server_url: Some("https://mesh.example".into()),
+            config_generation: Some("gen-B".into()),
+            disk_fingerprint: Some("fp-B".into()),
+        };
+        assert!(identity_changed_after_enroll(&before, &committed_b));
+
+        // Same agent_id with fresh config_generation / disk_fingerprint also counts as committed.
+        let rotated_b = PreEnrollIdentity {
+            agent_id: Some("agent-A".into()),
+            tenant_id: Some("tenant-A".into()),
+            server_url: Some("https://mesh.example".into()),
+            config_generation: Some("gen-A2".into()),
+            disk_fingerprint: Some("fp-A2".into()),
+        };
+        assert!(identity_changed_after_enroll(&before, &rotated_b));
+
+        arm_retired_personal_guard(Some((1111, Some(1000))), Some("agent-A".into()));
+        let epoch_before = current_auth_epoch();
+        let windows_closed = std::sync::Arc::new(AtomicBool::new(false));
+        let vault_cleared = std::sync::Arc::new(AtomicBool::new(false));
+        let wc = windows_closed.clone();
+        let vc = vault_cleared.clone();
+
+        reconcile_committed_switch_with(
+            true,
+            move || wc.store(true, Ordering::Release),
+            move || async move {
+                vc.store(true, Ordering::Release);
+            },
+            clear_retired_personal_guard,
+            |pending| {
+                assert!(pending);
+                set_reload_pending(PendingReloadExpectation {
+                    old_pid: Some(1111),
+                    old_started_at_ms: Some(1000),
+                    expect_no_personal: false,
+                    expected_agent_id: Some("agent-B".into()),
+                    ..PendingReloadExpectation::default()
+                });
+            },
+            || {
+                bump_auth_epoch();
+            },
+        )
+        .await;
+
+        assert!(windows_closed.load(Ordering::Acquire));
+        assert!(vault_cleared.load(Ordering::Acquire));
+        assert!(is_reload_pending());
+        assert!(current_auth_epoch() > epoch_before);
+        assert!(
+            RETIRED_PERSONAL_GUARD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+
+        let snap = build_account_state_snapshot_from(
+            sample_status("agent-B", Some("gen-B")),
+            None,
+            20,
+            current_auth_epoch(),
+            None,
+        );
+        assert!(snap.reload_pending);
+        assert_eq!(snap.config_generation.as_deref(), Some("gen-B"));
+
+        let _ = clear_reload_pending();
+    }
+
+    #[test]
+    fn sign_out_guard_rejects_mismatched_server_url_and_config_generation() {
+        // Matching all four fields -> allowed.
+        assert!(!sign_out_guard_is_stale_with(
+            Some(5),
+            5,
+            Some("dev-A"),
+            Some("dev-A"),
+            Some("https://mesh.example/"),
+            Some("https://mesh.example"),
+            Some("gen-A"),
+            Some("gen-A"),
+        ));
+        // Mismatched server URL -> stale.
+        assert!(sign_out_guard_is_stale_with(
+            Some(5),
+            5,
+            Some("dev-A"),
+            Some("dev-A"),
+            Some("https://a.example"),
+            Some("https://b.example"),
+            Some("gen-A"),
+            Some("gen-A"),
+        ));
+        // Mismatched config_generation (even with same device_id & server) -> stale!
+        assert!(sign_out_guard_is_stale_with(
+            Some(5),
+            5,
+            Some("dev-A"),
+            Some("dev-A"),
+            Some("https://mesh.example"),
+            Some("https://mesh.example"),
+            Some("gen-A"),
+            Some("gen-B"),
+        ));
+        // Expected generation present, current absent -> stale!
+        assert!(sign_out_guard_is_stale_with(
+            Some(5),
+            5,
+            Some("dev-A"),
+            Some("dev-A"),
+            Some("https://mesh.example"),
+            Some("https://mesh.example"),
+            Some("gen-A"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn lost_leave_reply_reconciliation_detects_disconnect_and_target_removal() {
+        let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "early eof");
+        assert!(is_localapi_transport_disconnect(&eof));
+        let broken_pipe = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe");
+        assert!(is_localapi_transport_disconnect(&broken_pipe));
+        let rpc_err = std::io::Error::other("localapi error: invitation not found");
+        assert!(!is_localapi_transport_disconnect(&rpc_err));
+
+        // Standby immediately confirms leave committed.
+        assert!(lost_leave_target_confirmed_gone(
+            Some("inv-1"),
+            Some(1),
+            true,
+            None
+        ));
+        // Target invite absent from remaining grants confirms leave committed.
+        let remaining = vec!["inv-2".to_string()];
+        assert!(lost_leave_target_confirmed_gone(
+            Some("inv-1"),
+            Some(2),
+            false,
+            Some(&remaining)
+        ));
+        // Target invite still present -> NOT confirmed gone!
+        assert!(!lost_leave_target_confirmed_gone(
+            Some("inv-2"),
+            Some(2),
+            false,
+            Some(&remaining)
+        ));
+        // Unspecified invite_id confirmed gone when grant count shrank.
+        assert!(lost_leave_target_confirmed_gone(
+            None,
+            Some(2),
+            false,
+            Some(&remaining)
+        ));
+        assert!(!lost_leave_target_confirmed_gone(
+            None,
+            Some(1),
+            false,
+            Some(&remaining)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reload_pending_publishes_on_snapshot_and_clears_when_replacement_daemon_confirms() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        let _ = clear_reload_pending();
+
+        set_reload_pending(PendingReloadExpectation {
+            old_pid: Some(4242),
+            old_started_at_ms: Some(1000),
+            expect_no_personal: true,
+            ..PendingReloadExpectation::default()
+        });
+        assert!(is_reload_pending());
+
+        // Same old daemon PID answering does NOT clear reload_pending.
+        let mut daemon: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "",
+            "name": "box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "pid": 4242,
+            "started_at_ms": 1000,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+        assert!(!reconcile_reload_pending_with_daemon(Some(&daemon)));
+        assert!(is_reload_pending());
+
+        // Snapshot exposes reload_pending: true while pending.
+        let snap_pending =
+            build_account_state_snapshot_from(sample_status("agent-A", Some("gen-A")), None, 1, 1, None);
+        assert!(snap_pending.reload_pending);
+        let j_pending = serde_json::to_value(&snap_pending).unwrap();
+        assert_eq!(j_pending["reload_pending"], true);
+        assert_eq!(j_pending["config_generation"], "gen-A");
+
+        // Replacement daemon (new PID) confirming standby clears reload_pending automatically!
+        daemon.pid = Some(9999);
+        daemon.started_at_ms = Some(2000);
+        assert!(reconcile_reload_pending_with_daemon(Some(&daemon)));
+        assert!(!is_reload_pending());
+
+        let snap_clear =
+            build_account_state_snapshot_from(sample_status("agent-A", Some("gen-A")), None, 2, 1, None);
+        assert!(!snap_clear.reload_pending);
+    }
+
+    #[tokio::test]
+    async fn monotonic_snapshot_retries_when_revision_advances_across_await() {
+        use std::sync::atomic::AtomicUsize;
+
+        let epoch = std::sync::Arc::new(AtomicU64::new(10));
+        let rev = std::sync::Arc::new(AtomicU64::new(200));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let e_read = epoch.clone();
+        let r_read = rev.clone();
+        let r_mut = rev.clone();
+        let c_mut = calls.clone();
+
+        let snap = build_account_state_snapshot_retry(
+            move || e_read.load(Ordering::Acquire),
+            move || r_read.load(Ordering::Acquire),
+            move || {
+                let attempt = c_mut.fetch_add(1, Ordering::AcqRel);
+                let r_inner = r_mut.clone();
+                let op = if attempt == 0 {
+                    // ONLY revision advances mid-await (same epoch = 10)!
+                    // Old operation data MUST NOT be stamped with revision 201!
+                    r_inner.store(201, Ordering::Release);
+                    Some(AuthOperationState {
+                        op_id: 7,
+                        id: "switch-7".into(),
+                        kind: "switch".into(),
+                        stage: "awaiting_browser".into(),
+                    })
+                } else {
+                    // Retry reads the updated operation state at stable revision 201.
+                    None
+                };
+                async move {
+                    (
+                        sample_status("agent-A", Some("gen-A")),
+                        Some("alice@example.com".into()),
+                        op,
+                        PendingBrowserApproval::default(),
+                        false,
+                    )
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            2,
+            "advancing SNAPSHOT_REV mid-read must trigger a retry"
+        );
+        assert_eq!(snap.auth_epoch, 10);
+        assert_eq!(snap.revision, 201);
+        assert!(
+            snap.operation.is_none(),
+            "stale pre-bump operation data must NEVER be stamped with the newer revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_stage_rejects_lost_ownership_and_aborts_applying_transition() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        *ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear_pending_browser_approval();
+        ACTIVE_LOGIN_OP_SEQ.store(0, Ordering::Release);
+
+        // Verify LoginStarted emits numeric JSON op_id (matching Option<u64> IPC args).
+        let started = LoginStarted {
+            op_id: 42,
+            user_code: "ABCD-EFGH".into(),
+            url: "https://mesh.example/approve".into(),
+            opened: true,
+        };
+        let started_json = serde_json::to_value(&started).unwrap();
+        assert_eq!(started_json["op_id"], serde_json::json!(42));
+
+        // Acquire op1 in awaiting_browser.
+        let op1 = next_auth_op_seq();
+        let (mut guard1, mut cancel1) =
+            OperationGuard::try_acquire_browser_auth(AuthOperationState {
+                op_id: op1,
+                id: format!("switch-{op1}"),
+                kind: "switch".into(),
+                stage: "awaiting_browser".into(),
+            })
+            .expect("op1 acquires browser auth");
+
+        // Case 1: ACTIVE_OP is cleared to None (e.g. cancelled) before set_stage.
+        // set_stage MUST return false and MUST NOT resurrect op1 into ACTIVE_OP.
+        *ACTIVE_OP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(
+            !guard1.set_stage(&format!("switch-{op1}"), "switch", "applying"),
+            "set_stage must return false when ACTIVE_OP is None"
+        );
+        assert!(
+            active_auth_operation().is_none(),
+            "failed set_stage must not resurrect a cancelled operation"
+        );
+        assert!(
+            !try_enter_browser_auth_applying(
+                &guard1,
+                op1,
+                &format!("switch-{op1}"),
+                "switch",
+                &mut cancel1,
+            ),
+            "try_enter_browser_auth_applying must abort when ACTIVE_OP ownership was lost"
+        );
+
+        // Case 2: Another operation (op2) takes ACTIVE_OP while ACTIVE_LOGIN_OP_SEQ
+        // hasn't even cleared op1 yet -> set_stage MUST return false and leave op2 intact!
+        let op2 = next_auth_op_seq();
+        let mut guard2 = OperationGuard::acquire(AuthOperationState {
+            op_id: op2,
+            id: format!("switch-{op2}"),
+            kind: "switch".into(),
+            stage: "awaiting_browser".into(),
+        });
+        ACTIVE_LOGIN_OP_SEQ.store(op1, Ordering::Release);
+        assert!(
+            !try_enter_browser_auth_applying(
+                &guard1,
+                op1,
+                &format!("switch-{op1}"),
+                "switch",
+                &mut cancel1,
+            ),
+            "op1 must abort when op2 owns ACTIVE_OP"
+        );
+        assert_eq!(
+            active_auth_operation().map(|o| (o.op_id, o.stage)),
+            Some((op2, "awaiting_browser".into())),
+            "op1 aborting must leave op2's ACTIVE_OP untouched"
+        );
+        assert!(!guard1.clear_now());
+        drop(guard1);
+
+        // Case 3: op2 itself still owns ACTIVE_OP and ACTIVE_LOGIN_OP_SEQ -> succeeds!
+        ACTIVE_LOGIN_OP_SEQ.store(op2, Ordering::Release);
+        let (_tx2, mut cancel2) = tokio::sync::oneshot::channel();
+        assert!(
+            try_enter_browser_auth_applying(
+                &guard2,
+                op2,
+                &format!("switch-{op2}"),
+                "switch",
+                &mut cancel2,
+            ),
+            "current owner op2 must transition cleanly to applying"
+        );
+        assert_eq!(
+            active_auth_operation().map(|o| (o.op_id, o.stage)),
+            Some((op2, "applying".into()))
+        );
+
+        assert!(guard2.clear_now());
+        ACTIVE_LOGIN_OP_SEQ.store(0, Ordering::Release);
+    }
+
+    #[tokio::test]
+    async fn teardown_advances_auth_epoch_strictly_before_closing_windows() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        let _ = clear_reload_pending();
+        clear_retired_personal_guard();
+
+        let epoch_a = current_auth_epoch();
+        let events = std::sync::Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let queued_open_rejected_during_close = std::sync::Arc::new(AtomicBool::new(false));
+
+        let ev_bump = events.clone();
+        let ev_close = events.clone();
+        let ev_vault = events.clone();
+        let ev_retired = events.clone();
+        let ev_reload = events.clone();
+        let rejected_flag = queued_open_rejected_during_close.clone();
+
+        reconcile_committed_switch_with(
+            true,
+            move || {
+                // Simulate a queued main-thread window open captured at account A's epoch:
+                // by the time close_windows runs, AUTH_EPOCH MUST ALREADY be advanced!
+                let open_rejected = current_auth_epoch() != epoch_a;
+                rejected_flag.store(open_rejected, Ordering::Release);
+                ev_close
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("close_windows");
+            },
+            move || async move {
+                ev_vault
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("clear_vault");
+            },
+            move || {
+                ev_retired
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("clear_retired");
+            },
+            move |_pending| {
+                ev_reload
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("mark_reload");
+            },
+            move || {
+                bump_auth_epoch();
+                ev_bump
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("bump_epoch");
+            },
+        )
+        .await;
+
+        assert!(
+            queued_open_rejected_during_close.load(Ordering::Acquire),
+            "AUTH_EPOCH must advance BEFORE close_all_auth_windows so any queued window open for A's epoch aborts"
+        );
+        let order = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            order,
+            vec![
+                "bump_epoch",
+                "close_windows",
+                "clear_vault",
+                "clear_retired",
+                "mark_reload"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn enroll_commit_runs_old_account_teardown_strictly_before_reload_wait() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        let _ = clear_reload_pending();
+
+        let epoch_a = current_auth_epoch();
+        let steps = std::sync::Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let s_persist = steps.clone();
+        let s_commit = steps.clone();
+        let s_reload = steps.clone();
+
+        let outcome = run_enroll_commit_then_reload(
+            move || async move {
+                s_persist
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("persist");
+                Ok(("persisted-state", Some("agent-B".to_string())))
+            },
+            move |committed_aid| async move {
+                assert_eq!(committed_aid.as_deref(), Some("agent-B"));
+                reconcile_committed_switch_with(
+                    true,
+                    || {
+                        s_commit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("close_windows");
+                    },
+                    || async {
+                        s_commit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("clear_vault");
+                    },
+                    || {},
+                    |pending| {
+                        assert!(pending);
+                        set_reload_pending(PendingReloadExpectation {
+                            old_pid: Some(500),
+                            old_started_at_ms: Some(100),
+                            expected_agent_id: committed_aid,
+                            ..PendingReloadExpectation::default()
+                        });
+                        s_commit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("arm_reload_pending");
+                    },
+                    || {
+                        bump_auth_epoch();
+                        s_commit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("bump_epoch");
+                    },
+                )
+                .await;
+            },
+            move |state| async move {
+                assert_eq!(state, "persisted-state");
+                // At the moment reload wait begins, old-account teardown MUST
+                // ALREADY have bumped epoch and armed RELOAD_PENDING!
+                assert!(
+                    current_auth_epoch() > epoch_a,
+                    "epoch must already be bumped before reload wait starts"
+                );
+                assert!(
+                    is_reload_pending(),
+                    "RELOAD_PENDING must already be armed before reload wait starts"
+                );
+                s_reload
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("reload_wait");
+                EnrollCommitOutcome {
+                    notice: None,
+                    reload_pending: true,
+                    reload_error: Some("timed out".into()),
+                    committed_agent_id: Some("agent-B".into()),
+                }
+            },
+        )
+        .await
+        .expect("committed outcome");
+
+        assert!(outcome.reload_pending);
+        let order = steps.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            order,
+            vec![
+                "persist",
+                "bump_epoch",
+                "close_windows",
+                "clear_vault",
+                "arm_reload_pending",
+                "reload_wait",
+            ]
+        );
+
+        // When persist fails before writing config, neither on_committed nor reload_wait runs.
+        let called = std::sync::Arc::new(AtomicBool::new(false));
+        let c1 = called.clone();
+        let c2 = called.clone();
+        let err = run_enroll_commit_then_reload(
+            || async { Err::<((), Option<String>), String>("enroll failed".into()) },
+            move |_| async move {
+                c1.store(true, Ordering::Release);
+            },
+            move |()| async move {
+                c2.store(true, Ordering::Release);
+                EnrollCommitOutcome {
+                    notice: None,
+                    reload_pending: false,
+                    reload_error: None,
+                    committed_agent_id: None,
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "enroll failed");
+        assert!(!called.load(Ordering::Acquire));
+
+        let _ = clear_reload_pending();
+    }
+
+    #[tokio::test]
+    async fn reload_pending_requires_invite_absence_and_feature_revision_not_just_new_pid() {
+        let _lock = COORD_TEST_LOCK.lock().await;
+        let _ = clear_reload_pending();
+
+        let make_grant = |invite_id: &str, rev: u32, rev_pending: bool| {
+            localapi::InvitationGrantSummary {
+                agent_id: "agent-temp".into(),
+                invite_id: invite_id.into(),
+                inviter: "bob@example.com".into(),
+                org: "Guest Org".into(),
+                access_until_ms: 9_999_999_999,
+                features: None,
+                features_revision: rev,
+                revocation_pending: rev_pending,
+            }
+        };
+
+        let replacement_personal: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "agent-A",
+            "tenant_id": "tenant-A",
+            "name": "box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": true,
+            "pid": 200,
+            "started_at_ms": 2000,
+            "connected": true,
+            "orgs": [{
+                "label": "Personal",
+                "server_url": "https://mesh.example",
+                "primary": true,
+                "enabled": true,
+                "connected": true,
+                "temporary": false,
+                "agent_id": "agent-A",
+                "tenant_id": "tenant-A"
+            }]
+        }))
+        .unwrap();
+
+        // 1. Leave / removing feature edit: absent_invite_id = Some("inv-left")
+        set_reload_pending(PendingReloadExpectation {
+            old_pid: Some(100),
+            old_started_at_ms: Some(1000),
+            absent_invite_id: Some("inv-left".into()),
+            ..PendingReloadExpectation::default()
+        });
+
+        // Replacement PID alone WITHOUT invitations_list MUST NOT clear reload_pending.
+        assert!(!reconcile_reload_pending_with_daemon(Some(
+            &replacement_personal
+        )));
+        assert!(is_reload_pending());
+
+        // Replacement PID with inv-left STILL present MUST NOT clear reload_pending.
+        let still_present = localapi::InvitationsInfo {
+            own_account: true,
+            grants: vec![
+                make_grant("inv-left", 1, false),
+                make_grant("inv-other", 1, false),
+            ],
+        };
+        assert!(!reconcile_reload_pending_with_daemon_and_invites(
+            Some(&replacement_personal),
+            Some(&still_present),
+        ));
+        assert!(is_reload_pending());
+
+        // Replacement PID confirming inv-left is absent DOES clear reload_pending!
+        let confirmed_absent = localapi::InvitationsInfo {
+            own_account: true,
+            grants: vec![make_grant("inv-other", 1, false)],
+        };
+        assert!(reconcile_reload_pending_with_daemon_and_invites(
+            Some(&replacement_personal),
+            Some(&confirmed_absent),
+        ));
+        assert!(!is_reload_pending());
+
+        // Standby replacement daemon also confirms absent_invite_id + expect_standby!
+        set_reload_pending(PendingReloadExpectation {
+            old_pid: Some(100),
+            old_started_at_ms: Some(1000),
+            expect_no_personal: true,
+            expect_standby: true,
+            absent_invite_id: Some("inv-last".into()),
+            ..PendingReloadExpectation::default()
+        });
+        let replacement_standby: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "",
+            "name": "box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "pid": 201,
+            "started_at_ms": 2001,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+        assert!(reconcile_reload_pending_with_daemon(Some(
+            &replacement_standby
+        )));
+        assert!(!is_reload_pending());
+
+        // 2. Non-removing feature edit: expected_invite_revision = Some(("inv-edit", 3))
+        set_reload_pending(PendingReloadExpectation {
+            old_pid: Some(100),
+            old_started_at_ms: Some(1000),
+            expected_invite_revision: Some(("inv-edit".into(), 3)),
+            ..PendingReloadExpectation::default()
+        });
+
+        // Replacement PID without invitations_list MUST NOT clear.
+        assert!(!reconcile_reload_pending_with_daemon(Some(
+            &replacement_personal
+        )));
+        assert!(is_reload_pending());
+
+        // Replacement PID with stale features_revision (2 < 3) MUST NOT clear.
+        let stale_rev = localapi::InvitationsInfo {
+            own_account: true,
+            grants: vec![make_grant("inv-edit", 2, false)],
+        };
+        assert!(!reconcile_reload_pending_with_daemon_and_invites(
+            Some(&replacement_personal),
+            Some(&stale_rev),
+        ));
+        assert!(is_reload_pending());
+
+        // Replacement PID with revision 3 but revocation_pending == true MUST NOT clear.
+        let rev_pending = localapi::InvitationsInfo {
+            own_account: true,
+            grants: vec![make_grant("inv-edit", 3, true)],
+        };
+        assert!(!reconcile_reload_pending_with_daemon_and_invites(
+            Some(&replacement_personal),
+            Some(&rev_pending),
+        ));
+        assert!(is_reload_pending());
+
+        // Replacement PID with revision >= 3 and !revocation_pending DOES clear!
+        let updated_rev = localapi::InvitationsInfo {
+            own_account: true,
+            grants: vec![make_grant("inv-edit", 3, false)],
+        };
+        assert!(reconcile_reload_pending_with_daemon_and_invites(
+            Some(&replacement_personal),
+            Some(&updated_rev),
+        ));
+        assert!(!is_reload_pending());
+
+        // Missing grant MUST NOT clear a non-removing feature edit expectation
+        // (P2.2: only an explicit absent_invite_id expectation clears on absence).
+        set_reload_pending(PendingReloadExpectation {
+            old_pid: Some(100),
+            old_started_at_ms: Some(1000),
+            expected_invite_revision: Some(("inv-edit".into(), 4)),
+            ..PendingReloadExpectation::default()
+        });
+        assert!(!reconcile_reload_pending_with_daemon_and_invites(
+            Some(&replacement_personal),
+            Some(&confirmed_absent),
+        ));
+        assert!(is_reload_pending());
+        clear_reload_pending();
     }
 }

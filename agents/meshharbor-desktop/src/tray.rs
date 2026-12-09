@@ -38,6 +38,7 @@ use crate::tray_i18n::{self, Lang};
 
 /// Static tray menu items whose text updates immediately on language switch.
 struct TrayStaticItems<R: Runtime> {
+    switch_account: MenuItem<R>,
     sign_out: MenuItem<R>,
     join: MenuItem<R>,
     devices: Submenu<R>,
@@ -54,6 +55,7 @@ static RECORD_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new()
 static KEEP_BUSY_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static UPDATE_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static GPU_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static GPU_ALERT_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 const TRAY_ACCOUNT_UNKNOWN: u8 = 0;
 const TRAY_ACCOUNT_PERSONAL: u8 = 1;
 const TRAY_ACCOUNT_INVITED: u8 = 2;
@@ -70,22 +72,38 @@ fn is_node_invited_only(node: &meshharbor_localapi::NodeStatus) -> bool {
 
 /// Fail-closed gate for GPU tray/alert watchers.
 fn gpu_poll_allowed(node: Option<&meshharbor_localapi::NodeStatus>, account_state: u8) -> bool {
+    if crate::commands::is_sign_out_in_progress() {
+        return false;
+    }
     if account_state == TRAY_ACCOUNT_INVITED {
         return false;
     }
     let Some(node) = node else {
         return false;
     };
-    if is_node_invited_only(node) {
+    if !crate::commands::is_personal_access_allowed(node) {
         return false;
     }
     node.personal_enrolled == Some(true) || account_state == TRAY_ACCOUNT_PERSONAL
+}
+
+/// Final pre-publication epoch & account-state gate for async tray GPU and
+/// alert replies so a late response from account A can NEVER mutate menu items
+/// or fire OS notifications after logout or switch to B.
+fn should_publish_tray_gpu_update(
+    epoch_before: u64,
+    epoch_now: u64,
+    account_state: u8,
+    signing_out: bool,
+) -> bool {
+    epoch_now == epoch_before && account_state == TRAY_ACCOUNT_PERSONAL && !signing_out
 }
 
 /// Refresh every tray label immediately after the user switches UI language.
 pub fn refresh_language<R: Runtime>(app: &AppHandle<R>) {
     let lang = tray_i18n::current_lang();
     if let Some(items) = app.try_state::<TrayStaticItems<R>>() {
+        let _ = items.switch_account.set_text(tray_i18n::switch_account(lang));
         let _ = items.sign_out.set_text(tray_i18n::sign_out_account(lang));
         let _ = items.join.set_text(tray_i18n::join_invite(lang));
         let _ = items.devices.set_text(tray_i18n::network_devices(lang));
@@ -102,6 +120,21 @@ pub fn refresh_language<R: Runtime>(app: &AppHandle<R>) {
     KEEP_BUSY_WATCH_WAKE.notify_one();
     UPDATE_WATCH_WAKE.notify_one();
     GPU_WATCH_WAKE.notify_one();
+}
+
+/// Wake the tray account and GPU watchers immediately after any account
+/// transition (sign-out, switch, login, cancel, or error).
+pub(crate) fn wake_account_watch() {
+    ACCOUNT_WATCH_WAKE.notify_one();
+    GPU_WATCH_WAKE.notify_one();
+    GPU_ALERT_WATCH_WAKE.notify_one();
+}
+
+/// Surface a non-fatal auth/viewer error in the tray status line immediately.
+pub(crate) fn report_ui_error(error: String) {
+    LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).error =
+        Some((error, std::time::Instant::now()));
+    ACCOUNT_WATCH_WAKE.notify_one();
 }
 
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -124,13 +157,16 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         false,
         None::<&str>,
     )?;
-    // Unlike `tailscale logout`, this ends only the account session (shares,
-    // permissions, the web hand-off): the device keeps its own credential, so
-    // it stays on the network and its Devices list stays. Said in the label,
-    // because the operator read the list staying as sign-out not working.
+    let switch_account = MenuItem::with_id(
+        app,
+        SWITCH_ACCOUNT_ITEM_ID,
+        tray_i18n::switch_account(lang),
+        false,
+        None::<&str>,
+    )?;
     let sign_out = MenuItem::with_id(
         app,
-        "user_sign_out",
+        SIGN_OUT_ITEM_ID,
         tray_i18n::sign_out_account(lang),
         false,
         None::<&str>,
@@ -228,6 +264,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
     let quit = MenuItem::with_id(app, "quit", tray_i18n::quit(lang), true, None::<&str>)?;
     app.manage(TrayStaticItems {
+        switch_account: switch_account.clone(),
         sign_out: sign_out.clone(),
         join: join.clone(),
         devices: devices.clone(),
@@ -247,6 +284,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         &[
             &account_status,
             &login,
+            &switch_account,
             &sign_out,
             &join,
             &invites,
@@ -268,19 +306,8 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         "open_globe" => open_network_globe(app),
         "open_web" => open_meshharbor_web(app),
         GPU_ITEM_ID => open_gpu_servers(app),
-        "user_sign_out" => {
-            tauri::async_runtime::spawn(async {
-                let result = async {
-                    let server = crate::commands::server_origin().await?;
-                    crate::user_account::sign_out(&server).await
-                }
-                .await;
-                if let Err(error) = result {
-                    LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).error =
-                        Some((error, std::time::Instant::now()));
-                }
-            });
-        }
+        SWITCH_ACCOUNT_ITEM_ID => start_switch_account(app),
+        SIGN_OUT_ITEM_ID => start_sign_out(app),
         RECORD_ITEM_ID => toggle_recording(app),
         KEEP_BUSY_ITEM_ID => toggle_keep_busy(app),
         "onboarding" => show_window(app, "/onboarding"),
@@ -330,6 +357,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         AccountMenuItems {
             status: account_status,
             login,
+            switch_account,
             sign_out,
             join,
             invites,
@@ -870,6 +898,18 @@ fn show_window<R: Runtime>(app: &AppHandle<R>, path: &str) {
     if let Some(window) = app.get_webview_window("main") {
         // Navigate (no-op when already on the same path).
         let _ = window.eval(format!("window.location.hash = '#{path}'"));
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Raise and focus the main desktop window without altering its current route
+/// (used when browser launch fails during a tray-initiated account switch so
+/// the sidebar's verification code + copyable manual URL is immediately visible).
+fn raise_main_window<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -884,8 +924,7 @@ fn open_network_globe<R: Runtime>(app: &AppHandle<R>) {
             crate::commands::open_network_globe_impl(&app, None, Some("system".to_string())).await
         {
             tracing::warn!(%error, "tray: could not open network globe");
-            LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).error =
-                Some((error, std::time::Instant::now()));
+            report_ui_error(error);
         }
     });
 }
@@ -897,11 +936,12 @@ fn open_meshharbor_web<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = async {
-            crate::commands::ensure_personal_web_access_live().await?;
+            let active_device_id = crate::commands::ensure_personal_web_access_live().await?;
             let server = crate::commands::server_origin().await?;
             crate::commands::open_authenticated_web(
                 &app,
                 &server,
+                active_device_id.as_deref(),
                 meshharbor_node_core::user_session::WebTarget::Dashboard,
             )
             .await
@@ -909,8 +949,7 @@ fn open_meshharbor_web<R: Runtime>(app: &AppHandle<R>) {
         }
         .await;
         if let Err(error) = result {
-            LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).error =
-                Some((error, std::time::Instant::now()));
+            report_ui_error(error);
         }
     });
 }
@@ -1010,25 +1049,38 @@ fn gpu_menu_state(
 /// hiding the entry for 5 minutes. Never polls or displays GPU status when
 /// this device holds only temporary invitation access.
 fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
-    const MENU_INSERT_POS: usize = 6; // immediately after `devices`, before `sep`
+    const MENU_INSERT_POS: usize = 7; // immediately after `devices`, before `sep`
     tauri::async_runtime::spawn(async move {
         let mut inserted = false;
         let mut last_label: Option<String> = None;
+        let mut last_epoch = crate::commands::current_auth_epoch();
         loop {
+            let epoch = crate::commands::current_auth_epoch();
+            if epoch != last_epoch {
+                // Identity changed (sign-out / switch / external change):
+                // immediately wipe cached GPU menu state so nothing from the
+                // prior account can persist.
+                if inserted {
+                    let _ = menu.remove(&item);
+                    inserted = false;
+                }
+                last_label = None;
+                last_epoch = epoch;
+            }
             let state = TRAY_ACCOUNT_STATE.load(Ordering::Relaxed);
-            let mut invited_only = state == TRAY_ACCOUNT_INVITED;
-            let fetched = if invited_only {
+            let mut gated_off =
+                state != TRAY_ACCOUNT_PERSONAL || crate::commands::is_sign_out_in_progress();
+            let fetched = if gated_off {
                 None
             } else {
                 match meshharbor_localapi::connect().await {
                     Ok(mut c) => match c.status().await {
                         Ok(node) => {
                             let cur_state = TRAY_ACCOUNT_STATE.load(Ordering::Relaxed);
-                            if !gpu_poll_allowed(Some(&node), cur_state) {
-                                if is_node_invited_only(&node) || cur_state == TRAY_ACCOUNT_INVITED
-                                {
-                                    invited_only = true;
-                                }
+                            if !gpu_poll_allowed(Some(&node), cur_state)
+                                || crate::commands::current_auth_epoch() != epoch
+                            {
+                                gated_off = true;
                                 None
                             } else {
                                 c.gpu_fleet("", false, 0, &[]).await.ok()
@@ -1039,7 +1091,16 @@ fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
                     Err(_) => None,
                 }
             };
-            let sleep_secs = if invited_only {
+            // Recheck identity epoch and personal state IMMEDIATELY before
+            // mutating any tray item so a late reply from account A is dropped.
+            let epoch_now = crate::commands::current_auth_epoch();
+            let state_now = TRAY_ACCOUNT_STATE.load(Ordering::Relaxed);
+            let signing_out_now = crate::commands::is_sign_out_in_progress();
+            if !should_publish_tray_gpu_update(epoch, epoch_now, state_now, signing_out_now) {
+                gated_off = true;
+                last_epoch = epoch_now;
+            }
+            let sleep_secs = if gated_off {
                 if inserted {
                     let _ = menu.remove(&item);
                     inserted = false;
@@ -1069,6 +1130,9 @@ fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
                 // Transient fetch failure: keep existing tray state and retry in 30 s.
                 30
             };
+            if epoch_now != epoch {
+                continue;
+            }
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
                 _ = GPU_WATCH_WAKE.notified() => {}
@@ -1110,13 +1174,38 @@ fn spawn_gpu_alert_watch() {
     tauri::async_runtime::spawn(async move {
         let mut last_seq: u64 = 0;
         let mut first_poll = true;
+        let mut last_epoch = crate::commands::current_auth_epoch();
         loop {
-            if TRAY_ACCOUNT_STATE.load(Ordering::Relaxed) != TRAY_ACCOUNT_INVITED
+            let epoch = crate::commands::current_auth_epoch();
+            if epoch != last_epoch {
+                // Identity changed: immediately wipe alert sequence cursor so
+                // alerts from A are never carried over or emitted after switch/logout.
+                last_seq = 0;
+                first_poll = true;
+                last_epoch = epoch;
+            }
+            if !crate::commands::is_sign_out_in_progress()
+                && TRAY_ACCOUNT_STATE.load(Ordering::Relaxed) == TRAY_ACCOUNT_PERSONAL
                 && let Ok(mut client) = meshharbor_localapi::connect().await
                 && let Ok(node) = client.status().await
                 && gpu_poll_allowed(Some(&node), TRAY_ACCOUNT_STATE.load(Ordering::Relaxed))
+                && crate::commands::current_auth_epoch() == epoch
                 && let Ok(page) = client.gpu_alerts(last_seq).await
             {
+                // Recheck identity epoch IMMEDIATELY before advancing last_seq
+                // or raising any OS desktop notification.
+                let epoch_now = crate::commands::current_auth_epoch();
+                if !should_publish_tray_gpu_update(
+                    epoch,
+                    epoch_now,
+                    TRAY_ACCOUNT_STATE.load(Ordering::Relaxed),
+                    crate::commands::is_sign_out_in_progress(),
+                ) {
+                    last_seq = 0;
+                    first_poll = true;
+                    last_epoch = epoch_now;
+                    continue;
+                }
                 let now_s = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
@@ -1124,18 +1213,61 @@ fn spawn_gpu_alert_watch() {
                 let fresh = select_new_gpu_alerts(&page.alerts, &mut last_seq, first_poll, now_s);
                 first_poll = false;
                 for alert in fresh {
+                    let cur_epoch = crate::commands::current_auth_epoch();
+                    if !should_publish_tray_gpu_update(
+                        epoch,
+                        cur_epoch,
+                        TRAY_ACCOUNT_STATE.load(Ordering::Relaxed),
+                        crate::commands::is_sign_out_in_progress(),
+                    ) {
+                        last_seq = 0;
+                        first_poll = true;
+                        last_epoch = cur_epoch;
+                        break;
+                    }
                     let title = alert.title;
                     let body = alert.body;
                     let severity = alert.severity;
                     let _ = tokio::task::spawn_blocking(move || {
-                        notify_os_gpu_alert(&title, &body, &severity);
+                        let _ = maybe_notify_os_gpu_alert_for_epoch(
+                            epoch,
+                            crate::commands::current_auth_epoch,
+                            || TRAY_ACCOUNT_STATE.load(Ordering::Relaxed),
+                            crate::commands::is_sign_out_in_progress,
+                            || notify_os_gpu_alert(&title, &body, &severity),
+                        );
                     })
                     .await;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+                _ = GPU_ALERT_WATCH_WAKE.notified() => {}
+            }
         }
     });
+}
+
+/// Final gate executed INSIDE `spawn_blocking` immediately before posting an OS
+/// desktop notification so a queued blocking task that crossed an identity
+/// epoch change or sign-out never publishes stale alerts from account A.
+fn maybe_notify_os_gpu_alert_for_epoch(
+    captured_epoch: u64,
+    read_epoch: impl FnOnce() -> u64,
+    read_account_state: impl FnOnce() -> u8,
+    read_sign_out: impl FnOnce() -> bool,
+    post_notification: impl FnOnce(),
+) -> bool {
+    if !should_publish_tray_gpu_update(
+        captured_epoch,
+        read_epoch(),
+        read_account_state(),
+        read_sign_out(),
+    ) {
+        return false;
+    }
+    post_notification();
+    true
 }
 
 /// Best-effort native OS desktop notification for a GPU alert (injection-safe:
@@ -1531,53 +1663,59 @@ static LOGIN_UI: Mutex<LoginUi> = Mutex::new(LoginUi {
 static ACCOUNT_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub(crate) const LOGIN_ITEM_ID: &str = "login";
+pub(crate) const SWITCH_ACCOUNT_ITEM_ID: &str = "user_switch_account";
+pub(crate) const SIGN_OUT_ITEM_ID: &str = "user_sign_out";
 pub(crate) const JOIN_ITEM_ID: &str = "join";
 const DEVICE_ITEM_PREFIX: &str = "dev:";
 /// `inv:<invitation id>` — leave that invitation.
 const INVITE_ITEM_PREFIX: &str = "inv:";
 
-/// `Log in…`: start a device login, open the approval page in the browser,
-/// wait for the decision, enroll. The status line shows the code meanwhile.
+/// `Log in…` / `Sign in…`: start a device login through the unified coordinator,
+/// open the approval page in the browser, wait for approval, and commit.
 fn start_login<R: Runtime>(app: &AppHandle<R>) {
     {
         let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
-        if ui.login_waiting {
+        let waiting_in_coordinator = crate::commands::active_auth_operation()
+            .is_some_and(|op| op.stage == "awaiting_browser");
+        if ui.login_waiting || waiting_in_coordinator {
+            let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = crate::commands::cmd_login_cancel().await;
-                ACCOUNT_WATCH_WAKE.notify_one();
+                let _ = crate::commands::login_cancel_impl(&app, None).await;
+                wake_account_watch();
             });
             return;
         }
-        if ui.busy {
+        if ui.busy || crate::commands::active_auth_operation().is_some() {
             return;
         }
         ui.busy = true;
         ui.login_waiting = true;
+        ui.code = None;
         ui.error = None;
     }
-    ACCOUNT_WATCH_WAKE.notify_one();
+    wake_account_watch();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let name = crate::commands::cmd_default_device_name();
-        let outcome = match crate::commands::cmd_login_start(String::new(), name.clone()).await {
-            Ok(started) => {
-                LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).code =
-                    Some(started.user_code.clone());
-                ACCOUNT_WATCH_WAKE.notify_one();
-                if !started.opened {
-                    // No browser could be opened: the window shows the link.
-                    show_window(&app, "/onboarding");
+        let outcome =
+            match crate::commands::login_start_impl(&app, String::new(), name.clone()).await {
+                Ok(started) => {
+                    LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).code =
+                        Some(started.user_code.clone());
+                    wake_account_watch();
+                    if !started.opened {
+                        // No browser could be opened: the window shows the link.
+                        show_window(&app, "/onboarding");
+                    }
+                    crate::commands::login_wait_impl(&app, name, Some(started.op_id))
+                        .await
+                        .map(|_| ())
                 }
-                crate::commands::cmd_login_wait(name.clone())
-                    .await
-                    .map(|_| ())
-            }
-            Err(e) => Err(e),
-        };
-        let signed_in = outcome.is_ok();
+                Err(e) => Err(e),
+            };
         {
             let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
-            ui.busy = signed_in;
+            ui.busy = false;
             ui.login_waiting = false;
             ui.code = None;
             match outcome {
@@ -1591,131 +1729,117 @@ fn start_login<R: Runtime>(app: &AppHandle<R>) {
                 }
             }
         }
-        ACCOUNT_WATCH_WAKE.notify_one();
-        if signed_in {
-            // FR-133 — a person from another organization: offer the move.
-            offer_move(&app, name).await;
-            LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
-            ACCOUNT_WATCH_WAKE.notify_one();
-            GPU_WATCH_WAKE.notify_one();
-        }
+        wake_account_watch();
     });
 }
 
-/// A native message box, off the async runtime (it blocks until answered).
-/// `buttons` = `Some((yes, no))` asks and answers which; `None` only tells.
-async fn message_box<R: Runtime>(
-    app: &AppHandle<R>,
-    title: &str,
-    text: String,
-    buttons: Option<(&str, &str)>,
-) -> bool {
-    use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
-    let app = app.clone();
-    let title = title.to_string();
-    let buttons = buttons.map(|(y, n)| (y.to_string(), n.to_string()));
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut d = app
-            .dialog()
-            .message(text)
-            .title(title)
-            .kind(MessageDialogKind::Info);
-        if let Some((yes, no)) = buttons {
-            d = d.buttons(MessageDialogButtons::OkCancelCustom(yes, no));
-        }
-        d.blocking_show()
-    })
-    .await
-    .unwrap_or(false)
-}
-
-/// FR-133 — after a sign-in by someone who is not a member of this device's
-/// organization: ask "Move it to your organization?". Keep changes nothing
-/// (the sign-in stands, as today); Move runs a second, enrollment approval in
-/// the browser and rebinds the device's primary enrollment there.
-async fn offer_move<R: Runtime>(app: &AppHandle<R>, name: String) {
-    let Some(offer) = crate::commands::move_offer_after_sign_in().await else {
-        return;
-    };
-    let lang = crate::tray_i18n::current_lang();
-    let title = crate::tray_i18n::move_title(lang);
-    let org_label = offer.org_label();
-    if let Some(why) = &offer.refusal {
-        let text = format!(
-            "{}\n\n{why}",
-            crate::tray_i18n::move_belongs_to(lang, &org_label)
-        );
-        message_box(app, title, text, None).await;
-        return;
-    }
-    if !message_box(
-        app,
-        title,
-        crate::tray_i18n::move_question(lang, &org_label),
-        Some((
-            crate::tray_i18n::move_yes(lang),
-            crate::tray_i18n::move_no(lang),
-        )),
-    )
-    .await
-    {
-        tracing::info!("tray: kept the device in its organization");
-        return;
-    }
+/// `Switch account…`: start an `EnrollmentAndUserSession` browser approval
+/// flow through the unified coordinator and replace the primary enrollment.
+fn start_switch_account<R: Runtime>(app: &AppHandle<R>) {
     {
         let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting_in_coordinator = crate::commands::active_auth_operation()
+            .is_some_and(|op| op.stage == "awaiting_browser");
+        if ui.login_waiting || waiting_in_coordinator {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::commands::login_cancel_impl(&app, None).await;
+                wake_account_watch();
+            });
+            return;
+        }
+        if ui.busy || crate::commands::active_auth_operation().is_some() {
+            return;
+        }
+        ui.busy = true;
         ui.login_waiting = true;
+        ui.code = None;
         ui.error = None;
     }
-    ACCOUNT_WATCH_WAKE.notify_one();
-    let outcome = match crate::commands::move_start(&offer, &name).await {
-        Ok(started) => {
-            LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).code =
-                Some(started.user_code.clone());
-            ACCOUNT_WATCH_WAKE.notify_one();
-            if !started.opened {
-                let text = crate::tray_i18n::move_open_link(lang, &started.user_code, &started.url);
-                message_box(app, title, text, None).await;
+    wake_account_watch();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let name = crate::commands::cmd_default_device_name();
+        let outcome =
+            match crate::commands::switch_account_start_impl(&app, name.clone()).await {
+                Ok(started) => {
+                    LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).code =
+                        Some(started.user_code.clone());
+                    wake_account_watch();
+                    if !started.opened {
+                        // Browser failed to open: raise and focus the main
+                        // desktop window so the sidebar immediately surfaces
+                        // the verification code + copyable manual URL from
+                        // shared `AccountStateSnapshot`.
+                        raise_main_window(&app);
+                    }
+                    crate::commands::switch_account_wait_impl(&app, name, Some(started.op_id))
+                        .await
+                        .map(|_| ())
+                }
+                Err(e) => Err(e),
+            };
+        {
+            let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
+            ui.busy = false;
+            ui.login_waiting = false;
+            ui.code = None;
+            match outcome {
+                Ok(()) => tracing::info!("tray: switched account"),
+                Err(e) if e == meshharbor_node_core::device_login::CANCELLED_ERROR => {
+                    tracing::info!("tray: account switch cancelled");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "tray: account switch did not complete");
+                    ui.error = Some((e, std::time::Instant::now()));
+                }
             }
-            crate::commands::move_wait(name).await
         }
-        Err(e) => Err(e),
-    };
+        wake_account_watch();
+    });
+}
+
+/// `Sign out…`: retire the personal enrollment locally and clear the OS vault
+/// through the unified coordinator (same path as the Desktop UI).
+fn start_sign_out<R: Runtime>(app: &AppHandle<R>) {
     {
         let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
+        if ui.busy || crate::commands::is_sign_out_in_progress() {
+            return;
+        }
+        ui.busy = true;
         ui.login_waiting = false;
         ui.code = None;
+        ui.error = None;
     }
-    ACCOUNT_WATCH_WAKE.notify_one();
-    match outcome {
-        Ok(notice) => {
-            tracing::info!(
-                kept = notice.is_some(),
-                "tray: device moved to the signed-in organization"
-            );
-            let body = if matches!(lang, crate::tray_i18n::Lang::En) {
-                offer.done(notice.as_deref())
-            } else {
-                crate::tray_i18n::move_done_body(lang, &org_label, notice.as_deref())
-            };
-            message_box(app, crate::tray_i18n::move_done_title(lang), body, None).await;
+    wake_account_watch();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = crate::commands::sign_out_impl(&app, None, None, None, None).await;
+        {
+            let mut ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
+            ui.busy = false;
+            ui.login_waiting = false;
+            ui.code = None;
+            match outcome {
+                Err(error) => {
+                    tracing::warn!(%error, "tray: sign-out failed");
+                    ui.error = Some((error, std::time::Instant::now()));
+                }
+                Ok(res) if res.reload_pending => {
+                    let msg = res.reload_error.unwrap_or_else(|| {
+                        "Signed out locally; device service reload is still pending.".to_string()
+                    });
+                    tracing::warn!(error = %msg, "tray: signed out locally with reload pending");
+                    ui.error = Some((msg, std::time::Instant::now()));
+                }
+                Ok(_) => {
+                    tracing::info!("tray: signed out");
+                }
+            }
         }
-        Err(e) if e == meshharbor_node_core::device_login::CANCELLED_ERROR => {
-            tracing::info!("tray: move cancelled");
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "tray: move did not complete");
-            message_box(
-                app,
-                crate::tray_i18n::move_failed_title(lang),
-                e.clone(),
-                None,
-            )
-            .await;
-            LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).error =
-                Some((e, std::time::Instant::now()));
-        }
-    }
+        wake_account_watch();
+    });
 }
 
 /// One poll's view of the account, for the account rows.
@@ -1724,7 +1848,9 @@ struct AccountView {
     status: String,
     login_text: String,
     login_enabled: bool,
+    switch_account_enabled: bool,
     sign_out_enabled: bool,
+    admin_enabled: bool,
     join_enabled: bool,
     /// Confirmed personal account enrollment (enrolled and not invited-only).
     personal: bool,
@@ -1734,6 +1860,23 @@ struct AccountView {
     devices: Vec<String>,
     /// (invitation id, menu text), soonest end first.
     invitations: Vec<(String, String)>,
+}
+
+fn apply_account_menu_gates(
+    view: &mut AccountView,
+    busy_now: bool,
+    sign_out_in_progress: bool,
+    has_vault_identity: bool,
+) {
+    if sign_out_in_progress {
+        view.personal = false;
+        view.devices.clear();
+    }
+    view.switch_account_enabled = !busy_now && !sign_out_in_progress && view.personal;
+    view.sign_out_enabled = !busy_now
+        && !sign_out_in_progress
+        && (view.personal || (!view.temporary && has_vault_identity));
+    view.admin_enabled = view.personal && !sign_out_in_progress && has_vault_identity;
 }
 
 fn tray_account_state_for(view: &AccountView) -> u8 {
@@ -1767,13 +1910,24 @@ fn resolve_tray_server(
     file_server: String,
     node: Option<&meshharbor_localapi::NodeStatus>,
 ) -> String {
+    let daemon_authoritative = node.is_some_and(|n| {
+        crate::commands::is_daemon_standby(n) || n.system_privileged.or(n.privileged) == Some(true)
+    });
+    if let Some(daemon_srv) = node
+        .and_then(|n| n.orgs.iter().find(|o| o.primary))
+        .map(|o| o.server_url.trim().trim_end_matches('/').to_string())
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        && (!file_enrolled || daemon_authoritative)
+    {
+        return daemon_srv;
+    }
+    if daemon_authoritative && node.is_some_and(crate::commands::is_daemon_standby) {
+        return meshharbor_node_core::device_login::DEFAULT_SERVER.to_string();
+    }
     if file_enrolled {
         return file_server;
     }
-    node.and_then(|n| n.orgs.iter().find(|o| o.primary))
-        .map(|o| o.server_url.trim().trim_end_matches('/').to_string())
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-        .unwrap_or(file_server)
+    file_server
 }
 
 #[cfg(test)]
@@ -1795,10 +1949,11 @@ fn account_view_at_in(
     now_ms: i64,
     lang: Lang,
 ) -> AccountView {
+    let standby = node.is_some_and(crate::commands::is_daemon_standby);
     let daemon_enrolled = node.is_some_and(|n| {
         !n.node_id.is_empty() && n.tenant_id.as_deref().is_some_and(|t| !t.is_empty())
     });
-    let file_enrolled = enrolled;
+    let file_enrolled = enrolled && !standby;
     let enrolled = file_enrolled || daemon_enrolled;
     let invitations = invitations.filter(|_| enrolled);
     let grants = invitations
@@ -1807,16 +1962,25 @@ fn account_view_at_in(
         .unwrap_or_default();
     // Signed in nowhere but by invitations (either from readable temporary.json
     // or reported over LocalAPI by a root/SYSTEM daemon whose config is 0600).
-    let temporary = invitations.as_ref().is_some_and(|i| !i.own_account)
-        || node.is_some_and(is_node_invited_only);
+    let temporary = !standby
+        && (invitations.as_ref().is_some_and(|i| !i.own_account)
+            || node.is_some_and(|n| !n.node_id.is_empty() && is_node_invited_only(n)));
     let ui = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner());
+    let coord_op = crate::commands::active_auth_operation();
+    let shared_code = ui
+        .code
+        .clone()
+        .or_else(|| crate::commands::pending_browser_approval().user_code);
+    let busy_ui = ui.busy || coord_op.is_some();
+    let waiting_ui =
+        ui.login_waiting || coord_op.as_ref().is_some_and(|o| o.stage == "awaiting_browser");
     let recent_error = ui
         .error
         .as_ref()
         .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60))
         .map(|(e, _)| e.clone());
-    let status = if ui.busy {
-        match &ui.code {
+    let status = if busy_ui {
+        match &shared_code {
             Some(code) => tray_i18n::approve_in_browser(lang, code),
             None => tray_i18n::working(lang).to_string(),
         }
@@ -1826,6 +1990,8 @@ fn account_view_at_in(
         tray_i18n::failed(lang, &e)
     } else if !enrolled {
         tray_i18n::not_signed_in(lang).to_string()
+    } else if temporary && grants.is_empty() {
+        tray_i18n::invited_only(lang).to_string()
     } else if temporary && grants.len() == 1 {
         let g = &grants[0].1;
         let left = tray_i18n::format_remaining(lang, g.access_until_ms, now_ms);
@@ -1858,13 +2024,13 @@ fn account_view_at_in(
             }
         }
     };
-    let (login_text, login_enabled) = if ui.login_waiting {
-        let label = match &ui.code {
+    let (login_text, login_enabled) = if waiting_ui {
+        let label = match &shared_code {
             Some(c) => tray_i18n::waiting_code_cancel(lang, c),
             None => tray_i18n::waiting_cancel(lang).to_string(),
         };
         (label, true)
-    } else if ui.busy {
+    } else if busy_ui {
         (tray_i18n::working(lang).to_string(), false)
     } else if enrolled && !temporary {
         (tray_i18n::signed_in(lang).to_string(), false)
@@ -1881,7 +2047,7 @@ fn account_view_at_in(
                 .collect()
         })
         .unwrap_or_default();
-    let mut devices: Vec<String> = if temporary {
+    let mut devices: Vec<String> = if temporary || !enrolled || standby {
         Vec::new()
     } else {
         peers
@@ -1908,13 +2074,16 @@ fn account_view_at_in(
             )
         })
         .collect();
+    let personal = enrolled && !temporary && !standby;
     AccountView {
         status,
         login_text,
         login_enabled,
+        switch_account_enabled: !busy_ui && personal,
         sign_out_enabled: false,
-        join_enabled: !ui.busy,
-        personal: enrolled && !temporary,
+        admin_enabled: false,
+        join_enabled: !busy_ui,
+        personal,
         temporary,
         devices,
         invitations,
@@ -1924,6 +2093,7 @@ fn account_view_at_in(
 struct AccountMenuItems<R: Runtime> {
     status: MenuItem<R>,
     login: MenuItem<R>,
+    switch_account: MenuItem<R>,
     sign_out: MenuItem<R>,
     join: MenuItem<R>,
     invites: tauri::menu::Submenu<R>,
@@ -1932,10 +2102,97 @@ struct AccountMenuItems<R: Runtime> {
     admin: MenuItem<R>,
 }
 
+/// Account mode tracked by [`spawn_account_watch`] so Standby and Invited-only
+/// NEVER collapse into the same identity tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedAccountMode {
+    Standby,
+    InvitedOnly,
+    Personal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedTrayState {
+    mode: ObservedAccountMode,
+    server_url: Option<String>,
+    tenant_id: Option<String>,
+    agent_id: Option<String>,
+    invitations_count: usize,
+    invite_ids: Vec<String>,
+}
+
+fn observed_tray_state(
+    node: Option<&meshharbor_localapi::NodeStatus>,
+    server: &str,
+    view: &AccountView,
+) -> ObservedTrayState {
+    let mode = if view.personal {
+        ObservedAccountMode::Personal
+    } else if view.temporary {
+        ObservedAccountMode::InvitedOnly
+    } else {
+        ObservedAccountMode::Standby
+    };
+    let invite_ids: Vec<String> = view.invitations.iter().map(|(id, _)| id.clone()).collect();
+    let invitations_count = invite_ids.len();
+    if mode == ObservedAccountMode::Standby {
+        return ObservedTrayState {
+            mode,
+            server_url: None,
+            tenant_id: None,
+            agent_id: None,
+            invitations_count,
+            invite_ids,
+        };
+    }
+    let primary = node.and_then(|n| n.orgs.iter().find(|o| o.primary));
+    let server_url = primary
+        .map(|o| o.server_url.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = server.trim().trim_end_matches('/');
+            (!s.is_empty()).then(|| s.to_string())
+        });
+    let tenant_id = primary
+        .and_then(|o| o.tenant_id.clone())
+        .or_else(|| node.and_then(|n| n.tenant_id.clone()))
+        .filter(|s| !s.is_empty());
+    let agent_id = primary
+        .and_then(|o| o.agent_id.clone())
+        .or_else(|| node.map(|n| n.node_id.clone()))
+        .filter(|s| !s.is_empty());
+    ObservedTrayState {
+        mode,
+        server_url,
+        tenant_id,
+        agent_id,
+        invitations_count,
+        invite_ids,
+    }
+}
+
+/// Returns `true` when the transition changes the active account mode
+/// (e.g. Standby <-> InvitedOnly, Personal <-> Standby/InvitedOnly) or changes
+/// the personal identity (server/tenant/agent). Adding/removing a secondary
+/// invitation while the SAME personal account remains signed in returns `false`
+/// so we emit a fresh snapshot without tearing down the user's auth windows.
+fn observed_state_changed_identity(prev: &ObservedTrayState, next: &ObservedTrayState) -> bool {
+    if prev.mode != next.mode {
+        return true;
+    }
+    if next.mode == ObservedAccountMode::Personal {
+        return prev.server_url != next.server_url
+            || prev.tenant_id != next.tenant_id
+            || prev.agent_id != next.agent_id;
+    }
+    false
+}
+
 fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>) {
     let AccountMenuItems {
         status,
         login,
+        switch_account,
         sign_out,
         join,
         invites,
@@ -1946,7 +2203,17 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
     tauri::async_runtime::spawn(async move {
         let mut shown: Option<AccountView> = None;
         let mut shown_lang: Option<Lang> = None;
+        let mut last_observed: Option<ObservedTrayState> = None;
+        let mut last_epoch = crate::commands::current_auth_epoch();
         loop {
+            let epoch = crate::commands::current_auth_epoch();
+            if epoch != last_epoch {
+                // Identity epoch advanced: wipe cached tray state immediately
+                // so the menu rebuilds cleanly without carrying over A's items.
+                shown = None;
+                last_observed = None;
+                last_epoch = epoch;
+            }
             let lang = tray_i18n::current_lang();
             let (enrolled, active_invites, server) =
                 tokio::task::spawn_blocking(crate::commands::active_account_probe)
@@ -1961,7 +2228,10 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
             let (node, peers, daemon_invites) = match meshharbor_localapi::connect().await {
                 Ok(mut c) => {
                     let node = c.status().await.ok();
-                    let peers = if node.is_some() {
+                    let peers = if node
+                        .as_ref()
+                        .is_some_and(crate::commands::is_personal_access_allowed)
+                    {
                         c.peers().await.unwrap_or_default()
                     } else {
                         Vec::new()
@@ -1985,36 +2255,107 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 now_ms(),
                 lang,
             );
-            let next_state = tray_account_state_for(&view);
-            let prev_state = TRAY_ACCOUNT_STATE.swap(next_state, Ordering::Relaxed);
-            if prev_state != next_state {
-                GPU_WATCH_WAKE.notify_one();
-            }
-            let busy_now = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy;
-            if !view.temporary {
-                crate::user_account::load_cached_identity(server.clone()).await;
+            let sign_out_in_progress = crate::commands::is_sign_out_in_progress();
+            let busy_now = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy
+                || crate::commands::active_auth_operation().is_some();
+            // Require confirmed `personal` enrollment AND matching active
+            // personal `device_id` before loading or displaying a cached email
+            // — NEVER load cached email in standby or invited-only!
+            let active_device_id = node
+                .as_ref()
+                .and_then(crate::commands::active_personal_device_id);
+            let has_vault_identity = if view.personal
+                && !sign_out_in_progress
+                && !node
+                    .as_ref()
+                    .is_some_and(crate::commands::is_retired_daemon_still_alive)
+            {
+                crate::user_account::load_cached_identity(
+                    server.clone(),
+                    active_device_id.clone(),
+                )
+                .await;
                 if !busy_now {
                     let (label, enabled) = crate::user_account::label_in(
                         &server,
+                        active_device_id.as_deref(),
                         node.as_ref().is_some_and(|n| n.connected),
                         lang,
                     );
                     view.login_text = label;
                     view.login_enabled = enabled;
                 }
+                crate::user_account::has_identity_for(&server, active_device_id.as_deref())
+            } else {
+                if node
+                    .as_ref()
+                    .is_some_and(crate::commands::is_retired_daemon_still_alive)
+                {
+                    view.personal = false;
+                    view.devices.clear();
+                }
+                false
+            };
+            apply_account_menu_gates(
+                &mut view,
+                busy_now,
+                sign_out_in_progress,
+                has_vault_identity,
+            );
+
+            // Recheck identity epoch IMMEDIATELY before publishing tray state
+            // or menu mutations so a late poll from account A is discarded!
+            let epoch_now = crate::commands::current_auth_epoch();
+            if epoch_now != epoch {
+                shown = None;
+                last_observed = None;
+                last_epoch = epoch_now;
+                continue;
             }
-            view.sign_out_enabled =
-                !busy_now && !view.temporary && crate::user_account::has_identity(&server);
+
+            let next_state = tray_account_state_for(&view);
+            let prev_state = TRAY_ACCOUNT_STATE.swap(next_state, Ordering::Relaxed);
+            if prev_state != next_state {
+                GPU_WATCH_WAKE.notify_one();
+                GPU_ALERT_WATCH_WAKE.notify_one();
+            }
+
+            // Detect external identity or Standby <-> Invited-only changes
+            // (e.g. CLI `mh login` / `mh logout` / `mh join` / `mh leave`) or
+            // replacement-daemon confirmation clearing `reload_pending`, and
+            // broadcast `meshharbor:auth-changed` to the main window.
+            let reload_cleared =
+                crate::commands::reconcile_reload_pending_with_daemon(node.as_ref());
+            let observed = observed_tray_state(node.as_ref(), &server, &view);
+            if let Some(prev) = last_observed.as_ref() {
+                if crate::commands::active_auth_operation().is_none() {
+                    if prev != &observed {
+                        if observed_state_changed_identity(prev, &observed) {
+                            crate::commands::notify_external_auth_change(&app).await;
+                            last_epoch = crate::commands::current_auth_epoch();
+                        } else {
+                            crate::commands::notify_external_invitation_change(&app).await;
+                        }
+                    } else if reload_cleared {
+                        crate::commands::notify_external_invitation_change(&app).await;
+                    }
+                }
+            } else if reload_cleared && crate::commands::active_auth_operation().is_none() {
+                crate::commands::notify_external_invitation_change(&app).await;
+            }
+            last_observed = Some(observed);
+
             let lang_changed = shown_lang != Some(lang);
             if shown.as_ref() != Some(&view) || lang_changed {
                 let _ = status.set_text(&view.status);
                 let _ = login.set_text(&view.login_text);
                 let _ = login.set_enabled(view.login_enabled);
+                let _ = switch_account.set_enabled(view.switch_account_enabled);
                 let _ = sign_out.set_enabled(view.sign_out_enabled);
                 let _ = join.set_enabled(view.join_enabled);
                 let _ = devices.set_enabled(view.personal);
                 let _ = open_globe.set_enabled(view.personal);
-                let _ = admin.set_enabled(view.personal);
+                let _ = admin.set_enabled(view.admin_enabled);
                 let _ = invites.set_enabled(!view.invitations.is_empty());
                 if shown.as_ref().map(|s| &s.invitations) != Some(&view.invitations) || lang_changed
                 {
@@ -2490,5 +2831,253 @@ mod account_tests {
             update_menu_label(Some(&avail), Lang::ZhCn),
             "发现新版本（0.4.217）"
         );
+    }
+
+    #[test]
+    fn temporary_with_empty_grants_shows_invited_only_bilingual() {
+        let temp_empty = crate::commands::Invitations {
+            own_account: false,
+            grants: Vec::new(),
+        };
+        let en = account_view_at_in(true, None, &[], Some(temp_empty.clone()), 0, Lang::En);
+        assert!(en.temporary);
+        assert!(!en.personal);
+        assert_eq!(en.status, "Invited-only");
+
+        let zh = account_view_at_in(true, None, &[], Some(temp_empty), 0, Lang::ZhCn);
+        assert!(zh.temporary);
+        assert!(!zh.personal);
+        assert_eq!(zh.status, "仅临时受邀");
+    }
+
+    #[test]
+    fn standby_and_signed_out_gate_personal_tray_items_cleanly() {
+        let standby: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "",
+            "name": "standby-host",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+
+        // GPU polling must fail closed on standby.
+        assert!(!gpu_poll_allowed(Some(&standby), TRAY_ACCOUNT_PERSONAL));
+        assert!(!gpu_poll_allowed(Some(&standby), TRAY_ACCOUNT_UNKNOWN));
+
+        // Standby daemon overrides stale file_enrolled=true and shows signed out.
+        let mut signed_out = account_view_at(true, Some(&standby), &[], None, 0);
+        apply_account_menu_gates(&mut signed_out, false, false, false);
+        assert!(!signed_out.personal);
+        assert!(!signed_out.temporary);
+        assert_eq!(signed_out.status, "Not signed in");
+        assert!(!signed_out.switch_account_enabled);
+        assert!(!signed_out.sign_out_enabled);
+        assert!(!signed_out.admin_enabled);
+        assert!(signed_out.devices.is_empty());
+
+        // Personal signed in WITH vault identity enables switch, sign-out, and admin.
+        let mut personal = account_view_at(true, None, &[], None, 0);
+        apply_account_menu_gates(&mut personal, false, false, true);
+        assert!(personal.personal);
+        assert!(personal.switch_account_enabled);
+        assert!(personal.sign_out_enabled);
+        assert!(personal.admin_enabled);
+
+        // Personal signed in WITHOUT vault identity gates admin closed while
+        // still allowing switch account and sign out.
+        let mut no_vault = account_view_at(true, None, &[], None, 0);
+        apply_account_menu_gates(&mut no_vault, false, false, false);
+        assert!(no_vault.personal);
+        assert!(no_vault.switch_account_enabled);
+        assert!(no_vault.sign_out_enabled);
+        assert!(!no_vault.admin_enabled);
+
+        // Sign-out in progress hides personal surfaces and disables all three.
+        let mut signing_out = account_view_at(true, None, &[], None, 0);
+        apply_account_menu_gates(&mut signing_out, true, true, true);
+        assert!(!signing_out.personal);
+        assert!(!signing_out.switch_account_enabled);
+        assert!(!signing_out.sign_out_enabled);
+        assert!(!signing_out.admin_enabled);
+        assert!(signing_out.devices.is_empty());
+    }
+
+    #[test]
+    fn watcher_state_tuple_distinguishes_standby_vs_invited_only_and_personal() {
+        let standby_node: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "",
+            "name": "box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "connected": false,
+            "orgs": []
+        }))
+        .unwrap();
+        let invited_node: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000055",
+            "name": "box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": false,
+            "tenant_id": "65f000000000000000000009",
+            "connected": true,
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f000000000000000000009",
+                "agent_id": "65f000000000000000000055",
+                "primary": true,
+                "temporary": true,
+                "enabled": true,
+                "connected": true
+            }]
+        }))
+        .unwrap();
+        let personal_node: meshharbor_localapi::NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000011",
+            "name": "box",
+            "version": "0.5.7",
+            "mode": "service",
+            "privileged": true,
+            "personal_enrolled": true,
+            "tenant_id": "65f000000000000000000001",
+            "connected": true,
+            "orgs": [{
+                "label": "primary",
+                "server_url": "https://mesh.example",
+                "tenant_id": "65f000000000000000000001",
+                "agent_id": "65f000000000000000000011",
+                "primary": true,
+                "temporary": false,
+                "enabled": true,
+                "connected": true
+            }]
+        }))
+        .unwrap();
+
+        let standby_view = account_view_at(false, Some(&standby_node), &[], None, 0);
+        let invited_view = account_view_at(
+            true,
+            Some(&invited_node),
+            &[],
+            Some(crate::commands::Invitations {
+                own_account: false,
+                grants: vec![grant("inv1", "Alex", 3_600_000)],
+            }),
+            0,
+        );
+        let personal_view_0 = account_view_at(true, Some(&personal_node), &[], None, 0);
+        let personal_view_1 = account_view_at(
+            true,
+            Some(&personal_node),
+            &[],
+            Some(crate::commands::Invitations {
+                own_account: true,
+                grants: vec![grant("inv2", "Bob", 3_600_000)],
+            }),
+            0,
+        );
+
+        let s_standby =
+            observed_tray_state(Some(&standby_node), "https://mesh.example", &standby_view);
+        let s_invited =
+            observed_tray_state(Some(&invited_node), "https://mesh.example", &invited_view);
+        let s_personal_0 =
+            observed_tray_state(Some(&personal_node), "https://mesh.example", &personal_view_0);
+        let s_personal_1 =
+            observed_tray_state(Some(&personal_node), "https://mesh.example", &personal_view_1);
+
+        // Standby and Invited-only MUST differ and MUST trigger an identity/mode change!
+        assert_ne!(s_standby, s_invited);
+        assert_eq!(s_standby.mode, ObservedAccountMode::Standby);
+        assert_eq!(s_invited.mode, ObservedAccountMode::InvitedOnly);
+        assert_eq!(s_invited.invitations_count, 1);
+        assert!(observed_state_changed_identity(&s_standby, &s_invited));
+        assert!(observed_state_changed_identity(&s_invited, &s_standby));
+
+        // Adding a secondary invitation to the same personal account changes
+        // the observed state (triggering snapshot emit) WITHOUT claiming the
+        // personal identity changed (so auth webviews stay intact).
+        assert_ne!(s_personal_0, s_personal_1);
+        assert!(!observed_state_changed_identity(&s_personal_0, &s_personal_1));
+    }
+
+    #[test]
+    fn late_tray_gpu_and_alert_replies_are_rejected_after_epoch_advance() {
+        // Matching epoch + personal + not signing out -> allowed.
+        assert!(should_publish_tray_gpu_update(
+            5,
+            5,
+            TRAY_ACCOUNT_PERSONAL,
+            false
+        ));
+        // Epoch advanced (logout or switch from A to B) -> rejected!
+        assert!(!should_publish_tray_gpu_update(
+            5,
+            6,
+            TRAY_ACCOUNT_PERSONAL,
+            false
+        ));
+        // Sign-out in progress -> rejected!
+        assert!(!should_publish_tray_gpu_update(
+            5,
+            5,
+            TRAY_ACCOUNT_PERSONAL,
+            true
+        ));
+        // Transitioned to invited-only or standby -> rejected!
+        assert!(!should_publish_tray_gpu_update(
+            5,
+            5,
+            TRAY_ACCOUNT_INVITED,
+            false
+        ));
+        assert!(!should_publish_tray_gpu_update(
+            5,
+            5,
+            TRAY_ACCOUNT_UNKNOWN,
+            false
+        ));
+    }
+
+    #[test]
+    fn queued_gpu_notification_rechecks_epoch_inside_blocking_closure() {
+        let mut posted = 0usize;
+        // Epoch still matches + personal + not signing out -> posts once.
+        assert!(maybe_notify_os_gpu_alert_for_epoch(
+            7,
+            || 7,
+            || TRAY_ACCOUNT_PERSONAL,
+            || false,
+            || posted += 1,
+        ));
+        assert_eq!(posted, 1);
+
+        // Epoch advanced while queued in spawn_blocking -> MUST NOT post!
+        assert!(!maybe_notify_os_gpu_alert_for_epoch(
+            7,
+            || 8,
+            || TRAY_ACCOUNT_PERSONAL,
+            || false,
+            || posted += 1,
+        ));
+        assert_eq!(posted, 1);
+
+        // Sign-out started while queued in spawn_blocking -> MUST NOT post!
+        assert!(!maybe_notify_os_gpu_alert_for_epoch(
+            7,
+            || 7,
+            || TRAY_ACCOUNT_PERSONAL,
+            || true,
+            || posted += 1,
+        ));
+        assert_eq!(posted, 1);
     }
 }

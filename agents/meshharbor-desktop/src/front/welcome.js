@@ -25,9 +25,17 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, on, get, navigate, refreshStatus } = window.MeshHarbor;
+  const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, navigate, refreshStatus } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
+
+  function isPersonallyEnrolled(s) {
+    if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
+    const st = s !== undefined ? s : get('status');
+    if (!st) return false;
+    if (typeof st.personal_enrolled === 'boolean') return st.personal_enrolled;
+    return Boolean(st.enrolled);
+  }
 
   const STEPS = ['device', 'network', 'consent', 'files', 'login', 'done'];
   const OVERLAY_WAIT_MS = 60000;
@@ -97,7 +105,7 @@
   async function loadEntries() {
     try {
       const list = await invoke('cmd_config_entries');
-      entries = new Map(list.map((e) => [e.key, e]));
+      entries = new Map((Array.isArray(list) ? list : []).map((e) => [e.key, e]));
     } catch (e) {
       console.warn('welcome: config entries unavailable', e);
     }
@@ -173,13 +181,13 @@
   function paintDevice() {
     const s = get('status');
     const dv = get('deviceView');
-    const enrolled = !!(s && s.enrolled);
+    const enrolled = isPersonallyEnrolled(s);
     el('wl-dev-enrolled').hidden = !enrolled;
-    el('wl-dev-unenrolled').hidden = enrolled || !s;
+    el('wl-dev-unenrolled').hidden = enrolled || (!s && !(get && get('auth')));
     if (enrolled) {
       const liveName = dv && dv.available && dv.status && dv.status.name;
-      setText('wl-dev-name', liveName || s.device_name || '—');
-      setText('wl-dev-server', s.server_url || '—');
+      setText('wl-dev-name', liveName || (s && s.device_name) || '—');
+      setText('wl-dev-server', (s && s.server_url) || '—');
     }
     el('wl-dev-offline').hidden = !dv || dv.available;
   }
@@ -228,9 +236,7 @@
           : t(
               'wl.net.macNoPrivDesc',
               null,
-              "On a Mac the private network runs in MeshHarbor's system service, which the " +
-                'installer adds when given a second enrollment token (install.sh --daemon-token). ' +
-                'Screen sharing works without it.',
+              "On a Mac, the private network runs in MeshHarbor's system service, which can be enabled by signing in as an administrator or via the system service installer. Screen sharing works without it.",
             ),
       );
       userBox.hidden = false;
@@ -275,7 +281,7 @@
       ? t('wl.net.btnEnableUserspace', null, 'Turn on in userspace mode')
       : t('wl.net.btnEnable', null, 'Turn on the private network');
     btn.hidden = hasIp || (scope === 'user' && multiOrg);
-    btn.disabled = busy || !(get('status') && get('status').enrolled);
+    btn.disabled = busy || !isPersonallyEnrolled();
   }
 
   function paintConsent() {
@@ -692,10 +698,16 @@
 
     // Live state keeps the visible step honest (an enrollment that lands, an
     // address that arrives while the person reads).
-    on('status', () => {
+    const repaintActiveWelcome = () => {
       if (window.MeshHarbor.currentView() !== 'welcome') return;
       if (STEPS[step] === 'device') paintDevice();
       if (STEPS[step] === 'network' && !busy) paintNetwork();
+    };
+    on('status', repaintActiveWelcome);
+    on('auth', repaintActiveWelcome);
+    on('identityReset', () => {
+      entries = new Map();
+      repaintActiveWelcome();
     });
     on('deviceView', (dv) => {
       if (window.MeshHarbor.currentView() !== 'welcome') return;

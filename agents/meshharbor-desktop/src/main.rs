@@ -158,6 +158,10 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::cmd_status,
+            commands::cmd_account_state,
+            commands::cmd_sign_out,
+            commands::cmd_switch_account_start,
+            commands::cmd_switch_account_wait,
             commands::cmd_device_view,
             commands::cmd_ping,
             commands::cmd_enroll,

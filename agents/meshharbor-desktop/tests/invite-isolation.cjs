@@ -425,19 +425,18 @@ async function flush() {
     'Confirm leave button must invoke cmd_leave with the invitation id',
   );
 
-  // 3. Direct navigation to #/devices and #/gpu while invited-only must gate and NEVER poll.
+  // 3. Direct navigation to #/devices and #/gpu while invited-only must redirect to overview
+  //    AND never poll personal endpoints (while defense-in-depth keeps gate ready).
   calls.length = 0;
   h.win.MeshHarbor.navigate('devices');
-  h.doc.dispatchEvent(new h.win.CustomEvent('meshharbor:view', { detail: 'devices' }));
   await flush();
-  assert.equal(h.byId.get('devices-invited-gate').hidden, false, '#/devices must show sign-in gate when invited-only');
+  assert.equal(h.win.MeshHarbor.currentView(), 'overview', 'invited-only navigation to #/devices must redirect to overview');
   assert.equal(h.byId.get('devices-content').hidden, true);
   assert.equal(calls.filter((c) => c.cmd === 'cmd_devices' || c.cmd === 'cmd_mesh').length, 0, 'invited-only #/devices must not poll cmd_devices or cmd_mesh');
 
   h.win.MeshHarbor.navigate('gpu');
-  h.doc.dispatchEvent(new h.win.CustomEvent('meshharbor:view', { detail: 'gpu' }));
   await flush();
-  assert.equal(h.byId.get('gpu-invited-gate').hidden, false, '#/gpu must show sign-in gate when invited-only');
+  assert.equal(h.win.MeshHarbor.currentView(), 'overview', 'invited-only navigation to #/gpu must redirect to overview');
   assert.equal(h.byId.get('gpu-content').hidden, true);
   assert.equal(h.byId.get('gpu-head-actions').hidden, true);
   assert.equal(calls.filter((c) => c.cmd === 'cmd_gpu_fleet' || c.cmd === 'cmd_gpu_users').length, 0, 'invited-only #/gpu must not poll cmd_gpu_fleet or cmd_gpu_users');
@@ -507,10 +506,12 @@ async function flush() {
     'Overview counts must include this device (matching Devices view) and exclude peers from temporary orgs',
   );
 
-  // GPU view unlocked once personally enrolled and polled exactly once (no double fetch).
+  // Navigate to #/gpu now that we are personally signed in: unlocks and polls once.
+  h.win.MeshHarbor.navigate('gpu');
+  await flush();
   assert.equal(h.byId.get('gpu-invited-gate').hidden, true);
   assert.equal(h.byId.get('gpu-content').hidden, false);
-  assert.equal(calls.filter((c) => c.cmd === 'cmd_gpu_fleet').length, 1, 'transition to personal on #/gpu must trigger exactly one fleet fetch');
+  assert.equal(calls.filter((c) => c.cmd === 'cmd_gpu_fleet').length, 1, 'entering #/gpu after personal sign-in must trigger exactly one fleet fetch');
 
   // Devices org dropdown hides temporary orgs when only 1 personal org remains.
   assert.equal(h.byId.get('dv-org').hidden, true, '#dv-org must stay hidden when only non-temporary org is primary');
@@ -724,6 +725,8 @@ async function flush() {
     assert.equal(hLate.byId.get('devices-invited-gate').hidden, false);
     assert.equal(hLate.byId.get('devices-content').hidden, true);
     assert.equal(hLate.byId.get('dv-mesh-body').hidden, true);
+    assert.deepEqual(Array.from(hLate.gridRenders[hLate.gridRenders.length - 1] || []), [], 'entering invited-only must synchronously clear #dv-grid');
+    const gridRendersAfterSwitch = hLate.gridRenders.length;
 
     // Now the stale in-flight requests resolve with inviter fleet/mesh data.
     resolveLateMesh({
@@ -742,7 +745,7 @@ async function flush() {
     await flush();
 
     assert.equal(hLate.meshRenders.length, meshRendersBefore, 'late cmd_mesh after entering invited-only must NOT render inviter mesh');
-    assert.equal(hLate.gridRenders.length, gridRendersBefore, 'late cmd_devices after entering invited-only must NOT render inviter devices');
+    assert.equal(hLate.gridRenders.length, gridRendersAfterSwitch, 'late cmd_devices after entering invited-only must NOT render inviter devices');
     assert.equal(hLate.byId.get('dv-mesh-body').hidden, true, 'late cmd_mesh must NEVER unhide #dv-mesh-body');
     assert.equal(hLate.byId.get('devices-content').hidden, true);
   }
@@ -997,7 +1000,7 @@ async function flush() {
     }, '#/overview');
     hPartial.fireDomReady();
     await flush();
-    assert.equal(hPartial.byId.get('conn-label').textContent, 'Invite active · primary offline');
+    assert.equal(hPartial.byId.get('conn-label').textContent, 'Invite active · account offline');
     assert.equal(hPartial.byId.get('ov-link').textContent, 'primary offline · invite connected');
     assert.equal(hPartial.byId.get('ov-invites-card').hidden, false);
     assert.equal(hPartial.byId.get('ov-attention-retire').hidden, false);

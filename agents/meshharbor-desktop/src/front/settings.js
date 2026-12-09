@@ -9,11 +9,66 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, on, get, navigate, refreshStatus } = window.MeshHarbor;
+  const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, navigate, refreshStatus } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
   let lastStatus = null;
   let lastEntries = null;
+  let cfgSeq = 0;
+
+  function isSignedInForSettings(s) {
+    if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
+    const st = s !== undefined ? s : lastStatus;
+    if (!st) return false;
+    if (typeof st.personal_enrolled === 'boolean') return st.personal_enrolled;
+    if (typeof st.enrolled === 'boolean') return st.enrolled;
+    return true;
+  }
+
+  function paintAuthScopedCards(s) {
+    const signedIn = isSignedInForSettings(s);
+    const renameCard = $('st-rename-card');
+    if (renameCard) renameCard.hidden = !signedIn;
+    const cfgCard = $('st-cfg-card');
+    if (cfgCard) cfgCard.hidden = !signedIn;
+  }
+
+  function resetSettingsForIdentityChange() {
+    cfgSeq += 1;
+    cfgLoaded = false;
+    lastEntries = null;
+    const container = $('cfg-rows');
+    if (container) container.replaceChildren();
+    hide($('cfg-search-wrap'));
+    const search = $('cfg-search');
+    if (search) search.value = '';
+    setText('cfg-search-count', '');
+    const rename = $('rename-input');
+    if (rename) rename.value = '';
+    setText(
+      'rename-sync-state',
+      t(
+        'st.rename.defaultHint',
+        null,
+        'Names synchronize live. Offline proposals wait for the server; newer website changes take precedence.',
+      ),
+    );
+    if (window.MeshHarbor.settingsPendingRestart) {
+      window.MeshHarbor.settingsPendingRestart.clear();
+    }
+    const res = $('settings-result');
+    if (res) {
+      res.hidden = true;
+      res.textContent = '';
+    }
+    setLogFollow(false);
+    const follow = $('log-follow');
+    if (follow) follow.checked = false;
+    const logView = $('log-view');
+    if (logView) logView.textContent = t('st.log.initial', null, '(press Refresh to load)');
+    setText('log-path', '—');
+    paintAuthScopedCards();
+  }
 
   function showResult(text, isError) {
     const el = $('settings-result');
@@ -24,8 +79,9 @@
 
   function paintStatus(s) {
     lastStatus = s;
+    paintAuthScopedCards(s);
     const rename = $('rename-input');
-    if (rename && !rename.matches(':focus') && s.device_name) {
+    if (rename && !rename.matches(':focus') && s.device_name && isSignedInForSettings(s)) {
       rename.value = s.name_sync?.proposed_name || s.device_name;
     }
     const ns = s.name_sync;
@@ -606,14 +662,19 @@
   }
 
   async function loadCfg(force) {
+    if (!isSignedInForSettings()) return;
     if (cfgLoaded && !force) return;
     const container = $('cfg-rows');
     if (!container) return;
+    const mine = ++cfgSeq;
+    const epoch = get ? get('authEpoch') : 0;
     try {
       const entries = await invoke('cmd_config_entries');
+      if (mine !== cfgSeq || !isSignedInForSettings() || (get && get('authEpoch') !== epoch)) return;
       renderCfg(entries);
       cfgLoaded = true;
     } catch (e) {
+      if (mine !== cfgSeq || !isSignedInForSettings() || (get && get('authEpoch') !== epoch)) return;
       container.replaceChildren();
       const p = document.createElement('p');
       p.className = 'muted small';
@@ -659,7 +720,8 @@
 
   document.addEventListener('meshharbor:view', (ev) => {
     if (ev.detail === 'settings') {
-      void loadCfg(false);
+      paintAuthScopedCards();
+      if (isSignedInForSettings()) void loadCfg(false);
     } else {
       // Leaving Settings pauses a running follow (checkbox state stays).
       setLogFollow(false);
@@ -669,6 +731,17 @@
   });
 
   document.addEventListener('DOMContentLoaded', () => {
+    on('identityReset', resetSettingsForIdentityChange);
+    on('auth', () => {
+      paintAuthScopedCards();
+      if (
+        isSignedInForSettings() &&
+        window.MeshHarbor.currentView &&
+        window.MeshHarbor.currentView() === 'settings'
+      ) {
+        void loadCfg(false);
+      }
+    });
     on('status', paintStatus);
     // Reuse the existing 2-second LocalAPI poll, not an extra service probe.
     on('deviceView', dv => {

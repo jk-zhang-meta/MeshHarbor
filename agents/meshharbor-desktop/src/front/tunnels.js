@@ -39,9 +39,17 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, fmtBytes, on, get, currentView } = window.MeshHarbor;
+  const { $, invoke, show, hide, fmtBytes, on, get, isPersonalSignedIn, currentView } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
+
+  function isPersonalReady() {
+    if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn());
+    const s = get ? get('status') : null;
+    if (!s) return false;
+    if (typeof s.personal_enrolled === 'boolean') return s.personal_enrolled;
+    return Boolean(s.enrolled);
+  }
 
   let busy = false;            // one mutation in flight at a time
   let lastRoutes = [];         // last GOOD data — what the tables show
@@ -53,6 +61,7 @@
   let failures = 0;            // consecutive failed refreshes
   let unavailableSince = null; // Date of the first failure of the streak
   let editing = null;          // the RouteDescriptor the form is editing, or null
+  let pollTimer = null;
 
   const routeRows = new Map(); // route id → row handle
   const flowRows = new Map();  // flow id → row handle
@@ -61,15 +70,50 @@
 
   function visible() { return currentView() === 'tunnels'; }
 
+  function stopPoll() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function startPoll() {
+    if (pollTimer !== null || !visible() || !isPersonalReady()) return;
+    pollTimer = setInterval(() => void refresh(), 2000);
+  }
+
+  function resetTunnelsState() {
+    stopPoll();
+    applied = ++seq;
+    lastRoutes = [];
+    lastFlows = [];
+    editing = null;
+    failures = 0;
+    unavailableSince = null;
+    lastStaleReason = null;
+    hide($('tn-stale'));
+    hide($('tn-form-error'));
+    const form = $('tn-form');
+    if (form && typeof form.reset === 'function') form.reset();
+    const custom = $('tn-custom-node');
+    if (custom) custom.hidden = true;
+    setFormMode();
+    paintRoutes([]);
+    paintFlows([]);
+    paintNodeOptions();
+    document.dispatchEvent(new CustomEvent('meshharbor:routes', { detail: [] }));
+  }
+
   /* ── refresh ────────────────────────────────────────────────────── */
 
   // `force` — a mutation or a view entry always runs; a poll tick never
   // stacks behind a stalled pipe (each stacked call is one more open).
   async function refresh(opts) {
-    if (!visible()) return;
+    if (!visible() || !isPersonalReady()) return;
     const force = !!(opts && opts.force);
     if (inFlight > 0 && !force) return;
     const mine = ++seq;
+    const epoch = get ? get('authEpoch') : 0;
     inFlight += 1;
     let view;
     try {
@@ -83,9 +127,8 @@
       // poll is still waiting must not re-open the gate for the next tick.
       inFlight -= 1;
     }
-    // Sequence guard: a response older than the newest already applied is
-    // dropped, not painted.
-    if (mine < applied) return;
+    // Sequence & auth epoch guard: drop late responses after sign-out or switch.
+    if (mine < applied || !isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
     applied = mine;
 
     if (!view || !view.available) {
@@ -137,6 +180,7 @@
   function agentPeers() {
     const dv = get('deviceView');
     if (window.MeshHarbor.isInvitedOnly && window.MeshHarbor.isInvitedOnly()) return [];
+    if (typeof isPersonalSignedIn === 'function' && !isPersonalSignedIn()) return [];
     const tempOrgs = new Set(
       ((dv && dv.status && dv.status.orgs) || [])
         .filter((o) => o.temporary)
@@ -575,6 +619,15 @@
   document.addEventListener('DOMContentLoaded', () => {
     wireForm();
     setFormMode();
+    on('identityReset', resetTunnelsState);
+    on('auth', () => {
+      if (!isPersonalReady()) {
+        resetTunnelsState();
+      } else if (visible()) {
+        startPoll();
+        void refresh({ force: true });
+      }
+    });
     on('deviceView', paintNodeOptions);
     document.addEventListener('meshharbor:lang', () => {
       paintNodeOptions();
@@ -583,11 +636,18 @@
       paintFlows(lastFlows);
       paintStaleBanner();
     });
-    // Refresh immediately when the view is entered; poll only while visible.
+    // Refresh immediately when the view is entered; poll only while visible & signed in.
     document.addEventListener('meshharbor:view', (ev) => {
-      if (ev.detail === 'tunnels') void refresh({ force: true });
+      if (ev.detail === 'tunnels' && isPersonalReady()) {
+        startPoll();
+        void refresh({ force: true });
+      } else {
+        stopPoll();
+      }
     });
-    void refresh({ force: true });
-    setInterval(() => void refresh(), 2000);
+    if (visible() && isPersonalReady()) {
+      startPoll();
+      void refresh({ force: true });
+    }
   });
 })();

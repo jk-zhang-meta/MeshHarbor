@@ -14,9 +14,29 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, on, get, navigate, currentQuery, refreshStatus } = window.MeshHarbor;
+  const { $, invoke, on, get, isPersonalSignedIn, navigate, currentQuery, refreshStatus } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
+
+  function isPersonalNow(s) {
+    if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
+    const st = s !== undefined ? s : (get ? get('status') : null);
+    return !!(st && (typeof st.personal_enrolled === 'boolean' ? st.personal_enrolled : st.enrolled));
+  }
+
+  function normalizeOpId(raw) {
+    if (typeof raw === 'number') {
+      return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (/^[1-9]\d*$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+      }
+    }
+    return null;
+  }
 
   const FEATURE_GROUPS = [
     {
@@ -239,6 +259,22 @@
   let pendingLeaveHighlight = null;
   let progressPollTimer = null;
   let progressPollGen = 0;
+  let lastGoodHeld = null;
+  let heldBadgeRefs = [];
+  let cleanupPendingInvites = new Map();
+  let heldReloadPendingState = null;
+  let heldReloadPendingRef = null;
+  let preserveReloadNoticeAcrossReset = false;
+  let joinFeedbackState = null;
+  let heldWarnState = null;
+  let enrollResultState = null;
+  let lastJoinProgressRepaint = null;
+  let localLoginApproval = null;
+  let localSwitchApproval = null;
+  let loginOpSeq = 0;
+  let activeLoginOpId = null;
+  let switchOpSeq = 0;
+  let activeSwitchOpId = null;
 
   function stopProgressPoll() {
     progressPollGen += 1;
@@ -248,20 +284,44 @@
     }
   }
 
-  function showJoinFeedback(tone, text) {
+  function paintJoinFeedback() {
     const el = $('join-feedback');
-    if (!el) {
-      showError(text);
-      return;
-    }
-    if (!text) {
+    if (!el) return;
+    if (!joinFeedbackState) {
       el.hidden = true;
       el.textContent = '';
       return;
     }
     el.hidden = false;
-    el.className = 'banner' + (tone ? ' banner-' + tone : '');
-    el.textContent = text;
+    el.className = 'banner' + (joinFeedbackState.tone ? ' banner-' + joinFeedbackState.tone : '');
+    el.textContent = joinFeedbackState.key
+      ? t(joinFeedbackState.key, joinFeedbackState.params, joinFeedbackState.fallback)
+      : joinFeedbackState.text || '';
+  }
+
+  function showJoinFeedback(tone, keyOrText, params, fallback) {
+    const el = $('join-feedback');
+    if (!el) {
+      if (fallback !== undefined || params !== undefined) {
+        showErrorKey(keyOrText, params, fallback);
+      } else {
+        showError(keyOrText);
+      }
+      return;
+    }
+    if (!keyOrText) {
+      joinFeedbackState = null;
+    } else if (fallback !== undefined || params !== undefined) {
+      joinFeedbackState = {
+        tone,
+        key: keyOrText,
+        params: params || null,
+        fallback: fallback || keyOrText,
+      };
+    } else {
+      joinFeedbackState = { tone, key: null, text: String(keyOrText) };
+    }
+    paintJoinFeedback();
   }
 
   function renderFeatureChips(parent, features) {
@@ -293,30 +353,515 @@
     parent.appendChild(row);
   }
 
-  function grantLiveBadge(grant) {
-    const dv = get ? get('deviceView') : null;
+  function isGrantOrgConnected(grantAgentId, grant, dv) {
     const st = dv && dv.available ? dv.status : null;
-    const orgs = (st && Array.isArray(st.orgs)) ? st.orgs : [];
-    const connected = Boolean(
-      st && (st.connected || orgs.some((o) => o && o.temporary && o.connected)),
-    );
-    if (grant.revocation_pending) {
+    if (!st) return false;
+    const orgs = Array.isArray(st.orgs) ? st.orgs : [];
+    const aid = (grant && grant.agent_id) || grantAgentId || null;
+    if (aid) {
+      const exact = orgs.find((o) => o && o.agent_id === aid);
+      if (exact) return Boolean(exact.connected);
+      if (st.node_id && st.node_id === aid && st.personal_enrolled === false) {
+        return Boolean(st.connected);
+      }
+    }
+    const tempOrgs = orgs.filter((o) => o && o.temporary);
+    if (tempOrgs.length === 1 && (!aid || !tempOrgs[0].agent_id)) {
+      return Boolean(tempOrgs[0].connected);
+    }
+    return false;
+  }
+
+  function isCleanupPending(grant) {
+    if (!grant) return false;
+    if (grant.cleanup_pending === true) return true;
+    return Boolean(grant.invite_id && cleanupPendingInvites.has(grant.invite_id));
+  }
+
+  function grantLiveBadge(grantAgentId, grant) {
+    const dv = get ? get('deviceView') : null;
+    const connected = isGrantOrgConnected(grantAgentId, grant, dv);
+    if (grant.revocation_pending || isCleanupPending(grant)) {
       return { cls: 'chip-warn', text: t('ob.held.stateRevoking', null, 'Cleanup pending') };
     }
     if (!dv || !dv.available) {
       return { cls: 'chip-err', text: t('ob.held.stateServiceOff', null, 'Service offline') };
     }
-    if (!connected) {
-      return { cls: 'chip-warn', text: t('ob.held.stateConnecting', null, 'Connecting…') };
-    }
     const leftMs = grant.access_until_ms - Date.now();
     if (leftMs <= 0) {
       return { cls: 'chip-muted', text: t('ob.time.expired', null, 'Expired') };
+    }
+    if (!connected) {
+      return { cls: 'chip-warn', text: t('ob.held.stateConnecting', null, 'Connecting…') };
     }
     if (leftMs < 3600_000) {
       return { cls: 'chip-warn', text: t('ob.held.stateExpiring', null, 'Expiring soon') };
     }
     return { cls: 'chip-ok', text: t('ob.held.stateOnline', null, 'Online') };
+  }
+
+  function refreshHeldLiveBadges() {
+    for (const ref of heldBadgeRefs) {
+      const info = grantLiveBadge(ref.agentId, ref.grant);
+      ref.badge.className = 'chip ' + info.cls;
+      ref.badge.textContent = info.text;
+    }
+  }
+
+  function paintHeldWarn() {
+    const warn = $('held-invitations-warn');
+    if (!warn) return;
+    if (!heldWarnState) {
+      warn.textContent = '';
+      warn.hidden = true;
+      return;
+    }
+    warn.textContent = heldWarnState.key
+      ? t(heldWarnState.key, heldWarnState.params, heldWarnState.fallback)
+      : heldWarnState.text || '';
+    warn.hidden = !warn.textContent;
+  }
+
+  function setHeldWarn(keyOrText, params, fallback, kindOrCleanup) {
+    const kind =
+      kindOrCleanup === true
+        ? 'cleanup'
+        : typeof kindOrCleanup === 'string'
+          ? kindOrCleanup
+          : null;
+    if (!keyOrText) {
+      heldWarnState = null;
+    } else if (fallback !== undefined || params !== undefined) {
+      heldWarnState = {
+        key: keyOrText,
+        params: params || null,
+        fallback: fallback || keyOrText,
+        kind,
+      };
+    } else {
+      heldWarnState = { key: null, text: String(keyOrText), kind };
+    }
+    paintHeldWarn();
+  }
+
+  function syncHeldWarnBanner() {
+    if (cleanupPendingInvites.size > 0) {
+      const first = cleanupPendingInvites.values().next().value;
+      const detail = first && first.detail ? String(first.detail).trim() : '';
+      if (detail) {
+        setHeldWarn(
+          'ob.held.cleanupPendingWarnDetail',
+          { detail },
+          'Server access was revoked, but local configuration cleanup failed (' +
+            detail +
+            '). Retry leaving or removing this invitation to finish cleanup.',
+          'cleanup',
+        );
+      } else {
+        setHeldWarn(
+          'ob.held.cleanupPendingWarn',
+          null,
+          'Server access was revoked, but local configuration cleanup failed. Retry leaving or removing this invitation to finish cleanup.',
+          'cleanup',
+        );
+      }
+      return;
+    }
+    if (heldReloadPendingState) {
+      setHeldWarn(
+        heldReloadPendingState.key,
+        heldReloadPendingState.params,
+        heldReloadPendingState.fallback,
+        'reloadPending',
+      );
+      return;
+    }
+    if (heldWarnState && (heldWarnState.kind === 'cleanup' || heldWarnState.kind === 'reloadPending')) {
+      setHeldWarn('');
+    }
+  }
+
+  function renderHeldList(held) {
+    const target = $('held-invitations');
+    if (!target) return;
+    heldBadgeRefs = [];
+    target.replaceChildren();
+    if (!held || !held.grants.length) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small';
+      empty.textContent = t('ob.held.none', null, 'No invitation is recorded on this device.');
+      target.appendChild(empty);
+      return;
+    }
+    for (const [grantAgentId, grant] of held.grants) {
+      const card = document.createElement('div');
+      card.className = 'inv-held-card';
+      if (grant.invite_id) card.dataset.inviteId = grant.invite_id;
+
+      const head = document.createElement('div');
+      head.className = 'card-title-row';
+      const title = document.createElement('strong');
+      const who = grant.inviter && grant.org
+        ? grant.inviter + ' (' + grant.org + ')'
+        : grant.inviter || grant.org || t('ob.held.fallbackTitle', null, 'Invitation');
+      title.textContent = who;
+      const badgeInfo = grantLiveBadge(grantAgentId, grant);
+      const badge = document.createElement('span');
+      badge.className = 'chip ' + badgeInfo.cls;
+      badge.textContent = badgeInfo.text;
+      heldBadgeRefs.push({ agentId: grantAgentId, grant, badge });
+      head.append(title, badge);
+      card.appendChild(head);
+
+      const meta = document.createElement('p');
+      meta.className = 'muted small inv-held-meta';
+      const when = new Date(grant.access_until_ms).toLocaleString();
+      const left = fmtRemaining(grant.access_until_ms);
+      meta.textContent = t(
+        'ob.held.untilMeta',
+        { left, when },
+        left + ' left · until ' + when,
+      );
+      card.appendChild(meta);
+
+      renderFeatureChips(card, grant.features);
+
+      const cleanupInfo = grant.invite_id ? cleanupPendingInvites.get(grant.invite_id) : null;
+      const cleanupPending = isCleanupPending(grant);
+      if (cleanupPending) {
+        const detail = (cleanupInfo && cleanupInfo.detail) || grant.cleanup_message || '';
+        const cleanupBanner = document.createElement('div');
+        cleanupBanner.className = 'banner banner-warn small inv-cleanup-warn';
+        cleanupBanner.textContent = detail
+          ? t(
+              'ob.held.cleanupPendingWarnDetail',
+              { detail },
+              'Server access was revoked, but local configuration cleanup failed (' +
+                detail +
+                '). Retry leaving or removing this invitation to finish cleanup.',
+            )
+          : t(
+              'ob.held.cleanupPendingWarn',
+              null,
+              'Server access was revoked, but local configuration cleanup failed. Retry leaving or removing this invitation to finish cleanup.',
+            );
+        card.appendChild(cleanupBanner);
+      }
+
+      if (grant.revocation_pending) {
+        const pending = document.createElement('div');
+        pending.className = 'banner banner-warn small';
+        pending.textContent = t(
+          'ob.held.revocationPending',
+          null,
+          'New permissions are saved, but closing existing SSH / command sessions is not confirmed yet. Retry cleanup below.',
+        );
+        card.appendChild(pending);
+      }
+
+      if (!grant.features) {
+        const note = document.createElement('p');
+        note.className = 'muted small';
+        note.textContent = t(
+          'ob.held.legacyNote',
+          null,
+          'Legacy invitation: its prior feature scope was not recorded. Open "Edit permissions" to set an explicit scope.',
+        );
+        card.appendChild(note);
+      }
+
+      // Collapsible permission editor (open by default if revocation is pending).
+      const editorWrap = document.createElement('div');
+      editorWrap.className = 'inv-editor-drawer';
+      editorWrap.hidden = !grant.revocation_pending;
+
+      const editorHint = document.createElement('p');
+      editorHint.className = 'muted small';
+      editorHint.textContent = t(
+        'ob.held.saveHint',
+        null,
+        'Saving briefly interrupts active MeshHarbor connections across this device to apply the new ceiling.',
+      );
+      editorWrap.appendChild(editorHint);
+      const selection = featurePicker(editorWrap, grant.features || {});
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'primary sm';
+      saveBtn.textContent = grant.revocation_pending
+        ? t('ob.held.saveRetry', null, 'Save / retry confirmed cleanup')
+        : t('ob.held.saveFeatures', null, 'Save features and restart connections');
+      saveBtn.disabled = !grant.invite_id;
+
+      const editorActions = document.createElement('div');
+      editorActions.className = 'actions';
+      editorActions.appendChild(saveBtn);
+      editorWrap.appendChild(editorActions);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions inv-held-actions';
+
+      const editToggle = document.createElement('button');
+      editToggle.type = 'button';
+      editToggle.className = 'sm';
+      editToggle.textContent = editorWrap.hidden
+        ? t('ob.held.editBtn', null, 'Edit permissions')
+        : t('ob.held.hideEditBtn', null, 'Hide permissions');
+      editToggle.addEventListener('click', () => {
+        editorWrap.hidden = !editorWrap.hidden;
+        editToggle.textContent = editorWrap.hidden
+          ? t('ob.held.editBtn', null, 'Edit permissions')
+          : t('ob.held.hideEditBtn', null, 'Hide permissions');
+      });
+
+      const leave = document.createElement('button');
+      leave.type = 'button';
+      leave.className = 'danger sm';
+      leave.textContent = cleanupPending
+        ? t('ob.held.retryLeave', null, 'Retry leave / remove')
+        : t('ob.held.leave', null, 'Leave invitation');
+
+      // Inline two-step leave confirmation box (prevents accidental 1-click revoke).
+      const confirmBox = document.createElement('div');
+      confirmBox.className = 'banner banner-warn inv-leave-confirm';
+      confirmBox.hidden = !(pendingLeaveHighlight && pendingLeaveHighlight === grant.invite_id);
+      const confirmText = document.createElement('p');
+      confirmText.className = 'small';
+      confirmText.style.margin = '0 0 8px';
+      confirmText.textContent =
+        held.grants.length === 1 && !held.own_account
+          ? t(
+              'ob.held.leaveConfirmLast',
+              { who },
+              'Leave "' + who + '"? This is this device\'s only invitation, so it will disconnect and sign out of temporary access.',
+            )
+          : t(
+              'ob.held.leaveConfirmOne',
+              { who },
+              'Leave "' + who + '"? They will immediately lose access to this device.',
+            );
+      const confirmRow = document.createElement('div');
+      confirmRow.className = 'actions';
+      confirmRow.style.marginTop = '0';
+      const confirmYes = document.createElement('button');
+      confirmYes.type = 'button';
+      confirmYes.className = 'danger sm';
+      confirmYes.textContent = t('ob.held.leaveConfirmBtn', null, 'Confirm leave');
+      const confirmCancel = document.createElement('button');
+      confirmCancel.type = 'button';
+      confirmCancel.className = 'sm';
+      confirmCancel.textContent = t('common.cancel', null, 'Cancel');
+      confirmRow.append(confirmYes, confirmCancel);
+      confirmBox.append(confirmText, confirmRow);
+
+      const result = document.createElement('p');
+      result.className = 'small inv-held-result';
+
+      async function runLeave() {
+        saveBtn.disabled = true;
+        leave.disabled = true;
+        confirmYes.disabled = true;
+        confirmCancel.disabled = true;
+        result.textContent = t('ob.held.leaving', null, 'Leaving invitation…');
+        try {
+          const leaveRes = await invoke('cmd_leave', { inviteId: grant.invite_id || null });
+          if (
+            leaveRes &&
+            typeof leaveRes === 'object' &&
+            leaveRes.cleanup_pending === true &&
+            !leaveRes.enrollment_removed
+          ) {
+            if (grant.invite_id) {
+              cleanupPendingInvites.set(grant.invite_id, { detail: leaveRes.message || '' });
+            }
+            syncHeldWarnBanner();
+            await refreshInvitations();
+            return;
+          }
+          if (grant.invite_id) cleanupPendingInvites.delete(grant.invite_id);
+          const leaveReloadPending = Boolean(
+            leaveRes && typeof leaveRes === 'object' && leaveRes.reload_pending === true,
+          );
+          if (leaveReloadPending) {
+            const detail = String(leaveRes.reload_error || '').trim();
+            heldReloadPendingState = detail
+              ? {
+                  key: 'ob.held.leaveReloadPendingDetail',
+                  params: { detail },
+                  fallback:
+                    'Invitation removed locally, but the background service is still finishing reload (' +
+                    detail +
+                    '). Wait a moment or check Background service in Settings.',
+                }
+              : {
+                  key: 'ob.held.leaveReloadPending',
+                  params: null,
+                  fallback:
+                    'Invitation removed locally, but the background service is still finishing reload. Wait a moment or check Background service in Settings.',
+                };
+            result.textContent = t(
+              heldReloadPendingState.key,
+              heldReloadPendingState.params,
+              heldReloadPendingState.fallback,
+            );
+          } else {
+            heldReloadPendingState = null;
+            heldReloadPendingRef = null;
+          }
+          syncHeldWarnBanner();
+          pendingLeaveHighlight = null;
+          preserveReloadNoticeAcrossReset = leaveReloadPending;
+          try {
+            if (
+              leaveRes &&
+              typeof leaveRes === 'object' &&
+              leaveRes.snapshot &&
+              typeof leaveRes.snapshot === 'object' &&
+              typeof leaveRes.snapshot.revision === 'number' &&
+              window.MeshHarbor.applyAuthSnapshot
+            ) {
+              window.MeshHarbor.applyAuthSnapshot(leaveRes.snapshot);
+            } else if (window.MeshHarbor.refreshAccountState) {
+              await window.MeshHarbor.refreshAccountState();
+            }
+            await refreshStatus();
+          } finally {
+            preserveReloadNoticeAcrossReset = false;
+          }
+          if (leaveReloadPending) {
+            const curAuth = get ? get('auth') : null;
+            heldReloadPendingRef = curAuth
+              ? { epoch: curAuth.auth_epoch, rev: curAuth.revision }
+              : null;
+            syncHeldWarnBanner();
+          }
+          if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
+          await refreshInvitations();
+        } catch (e) {
+          result.textContent = t('ob.held.leaveFailed', { err: e }, 'Could not leave invitation: ' + e);
+          saveBtn.disabled = !grant.invite_id;
+          leave.disabled = false;
+          confirmYes.disabled = false;
+          confirmCancel.disabled = false;
+        }
+      }
+
+      saveBtn.addEventListener('click', async () => {
+        saveBtn.disabled = true;
+        leave.disabled = true;
+        result.textContent = t(
+          'ob.held.saving',
+          null,
+          'Saving permissions and confirming cleanup…',
+        );
+        try {
+          const res = await invoke('cmd_invite_features', {
+            inviteId: grant.invite_id,
+            features: selection(),
+            expectedRevision: grant.features_revision || 0,
+          });
+          if (
+            res &&
+            typeof res === 'object' &&
+            res.cleanup_pending === true &&
+            !res.enrollment_removed
+          ) {
+            if (grant.invite_id) {
+              cleanupPendingInvites.set(grant.invite_id, { detail: res.message || '' });
+            }
+            syncHeldWarnBanner();
+            await refreshInvitations();
+            return;
+          }
+          if (grant.invite_id) cleanupPendingInvites.delete(grant.invite_id);
+          const featReloadPending = Boolean(
+            res && typeof res === 'object' && res.reload_pending === true,
+          );
+          if (featReloadPending) {
+            const detail = String(res.reload_error || '').trim();
+            heldReloadPendingState = detail
+              ? {
+                  key: 'ob.invite.reloadPendingDetail',
+                  params: { detail },
+                  fallback:
+                    'Changes were saved, but the background service is still finishing reload (' +
+                    detail +
+                    '). Wait a moment or check Background service in Settings.',
+                }
+              : {
+                  key: 'ob.invite.reloadPending',
+                  params: null,
+                  fallback:
+                    'Changes were saved, but the background service is still finishing reload. Wait a moment or check Background service in Settings.',
+                };
+            result.textContent = t(
+              heldReloadPendingState.key,
+              heldReloadPendingState.params,
+              heldReloadPendingState.fallback,
+            );
+          } else {
+            heldReloadPendingState = null;
+            heldReloadPendingRef = null;
+            const msg =
+              res && typeof res === 'object'
+                ? res.message || ''
+                : typeof res === 'string'
+                  ? res
+                  : '';
+            result.textContent = msg || t('ob.held.savedOk', null, 'Permissions updated.');
+          }
+          syncHeldWarnBanner();
+          if (res && typeof res === 'object' && res.enrollment_removed) {
+            preserveReloadNoticeAcrossReset = featReloadPending;
+            try {
+              if (window.MeshHarbor.refreshAccountState) await window.MeshHarbor.refreshAccountState();
+              await refreshStatus();
+            } finally {
+              preserveReloadNoticeAcrossReset = false;
+            }
+            if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
+          }
+          if (featReloadPending) {
+            const curAuth = get ? get('auth') : null;
+            heldReloadPendingRef = curAuth
+              ? { epoch: curAuth.auth_epoch, rev: curAuth.revision }
+              : null;
+            syncHeldWarnBanner();
+          }
+          await refreshInvitations();
+        } catch (e) {
+          result.textContent = t('ob.held.notCompleted', { err: e }, 'Not fully completed: ' + e);
+        } finally {
+          saveBtn.disabled = !grant.invite_id;
+          leave.disabled = false;
+        }
+      });
+
+      leave.addEventListener('click', () => {
+        if (cleanupPending) {
+          void runLeave();
+        } else {
+          confirmBox.hidden = false;
+        }
+      });
+      confirmCancel.addEventListener('click', () => {
+        confirmBox.hidden = true;
+        pendingLeaveHighlight = null;
+      });
+      confirmYes.addEventListener('click', () => void runLeave());
+
+      actions.append(editToggle, leave);
+      card.append(actions, confirmBox, editorWrap, result);
+      target.appendChild(card);
+    }
+    if (pendingLeaveHighlight) {
+      const el = target.querySelector
+        ? target.querySelector('[data-invite-id="' + pendingLeaveHighlight + '"]')
+        : null;
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
   }
 
   async function refreshInvitations() {
@@ -326,219 +871,27 @@
     try {
       const held = await invoke('cmd_invitations');
       if (seq !== invitesSeq) return;
-      target.replaceChildren();
-      if (!held || !held.grants.length) {
-        const empty = document.createElement('p');
-        empty.className = 'muted small';
-        empty.textContent = t('ob.held.none', null, 'No invitation is recorded on this device.');
-        target.appendChild(empty);
-        return;
+      lastGoodHeld = held;
+      if (cleanupPendingInvites.size > 0 || heldReloadPendingState) {
+        syncHeldWarnBanner();
+      } else {
+        setHeldWarn('');
       }
-      for (const [, grant] of held.grants) {
-        const card = document.createElement('div');
-        card.className = 'inv-held-card';
-        if (grant.invite_id) card.dataset.inviteId = grant.invite_id;
-
-        const head = document.createElement('div');
-        head.className = 'card-title-row';
-        const title = document.createElement('strong');
-        const who = grant.inviter && grant.org
-          ? grant.inviter + ' (' + grant.org + ')'
-          : grant.inviter || grant.org || t('ob.held.fallbackTitle', null, 'Invitation');
-        title.textContent = who;
-        const badgeInfo = grantLiveBadge(grant);
-        const badge = document.createElement('span');
-        badge.className = 'chip ' + badgeInfo.cls;
-        badge.textContent = badgeInfo.text;
-        head.append(title, badge);
-        card.appendChild(head);
-
-        const meta = document.createElement('p');
-        meta.className = 'muted small inv-held-meta';
-        const when = new Date(grant.access_until_ms).toLocaleString();
-        const left = fmtRemaining(grant.access_until_ms);
-        meta.textContent = t(
-          'ob.held.untilMeta',
-          { left, when },
-          left + ' left · until ' + when,
-        );
-        card.appendChild(meta);
-
-        renderFeatureChips(card, grant.features);
-
-        if (grant.revocation_pending) {
-          const pending = document.createElement('div');
-          pending.className = 'banner banner-warn small';
-          pending.textContent = t(
-            'ob.held.revocationPending',
-            null,
-            'New permissions are saved, but closing existing SSH / command sessions is not confirmed yet. Retry cleanup below.',
-          );
-          card.appendChild(pending);
-        }
-
-        if (!grant.features) {
-          const note = document.createElement('p');
-          note.className = 'muted small';
-          note.textContent = t(
-            'ob.held.legacyNote',
-            null,
-            'Legacy invitation: its prior feature scope was not recorded. Open "Edit permissions" to set an explicit scope.',
-          );
-          card.appendChild(note);
-        }
-
-        // Collapsible permission editor (open by default if revocation is pending).
-        const editorWrap = document.createElement('div');
-        editorWrap.className = 'inv-editor-drawer';
-        editorWrap.hidden = !grant.revocation_pending;
-
-        const editorHint = document.createElement('p');
-        editorHint.className = 'muted small';
-        editorHint.textContent = t(
-          'ob.held.saveHint',
-          null,
-          'Saving briefly interrupts active MeshHarbor connections across this device to apply the new ceiling.',
-        );
-        editorWrap.appendChild(editorHint);
-        const selection = featurePicker(editorWrap, grant.features || {});
-
-        const saveBtn = document.createElement('button');
-        saveBtn.type = 'button';
-        saveBtn.className = 'primary sm';
-        saveBtn.textContent = grant.revocation_pending
-          ? t('ob.held.saveRetry', null, 'Save / retry confirmed cleanup')
-          : t('ob.held.saveFeatures', null, 'Save features and restart connections');
-        saveBtn.disabled = !grant.invite_id;
-
-        const editorActions = document.createElement('div');
-        editorActions.className = 'actions';
-        editorActions.appendChild(saveBtn);
-        editorWrap.appendChild(editorActions);
-
-        const actions = document.createElement('div');
-        actions.className = 'actions inv-held-actions';
-
-        const editToggle = document.createElement('button');
-        editToggle.type = 'button';
-        editToggle.className = 'sm';
-        editToggle.textContent = editorWrap.hidden
-          ? t('ob.held.editBtn', null, 'Edit permissions')
-          : t('ob.held.hideEditBtn', null, 'Hide permissions');
-        editToggle.addEventListener('click', () => {
-          editorWrap.hidden = !editorWrap.hidden;
-          editToggle.textContent = editorWrap.hidden
-            ? t('ob.held.editBtn', null, 'Edit permissions')
-            : t('ob.held.hideEditBtn', null, 'Hide permissions');
-        });
-
-        const leave = document.createElement('button');
-        leave.type = 'button';
-        leave.className = 'danger sm';
-        leave.textContent = t('ob.held.leave', null, 'Leave invitation');
-
-        // Inline two-step leave confirmation box (prevents accidental 1-click revoke).
-        const confirmBox = document.createElement('div');
-        confirmBox.className = 'banner banner-warn inv-leave-confirm';
-        confirmBox.hidden = !(pendingLeaveHighlight && pendingLeaveHighlight === grant.invite_id);
-        const confirmText = document.createElement('p');
-        confirmText.className = 'small';
-        confirmText.style.margin = '0 0 8px';
-        confirmText.textContent =
-          held.grants.length === 1 && !held.own_account
-            ? t(
-                'ob.held.leaveConfirmLast',
-                { who },
-                'Leave "' + who + '"? This is this device\'s only invitation, so it will disconnect and sign out of temporary access.',
-              )
-            : t(
-                'ob.held.leaveConfirmOne',
-                { who },
-                'Leave "' + who + '"? They will immediately lose access to this device.',
-              );
-        const confirmRow = document.createElement('div');
-        confirmRow.className = 'actions';
-        confirmRow.style.marginTop = '0';
-        const confirmYes = document.createElement('button');
-        confirmYes.type = 'button';
-        confirmYes.className = 'danger sm';
-        confirmYes.textContent = t('ob.held.leaveConfirmBtn', null, 'Confirm leave');
-        const confirmCancel = document.createElement('button');
-        confirmCancel.type = 'button';
-        confirmCancel.className = 'sm';
-        confirmCancel.textContent = t('common.cancel', null, 'Cancel');
-        confirmRow.append(confirmYes, confirmCancel);
-        confirmBox.append(confirmText, confirmRow);
-
-        const result = document.createElement('p');
-        result.className = 'small inv-held-result';
-
-        saveBtn.addEventListener('click', async () => {
-          saveBtn.disabled = true;
-          leave.disabled = true;
-          result.textContent = t(
-            'ob.held.saving',
-            null,
-            'Saving permissions and confirming cleanup…',
-          );
-          try {
-            const msg = await invoke('cmd_invite_features', {
-              inviteId: grant.invite_id,
-              features: selection(),
-              expectedRevision: grant.features_revision || 0,
-            });
-            result.textContent = msg || t('ob.held.savedOk', null, 'Permissions updated.');
-            await refreshInvitations();
-          } catch (e) {
-            result.textContent = t('ob.held.notCompleted', { err: e }, 'Not fully completed: ' + e);
-          } finally {
-            saveBtn.disabled = !grant.invite_id;
-            leave.disabled = false;
-          }
-        });
-
-        leave.addEventListener('click', () => {
-          confirmBox.hidden = false;
-        });
-        confirmCancel.addEventListener('click', () => {
-          confirmBox.hidden = true;
-          pendingLeaveHighlight = null;
-        });
-        confirmYes.addEventListener('click', async () => {
-          saveBtn.disabled = true;
-          leave.disabled = true;
-          confirmYes.disabled = true;
-          confirmCancel.disabled = true;
-          result.textContent = t('ob.held.leaving', null, 'Leaving invitation…');
-          try {
-            await invoke('cmd_leave', { inviteId: grant.invite_id || null });
-            pendingLeaveHighlight = null;
-            await refreshStatus();
-            if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
-            await refreshInvitations();
-          } catch (e) {
-            result.textContent = t('ob.held.leaveFailed', { err: e }, 'Could not leave invitation: ' + e);
-            saveBtn.disabled = !grant.invite_id;
-            leave.disabled = false;
-            confirmYes.disabled = false;
-            confirmCancel.disabled = false;
-          }
-        });
-
-        actions.append(editToggle, leave);
-        card.append(actions, confirmBox, editorWrap, result);
-        target.appendChild(card);
-      }
-      if (pendingLeaveHighlight) {
-        const el = target.querySelector
-          ? target.querySelector('[data-invite-id="' + pendingLeaveHighlight + '"]')
-          : null;
-        if (el && typeof el.scrollIntoView === 'function') {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      }
+      renderHeldList(held);
     } catch (e) {
       if (seq !== invitesSeq) return;
+      // Preserve last-good invitation cards on transient refresh failure with a
+      // non-destructive inline warning instead of wiping active cards.
+      if (lastGoodHeld && target.children && target.children.length > 0) {
+        setHeldWarn(
+          'ob.held.refreshWarn',
+          { err: e },
+          'Could not refresh invitations right now (' + e + '). Showing the last loaded list.',
+          'refresh',
+        );
+        return;
+      }
+      setHeldWarn('');
       target.replaceChildren();
       const errEl = document.createElement('p');
       errEl.className = 'error small';
@@ -578,7 +931,13 @@
     const startedAt = Date.now();
     const TIMEOUT_MS = 45_000;
 
+    let lastRenderedState = null;
+
     function render(state) {
+      lastRenderedState = state;
+      lastJoinProgressRepaint = () => {
+        if (!box.hidden && lastRenderedState) render(lastRenderedState);
+      };
       box.replaceChildren();
       const head = document.createElement('div');
       head.className = 'card-title-row';
@@ -818,13 +1177,66 @@
     return el;
   }
 
-  function showError(text) {
-    const el = resultSlot();
-    el.className = 'banner banner-error';
-    el.textContent = text;
+  function paintEnrollResult() {
+    const el = $('enroll-result');
+    if (!el) return;
+    if (!enrollResultState) {
+      el.hidden = true;
+      el.replaceChildren();
+      return;
+    }
+    if (enrollResultState.kind === 'error') {
+      const slot = resultSlot();
+      slot.className = 'banner banner-error';
+      slot.textContent = enrollResultState.key
+        ? t(enrollResultState.key, enrollResultState.params, enrollResultState.fallback)
+        : enrollResultState.text || '';
+      return;
+    }
+    if (enrollResultState.kind === 'enrolled') {
+      renderEnrolledBanner(enrollResultState.status);
+      return;
+    }
+    if (enrollResultState.kind === 'reenrolled') {
+      renderReEnrolledBanner();
+      return;
+    }
+    if (enrollResultState.kind === 'switched') {
+      const slot = resultSlot();
+      slot.className = 'banner banner-ok';
+      const head = document.createElement('strong');
+      head.textContent = t('ob.switch.switchedHead', null, 'Account switched.');
+      slot.appendChild(head);
+      if (enrollResultState.who) {
+        const p = document.createElement('p');
+        p.className = 'muted small';
+        p.style.margin = '4px 0 0';
+        p.textContent = t(
+          'ob.switch.switchedDetail',
+          { who: enrollResultState.who },
+          'Now connected as ' + enrollResultState.who + '.',
+        );
+        slot.appendChild(p);
+      }
+    }
   }
 
-  function showEnrolled(status) {
+  function showError(text) {
+    enrollResultState = { kind: 'error', key: null, text: String(text || '') };
+    paintEnrollResult();
+  }
+
+  function showErrorKey(key, params, fallback) {
+    enrollResultState = { kind: 'error', key, params: params || null, fallback: fallback || key };
+    paintEnrollResult();
+  }
+
+  function showSwitched(who) {
+    enrollResultState = { kind: 'switched', who: who || '' };
+    paintEnrollResult();
+  }
+
+  function renderEnrolledBanner(status) {
     const el = resultSlot();
     el.className = 'banner banner-ok';
 
@@ -836,8 +1248,8 @@
     const detail = document.createElement('p');
     detail.className = 'muted small';
     detail.style.margin = '4px 0 8px';
-    const agentId = status.agent_id || '?';
-    const tenantId = status.tenant_id || '?';
+    const agentId = (status && status.agent_id) || '?';
+    const tenantId = (status && status.tenant_id) || '?';
     detail.textContent = t(
       'ob.form.enrolledDetail',
       { agentId, tenantId },
@@ -884,9 +1296,14 @@
     el.appendChild(box);
   }
 
+  function showEnrolled(status) {
+    enrollResultState = { kind: 'enrolled', status: status || {} };
+    paintEnrollResult();
+  }
+
   let reauthMode = false;
 
-  function showReEnrolled() {
+  function renderReEnrolledBanner() {
     const el = resultSlot();
     el.className = 'banner banner-ok';
     const head = document.createElement('strong');
@@ -900,6 +1317,110 @@
     done.addEventListener('click', () => navigate('overview'));
     actions.appendChild(done);
     el.appendChild(actions);
+  }
+
+  function showReEnrolled() {
+    enrollResultState = { kind: 'reenrolled' };
+    paintEnrollResult();
+  }
+
+  function renderApprovalBanner(box, approval, onRepaint) {
+    if (!box) return;
+    if (!approval || (!approval.verificationUrl && !approval.userCode)) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    box.className = approval.browserOpenFailed ? 'banner banner-warn' : 'banner';
+    box.replaceChildren();
+
+    const p1 = document.createElement('p');
+    p1.textContent = approval.browserOpenFailed
+      ? t(
+          'ob.login.openFailedManual',
+          null,
+          'Could not open your browser automatically. Open this link manually to approve this device:',
+        )
+      : t('ob.login.opened', null, 'Approve this device in the browser window that just opened.');
+    box.appendChild(p1);
+
+    if (approval.verificationUrl) {
+      const link = document.createElement('code');
+      link.textContent = approval.verificationUrl;
+      link.style.wordBreak = 'break-all';
+      box.appendChild(link);
+    }
+
+    if (approval.userCode) {
+      const p2 = document.createElement('p');
+      p2.textContent = t(
+        'ob.login.showCode',
+        { code: approval.userCode },
+        'The page must show the code ' + approval.userCode + '. Waiting for approval…',
+      );
+      box.appendChild(p2);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    actions.style.marginTop = '6px';
+    if (approval.verificationUrl) {
+      const copyUrlBtn = document.createElement('button');
+      copyUrlBtn.type = 'button';
+      copyUrlBtn.className = 'sm';
+      copyUrlBtn.textContent = t('ob.login.copyUrl', null, 'Copy link');
+      copyUrlBtn.addEventListener('click', async () => {
+        const ok = window.MeshHarbor.copyText
+          ? await window.MeshHarbor.copyText(approval.verificationUrl)
+          : false;
+        approval.copyFeedback = ok
+          ? { key: 'ob.login.copiedUrl', fallback: 'Link copied.' }
+          : { key: 'ob.login.copyFailed', fallback: 'Could not copy to clipboard.' };
+        onRepaint();
+      });
+      actions.appendChild(copyUrlBtn);
+    }
+    if (approval.userCode) {
+      const copyCodeBtn = document.createElement('button');
+      copyCodeBtn.type = 'button';
+      copyCodeBtn.className = 'sm';
+      copyCodeBtn.textContent = t('ob.login.copyCode', null, 'Copy code');
+      copyCodeBtn.addEventListener('click', async () => {
+        const ok = window.MeshHarbor.copyText
+          ? await window.MeshHarbor.copyText(approval.userCode)
+          : false;
+        approval.copyFeedback = ok
+          ? { key: 'ob.login.copiedCode', fallback: 'Code copied.' }
+          : { key: 'ob.login.copyFailed', fallback: 'Could not copy to clipboard.' };
+        onRepaint();
+      });
+      actions.appendChild(copyCodeBtn);
+    }
+    if (actions.children.length) box.appendChild(actions);
+
+    if (approval.copyFeedback) {
+      const fb = document.createElement('p');
+      fb.className = 'muted small';
+      fb.style.margin = '4px 0 0';
+      fb.textContent = t(approval.copyFeedback.key, null, approval.copyFeedback.fallback);
+      box.appendChild(fb);
+    }
+  }
+
+  function paintPendingApprovals() {
+    const shared =
+      typeof window.MeshHarbor.getPendingApproval === 'function'
+        ? window.MeshHarbor.getPendingApproval()
+        : null;
+    const loginApproval =
+      localLoginApproval ||
+      (shared && shared.kind === 'sign_in' ? shared : null);
+    const switchApproval =
+      localSwitchApproval ||
+      (shared && shared.kind === 'switch' ? shared : null);
+    renderApprovalBanner($('login-pending'), loginApproval, paintPendingApprovals);
+    renderApprovalBanner($('ob-switch-pending'), switchApproval, paintPendingApprovals);
   }
 
   function applyOnboardingIntent() {
@@ -940,7 +1461,10 @@
     $('refresh-invitations').addEventListener('click', refreshInvitations);
 
     const loginBtn = $('btn-login');
+    const switchBtn = $('btn-switch-account');
+    const obSignOutBtn = $('btn-ob-signout');
     let loginWaiting = false;
+    let switchWaiting = false;
 
     function paintLoginBtn() {
       if (!loginBtn || loginBtn.disabled) return;
@@ -953,11 +1477,33 @@
       }
     }
 
-    on('status', (s) => {
-      const personal = !!(
-        s && (typeof s.personal_enrolled === 'boolean' ? s.personal_enrolled : s.enrolled)
-      );
-      const needsReauth = !!(s && s.attention && s.attention_reason !== 'rollback_failed');
+    function paintSwitchCard() {
+      const card = $('ob-switch-card');
+      const s = get ? get('status') : null;
+      const auth = get ? get('auth') : null;
+      const personal = isPersonalNow(s);
+      if (card) card.hidden = !(personal && !reauthMode);
+      const info = $('ob-switch-account-info');
+      if (info && personal) {
+        const email = auth && auth.account && auth.account.email ? auth.account.email : '';
+        const name = (s && s.device_name) || '';
+        info.textContent = email && name ? email + ' · ' + name : email || name || '';
+      }
+      if (switchBtn && !switchBtn.disabled) {
+        switchBtn.textContent = switchWaiting
+          ? t('ob.switch.cancel', null, 'Cancel switch')
+          : t('ob.switch.btn', null, 'Switch account…');
+      }
+      if (obSignOutBtn) {
+        obSignOutBtn.textContent = t('sb.account.signOut', null, 'Sign out…');
+        obSignOutBtn.disabled = switchWaiting;
+      }
+    }
+
+    function paintAuthAndStatus(s) {
+      const st = s || (get ? get('status') : null);
+      const personal = isPersonalNow(st);
+      const needsReauth = !!(st && st.attention && st.attention_reason !== 'rollback_failed');
       reauthMode = personal && needsReauth;
 
       const loginCard = $('login-card');
@@ -969,23 +1515,192 @@
       const name = $('device-name');
       if (name) {
         name.disabled = reauthMode;
-        if (personal && s.device_name && !name.matches(':focus')) {
-          name.value = s.device_name;
+        if (personal && st && st.device_name && !name.matches(':focus')) {
+          name.value = st.device_name;
         }
       }
       paintLoginBtn();
+      paintSwitchCard();
 
       const joinName = $('join-device-name');
-      if (joinName && s && s.device_name && !joinName.value) {
-        joinName.value = s.device_name;
+      if (joinName && st && st.device_name && !joinName.value) {
+        joinName.value = st.device_name;
       }
+    }
+
+    on('identityReset', () => {
+      stopProgressPoll();
+      loginOpSeq += 1;
+      activeLoginOpId = null;
+      switchOpSeq += 1;
+      activeSwitchOpId = null;
+      loginWaiting = false;
+      switchWaiting = false;
+      if (loginBtn) loginBtn.disabled = false;
+      if (switchBtn) switchBtn.disabled = false;
+      enrollResultState = null;
+      lastJoinProgressRepaint = null;
+      localLoginApproval = null;
+      localSwitchApproval = null;
+      if (!preserveReloadNoticeAcrossReset) {
+        heldReloadPendingState = null;
+        heldReloadPendingRef = null;
+        syncHeldWarnBanner();
+      }
+      const res = $('enroll-result');
+      if (res) { res.hidden = true; res.replaceChildren(); }
+      const prog = $('join-progress');
+      if (prog) { prog.hidden = true; prog.replaceChildren(); }
+      paintPendingApprovals();
+      paintAuthAndStatus();
+      void refreshInvitations();
     });
+
+    on('auth', (snap) => {
+      const snapOpId =
+        normalizeOpId(snap && snap.operation && snap.operation.op_id) ??
+        normalizeOpId(snap && snap.operation && snap.operation.id) ??
+        normalizeOpId(snap && snap.pending_op_id);
+      if (snapOpId !== null && activeLoginOpId !== null && snapOpId !== activeLoginOpId) {
+        loginOpSeq += 1;
+        activeLoginOpId = null;
+        localLoginApproval = null;
+        loginWaiting = false;
+        if (loginBtn) loginBtn.disabled = false;
+      }
+      if (snapOpId !== null && activeSwitchOpId !== null && snapOpId !== activeSwitchOpId) {
+        switchOpSeq += 1;
+        activeSwitchOpId = null;
+        localSwitchApproval = null;
+        switchWaiting = false;
+        if (switchBtn) switchBtn.disabled = false;
+      }
+      if (
+        heldReloadPendingState &&
+        !preserveReloadNoticeAcrossReset &&
+        snap &&
+        snap.reload_pending === false
+      ) {
+        const isNewer =
+          !heldReloadPendingRef ||
+          snap.auth_epoch > heldReloadPendingRef.epoch ||
+          (snap.auth_epoch === heldReloadPendingRef.epoch && snap.revision > heldReloadPendingRef.rev);
+        if (isNewer) {
+          heldReloadPendingState = null;
+          heldReloadPendingRef = null;
+          syncHeldWarnBanner();
+        }
+      }
+      paintAuthAndStatus();
+      paintPendingApprovals();
+    });
+    on('status', (s) => paintAuthAndStatus(s));
 
     on('deviceView', () => {
       // Keep live status pills on held cards fresh without rebuilding open editors.
-      const held = $('held-invitations');
-      if (!held || !held.children.length) return;
+      refreshHeldLiveBadges();
     });
+
+    if (obSignOutBtn) {
+      obSignOutBtn.addEventListener('click', () => {
+        if (window.MeshHarbor.openSignOutDialog) {
+          void window.MeshHarbor.openSignOutDialog();
+        }
+      });
+    }
+
+    if (switchBtn) {
+      switchBtn.addEventListener('click', async () => {
+        if (switchWaiting) {
+          switchBtn.disabled = true;
+          const cancelOpId =
+            normalizeOpId(activeSwitchOpId) ??
+            normalizeOpId(localSwitchApproval && localSwitchApproval.opId);
+          try { await invoke('cmd_login_cancel', cancelOpId !== null ? { opId: cancelOpId } : {}); } catch (_) {}
+          return;
+        }
+        const s = get ? get('status') : null;
+        const deviceName = (s && s.device_name) || '';
+        const mySeq = ++switchOpSeq;
+        activeSwitchOpId = null;
+        let opId = null;
+        switchBtn.disabled = true;
+        switchBtn.textContent = t('ob.login.starting', null, 'Starting…');
+        try {
+          const started = await invoke('cmd_switch_account_start', { deviceName });
+          opId = normalizeOpId(started && started.op_id);
+          if (mySeq !== switchOpSeq) {
+            if (opId !== null) void invoke('cmd_login_cancel', { opId }).catch(() => {});
+            return;
+          }
+          activeSwitchOpId = opId;
+          localSwitchApproval = {
+            opId,
+            kind: 'switch',
+            userCode: (started && started.user_code) || '',
+            verificationUrl: (started && (started.url || started.verification_url)) || '',
+            browserOpenFailed: Boolean(
+              started && (started.opened === false || started.browser_open_failed === true),
+            ),
+            copyFeedback: null,
+          };
+          paintPendingApprovals();
+          switchWaiting = true;
+          switchBtn.disabled = false;
+          paintSwitchCard();
+          const waitPayload = opId !== null ? { deviceName, opId } : { deviceName };
+          const snap = await invoke('cmd_switch_account_wait', waitPayload);
+          if (mySeq !== switchOpSeq || (opId !== null && activeSwitchOpId !== opId)) {
+            return;
+          }
+          localSwitchApproval = null;
+          activeSwitchOpId = null;
+          paintPendingApprovals();
+          const snapCandidate =
+            snap && typeof snap === 'object' && snap.snapshot && typeof snap.snapshot === 'object'
+              ? snap.snapshot
+              : snap;
+          if (
+            snapCandidate &&
+            typeof snapCandidate === 'object' &&
+            typeof snapCandidate.revision === 'number' &&
+            window.MeshHarbor.applyAuthSnapshot
+          ) {
+            window.MeshHarbor.applyAuthSnapshot(snapCandidate);
+          } else {
+            if (window.MeshHarbor.refreshAccountState) await window.MeshHarbor.refreshAccountState();
+            void refreshStatus();
+          }
+          if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
+          void refreshInvitations();
+          const who =
+            (snapCandidate && snapCandidate.account && snapCandidate.account.email) ||
+            (snapCandidate && snapCandidate.status && snapCandidate.status.device_name) ||
+            '';
+          showSwitched(who);
+        } catch (e) {
+          if (mySeq !== switchOpSeq || (opId !== null && activeSwitchOpId !== opId)) {
+            return;
+          }
+          localSwitchApproval = null;
+          activeSwitchOpId = null;
+          paintPendingApprovals();
+          if (!String(e || '').toLowerCase().includes('cancel')) {
+            showErrorKey(
+              'sb.account.switchFailed',
+              { err: e },
+              'Could not switch account: ' + e,
+            );
+          }
+        } finally {
+          if (mySeq === switchOpSeq) {
+            switchWaiting = false;
+            switchBtn.disabled = false;
+            paintSwitchCard();
+          }
+        }
+      });
+    }
 
     document.addEventListener('meshharbor:view', (ev) => {
       if (ev.detail === 'onboarding') {
@@ -1010,45 +1725,55 @@
     if (loginBtn) loginBtn.addEventListener('click', async () => {
       if (loginWaiting) {
         loginBtn.disabled = true;
-        try { await invoke('cmd_login_cancel'); } catch (_) {}
+        const cancelOpId =
+          normalizeOpId(activeLoginOpId) ??
+          normalizeOpId(localLoginApproval && localLoginApproval.opId);
+        try { await invoke('cmd_login_cancel', cancelOpId !== null ? { opId: cancelOpId } : {}); } catch (_) {}
         return;
       }
       const nameEl = $('device-name');
       const deviceName = ((nameEl && nameEl.value) || '').trim();
       if (!reauthMode && !deviceName) {
-        showError(t('ob.login.fillDeviceName', null, 'Fill in the device name first.'));
+        showErrorKey('ob.login.fillDeviceName', null, 'Fill in the device name first.');
         return;
       }
       const wasReauth = reauthMode;
-      const box = $('login-pending');
+      const mySeq = ++loginOpSeq;
+      activeLoginOpId = null;
+      let opId = null;
       loginBtn.disabled = true;
       loginBtn.textContent = t('ob.login.starting', null, 'Starting…');
       try {
         const started = await invoke('cmd_login_start', { server: '', deviceName });
-        box.hidden = false;
-        box.className = 'banner';
-        box.replaceChildren();
-        const p1 = document.createElement('p');
-        p1.textContent = started.opened
-          ? t('ob.login.opened', null, 'Approve this device in the browser window that just opened.')
-          : t('ob.login.openLink', null, 'Open this link and approve the device:');
-        box.appendChild(p1);
-        const link = document.createElement('code');
-        link.textContent = started.url;
-        link.style.wordBreak = 'break-all';
-        box.appendChild(link);
-        const p2 = document.createElement('p');
-        p2.textContent = t(
-          'ob.login.showCode',
-          { code: started.user_code },
-          'The page must show the code ' + started.user_code + '. Waiting for approval…',
-        );
-        box.appendChild(p2);
+        opId = normalizeOpId(started && started.op_id);
+        if (mySeq !== loginOpSeq) {
+          if (opId !== null) void invoke('cmd_login_cancel', { opId }).catch(() => {});
+          return;
+        }
+        activeLoginOpId = opId;
+        localLoginApproval = {
+          opId,
+          kind: 'sign_in',
+          userCode: (started && started.user_code) || '',
+          verificationUrl: (started && (started.url || started.verification_url)) || '',
+          browserOpenFailed: Boolean(
+            started && (started.opened === false || started.browser_open_failed === true),
+          ),
+          copyFeedback: null,
+        };
+        paintPendingApprovals();
         loginWaiting = true;
         loginBtn.disabled = false;
         paintLoginBtn();
-        const s = await invoke('cmd_login_wait', { deviceName });
-        box.hidden = true;
+        const waitPayload = opId !== null ? { deviceName, opId } : { deviceName };
+        const s = await invoke('cmd_login_wait', waitPayload);
+        if (mySeq !== loginOpSeq || (opId !== null && activeLoginOpId !== opId)) {
+          return;
+        }
+        localLoginApproval = null;
+        activeLoginOpId = null;
+        paintPendingApprovals();
+        if (window.MeshHarbor.refreshAccountState) await window.MeshHarbor.refreshAccountState();
         if (wasReauth) {
           showReEnrolled();
         } else {
@@ -1058,14 +1783,21 @@
         if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
         void refreshInvitations();
       } catch (e) {
-        box.hidden = true;
+        if (mySeq !== loginOpSeq || (opId !== null && activeLoginOpId !== opId)) {
+          return;
+        }
+        localLoginApproval = null;
+        activeLoginOpId = null;
+        paintPendingApprovals();
         if (!String(e).includes('sign-in cancelled')) {
-          showError(t('ob.login.failed', { err: e }, 'Sign-in failed: ' + e));
+          showErrorKey('ob.login.failed', { err: e }, 'Sign-in failed: ' + e);
         }
       } finally {
-        loginWaiting = false;
-        loginBtn.disabled = false;
-        paintLoginBtn();
+        if (mySeq === loginOpSeq) {
+          loginWaiting = false;
+          loginBtn.disabled = false;
+          paintLoginBtn();
+        }
       }
     });
 
@@ -1093,14 +1825,18 @@
       if (parsed.ambiguous) {
         showJoinFeedback(
           'warn',
-          t('ob.join.ambiguousCode', null, 'Multiple 8-digit numbers were found — paste only the invite code (like 1234-5678).'),
+          'ob.join.ambiguousCode',
+          null,
+          'Multiple 8-digit numbers were found — paste only the invite code (like 1234-5678).',
         );
         return;
       }
       if (!parsed.code) {
         showJoinFeedback(
           'error',
-          t('ob.join.badCode', null, 'An invite code is 8 digits, like 1234-5678.'),
+          'ob.join.badCode',
+          null,
+          'An invite code is 8 digits, like 1234-5678.',
         );
         return;
       }
@@ -1108,6 +1844,7 @@
       if (joinInput) joinInput.value = code;
       showJoinFeedback('', '');
       stopProgressPoll();
+      lastJoinProgressRepaint = null;
       const prog = $('join-progress');
       if (prog) prog.hidden = true;
 
@@ -1126,12 +1863,23 @@
       try {
         p = await invoke('cmd_join_preview', { code });
         if (!p.features_supported) {
-          throw new Error(
-            t('ob.join.unsupportedServer', null, 'Update the server first: it cannot enforce selected invitation features.'),
+          showJoinFeedback(
+            'error',
+            'ob.join.unsupportedServer',
+            null,
+            'Update the server first: it cannot enforce selected invitation features.',
           );
+          joinBtn.disabled = false;
+          joinBtn.textContent = t('ob.join.checkBtn', null, 'Review invitation');
+          return;
         }
       } catch (e) {
-        showJoinFeedback('error', t('ob.join.checkFailed', { err: e }, 'Could not check the code: ' + e));
+        showJoinFeedback(
+          'error',
+          'ob.join.checkFailed',
+          { err: e },
+          'Could not check the code: ' + e,
+        );
         joinBtn.disabled = false;
         joinBtn.textContent = t('ob.join.checkBtn', null, 'Review invitation');
         return;
@@ -1236,21 +1984,37 @@
           if (!window.MeshHarbor.currentView || window.MeshHarbor.currentView() === 'onboarding') {
             startJoinProgressTracker(res || {}, p);
           }
+          if (window.MeshHarbor.refreshAccountState) void window.MeshHarbor.refreshAccountState();
           void refreshStatus();
           if (window.MeshHarbor.refreshDeviceView) void window.MeshHarbor.refreshDeviceView();
           void refreshInvitations();
         } catch (e) {
           reset();
-          showJoinFeedback('error', t('ob.join.failed', { err: e }, 'Could not join: ' + e));
+          showJoinFeedback('error', 'ob.join.failed', { err: e }, 'Could not join: ' + e);
         }
       });
     });
 
     document.addEventListener('meshharbor:lang', () => {
       paintLoginBtn();
+      paintSwitchCard();
+      paintPendingApprovals();
+      paintEnrollResult();
+      paintJoinFeedback();
+      paintHeldWarn();
+      if (lastJoinProgressRepaint) lastJoinProgressRepaint();
       if (joinBtn && !joinBtn.disabled) {
         joinBtn.textContent = t('ob.join.checkBtn', null, 'Review invitation');
       }
+      if (lastGoodHeld) {
+        const held = $('held-invitations');
+        const hasOpenEditor = held && held.querySelector && held.querySelector('.inv-editor-drawer:not([hidden])');
+        const hasOpenConfirm = held && held.querySelector && held.querySelector('.inv-leave-confirm:not([hidden])');
+        if (!hasOpenEditor && !hasOpenConfirm) {
+          renderHeldList(lastGoodHeld);
+        }
+      }
+      refreshHeldLiveBadges();
       void refreshInvitations();
     });
 

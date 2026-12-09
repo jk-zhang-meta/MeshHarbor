@@ -1156,7 +1156,7 @@
         body.textContent = t(
           'gpu.empty.body',
           null,
-          'Mark any device as a GPU server in the web console (or via an enrollment token, key, or temporary invite) to see live cards here.',
+          'Mark any device as a GPU server in the web console (or via an enrollment key or temporary invite) to see live cards here.',
         );
       }
       if (resetBtn) hide(resetBtn);
@@ -1292,6 +1292,7 @@
   }
 
   function isPersonalReady() {
+    if (typeof R.isPersonalSignedIn === 'function') return Boolean(R.isPersonalSignedIn());
     const s = get ? get('status') : null;
     if (!s) return false;
     if (typeof s.personal_enrolled === 'boolean') return s.personal_enrolled;
@@ -1299,6 +1300,10 @@
   }
 
   function isAccessBlocked() {
+    const auth = get ? get('auth') : null;
+    if (auth && typeof auth.signed_in === 'boolean') {
+      return auth.phase !== 'checking' && !auth.signed_in;
+    }
     const s = get ? get('status') : null;
     if (s) {
       if (typeof s.personal_enrolled === 'boolean') return !s.personal_enrolled;
@@ -1312,10 +1317,41 @@
     st.usersSeq += 1;
     clearTimer();
     stopTickTimer();
+    if (st.copyTimer) {
+      clearTimeout(st.copyTimer);
+      st.copyTimer = null;
+    }
+    hostNodesById.clear();
     st.lastFleet = null;
     st.lastUsers = null;
+    st.prevHosts = new Map();
+    st.cardDeltas = new Map();
+    st.recentChanges = [];
+    st.lastTrackAt = 0;
+    st.lastFleetOkAt = 0;
+    st.lastUsersOkAt = 0;
+    st.fleetFailures = 0;
+    st.usersFailures = 0;
+    st.fleetNextRetryAt = 0;
+    st.usersNextRetryAt = 0;
     st.fleetError = null;
     st.usersError = null;
+    const hostsEl = $('gpu-hosts');
+    if (hostsEl) hostsEl.textContent = '';
+    const usersTbody = $('gpu-users-tbody');
+    if (usersTbody) usersTbody.textContent = '';
+    hide($('gpu-users-table'));
+    hide($('gpu-changes'));
+    const changesList = $('gpu-changes-list');
+    if (changesList) changesList.textContent = '';
+    hide($('gpu-error'));
+    const errMsg = $('gpu-error-msg');
+    if (errMsg) errMsg.textContent = '';
+    hide($('gpu-copy-toast'));
+    hide($('gpu-empty'));
+    renderSummary(null);
+    const updated = $('gpu-updated');
+    if (updated) updated.textContent = '';
   }
 
   let lastAccessReady = false;
@@ -1382,6 +1418,7 @@
   async function fetchFleet(forceWait) {
     if (!isPersonalReady()) return;
     const seq = ++st.fleetSeq;
+    const epoch = get ? get('authEpoch') : 0;
     try {
       const page = await invoke('cmd_gpu_fleet', {
         org: '',
@@ -1390,7 +1427,7 @@
         hosts: [],
         intervalMs: st.live ? st.cadenceMs : null,
       });
-      if (seq !== st.fleetSeq || !isPersonalReady()) return;
+      if (seq !== st.fleetSeq || !isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
       trackFleetChanges(page);
       st.lastFleet = page;
       st.lastFleetOkAt = Date.now();
@@ -1402,24 +1439,25 @@
       renderFleet();
       updateTimestamp();
     } catch (err) {
-      if (seq !== st.fleetSeq || !isPersonalReady()) return;
+      if (seq !== st.fleetSeq || !isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
       st.fleetFailures += 1;
       st.fleetError = t('gpu.loadError', { err: parseErr(err) }, 'GPU telemetry unavailable: ' + parseErr(err));
       renderErrorBanner();
     } finally {
-      if (seq === st.fleetSeq) scheduleNext();
+      if (seq === st.fleetSeq && (!get || get('authEpoch') === epoch)) scheduleNext();
     }
   }
 
   async function fetchUsers() {
     if (!isPersonalReady()) return;
     const seq = ++st.usersSeq;
+    const epoch = get ? get('authEpoch') : 0;
     try {
       const page = await invoke('cmd_gpu_users', {
         org: '',
         range: st.userRange,
       });
-      if (seq !== st.usersSeq || !isPersonalReady()) return;
+      if (seq !== st.usersSeq || !isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
       st.lastUsers = page;
       st.lastUsersOkAt = Date.now();
       st.usersFailures = 0;
@@ -1429,12 +1467,12 @@
       renderUsers();
       updateTimestamp();
     } catch (err) {
-      if (seq !== st.usersSeq || !isPersonalReady()) return;
+      if (seq !== st.usersSeq || !isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
       st.usersFailures += 1;
       st.usersError = t('gpu.loadError', { err: parseErr(err) }, 'GPU usage unavailable: ' + parseErr(err));
       renderErrorBanner();
     } finally {
-      if (seq === st.usersSeq) scheduleNext();
+      if (seq === st.usersSeq && (!get || get('authEpoch') === epoch)) scheduleNext();
     }
   }
 
@@ -1583,6 +1621,11 @@
     if (signInOwnBtn) signInOwnBtn.addEventListener('click', () => navigate('onboarding'));
 
     if (on) {
+      on('identityReset', () => {
+        lastAccessReady = false;
+        stopPollingAndClear();
+      });
+      on('auth', () => syncAccessGate(true));
       on('status', () => syncAccessGate(true));
       on('deviceView', () => syncAccessGate(true));
     }

@@ -103,9 +103,46 @@ const oauthProviders = [
   { name: 'google', label: 'Google', icon: 'mdi-google', color: '#DB4437' },
 ]
 
+function sanitizeRedirect(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || !trimmed.startsWith('/')) return null
+  if (trimmed.startsWith('//') || trimmed.includes('\\')) return null
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const pathOnly = trimmed.split(/[?#]/, 1)[0]
+  if (pathOnly.includes(':')) return null
+  try {
+    const resolved = new URL(trimmed, 'https://meshharbor.local')
+    if (resolved.origin !== 'https://meshharbor.local') return null
+    return resolved.pathname + resolved.search + resolved.hash
+  } catch {
+    return null
+  }
+}
+
+function resolveRedirectTarget(): string | null {
+  const q = Array.isArray(route.query.redirect) ? route.query.redirect[0] : route.query.redirect
+  const fromQuery = sanitizeRedirect(q)
+  if (fromQuery) return fromQuery
+  try {
+    return sanitizeRedirect(sessionStorage.getItem('pending_redirect'))
+  } catch {
+    return null
+  }
+}
+
 function oauthLogin(provider: string) {
+  const target = resolveRedirectTarget()
+  if (target) {
+    try {
+      sessionStorage.setItem('pending_redirect', target)
+    } catch {
+      // Server CSRF-bound OAuth redirect carries the return target when storage is unavailable.
+    }
+  }
   markDeviceLoginOAuthRedirect()
-  window.location.href = appPath(`/api/oauth/${provider}`)
+  const base = appPath(`/api/oauth/${provider}`)
+  window.location.href = target ? `${base}?redirect=${encodeURIComponent(target)}` : base
 }
 
 async function handleLogin() {
@@ -114,19 +151,28 @@ async function handleLogin() {
   try {
     await auth.login(email.value, password.value)
     ws.connect()
-    const pendingInvite = (route.query.invite as string) || sessionStorage.getItem('pending_invite_code')
-    const pendingRedirect = sessionStorage.getItem('pending_redirect')
+    let storedInvite: string | null = null
+    try {
+      storedInvite = sessionStorage.getItem('pending_invite_code')
+    } catch {
+      storedInvite = null
+    }
+    const pendingInvite = (route.query.invite as string) || storedInvite
+    const target = resolveRedirectTarget()
     if (pendingInvite) {
-      sessionStorage.removeItem('pending_invite_code')
+      try {
+        sessionStorage.removeItem('pending_invite_code')
+      } catch {
+        // ignore storage errors
+      }
       router.push({ name: 'invite', params: { code: pendingInvite } })
-    } else if (
-      pendingRedirect &&
-      pendingRedirect.startsWith('/') &&
-      !pendingRedirect.startsWith('//') &&
-      !pendingRedirect.startsWith('/\\')
-    ) {
-      sessionStorage.removeItem('pending_redirect')
-      router.push(pendingRedirect)
+    } else if (target) {
+      try {
+        sessionStorage.removeItem('pending_redirect')
+      } catch {
+        // ignore storage errors
+      }
+      router.push(target)
     } else {
       router.push({ name: 'dashboard' })
     }
