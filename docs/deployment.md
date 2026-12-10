@@ -228,28 +228,63 @@ also settings — see `crates/config/src/settings.rs` for the full surface.
 
 ### Rotating the JWT secret
 
-One secret signs six audiences (access, refresh, agent-enrollment, agent,
-tunnel-enrollment, tunnel-client). Changing it used to invalidate every live
-token at once — including every enrolled agent's **one-year** token, i.e. a
-fleet-wide re-enrollment by hand. `previous_secrets` makes it a rolling change:
+One secret signs the access, refresh, agent-enrollment, agent,
+tunnel-enrollment, tunnel-client and agent-service audiences. Changing it used
+to invalidate every live token at once — including every enrolled agent's
+token, i.e. a fleet-wide re-enrollment by hand. `previous_secrets` makes it a rolling change:
 
 ```bash
-# 1. Both verify; only the new one signs. Restart/roll the pods.
+# <kept> = every key already in PREVIOUS_SECRETS that still verifies a live
+# credential (an earlier rotation's device tokens). Never replace the list:
+# add to it, and remove only the key being retired.
+
+# 0. Several replicas: stage the new key as a VERIFIER first and roll every
+#    one. Nothing signs with it yet, so a replica still on the old config
+#    never meets a token it cannot check. (One replica: skip to step 1.)
+#    Startup log: verify_keys rises by one, signing_kid unchanged.
+MESHHARBOR__JWT__SECRET=<old>
+MESHHARBOR__JWT__PREVIOUS_SECRETS=<new>,<kept>
+
+# 1. Switch the signer; the old key stays a verifier. Roll the pods.
+#    Startup log: signing_kid changes; verify_keys unchanged after a step 0,
+#    up by one on a single replica that skipped it.
 MESHHARBOR__JWT__SECRET=<new>
-MESHHARBOR__JWT__PREVIOUS_SECRETS=<old>
+MESHHARBOR__JWT__PREVIOUS_SECRETS=<old>,<kept>
 
-# 2. Wait out the longest TTL still in flight, or re-issue ahead of it:
-#    access 7 d · refresh 30 d · agent + tunnel-client 1 YEAR.
-#    Agent tokens are re-minted on re-enrollment; there is no bulk re-issue yet,
-#    so in practice step 3 waits a year unless you re-enroll.
+# 2. Move every credential class still signed by <old> onto <new>:
+#    access + refresh: wait out the LONGEST jwt.access_token_ttl_secs and
+#      jwt.refresh_token_ttl_secs in force while <old> was signing (defaults
+#      7 d and 365 d), counted from when the last replica stopped signing
+#      with it, plus the 60 s verification leeway and any replica clock
+#      skew. Shortening a TTL later does not shorten tokens already minted.
+#    agent + tunnel-client: NO EXPIRY by default (rc.agent_token_ttl_secs = 0),
+#      never due on a schedule, so waiting moves none of them. Re-enrollment
+#      re-mints one; there is no bulk re-issue yet. A finite one (one year,
+#      minted by 0.6.0 or earlier) renews 180 d early, onto <new>.
+#    a device's SYSTEM service credential (FR-94, AgentService): 365 d, renewed
+#      by the service under its anchor; it moves at its renewal, or re-anchor.
+#    reusable (ephemeral) enrollment keys (FR-51): valid until their own
+#      expires_at; revoke and re-issue them, or wait them out.
+#    one-shot enrollment tokens: at most 10 min (pushed joins: 2 min).
 
-# 3. Drop the old key. Only now is the old secret actually powerless.
-MESHHARBOR__JWT__PREVIOUS_SECRETS=
+# 3. Remove <old> ONLY after every class above is on <new> (moved, expired or
+#    revoked; an expiry counts only after the 60 s verification leeway and
+#    any replica clock skew). Only now is the old secret actually powerless. Removing it
+#    earlier strands whatever still holds an old token: its connect is
+#    refused, and its renewal, verified with the same keys, is refused too, so
+#    it needs re-enrollment by hand. <kept> stays until its own step 3.
+MESHHARBOR__JWT__PREVIOUS_SECRETS=<kept>
 ```
 
+⚠️ Step 1 also changes what is derived from the CURRENT secret alone, with no
+`previous_secrets` fallback: outstanding device invite codes stop matching
+(`device_invite.rs` `code_hash`: re-issue them), and every gateway's
+management-entry key changes (`management_path.rs`).
+
 Startup logs `jwt: signing key signing_kid=… verify_keys=N`. A correct rotation
-reads as **`verify_keys` 1 → 2 with a changed `signing_kid`**; a changed
-`signing_kid` with `verify_keys=1` is the flag day — every live token just died.
+reads as **`verify_keys` rising by one no later than `signing_kid` changes**
+(at step 0; on a single replica both at step 1); a changed `signing_kid` with
+`verify_keys=1` is the flag day — every live token just died.
 
 ⚠️ **This is not revocation.** Until step 3, tokens signed with the old secret
 are still accepted, so a *leaked* secret is not contained by step 1 alone. What

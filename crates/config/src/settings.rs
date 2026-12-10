@@ -1513,10 +1513,16 @@ pub struct JwtSettings {
     /// rotation gets deferred. A control nobody can afford to use is not a
     /// control.
     ///
-    /// Rotation: move the current value here, set `secret` to the new one,
-    /// deploy. Both verify; only the new one signs. Drop this once the longest
-    /// TTL still in flight has expired (an agent token: a year, unless they are
-    /// re-issued first).
+    /// Rotation: add the current value here (keep any earlier key that still
+    /// verifies a live credential), set `secret` to the new one, deploy. All
+    /// verify; only the new one signs (several replicas: stage the new key
+    /// here first, docs/deployment.md "Rotating the JWT secret"). Remove the
+    /// old one only once every credential class it signed has moved.
+    /// Agent and tunnel-client tokens carry no `exp` by default
+    /// (`rc.agent_token_ttl_secs = 0`) and are never due for renewal, so for
+    /// them that means re-enrollment: dropping it earlier strands every device
+    /// still on an old token (its renewal is verified with the same keys and
+    /// refused too).
     ///
     /// ⚠️ `String`, not `Vec<String>`, on purpose: this crate feeds
     /// `Environment` sources straight into serde, and a scalar env var
