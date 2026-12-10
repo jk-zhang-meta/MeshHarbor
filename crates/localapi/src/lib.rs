@@ -1850,6 +1850,11 @@ pub struct LocalProfileSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_ip: Option<String>,
     pub credential_state: String,
+    /// The account the profile was signed in as (the manifest's `subject_id`).
+    /// The desktop restores a cleared session binding only for this account.
+    /// Absent from a daemon older than 0.6.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
     pub last_used_at_ms: u64,
     #[serde(default)]
     pub has_saved_credentials: bool,
@@ -1866,6 +1871,9 @@ pub struct ProfileListView {
     pub generation: u64,
     #[serde(default)]
     pub profiles: Vec<LocalProfileSummary>,
+    /// See [`Response::ProfileList`]'s `transition_pending`.
+    #[serde(default)]
+    pub transition_pending: bool,
 }
 
 /// Answer to [`Request::ProfileSwitch`].
@@ -2395,6 +2403,11 @@ pub enum Response {
         generation: u64,
         #[serde(default)]
         profiles: Vec<LocalProfileSummary>,
+        /// A profile switch is recorded but not yet committed: the listed
+        /// active profile is on its way out. Absent from a daemon older
+        /// than 0.6.1 (reads as `false`).
+        #[serde(default)]
+        transition_pending: bool,
     },
     /// Answer to [`Request::ProfileSwitch`].
     ProfileSwitched {
@@ -6182,10 +6195,12 @@ impl Client {
                 active_profile_id,
                 generation,
                 profiles,
+                transition_pending,
             } => Ok(ProfileListView {
                 active_profile_id,
                 generation,
                 profiles,
+                transition_pending,
             }),
             other => Err(unexpected_response(other)),
         }
@@ -10419,6 +10434,21 @@ mod tests {
 }
 
 #[cfg(test)]
+mod profile_summary_wire_tests {
+    use super::LocalProfileSummary;
+
+    /// A daemon older than 0.6.1 sends no `subject_id`: it reads as `None`,
+    /// which the desktop treats as "do not restore a session binding".
+    #[test]
+    fn a_summary_without_subject_reads_as_none() {
+        let old = r#"{"profile_id":"p","label":"l","tenant_id":"t","server_url":"https://x","credential_state":"active","last_used_at_ms":1}"#;
+        let s: LocalProfileSummary = serde_json::from_str(old).unwrap();
+        assert_eq!(s.subject_id, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("subject_id"));
+    }
+}
+
+#[cfg(test)]
 mod personal_system_status_tests {
     use super::*;
 
@@ -10707,10 +10737,12 @@ mod personal_system_status_tests {
                         device_name: Some("devbox".into()),
                         overlay_ip: Some("100.64.0.10".into()),
                         credential_state: "active".into(),
+                        subject_id: Some("65f0000000000000000000aa".into()),
                         last_used_at_ms: 1_700_000_000_000,
                         has_saved_credentials: true,
                         active: true,
                     }],
+                    transition_pending: false,
                 }
             }
             async fn profile_switch(
@@ -10770,6 +10802,10 @@ mod personal_system_status_tests {
         assert_eq!(list.active_profile_id.as_deref(), Some("prof-1"));
         assert_eq!(list.generation, 4);
         assert_eq!(list.profiles.len(), 1);
+        assert_eq!(
+            list.profiles[0].subject_id.as_deref(),
+            Some("65f0000000000000000000aa")
+        );
         let psw = pclient.profile_switch("prof-2", Some(4)).await.unwrap();
         assert_eq!(
             psw,

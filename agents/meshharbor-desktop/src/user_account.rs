@@ -59,6 +59,15 @@ static PROFILE_BINDINGS: LazyLock<Mutex<Option<HashMap<String, VaultProfileBindi
     LazyLock::new(|| Mutex::new(None));
 static SESSION_OP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Waits until no use of the saved session is under way. A profile switch or
+/// sign-out calls it right after marking itself applying: every use runs
+/// under `SESSION_OP` (a restore is checked again, and a Connect hands the
+/// session off, before it is released), so a restore either completes before
+/// the transition reaches the daemon or starts after the mark and declines.
+pub(crate) async fn drain_session_users() {
+    drop(SESSION_OP.lock().await);
+}
+
 const REMOTE_REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn normalize_server(server: &str) -> String {
@@ -249,6 +258,319 @@ fn resolve_active_profile_id(server: &str, expected_device_id: Option<&str>) -> 
                     == Some(dev.as_str())
         })
         .map(|(pid, _)| pid.clone())
+}
+
+/// The daemon's account of its active profile (`commands::active_profile_facts`):
+/// the only source a cleared server-level binding may be restored from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActiveProfileFacts {
+    pub profile_id: String,
+    pub server_url: String,
+    pub node_id: Option<String>,
+    /// As the daemon sent it, NOT normalized: anything but `active`, an
+    /// unknown or empty state included, refuses a restore.
+    pub credential_state: String,
+    /// The account the profile was signed in as (the manifest's `subject_id`).
+    /// `None` from a daemon that does not report it refuses a restore.
+    pub subject_id: Option<String>,
+    /// The profile manifest's generation; a committed switch or sign-out
+    /// advances it.
+    pub generation: u64,
+    /// A switch is recorded but not committed: the listed active profile is
+    /// on its way out, so nothing is restored from it.
+    pub transition_pending: bool,
+}
+
+fn same_server(a: &str, b: &str) -> bool {
+    let a = meshharbor_node_core::profiles::canonicalize_server_url(a);
+    !a.is_empty() && a == meshharbor_node_core::profiles::canonicalize_server_url(b)
+}
+
+/// The server-level binding to restore into an EMPTY slot, or `None`.
+///
+/// `deactivate_active_session` clears every server-level binding when the tray
+/// reads an identity change, and up to 0.6.0 a daemon that was only unreachable
+/// for a moment (an MSI upgrade, "Apply now", a crash) read as one. Nothing
+/// rebound it when the same enrollment came back, so every use of the saved
+/// session, Connect included, failed closed with "belongs to a different
+/// account". The tray no longer clears on an outage
+/// (`commands::notify_external_auth_change`); this heals a slot already
+/// emptied, and one any other path empties.
+///
+/// Restores only what the daemon itself names:
+/// - the slot is empty. A present binding, matching or not, is never replaced:
+///   a request still carrying the previous identity must keep failing;
+/// - the active device id is known;
+/// - the daemon's ACTIVE profile is exactly `active`, on this server, on this
+///   device, with no switch pending. Two accounts can share one enrollment
+///   (a user sign-in does not re-enroll), so "a profile saved on this device"
+///   is not enough;
+/// - that profile's own saved binding names this server, this device and the
+///   user the daemon records as the profile's account (`subject_id`).
+///
+/// The caller reads that profile's own vault slot, checks its user against the
+/// binding's, and hands the session out only after it proved valid; the
+/// binding is never written back ([`refreshed_io`]).
+fn restorable_binding(
+    current: Option<&VaultSessionBinding>,
+    active: Option<&ActiveProfileFacts>,
+    profiles: &HashMap<String, VaultProfileBinding>,
+    server: &str,
+    expected_device_id: Option<&str>,
+) -> Option<VaultSessionBinding> {
+    if current.is_some() {
+        return None;
+    }
+    let dev = normalize_device_id(expected_device_id)?;
+    let active = active?;
+    let pid = active.profile_id.trim();
+    if pid.is_empty()
+        || active.transition_pending
+        || active.credential_state != "active"
+        || !same_server(&active.server_url, server)
+        || normalize_device_id(active.node_id.as_deref()).as_deref() != Some(dev.as_str())
+    {
+        return None;
+    }
+    let saved = profiles.get(pid)?;
+    let user = saved.bound_user_id.trim();
+    if !same_server(&saved.server, server)
+        || normalize_device_id(saved.bound_device_id.as_deref()).as_deref() != Some(dev.as_str())
+        || user.is_empty()
+        || active.subject_id.as_deref().map(str::trim) != Some(user)
+    {
+        return None;
+    }
+    Some(VaultSessionBinding {
+        bound_device_id: Some(dev),
+        bound_user_id: saved.bound_user_id.clone(),
+        bound_profile_id: Some(pid.to_string()),
+    })
+}
+
+/// The binding a use of the saved session is checked against.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Selection {
+    binding: Option<VaultSessionBinding>,
+    /// `Some((generation, epoch))` when `binding` is a restore: the daemon's
+    /// profile generation it was read at, and the desktop's auth epoch read
+    /// BEFORE the daemon was asked.
+    restored_at: Option<(u64, u64)>,
+}
+
+impl Selection {
+    fn restored(&self) -> bool {
+        self.restored_at.is_some()
+    }
+}
+
+/// The stored binding, else one [`restorable_binding`] allows. The daemon is
+/// asked only when the slot is empty and the active device is known.
+async fn session_binding_with<ActFut>(
+    current: Option<VaultSessionBinding>,
+    server: &str,
+    expected_device_id: Option<&str>,
+    auth_epoch: u64,
+    fetch_active: impl FnOnce() -> ActFut,
+    saved_profiles: impl FnOnce() -> HashMap<String, VaultProfileBinding>,
+) -> Selection
+where
+    ActFut: Future<Output = Option<ActiveProfileFacts>>,
+{
+    if current.is_some() || normalize_device_id(expected_device_id).is_none() {
+        return Selection {
+            binding: current,
+            restored_at: None,
+        };
+    }
+    let active = fetch_active().await;
+    let profiles = saved_profiles();
+    match (
+        restorable_binding(None, active.as_ref(), &profiles, server, expected_device_id),
+        active,
+    ) {
+        (Some(restored), Some(active)) => Selection {
+            binding: Some(restored),
+            restored_at: Some((active.generation, auth_epoch)),
+        },
+        _ => Selection::default(),
+    }
+}
+
+/// How long a restore waits for the daemon's profile list. It runs under
+/// `SESSION_OP`, and a LocalAPI request has no deadline of its own.
+const PROFILE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What a use of the saved session reads and writes beyond its arguments.
+/// Production is [`LiveIo`]; the tests inject a fake, so the restore path is
+/// exercised as `prepare` and Connect run it.
+trait SessionIo: Sync {
+    fn auth_epoch(&self) -> u64;
+    /// A switch or sign-out started on this desktop is applying.
+    fn transition_applying(&self) -> bool;
+    fn current_binding(&self, server: &str) -> Option<VaultSessionBinding>;
+    fn active_profile(&self) -> impl Future<Output = Option<ActiveProfileFacts>> + Send;
+    fn saved_profiles(&self) -> HashMap<String, VaultProfileBinding>;
+    fn resolve_profile(&self, server: &str, expected_device_id: Option<&str>) -> Option<String>;
+    fn clear_bindings(&self, server: &str, profile_id: Option<&str>);
+    fn load_vault(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+        allow_legacy: bool,
+    ) -> impl Future<Output = Result<Option<SavedSession>, String>> + Send;
+    fn save_vault(
+        &self,
+        stored: SavedSession,
+        profile_id: Option<String>,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    fn delete_vault(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    fn refresh(
+        &self,
+        server: String,
+        refresh_token: String,
+    ) -> impl Future<Output = anyhow::Result<NativeSession>> + Send;
+}
+
+struct LiveIo;
+
+impl SessionIo for LiveIo {
+    fn auth_epoch(&self) -> u64 {
+        crate::commands::current_auth_epoch()
+    }
+
+    fn transition_applying(&self) -> bool {
+        crate::commands::auth_transition_applying()
+    }
+
+    fn current_binding(&self, server: &str) -> Option<VaultSessionBinding> {
+        get_binding(server)
+    }
+
+    async fn active_profile(&self) -> Option<ActiveProfileFacts> {
+        tokio::time::timeout(
+            PROFILE_LOOKUP_TIMEOUT,
+            crate::commands::active_profile_facts(),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn saved_profiles(&self) -> HashMap<String, VaultProfileBinding> {
+        let mut guard = PROFILE_BINDINGS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(load_profile_bindings_from_disk)
+            .clone()
+    }
+
+    fn resolve_profile(&self, server: &str, expected_device_id: Option<&str>) -> Option<String> {
+        resolve_active_profile_id(server, expected_device_id)
+    }
+
+    fn clear_bindings(&self, server: &str, profile_id: Option<&str>) {
+        set_binding(server, None);
+        if let Some(pid) = profile_id {
+            set_profile_binding(pid, None);
+        }
+    }
+
+    async fn load_vault(
+        &self,
+        scope: String,
+        profile_id: Option<String>,
+        allow_legacy: bool,
+    ) -> Result<Option<SavedSession>, String> {
+        tokio::task::spawn_blocking(move || {
+            load_vault_for_scope_sync(&scope, profile_id.as_deref(), allow_legacy)
+        })
+        .await
+        .map_err(|_| "OS credential read task failed".to_string())?
+        .map_err(|e| e.to_string())
+    }
+
+    async fn save_vault(
+        &self,
+        stored: SavedSession,
+        profile_id: Option<String>,
+    ) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || match profile_id.as_deref() {
+            Some(pid) => vault::save_for_profile(&stored.server, pid, &stored),
+            None => vault::save(&stored),
+        })
+        .await
+        .map_err(|_| "OS credential update task failed".to_string())?
+        .map_err(|_| "Cannot persist the refreshed user session in the OS vault".to_string())
+    }
+
+    async fn delete_vault(&self, scope: String, profile_id: Option<String>) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || match profile_id.as_deref() {
+            Some(pid) => vault::clear_for_profile(&scope, pid),
+            None => vault::delete(&scope),
+        })
+        .await
+        .map_err(|_| "OS credential removal task failed".to_string())?
+        .map_err(|e| e.to_string())
+    }
+
+    async fn refresh(
+        &self,
+        server: String,
+        refresh_token: String,
+    ) -> anyhow::Result<NativeSession> {
+        user_session::refresh(&server, &refresh_token).await
+    }
+}
+
+async fn session_binding(
+    io: &impl SessionIo,
+    server: &str,
+    expected_device_id: Option<&str>,
+) -> Selection {
+    let auth_epoch = io.auth_epoch();
+    let current = io.current_binding(server);
+    if current.is_none() && io.transition_applying() {
+        return Selection::default();
+    }
+    session_binding_with(
+        current,
+        server,
+        expected_device_id,
+        auth_epoch,
+        || io.active_profile(),
+        || io.saved_profiles(),
+    )
+    .await
+}
+
+/// A restore decided before the refresh still holds after it: read again, the
+/// daemon yields the very same binding into a still-empty slot, at the same
+/// profile generation (no switch or sign-out committed meanwhile, none
+/// pending now), and the desktop's auth epoch has not moved.
+fn still_restorable(decided: &Selection, again: &Selection) -> bool {
+    decided.restored() && again == decided
+}
+
+/// The vault slot a session use reads: a restored binding's own profile, else
+/// the existing resolution.
+fn profile_for_use(
+    io: &impl SessionIo,
+    selection: &Selection,
+    server: &str,
+    expected_device_id: Option<&str>,
+) -> Option<String> {
+    if selection.restored() {
+        selection
+            .binding
+            .as_ref()
+            .and_then(|b| b.bound_profile_id.clone())
+    } else {
+        io.resolve_profile(server, expected_device_id)
+    }
 }
 
 fn load_vault_for_scope_sync(
@@ -506,26 +828,38 @@ async fn load_cached_identity_with<LoadFut, RefFut>(
 
 pub async fn load_cached_identity(server: String, expected_device_id: Option<String>) {
     let _operation = SESSION_OP.lock().await;
-    let binding = get_binding(&server);
-    let resolved_profile_id = resolve_active_profile_id(&server, expected_device_id.as_deref());
-    let allow_legacy = binding
+    let io = LiveIo;
+    // ONE selection for the peek and the refresh after it; a restore is
+    // checked again by `refreshed_io` and never written back.
+    let selection = session_binding(&io, &server, expected_device_id.as_deref()).await;
+    let resolved_profile_id =
+        profile_for_use(&io, &selection, &server, expected_device_id.as_deref());
+    let allow_legacy = selection
+        .binding
         .as_ref()
         .is_none_or(|b| b.bound_profile_id.is_none());
     let expected_for_refresh = expected_device_id.clone();
+    let for_refresh = selection.clone();
     load_cached_identity_with(
         &BADGE,
         &server,
         expected_device_id.as_deref(),
-        binding,
+        selection.binding,
         move |scope| async move {
-            tokio::task::spawn_blocking(move || {
-                load_vault_for_scope_sync(&scope, resolved_profile_id.as_deref(), allow_legacy)
-            })
-            .await
-            .map_err(|_| "OS credential read task failed".to_string())?
-            .map_err(|e| e.to_string())
+            LiveIo
+                .load_vault(scope, resolved_profile_id, allow_legacy)
+                .await
         },
-        move |srv| async move { refreshed(&srv, expected_for_refresh.as_deref()).await },
+        move |srv| async move {
+            refreshed_io(
+                &LiveIo,
+                &BADGE,
+                &srv,
+                expected_for_refresh.as_deref(),
+                Some(for_refresh),
+            )
+            .await
+        },
     )
     .await;
 }
@@ -731,74 +1065,116 @@ where
             set_badge(badge_state, &norm, Some(&session.user), bound_device_id, true);
             Ok(session)
         }
-        Err(error) => {
-            if error
-                .downcast_ref::<user_session::SessionDenied>()
-                .is_some()
-            {
+        Err(error) => match error.downcast_ref::<user_session::SessionDenied>() {
+            // The refresh token is invalid or revoked: the saved session is gone.
+            Some(user_session::SessionDenied(401)) => {
                 clear_binding_fn(&norm);
                 set_badge(badge_state, &norm, None, None, false);
                 let _ = delete_vault(norm).await;
-            } else {
-                set_badge(badge_state, &norm, Some(&saved.user), bound_device_id, false);
+                Err(error.to_string())
             }
-            Err(error.to_string())
-        }
+            // A 403 is an answer, not an expired credential (CLAUDE.md): the
+            // account may not be used right now (approval pending, account
+            // unavailable). The session and its bindings stay, so it works
+            // again once the refusal is lifted.
+            Some(user_session::SessionDenied(status)) => {
+                set_badge(
+                    badge_state,
+                    &norm,
+                    Some(&saved.user),
+                    bound_device_id,
+                    false,
+                );
+                Err(format!(
+                    "The account server refused this account (HTTP {status}); it stays signed in here. Ask the organization's administrator."
+                ))
+            }
+            None => {
+                set_badge(
+                    badge_state,
+                    &norm,
+                    Some(&saved.user),
+                    bound_device_id,
+                    false,
+                );
+                Err(error.to_string())
+            }
+        },
     }
 }
 
-async fn refreshed(server: &str, expected_device_id: Option<&str>) -> Result<NativeSession, String> {
-    let binding = get_binding(server);
-    let resolved_profile_id = resolve_active_profile_id(server, expected_device_id);
+async fn refreshed(
+    server: &str,
+    expected_device_id: Option<&str>,
+) -> Result<NativeSession, String> {
+    refreshed_io(&LiveIo, &BADGE, server, expected_device_id, None).await
+}
+
+/// [`refreshed_with`] on the binding [`session_binding`] selects (or the
+/// caller already selected), deriving a cleared one from the daemon's active
+/// profile: that profile's own vault slot, no legacy fallback, handed out only
+/// once the refreshed session proved to be its user and the daemon, asked
+/// again, still names the same profile.
+///
+/// A derived binding is NOT written back. The slot stays empty, so every use
+/// asks the daemon afresh: a switch made from outside this desktop right after
+/// the daemon's last answer can mislead that one use (as it can a use of a
+/// present binding), but it can never leave a stored choice behind for the
+/// uses after it.
+async fn refreshed_io(
+    io: &impl SessionIo,
+    badge_state: &Mutex<Badge>,
+    server: &str,
+    expected_device_id: Option<&str>,
+    selected: Option<Selection>,
+) -> Result<NativeSession, String> {
+    let selection = match selected {
+        Some(selection) => selection,
+        None => session_binding(io, server, expected_device_id).await,
+    };
+    let resolved_profile_id = profile_for_use(io, &selection, server, expected_device_id);
+    let binding = selection.binding.clone();
+    let derived = binding.clone().filter(|_| selection.restored());
     let allow_legacy = binding
         .as_ref()
         .is_none_or(|b| b.bound_profile_id.is_none());
-    let pid_for_clear_binding = resolved_profile_id.clone();
-    let pid_for_load = resolved_profile_id.clone();
-    let pid_for_save = resolved_profile_id.clone();
-    let pid_for_delete = resolved_profile_id;
-    refreshed_with(
-        &BADGE,
+    let pid = resolved_profile_id;
+    let result = refreshed_with(
+        badge_state,
         server,
         expected_device_id,
         binding,
-        move |srv| {
-            set_binding(srv, None);
-            if let Some(pid) = pid_for_clear_binding.as_deref() {
-                set_profile_binding(pid, None);
-            }
-        },
-        move |scope| async move {
-            tokio::task::spawn_blocking(move || {
-                load_vault_for_scope_sync(&scope, pid_for_load.as_deref(), allow_legacy)
-            })
-            .await
-            .map_err(|_| "OS credential read task failed".to_string())?
-            .map_err(|_| {
-                "Cannot read the OS credential store; unlock it and sign in again".to_string()
-            })
-        },
-        |srv, token| async move { user_session::refresh(&srv, &token).await },
-        move |stored| async move {
-            tokio::task::spawn_blocking(move || match pid_for_save.as_deref() {
-                Some(pid) => vault::save_for_profile(&stored.server, pid, &stored),
-                None => vault::save(&stored),
-            })
-            .await
-            .map_err(|_| "OS credential update task failed".to_string())?
-            .map_err(|_| "Cannot persist the refreshed user session in the OS vault".to_string())
-        },
-        move |scope| async move {
-            tokio::task::spawn_blocking(move || match pid_for_delete.as_deref() {
-                Some(pid) => vault::clear_for_profile(&scope, pid),
-                None => vault::delete(&scope),
-            })
-            .await
-            .map_err(|_| "OS credential removal task failed".to_string())?
-            .map_err(|e| e.to_string())
-        },
+        |srv| io.clear_bindings(srv, pid.as_deref()),
+        |scope| io.load_vault(scope, pid.clone(), allow_legacy),
+        |srv, token| io.refresh(srv, token),
+        |stored| io.save_vault(stored, pid.clone()),
+        |scope| io.delete_vault(scope, pid.clone()),
     )
-    .await
+    .await;
+    if let (Ok(session), Some(binding)) = (&result, derived) {
+        // Read the daemon's active profile again: a switch or sign-out made
+        // or begun while the refresh was in flight (`mh`, the tray, another
+        // process) must not bind the account that was active before it.
+        let again = session_binding(io, server, expected_device_id).await;
+        if session.user.id != binding.bound_user_id
+            || !still_restorable(&selection, &again)
+            || io.transition_applying()
+        {
+            tracing::warn!(
+                server = %normalize_server(server),
+                profile_id = ?binding.bound_profile_id,
+                "desktop session not derived: the daemon's active profile changed during the refresh"
+            );
+            set_badge(badge_state, &normalize_server(server), None, None, false);
+            return Err("Stored desktop session belongs to a different account or device enrollment; sign in again.".into());
+        }
+        tracing::info!(
+            server = %normalize_server(server),
+            profile_id = ?binding.bound_profile_id,
+            "desktop session derived from the daemon's active profile"
+        );
+    }
+    result
 }
 
 pub async fn prepare(
@@ -869,10 +1245,18 @@ pub async fn mint_promotion_token(
     tenant_id: &str,
 ) -> Result<String, String> {
     let _operation = SESSION_OP.lock().await;
-    if !has_saved_session(server, expected_device_id).await {
-        return Err(NO_ACCOUNT_SESSION.into());
-    }
-    let session = refreshed(server, expected_device_id).await?;
+    // The status probe stays read-only, so a binding cleared under a saved
+    // session reads "none" there; the explicit command may still restore it.
+    let selection = if has_saved_session(server, expected_device_id).await {
+        None
+    } else {
+        let selection = session_binding(&LiveIo, server, expected_device_id).await;
+        if !selection.restored() {
+            return Err(NO_ACCOUNT_SESSION.into());
+        }
+        Some(selection)
+    };
+    let session = refreshed_io(&LiveIo, &BADGE, server, expected_device_id, selection).await?;
     user_session::mint_promotion_enrollment(server, &session.access_token, tenant_id)
         .await
         .map_err(|e| e.to_string())
@@ -1261,7 +1645,7 @@ mod tests {
     use super::*;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
 
     fn sample_user(id: &str, email: &str) -> UserProfile {
@@ -1494,6 +1878,408 @@ mod tests {
             badge_state.lock().unwrap().email.as_deref(),
             Some("bob@example.com")
         );
+    }
+
+    const SRV: &str = "https://mesh.example";
+    const USER_A: &str = "65f0000000000000000000aa";
+    const USER_B: &str = "65f0000000000000000000bb";
+
+    /// The daemon's active profile; its account is A for `pid-a`, B for `pid-b`.
+    fn active(pid: &str, node: &str, state: &str) -> ActiveProfileFacts {
+        let subject = match pid {
+            "pid-a" => Some(USER_A.to_string()),
+            "pid-b" => Some(USER_B.to_string()),
+            _ => None,
+        };
+        ActiveProfileFacts {
+            profile_id: pid.into(),
+            server_url: format!("{SRV}/"),
+            node_id: Some(node.into()),
+            credential_state: state.into(),
+            subject_id: subject,
+            generation: 7,
+            transition_pending: false,
+        }
+    }
+
+    fn profile(device: &str, user: &str) -> VaultProfileBinding {
+        VaultProfileBinding {
+            server: SRV.into(),
+            bound_device_id: Some(device.into()),
+            bound_user_id: user.into(),
+        }
+    }
+
+    /// A [`SessionIo`] whose vault is keyed by profile slot (`"legacy"` for
+    /// the unscoped entry) and whose daemon answers are queued (the last one
+    /// repeats). It records what the code under test read and wrote.
+    #[derive(Default)]
+    struct FakeIo {
+        epoch: AtomicU64,
+        applying: AtomicBool,
+        /// A desktop switch or sign-out is marked applying while the refresh
+        /// is in flight.
+        applying_during_refresh: bool,
+        current: Mutex<Option<VaultSessionBinding>>,
+        answers: Mutex<std::collections::VecDeque<Option<ActiveProfileFacts>>>,
+        asked: AtomicUsize,
+        profiles: HashMap<String, VaultProfileBinding>,
+        vault: HashMap<String, (&'static str, &'static str)>,
+        resolved: Option<String>,
+        refresh_denied: Option<u16>,
+        /// The desktop advances its auth epoch (a sign-out, a switch) while
+        /// the refresh is in flight.
+        epoch_moves_during_refresh: bool,
+        reads: Mutex<Vec<(Option<String>, bool)>>,
+        cleared: Mutex<Vec<Option<String>>>,
+        deleted: Mutex<Vec<Option<String>>>,
+    }
+
+    impl SessionIo for FakeIo {
+        fn auth_epoch(&self) -> u64 {
+            self.epoch.load(Ordering::SeqCst)
+        }
+        fn transition_applying(&self) -> bool {
+            self.applying.load(Ordering::SeqCst)
+        }
+        fn current_binding(&self, _server: &str) -> Option<VaultSessionBinding> {
+            self.current.lock().unwrap().clone()
+        }
+        async fn active_profile(&self) -> Option<ActiveProfileFacts> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let mut q = self.answers.lock().unwrap();
+            if q.len() > 1 {
+                q.pop_front().flatten()
+            } else {
+                q.front().cloned().flatten()
+            }
+        }
+        fn saved_profiles(&self) -> HashMap<String, VaultProfileBinding> {
+            self.profiles.clone()
+        }
+        fn resolve_profile(&self, _server: &str, _dev: Option<&str>) -> Option<String> {
+            self.resolved.clone()
+        }
+        fn clear_bindings(&self, _server: &str, profile_id: Option<&str>) {
+            *self.current.lock().unwrap() = None;
+            self.cleared
+                .lock()
+                .unwrap()
+                .push(profile_id.map(str::to_string));
+        }
+        async fn load_vault(
+            &self,
+            _scope: String,
+            profile_id: Option<String>,
+            allow_legacy: bool,
+        ) -> Result<Option<SavedSession>, String> {
+            self.reads
+                .lock()
+                .unwrap()
+                .push((profile_id.clone(), allow_legacy));
+            let slot = profile_id.unwrap_or_else(|| "legacy".into());
+            Ok(self.vault.get(&slot).map(|(id, email)| SavedSession {
+                server: SRV.into(),
+                refresh_token: format!("rt-{id}"),
+                user: sample_user(id, email),
+            }))
+        }
+        async fn save_vault(
+            &self,
+            _stored: SavedSession,
+            _profile_id: Option<String>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete_vault(
+            &self,
+            _scope: String,
+            profile_id: Option<String>,
+        ) -> Result<(), String> {
+            self.deleted.lock().unwrap().push(profile_id);
+            Ok(())
+        }
+        async fn refresh(
+            &self,
+            _server: String,
+            refresh_token: String,
+        ) -> anyhow::Result<NativeSession> {
+            if self.epoch_moves_during_refresh {
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.applying_during_refresh {
+                self.applying.store(true, Ordering::SeqCst);
+            }
+            if let Some(status) = self.refresh_denied {
+                return Err(user_session::SessionDenied(status).into());
+            }
+            let id = refresh_token.trim_start_matches("rt-").to_string();
+            let email = if id == USER_A {
+                "a@example.com"
+            } else {
+                "b@example.com"
+            };
+            Ok(NativeSession {
+                access_token: "at".into(),
+                refresh_token,
+                expires_in: 3600,
+                user: sample_user(&id, email),
+            })
+        }
+    }
+
+    /// Accounts A (`pid-a`) and B (`pid-b`) both signed in on device `dev-d`,
+    /// each with its own saved binding and vault slot; no server-level binding.
+    fn two_accounts(answers: Vec<Option<ActiveProfileFacts>>) -> FakeIo {
+        FakeIo {
+            answers: Mutex::new(answers.into()),
+            profiles: HashMap::from([
+                ("pid-a".to_string(), profile("dev-d", USER_A)),
+                ("pid-b".to_string(), profile("dev-d", USER_B)),
+            ]),
+            vault: HashMap::from([
+                ("pid-a".to_string(), (USER_A, "a@example.com")),
+                ("pid-b".to_string(), (USER_B, "b@example.com")),
+            ]),
+            ..FakeIo::default()
+        }
+    }
+
+    fn restored(user: &str, pid: &str) -> VaultSessionBinding {
+        VaultSessionBinding {
+            bound_device_id: Some("dev-d".into()),
+            bound_user_id: user.into(),
+            bound_profile_id: Some(pid.into()),
+        }
+    }
+
+    async fn use_session(io: &FakeIo) -> Result<NativeSession, String> {
+        let badge_state = Mutex::new(Badge::default());
+        refreshed_io(io, &badge_state, SRV, Some("dev-d"), None).await
+    }
+
+    /// 0.6.0 field bug: the server-level binding was cleared while the daemon
+    /// was briefly unreachable, the same enrollment came back, and Connect
+    /// failed closed with "belongs to a different account". The daemon's
+    /// active profile restores it, through the production `refreshed` path:
+    /// that profile's own slot, no legacy fallback; the slot is not written,
+    /// so the next use asks the daemon again.
+    #[tokio::test]
+    async fn a_cleared_binding_is_restored_from_the_daemons_active_profile() {
+        let io = two_accounts(vec![None]);
+        let err = use_session(&io).await.unwrap_err();
+        assert!(err.contains("belongs to a different account"), "{err}");
+        assert!(io.reads.lock().unwrap().is_empty());
+        assert!(io.current.lock().unwrap().is_none());
+
+        let io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        assert_eq!(use_session(&io).await.unwrap().user.id, USER_A);
+        assert_eq!(
+            *io.reads.lock().unwrap(),
+            vec![(Some("pid-a".to_string()), false)]
+        );
+        assert_eq!(
+            io.asked.load(Ordering::SeqCst),
+            2,
+            "selected, then rechecked"
+        );
+        assert!(io.current.lock().unwrap().is_none(), "never written back");
+        assert_eq!(use_session(&io).await.unwrap().user.id, USER_A);
+        assert_eq!(io.asked.load(Ordering::SeqCst), 4, "asked afresh");
+    }
+
+    /// Two accounts on ONE enrollment (a user sign-in does not re-enroll): the
+    /// daemon's active profile decides, never "a profile on this device".
+    #[tokio::test]
+    async fn two_accounts_on_one_device_restore_the_active_one() {
+        let io = two_accounts(vec![Some(active("pid-b", "dev-d", "active"))]);
+        assert_eq!(use_session(&io).await.unwrap().user.id, USER_B);
+        assert!(io.current.lock().unwrap().is_none());
+
+        let io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        assert_eq!(use_session(&io).await.unwrap().user.id, USER_A);
+    }
+
+    /// A present binding, matching or not, is never replaced, and the daemon is
+    /// not even asked: a request still carrying the previous identity fails.
+    #[tokio::test]
+    async fn a_present_binding_is_never_replaced() {
+        let other = VaultSessionBinding {
+            bound_device_id: Some("dev-other".into()),
+            bound_user_id: USER_B.into(),
+            bound_profile_id: Some("pid-b".into()),
+        };
+        let io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        *io.current.lock().unwrap() = Some(other.clone());
+        let err = use_session(&io).await.unwrap_err();
+        assert!(err.contains("belongs to a different account"), "{err}");
+        assert_eq!(*io.current.lock().unwrap(), Some(other));
+        assert_eq!(
+            io.asked.load(Ordering::SeqCst),
+            0,
+            "the daemon must not be asked when a binding is present"
+        );
+    }
+
+    /// Nothing is restored unless every fact agrees.
+    #[test]
+    fn restore_requires_every_fact_to_agree() {
+        let profiles = HashMap::from([("pid-a".to_string(), profile("dev-d", USER_A))]);
+        let ok = active("pid-a", "dev-d", "active");
+        let restore = |facts: Option<&ActiveProfileFacts>,
+                       profiles: &HashMap<String, VaultProfileBinding>,
+                       server: &str,
+                       dev: Option<&str>| {
+            restorable_binding(None, facts, profiles, server, dev)
+        };
+        assert!(restore(Some(&ok), &profiles, SRV, Some("dev-d")).is_some());
+
+        // the daemon names no active profile, or one that is signed out / needs reauth
+        assert!(restore(None, &profiles, SRV, Some("dev-d")).is_none());
+        for state in ["signedOut", "reauthRequired", "", "Active", "suspended"] {
+            let f = active("pid-a", "dev-d", state);
+            assert!(
+                restore(Some(&f), &profiles, SRV, Some("dev-d")).is_none(),
+                "{state}"
+            );
+        }
+        // the active profile is on another device or server
+        let f = active("pid-a", "dev-x", "active");
+        assert!(restore(Some(&f), &profiles, SRV, Some("dev-d")).is_none());
+        assert!(restore(Some(&ok), &profiles, "https://other.example", Some("dev-d")).is_none());
+        // the active device is unknown, or is another one
+        assert!(restore(Some(&ok), &profiles, SRV, None).is_none());
+        assert!(restore(Some(&ok), &profiles, SRV, Some("dev-x")).is_none());
+        // the active profile has no saved binding, or one for another device / no user
+        assert!(restore(Some(&ok), &HashMap::new(), SRV, Some("dev-d")).is_none());
+        let other_dev = HashMap::from([("pid-a".to_string(), profile("dev-x", USER_A))]);
+        assert!(restore(Some(&ok), &other_dev, SRV, Some("dev-d")).is_none());
+        let no_user = HashMap::from([("pid-a".to_string(), profile("dev-d", " "))]);
+        assert!(restore(Some(&ok), &no_user, SRV, Some("dev-d")).is_none());
+        // a switch away from the active profile is pending
+        let pending = ActiveProfileFacts {
+            transition_pending: true,
+            ..ok.clone()
+        };
+        assert!(restore(Some(&pending), &profiles, SRV, Some("dev-d")).is_none());
+        // the daemon does not report the profile's account, or names another one
+        let no_subject = ActiveProfileFacts {
+            subject_id: None,
+            ..ok.clone()
+        };
+        assert!(restore(Some(&no_subject), &profiles, SRV, Some("dev-d")).is_none());
+        let other_subject = ActiveProfileFacts {
+            subject_id: Some(USER_B.into()),
+            ..ok.clone()
+        };
+        assert!(restore(Some(&other_subject), &profiles, SRV, Some("dev-d")).is_none());
+        // a present binding is never replaced
+        let present = VaultSessionBinding::default();
+        assert!(
+            restorable_binding(Some(&present), Some(&ok), &profiles, SRV, Some("dev-d")).is_none()
+        );
+    }
+
+    /// The daemon switched profile, signed out or went away while the refresh
+    /// was in flight: the session is not handed out. That includes a switch A -> B that is
+    /// recorded but not committed, while the daemon still lists A as active,
+    /// and one committed back to A (same profile, newer generation).
+    #[tokio::test]
+    async fn a_profile_switch_during_the_refresh_is_not_bound() {
+        let pending_a = ActiveProfileFacts {
+            transition_pending: true,
+            ..active("pid-a", "dev-d", "active")
+        };
+        let newer_a = ActiveProfileFacts {
+            generation: 8,
+            ..active("pid-a", "dev-d", "active")
+        };
+        for after in [
+            Some(active("pid-b", "dev-d", "active")),
+            Some(active("pid-a", "dev-d", "signedOut")),
+            None,
+            Some(pending_a.clone()),
+            Some(newer_a),
+        ] {
+            let io = two_accounts(vec![
+                Some(active("pid-a", "dev-d", "active")),
+                after.clone(),
+            ]);
+            let err = use_session(&io).await.unwrap_err();
+            assert!(
+                err.contains("belongs to a different account"),
+                "{after:?}: {err}"
+            );
+            assert!(io.current.lock().unwrap().is_none(), "{after:?}");
+        }
+    }
+
+    /// A switch already pending at the first read: nothing is restored.
+    #[tokio::test]
+    async fn nothing_is_restored_while_a_switch_is_pending() {
+        let pending_a = ActiveProfileFacts {
+            transition_pending: true,
+            ..active("pid-a", "dev-d", "active")
+        };
+        let io = two_accounts(vec![Some(pending_a)]);
+        let err = use_session(&io).await.unwrap_err();
+        assert!(err.contains("belongs to a different account"), "{err}");
+        assert!(io.reads.lock().unwrap().is_empty());
+        assert!(io.current.lock().unwrap().is_none());
+    }
+
+    /// The desktop's own auth epoch moved (its sign-out or switch) while the
+    /// refresh was in flight: the session is not handed out.
+    #[tokio::test]
+    async fn a_desktop_auth_transition_during_the_refresh_is_not_bound() {
+        let mut io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        io.epoch_moves_during_refresh = true;
+        assert!(use_session(&io).await.is_err());
+        assert!(io.current.lock().unwrap().is_none());
+    }
+
+    /// A switch or sign-out started on this desktop: nothing is restored while
+    /// it applies (the daemon is not even asked), and a restore it overtakes
+    /// during the refresh is not handed out.
+    #[tokio::test]
+    async fn nothing_is_restored_while_a_desktop_transition_applies() {
+        let io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        io.applying.store(true, Ordering::SeqCst);
+        assert!(use_session(&io).await.is_err());
+        assert_eq!(io.asked.load(Ordering::SeqCst), 0);
+        assert!(io.reads.lock().unwrap().is_empty());
+
+        let mut io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        io.applying_during_refresh = true;
+        assert!(use_session(&io).await.is_err());
+        assert!(io.current.lock().unwrap().is_none());
+    }
+
+    /// A 403 is an answer, not an expired credential: the saved session and
+    /// its bindings stay. A 401 (revoked) clears that profile's.
+    #[tokio::test]
+    async fn a_refresh_refusal_keeps_the_session_only_on_403() {
+        let mut io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        io.refresh_denied = Some(403);
+        let err = use_session(&io).await.unwrap_err();
+        assert!(err.contains("HTTP 403"), "{err}");
+        assert!(io.cleared.lock().unwrap().is_empty());
+        assert!(io.deleted.lock().unwrap().is_empty());
+        assert!(io.current.lock().unwrap().is_none());
+
+        let mut io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        *io.current.lock().unwrap() = Some(restored(USER_A, "pid-a"));
+        io.resolved = Some("pid-a".into());
+        io.refresh_denied = Some(403);
+        assert!(use_session(&io).await.unwrap_err().contains("HTTP 403"));
+        assert_eq!(*io.current.lock().unwrap(), Some(restored(USER_A, "pid-a")));
+        assert!(io.deleted.lock().unwrap().is_empty());
+
+        let mut io = two_accounts(vec![Some(active("pid-a", "dev-d", "active"))]);
+        io.refresh_denied = Some(401);
+        assert!(use_session(&io).await.is_err());
+        assert_eq!(*io.cleared.lock().unwrap(), vec![Some("pid-a".to_string())]);
+        assert_eq!(*io.deleted.lock().unwrap(), vec![Some("pid-a".to_string())]);
     }
 
     #[tokio::test]

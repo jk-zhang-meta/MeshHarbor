@@ -1191,6 +1191,18 @@ struct OperationGuard {
     armed: bool,
 }
 
+/// A profile switch or a sign-out started here is applying. A missing session
+/// binding is not restored meanwhile (`user_account::refreshed_io`); the
+/// transition waits for any restore already under way before it reaches the
+/// daemon ([`crate::user_account::drain_session_users`]).
+pub(crate) fn auth_transition_applying() -> bool {
+    ACTIVE_OP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|op| op.kind == "sign_out" || op.stage == "applying")
+}
+
 impl OperationGuard {
     fn acquire(op: AuthOperationState) -> Self {
         let op_id = op.op_id;
@@ -1507,6 +1519,31 @@ async fn load_profiles_state_best_effort() -> (Option<String>, u64, Vec<SavedPro
     tokio::task::spawn_blocking(load_profiles_from_local_manifest_blocking)
         .await
         .unwrap_or_else(|_| (None, 0, Vec::new()))
+}
+
+/// The daemon's active profile, for `user_account` to restore a cleared
+/// session binding from: the LIVE daemon's answer only, read raw. `None` when
+/// the daemon is not answering, predates `ProfileList`, names no active
+/// profile, or does not list it.
+///
+/// Not [`load_profiles_state_best_effort`]: its summaries are for display and
+/// normalize an unknown credential state to `active`, and its fallbacks read a
+/// manifest from disk, which may belong to another daemon flavor or a profile
+/// mid-transition. Neither may unlock a restore.
+pub(crate) async fn active_profile_facts() -> Option<crate::user_account::ActiveProfileFacts> {
+    let mut client = localapi::connect().await.ok()?;
+    let view = client.profile_list().await.ok()?;
+    let id = view.active_profile_id?;
+    let p = view.profiles.into_iter().find(|p| p.profile_id == id)?;
+    Some(crate::user_account::ActiveProfileFacts {
+        profile_id: p.profile_id,
+        server_url: p.server_url,
+        node_id: p.node_id,
+        credential_state: p.credential_state,
+        subject_id: p.subject_id,
+        generation: view.generation,
+        transition_pending: view.transition_pending,
+    })
 }
 
 async fn upsert_active_profile_from_desktop(
@@ -2028,6 +2065,14 @@ pub(crate) fn emit_auth_changed<R: tauri::Runtime>(
     let _ = app.emit("meshharbor:auth-changed", snapshot);
 }
 
+/// Whether the local daemon answers a LocalAPI status request now.
+async fn daemon_answers() -> bool {
+    match localapi::connect().await {
+        Ok(mut client) => client.status().await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Called by the tray account watcher when an external identity or account-mode
 /// change (e.g. CLI `mh login`, `mh logout`, standby <-> invited-only, or
 /// service restart into a different identity) is detected.
@@ -2039,11 +2084,23 @@ pub(crate) async fn notify_external_auth_change<R: tauri::Runtime>(app: &tauri::
     crate::account_window::close_all_auth_windows(app);
     let live_status = cmd_status().await;
     let active_device_id = status_personal_device_id(&live_status);
-    crate::user_account::invalidate_if_identity_mismatch(
-        live_status.server_url.as_deref(),
-        active_device_id.as_deref(),
-    )
-    .await;
+    // Only an identity the LIVE daemon reports can invalidate the desktop
+    // session. While it is unreachable (an upgrade, "Apply now", a crash) a
+    // machine-wide install's config is unreadable here, so the device reads
+    // as unenrolled; clearing on that emptied every binding on each restart
+    // and left Connect failing "belongs to a different account" (0.6.0
+    // field). The change that matters is seen again once the daemon answers.
+    if daemon_answers().await {
+        crate::user_account::invalidate_if_identity_mismatch(
+            live_status.server_url.as_deref(),
+            active_device_id.as_deref(),
+        )
+        .await;
+    } else {
+        tracing::info!(
+            "daemon unreachable: desktop session bindings kept (an outage is not an identity change)"
+        );
+    }
     let snapshot = build_account_state_snapshot().await;
     emit_auth_changed(app, &snapshot);
 }
@@ -2261,6 +2318,10 @@ pub(crate) async fn profile_switch_impl<R: tauri::Runtime>(
     let applying_snap = build_account_state_snapshot().await;
     emit_auth_changed(app, &applying_snap);
     crate::tray::wake_account_watch();
+    // A restore that began before the mark finishes (checked and first used)
+    // before the daemon hears of the switch; one that begins after it sees
+    // the switch applying and restores nothing.
+    crate::user_account::drain_session_users().await;
 
     let old_instance = daemon_node_status()
         .await
@@ -4112,6 +4173,8 @@ pub(crate) async fn sign_out_impl<R: tauri::Runtime>(
         build_account_state_snapshot_from(initial_status.clone(), None, rev, cur_epoch, Some(op.clone()));
     emit_auth_changed(app, &applying);
     crate::tray::wake_account_watch();
+    // As for a switch: no session binding is restored across this sign-out.
+    crate::user_account::drain_session_users().await;
 
     // 2. Retire the personal device enrollment in the daemon via LocalAPI,
     //    carrying expected (agent_id, server_url, config_generation) on the wire.

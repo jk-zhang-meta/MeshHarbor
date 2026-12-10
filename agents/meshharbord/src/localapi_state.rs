@@ -3771,6 +3771,7 @@ impl LocalApiState for DaemonState {
         match meshharbor_node_core::profiles::load_manifest_for_config(path) {
             Ok(manifest) => {
                 let active_id = manifest.active_profile_id.clone();
+                let transition_pending = manifest.pending_transition.is_some();
                 let sorted = meshharbor_node_core::profiles::sorted_profiles(&manifest);
                 let profiles = sorted
                     .into_iter()
@@ -3787,6 +3788,7 @@ impl LocalApiState for DaemonState {
                             device_name: p.device_name,
                             overlay_ip: p.overlay_ip,
                             credential_state: p.credential_state.as_str().to_string(),
+                            subject_id: p.subject_id,
                             last_used_at_ms: p.last_used_at_ms,
                             has_saved_credentials: p.has_saved_credentials,
                             active,
@@ -3797,6 +3799,7 @@ impl LocalApiState for DaemonState {
                     active_profile_id: active_id,
                     generation: manifest.generation,
                     profiles,
+                    transition_pending,
                 }
             }
             Err(e) => Response::Error {
@@ -11577,7 +11580,9 @@ mod tests {
                 active_profile_id,
                 generation,
                 profiles,
+                transition_pending,
             } => {
+                assert!(!transition_pending);
                 assert_eq!(active_profile_id.as_deref(), Some(pid_a.as_str()));
                 assert_eq!(profiles.len(), 2);
                 assert!(profiles[0].active && profiles[0].profile_id == pid_a);
