@@ -1843,7 +1843,7 @@ impl Settings {
             .set_default("rc.ssh_via_service", true)?
             .set_default("rc.token_renewal", true)?
             .set_default("rc.token_generation_check", true)?
-            .set_default("rc.agent_token_ttl_secs", 365 * 24 * 60 * 60)?
+            .set_default("rc.agent_token_ttl_secs", default_agent_token_ttl_secs())?
             .set_default("rc.removal_goodbye", true)?
             .set_default("rc.org_session_cap", true)?
             .set_default("rc.session_slots", false)?
@@ -2045,6 +2045,22 @@ mod rate_limit_tests {
         let app = super::Settings::load().expect("load with no config").app;
         assert_eq!(app.rate_limit_per_sec, 20);
         assert_eq!(app.rate_limit_burst, 600);
+    }
+
+    /// Device credentials `load` mints with nothing configured never expire. 0.5.8 set
+    /// only the serde default to 0; `load` kept its own one year, so production went on
+    /// minting 365-day agent and tunnel-client tokens.
+    #[test]
+    fn load_mints_non_expiring_device_credentials() {
+        if std::env::var_os("MESHHARBOR__RC__AGENT_TOKEN_TTL_SECS").is_some() {
+            return;
+        }
+        let rc = super::Settings::load().expect("load with no config").rc;
+        assert_eq!(rc.agent_token_ttl_secs, 0);
+        assert_eq!(
+            rc.agent_token_ttl_secs,
+            super::RcSettings::default().agent_token_ttl_secs
+        );
     }
 }
 

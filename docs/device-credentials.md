@@ -2,15 +2,15 @@
 
 Every enrolled device and every `mh` tunnel client holds a long-lived credential the server issued. This page is what each one is, how it stays alive without hands on the machine (FR-103), and how it ends.
 
-> **The short version.** A device's agent token lives a year. The device renews it itself, 180 days early. A device that was off across its expiry renews within a 90-day grace when it comes back. Removing a device ends every token it was ever given, even if the same machine enrolls again and revives the row. A device connected at its removal is told at once and stops (#2267).
+> **The short version.** A device's agent token does not expire: it carries no `exp` (`rc.agent_token_ttl_secs = 0`, the default since 0.5.8 in the serde defaults and in `Settings::load` only after 0.6.0, which kept minting one-year tokens until then). A year-long token minted before that renews itself 180 days early into one that does not expire. A device that was off across a finite token's expiry renews within a 90-day grace when it comes back. Removing a device ends every token it was ever given, even if the same machine enrolls again and revives the row. A device connected at its removal is told at once and stops (#2267).
 
 ## 1. The credentials
 
 | Credential | Issued by | Lives | Renewed by | Ends when | Where it is kept |
 |---|---|---|---|---|---|
 | **Enrollment token** | an admin (`POST /api/tenant/{tid}/agent/enroll-token`) | 10 min, **single use** | — | used, or 10 min pass | pasted once; never stored |
-| **Agent token** (`aud = agent`) | `POST /api/agent/enroll` | 365 days (`rc.agent_token_ttl_secs`) | **the device** (`POST /api/agent/self/renew`) | the device is removed (generation), or it lapses past the grace | the daemon's `config.toml` (`agent_token`, or `[[orgs]].agent_token`) |
-| **Tunnel-client token** (`aud = tunnel-client`) | `POST /api/tunnel-client/enroll` | 365 days | **the `mh` CLI** (`POST /api/tunnel-client/renew`) | the client is removed (generation), or it lapses past the grace | the CLI's `config.toml`, `0600` |
+| **Agent token** (`aud = agent`) | `POST /api/agent/enroll` | no expiry (`rc.agent_token_ttl_secs = 0`); a positive TTL is a test knob | **the device** (`POST /api/agent/self/renew`), only while it carries an `exp` | the device is removed (generation), or a finite token lapses past the grace | the daemon's `config.toml` (`agent_token`, or `[[orgs]].agent_token`) |
+| **Tunnel-client token** (`aud = tunnel-client`) | `POST /api/tunnel-client/enroll` | no expiry (same knob) | **the `mh` CLI** (`POST /api/tunnel-client/renew`), only while it carries an `exp` | the client is removed (generation), or a finite token lapses past the grace | the CLI's `config.toml`, `0600` |
 | **Service credential** (`AgentService`, FR-94) | `POST /api/agent/anchor`, elevated | 365 days | the SYSTEM service (`POST /api/agent/service/renew`) | the device is un-anchored, re-anchored or removed | `%ProgramData%\meshharbor\meshharbor\exec-service\anchor.json`, SYSTEM + Administrators only |
 | **Egress grant** (`net_grant`, FR-90 P3-7-1b) | the vault, answering `rc:vault.net` for one agent session | at most 900 s, with no leeway past its end | never: a session asks again for each tool call | its end; the network module believes it only on its origin device's own connection, toward the exit it names, in its organization, and holds every flow to it (P3-7-2a, [`tunnels.md`](tunnels.md#an-agent-sessions-grant-fr-90-p3-7-2a)) | the daemon that asked, once one does (P3-7-3) ([`vault.md`](vault.md) §21) |
 | **SSH ticket** (`ssh_ticket`, FR-90 P3-8-1a) | the vault, answering `rc:vault.ssh` for one agent session's command on another device | at most 900 s, with no leeway past its end | never: a session asks again for each command | its end; it never names the device the session runs on, and the network module will believe it only on that device's own connection, toward the target it names, while the target maps the account it names (P3-8-1b) | the daemon that asked, once one does (P3-8-2b) ([`vault.md`](vault.md) §22) |
@@ -34,7 +34,8 @@ stateDiagram-v2
 
 | Token | Due at |
 |---|---|
-| a year-long token | **180 days before expiry**, i.e. at 185 days old |
+| a token with no `exp` (the default) | never: `token_renewal::due` answers `Unknown`, and nothing renews it |
+| a year-long token (minted by 0.6.0 or earlier) | **180 days before expiry**, i.e. at 185 days old; the renewal carries no `exp` |
 | a short-lived token (a server minting with a short `rc.agent_token_ttl_secs`) | **half its lifetime**, whichever of the two comes first |
 | with `MESHHARBORD_TOKEN_RENEW_BEFORE_DAYS=N` | exactly *N* days before expiry: the field-test override, which can make a fresh token due at once |
 
@@ -174,7 +175,7 @@ A first `meshharbord enroll` ends the same way, by naming the step that connects
 |---|---|---|---|
 | server | `rc.token_renewal` (`MESHHARBOR__RC__TOKEN_RENEWAL`) | on | both renew routes answer 404; devices keep the token they have |
 | server | `rc.token_generation_check` | on | the generation is not compared; removal no longer ends earlier tokens |
-| server | `rc.agent_token_ttl_secs` | one year | test knob: the TTL tokens are minted with. Prod is never shortened |
+| server | `rc.agent_token_ttl_secs` | `0` (no expiry) | a positive value is a test knob: agent and tunnel-client tokens expire after that many seconds. ⚠️ `Settings::load` has its own `set_default` for it, which overrides the serde default; both read `default_agent_token_ttl_secs()`, pinned by `load_mints_non_expiring_device_credentials` |
 | server | `rc.removal_goodbye` (`MESHHARBOR__RC__REMOVAL_GOODBYE`) | on | a removal's kick only takes the device out of the hub, and a connected device keeps its socket until something else drops it, as before #2267 |
 | device | `MESHHARBORD_TOKEN_RENEWAL=0` | on | no renewal and no adopting a token from the file: the token it started with, as before FR-103 |
 | device | `MESHHARBORD_TOKEN_RENEW_BEFORE_DAYS=N` | unset | renew exactly *N* days before expiry (testing) |
