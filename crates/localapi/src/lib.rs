@@ -36,8 +36,8 @@ use tokio::sync::watch;
 // mesh), in its own file so the verbs' types don't sprawl through this one.
 mod devices;
 pub use devices::{
-    DeviceRowLite, DevicesPage, DevicesQuery, DirectoryError, MeshAgentLite, MeshCenter,
-    MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView,
+    DeviceInviteWindow, DeviceRowLite, DevicesPage, DevicesQuery, DirectoryError, MeshAgentLite,
+    MeshCenter, MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView,
 };
 
 /// How this node currently reaches a peer — the Tailscale-style connection

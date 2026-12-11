@@ -1888,6 +1888,16 @@
       "connect": "Connect",
       "ephemeral": "ephemeral",
       "ephemeralTitle": "Ephemeral device — removes itself after inactivity or on clean shutdown; removal is final",
+      "invite": {
+        "badge": "Invited",
+        "title": "Invited device",
+        "joined": "Joined",
+        "ends": "Ends",
+        "total": "Total",
+        "remaining": "Remaining",
+        "ended": "Ended",
+        "aria": "Invited device: joined {joined}, ends {ends}"
+      },
       "copyIdFor": "Copy device ID for {name}",
       "copied": "Copied!",
       "copyId": "Copy device ID",

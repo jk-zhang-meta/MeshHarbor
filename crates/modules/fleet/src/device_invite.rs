@@ -43,7 +43,9 @@ use axum::{
 use bson::{DateTime, doc, oid::ObjectId};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::role::permissions;
-use meshharbor_remote_control::models::{ConsentMode, DeviceAccessFeature, DeviceAccessFeatures};
+use meshharbor_remote_control::models::{
+    ConsentMode, DeviceAccessFeature, DeviceAccessFeatures, InviteWindow,
+};
 use meshharbor_services::dao::native_ssh_authorization::hash_secret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1663,6 +1665,77 @@ pub async fn temporary_agent_ids_in_tenant(
     Ok(out)
 }
 
+/// Each device in `tenant_id` that is here through a live invitation → its
+/// access window: the earliest join among those invitations and the latest
+/// deadline (renewals included). Display only — the device lists badge the
+/// row with it; no gate reads it.
+pub async fn invite_windows_in_tenant(
+    state: &FleetState,
+    tenant_id: ObjectId,
+) -> Result<HashMap<ObjectId, InviteWindow>, ApiError> {
+    use futures::TryStreamExt;
+    let raw = state.core.db.collection::<bson::Document>(COLLECTION);
+    let mut cursor = storage(
+        raw.find(doc! {
+            "tenant_id": tenant_id,
+            "agent_id": { "$ne": null },
+            "state": STATE_ENROLLED,
+            "access_until": { "$gt": DateTime::now() },
+        })
+        .projection(doc! { "agent_id": 1, "redeemed_at": 1, "created_at": 1, "access_until": 1 })
+        .await,
+    )?;
+    let mut spans: HashMap<ObjectId, (DateTime, DateTime)> = HashMap::new();
+    while let Some(d) = storage(cursor.try_next().await)? {
+        let (Ok(agent_id), Ok(until)) =
+            (d.get_object_id("agent_id"), d.get_datetime("access_until"))
+        else {
+            continue;
+        };
+        // A code redemption stamps `redeemed_at`, and so does a conversion of
+        // an enrolled device; `created_at` only covers a row written before.
+        let joined = d
+            .get_datetime("redeemed_at")
+            .or_else(|_| d.get_datetime("created_at"))
+            .copied()
+            .unwrap_or(*until);
+        widen_invite_span(&mut spans, agent_id, joined, *until);
+    }
+    Ok(spans
+        .into_iter()
+        .filter_map(|(agent_id, (joined, until))| {
+            Some((
+                agent_id,
+                InviteWindow {
+                    joined_at: joined.try_to_rfc3339_string().ok()?,
+                    access_until: until.try_to_rfc3339_string().ok()?,
+                },
+            ))
+        })
+        .collect())
+}
+
+/// Fold one live invitation into its device's span: the earliest join, the
+/// latest deadline.
+fn widen_invite_span(
+    spans: &mut HashMap<ObjectId, (DateTime, DateTime)>,
+    agent_id: ObjectId,
+    joined: DateTime,
+    until: DateTime,
+) {
+    spans
+        .entry(agent_id)
+        .and_modify(|(j, u)| {
+            if joined < *j {
+                *j = joined;
+            }
+            if until > *u {
+                *u = until;
+            }
+        })
+        .or_insert((joined, until));
+}
+
 /// The host's ceiling for THIS caller. Never union another inviter's rights.
 /// None means an ordinary device with no selected access profile. Legacy
 /// invitations retain their old service gates; they do not enable services.
@@ -3129,6 +3202,22 @@ pub async fn reap_once(state: &FleetState) -> anyhow::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several live invitations on one device read as one window: the
+    /// earliest join and the latest deadline, whatever order they arrive in.
+    #[test]
+    fn invite_span_takes_earliest_join_and_latest_deadline() {
+        let a = ObjectId::new();
+        let b = ObjectId::new();
+        let t = DateTime::from_millis;
+        let mut spans = HashMap::new();
+        widen_invite_span(&mut spans, a, t(2_000), t(9_000));
+        widen_invite_span(&mut spans, a, t(1_000), t(5_000));
+        widen_invite_span(&mut spans, a, t(3_000), t(12_000));
+        widen_invite_span(&mut spans, b, t(4_000), t(6_000));
+        assert_eq!(spans[&a], (t(1_000), t(12_000)));
+        assert_eq!(spans[&b], (t(4_000), t(6_000)));
+    }
 
     #[test]
     fn codes_are_eight_digits_and_normalize_leniently() {

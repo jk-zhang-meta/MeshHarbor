@@ -3361,3 +3361,102 @@ async fn revoked_redeemed_invite_jwt_cannot_fall_through_to_ordinary_enrollment(
         "no ordinary agent row may be created from a revoked invite JWT"
     );
 }
+
+// ─── the "invited" badge on the device lists ─────────────────────────────────
+
+fn rfc3339_ms(v: &Value) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap_or_else(|| panic!("not a time: {v}")))
+        .unwrap()
+        .timestamp_millis()
+}
+
+async fn device_grid(app: &TestApp, s: &SeededTenant) -> Vec<Value> {
+    let v: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device?per_page=100", s.tenant_id),
+            &s.member.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["items"].as_array().cloned().unwrap_or_default()
+}
+
+fn grid_row<'a>(rows: &'a [Value], id: &str) -> &'a Value {
+    rows.iter()
+        .find(|r| r["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("{id} not listed: {rows:?}"))
+}
+
+/// Both device lists badge an invited device with its access window — the
+/// admin grid (any member) and the device's own listing — joined when the
+/// code was redeemed, ending at the invitation's deadline; a renewal moves
+/// the end. An ordinary device carries no window.
+#[tokio::test]
+async fn device_lists_carry_an_invited_devices_access_window() {
+    let app = enabled_app().await;
+    let s = app.seed_tenant_users("tinv-window").await;
+    let ordinary = ordinary_device(&app, &s, "tinv-window-perm").await;
+    let ordinary_id = ordinary["agent_id"].as_str().unwrap().to_string();
+
+    let (_, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
+    let id = inv["id"].as_str().unwrap().to_string();
+    let until0 = inv["access_until_ms"].as_i64().unwrap();
+    let (_, r) = redeem(&app, inv["code"].as_str().unwrap(), "guest-pc").await;
+    let (st, e) = enroll(
+        &app,
+        r["enrollment_token"].as_str().unwrap(),
+        "tinv-window-1",
+    )
+    .await;
+    assert_eq!(st, 200, "{e}");
+    let guest_id = e["agent_id"].as_str().unwrap().to_string();
+    let agent_token = e["agent_token"].as_str().unwrap().to_string();
+    let redeemed_ms = list(&app, &s).await[0]["redeemed_at_ms"].as_i64().unwrap();
+
+    let rows = device_grid(&app, &s).await;
+    let w = &grid_row(&rows, &guest_id)["invite"];
+    assert_eq!(rfc3339_ms(&w["joined_at"]), redeemed_ms, "{w}");
+    assert_eq!(rfc3339_ms(&w["access_until"]), until0, "{w}");
+    assert!(
+        grid_row(&rows, &ordinary_id).get("invite").is_none(),
+        "an ordinary device has no window"
+    );
+
+    // The device's own listing carries it too (its self row).
+    let own: Value = app
+        .client
+        .get(app.url("/api/agent/self/devices?per_page=100"))
+        .bearer_auth(&agent_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let own_rows = own["items"].as_array().cloned().unwrap_or_default();
+    let me = grid_row(&own_rows, &guest_id);
+    assert_eq!(me["is_self"], true, "{own}");
+    assert_eq!(rfc3339_ms(&me["invite"]["access_until"]), until0, "{own}");
+
+    // A renewal moves the end; the join stays.
+    let st = app
+        .auth_post(
+            &format!("/api/tenant/{}/device-invite/{id}/renew", s.tenant_id),
+            &s.admin.access_token,
+        )
+        .json(&json!({ "duration_secs": 86_400 }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(st, 200);
+    let rows = device_grid(&app, &s).await;
+    let w = &grid_row(&rows, &guest_id)["invite"];
+    assert_eq!(rfc3339_ms(&w["joined_at"]), redeemed_ms, "{w}");
+    assert_eq!(rfc3339_ms(&w["access_until"]), until0 + 86_400_000, "{w}");
+}

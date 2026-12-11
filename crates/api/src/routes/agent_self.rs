@@ -51,7 +51,9 @@ use serde::{Deserialize, Serialize};
 use crate::extractors::auth_agent::HostAuthAgent;
 #[cfg(feature = "network")]
 use crate::routes::device::client_row;
-use crate::routes::device::{DeviceListQuery, DeviceRow, agent_row, apply_query, parse_query};
+use crate::routes::device::{
+    DeviceListQuery, DeviceRow, agent_row, apply_query, invite_windows, parse_query,
+};
 use crate::routes::stats::{BuiltMesh, build_mesh, disabled_payload, to_payload};
 use crate::state::AppState;
 
@@ -338,6 +340,7 @@ pub async fn devices(
 
     let agents = fleet.agents.list_all_active_for_tenant(tid).await?;
     let fresh = agent_presence_batch(fleet, &agents).await;
+    let mut invites = invite_windows(fleet, tid).await;
     let mut rows: Vec<DeviceRow> = Vec::with_capacity(agents.len());
     for a in agents {
         let aid = a.id;
@@ -345,7 +348,7 @@ pub async fn devices(
         let redis_fresh = aid.map(|i| fresh.contains(&i)).unwrap_or(false);
         let (presence, is_online) = derive_agent_presence(fleet, &a, redis_fresh);
         let node = aid.and_then(|i| node_by_agent.get(&i).copied());
-        let row = agent_row(
+        let mut row = agent_row(
             fleet,
             &vis.zones,
             a,
@@ -354,6 +357,7 @@ pub async fn devices(
             node,
             dns_domain.as_deref(),
         );
+        row.invite = aid.and_then(|i| invites.remove(&i));
         let in_netmap = row
             .overlay_node_id
             .as_deref()
@@ -470,6 +474,7 @@ pub async fn devices(
                 tags: r.tags,
                 reachable,
                 ephemeral: r.ephemeral,
+                invite: r.invite,
                 rdp_available: r.rdp_available,
                 rdp_port: r.rdp_port,
                 rdp_cert_sha256: r.rdp_cert_sha256,

@@ -63,6 +63,18 @@ pub struct DevicesQuery {
     pub dir: Option<String>,
 }
 
+/// The leaf mirror of the server's `InviteWindow`: an invited device's access
+/// window, the union of its live invitations.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeviceInviteWindow {
+    /// RFC 3339 — when it joined through its earliest live invitation.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub joined_at: String,
+    /// RFC 3339 — the latest deadline among its live invitations.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub access_until: String,
+}
+
 /// One device this device may see — itself, or a peer its netmap carries.
 /// The leaf mirror of the server's `VisibleDeviceRow`: same field names, same
 /// omission rules, so the JSON a client receives reads exactly like the
@@ -123,6 +135,10 @@ pub struct DeviceRowLite {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub ephemeral: bool,
+    /// Present only for a device in the org through a live invitation: when
+    /// it joined and when its access ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<DeviceInviteWindow>,
     /// The row is the asking device itself.
     #[serde(default, deserialize_with = "null_as_default")]
     pub is_self: bool,
@@ -451,6 +467,7 @@ mod tests {
             tags: vec!["lab".into()],
             reachable: true,
             ephemeral: false,
+            invite: None,
             is_self: false,
             rdp_available: None,
             rdp_port: None,
