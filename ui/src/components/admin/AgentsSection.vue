@@ -214,6 +214,7 @@
               >
                 {{ $t('mh.dev.ephemeral') }}
               </FactChip>
+              <InviteWindowChip v-if="item.invite" :window="item.invite" class="ml-2" />
               <v-chip
                 v-if="rowZone(item).hasZone"
                 size="x-small"
@@ -696,6 +697,7 @@
                         :aria-label="$t('mh.dev.copyNameFor', { name: deviceCopyName(item) })"
                         :title="copiedAgentId === `name:${item.id}` ? $t('mh.dev.copied') : $t('mh.dev.copyNameTip', { name: deviceCopyName(item) })"
                       />
+                      <InviteWindowChip v-if="item.invite" :window="item.invite" class="ml-1" />
                       <v-icon
                         v-if="xs && !isCardOpen(item)"
                         size="x-small"
@@ -1634,6 +1636,7 @@ import DeviceAccessPolicyFields from './DeviceAccessPolicyFields.vue'
 import { policySummary } from './devicePolicy'
 import { twoFactorOn } from '@/utils/twoFactor'
 import FactChip from '@/components/common/FactChip.vue'
+import InviteWindowChip from '@/components/admin/InviteWindowChip.vue'
 
 const props = defineProps<{ tenantId: string }>()
 

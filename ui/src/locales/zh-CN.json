@@ -1888,6 +1888,16 @@
       "connect": "连接",
       "ephemeral": "临时",
       "ephemeralTitle": "临时设备：闲置后或正常关机时会自动移除，移除后不可恢复",
+      "invite": {
+        "badge": "邀请",
+        "title": "邀请加入的设备",
+        "joined": "加入时间",
+        "ends": "结束时间",
+        "total": "总时长",
+        "remaining": "剩余时长",
+        "ended": "已到期",
+        "aria": "邀请加入的设备：{joined} 加入，{ends} 结束"
+      },
       "copyIdFor": "复制 {name} 的设备 ID",
       "copied": "已复制！",
       "copyId": "复制设备 ID",

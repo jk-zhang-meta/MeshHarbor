@@ -383,6 +383,53 @@
     };
   }
 
+  /** A length in whole units: `3 d 4 h`, `5 h 12 min`, `7 min` — never
+   *  `0 min` while time is left. */
+  function formatInviteSpan(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d >= 1) return t('dv.invite.dh', { d, h }, d + ' d ' + h + ' h');
+    if (h >= 1) return t('dv.invite.hm', { h, m }, h + ' h ' + m + ' min');
+    const mm = Math.max(m, s > 0 ? 1 : 0);
+    return t('dv.invite.m', { m: mm }, mm + ' min');
+  }
+
+  /** An invited device's access window (`invite` on the row: the union of its
+   *  live invitations — the earliest join, the latest deadline) → what its
+   *  badge says, counted at `now`; null for a window that cannot be read. */
+  function inviteFacts(win, now) {
+    if (!win) return null;
+    const joined = Date.parse(win.joined_at);
+    const until = Date.parse(win.access_until);
+    if (!Number.isFinite(joined) || !Number.isFinite(until)) return null;
+    const fmt = (ms) =>
+      typeof R.fmtLocaleDateTime === 'function' ? R.fmtLocaleDateTime(ms) : new Date(ms).toLocaleString();
+    const left = until - now;
+    return {
+      joined: fmt(joined),
+      ends: fmt(until),
+      total: formatInviteSpan(until - joined),
+      remaining: left > 0 ? formatInviteSpan(left) : t('dv.invite.ended', null, 'ended'),
+      expired: left <= 0,
+      endingSoon: left > 0 && left <= 3600000,
+    };
+  }
+
+  /** The badge's hover text: four lines under a heading. */
+  function inviteTooltip(win, now) {
+    const f = inviteFacts(win, now);
+    if (!f) return '';
+    return [
+      t('dv.invite.title', null, 'Invited device'),
+      t('dv.invite.joined', { when: f.joined }, 'Joined: ' + f.joined),
+      t('dv.invite.ends', { when: f.ends }, 'Ends: ' + f.ends),
+      t('dv.invite.total', { span: f.total }, 'Total: ' + f.total),
+      t('dv.invite.remaining', { span: f.remaining }, 'Remaining: ' + f.remaining),
+    ].join('\n');
+  }
+
   function formatDeviceZone(row) {
     const r = row || {};
     const pinnedId = cleanField(r.pinned_zone_id);
@@ -1042,6 +1089,7 @@
           '|' +
           (row.is_self ? 's' : '') +
           (row.ephemeral ? 'e' : '') +
+          (row.invite ? 'i:' + row.invite.joined_at + '/' + row.invite.access_until + '|' : '') +
           (zone.hasZone ? (zone.pinned ? 'zp:' : 'za:') + zone.zoneLabel : '');
         if (chipKey !== s.chipKey) {
           const chips = [];
@@ -1049,6 +1097,19 @@
           if (row.ephemeral) {
             const c = el('span', 'chip chip-warn', t('dv.chip.ephemeral', null, 'ephemeral'));
             c.title = t('dv.chip.ephemeralTip', null, 'Removes itself after inactivity or on a clean shutdown; removal is final');
+            chips.push(c);
+          }
+          const invite = row.invite;
+          const facts = inviteFacts(invite, Date.now());
+          if (facts) {
+            const soon = facts.expired || facts.endingSoon;
+            const c = el('span', 'chip ' + (soon ? 'chip-warn' : 'chip-guest'), t('dv.chip.invited', null, 'invited'));
+            c.title = inviteTooltip(invite, Date.now());
+            // "Remaining" is counted when the pointer arrives, not when the
+            // row was drawn: the chip is rebuilt only when the window changes.
+            c.addEventListener('mouseenter', () => {
+              c.title = inviteTooltip(invite, Date.now());
+            });
             chips.push(c);
           }
           if (zone.hasZone) {
@@ -2282,6 +2343,8 @@
     deviceCopyName,
     formatDeviceLocation,
     formatDeviceZone,
+    inviteFacts,
+    inviteTooltip,
     viewerNoteFor,
     normalizeVizMode,
     PREF_VIZ_MODE,

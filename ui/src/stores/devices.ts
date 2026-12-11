@@ -6,6 +6,7 @@ import { api } from '@/api/client'
 import type { GeoLevel } from '@/utils/deviceLocation'
 import { mergeNameSync, type NameSync } from '@/utils/nameSync'
 import type { ZoneSource } from '@/utils/deviceLocation'
+import type { InviteWindow } from '@/utils/inviteWindow'
 
 /**
  * The unified devices-grid feed (`GET /tenant/{tid}/device`): agents +
@@ -47,6 +48,10 @@ export interface DeviceRow {
   /** FR-51 — enrolled as temporary: reaped after silence, removed outright on
    *  a clean stop; a later enrollment is a NEW device. Present only when true. */
   ephemeral?: boolean
+  /** Present only for a device in this org through a live invitation: when it
+   *  joined and when its access ends (RFC 3339) — the union of its live
+   *  invitations. Omitted by older servers. */
+  invite?: InviteWindow
   /** Observed public IP + FR-138 physical-uplink IP + GeoIP hierarchy and MMDB coordinates (FR-136 P6). */
   public_ip?: string | null
   physical_public_ip?: string | null

@@ -3263,6 +3263,17 @@ impl GeoLevel {
     }
 }
 
+/// The access window of a device that is in an org through invitations: the
+/// union of its live ones — the earliest join, the latest deadline. Display
+/// only; every gate reads the invitations themselves.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct InviteWindow {
+    /// RFC 3339 — when the device joined through its earliest live invitation.
+    pub joined_at: String,
+    /// RFC 3339 — the latest deadline among its live invitations.
+    pub access_until: String,
+}
+
 /// One device THIS device may see — itself, or a peer its netmap carries.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct VisibleDeviceRow {
@@ -3311,6 +3322,10 @@ pub struct VisibleDeviceRow {
     /// FR-51 — enrolled as temporary. Serialised only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// Present only for a device in this org through a live invitation: when
+    /// it joined and when its access ends. Omitted by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<InviteWindow>,
     /// The caller itself.
     #[serde(default)]
     pub is_self: bool,
@@ -3421,6 +3436,7 @@ mod visible_device_tests {
             tags: vec!["prod".into()],
             reachable: true,
             ephemeral: false,
+            invite: None,
             is_self: false,
             rdp_available: None,
             rdp_port: None,
@@ -3472,6 +3488,8 @@ mod visible_device_tests {
         assert_eq!(v["reachable"], serde_json::json!(true));
         // `ephemeral: false` is omitted, like the admin row.
         assert!(v.get("ephemeral").is_none());
+        // A device not in through an invitation carries no window.
+        assert!(v.get("invite").is_none());
         // Absent geo precision fields stay omitted for backwards compatibility.
         for absent in ["lat", "lon", "accuracy_radius_km", "geo_level"] {
             assert!(
@@ -3479,6 +3497,33 @@ mod visible_device_tests {
                 "{absent} should be omitted when None"
             );
         }
+    }
+
+    /// The invitation window is optional both ways: an older server omits it
+    /// (the row still parses), and a present one round-trips unchanged.
+    #[test]
+    fn visible_row_invite_window_is_optional_and_round_trips() {
+        let mut r = row();
+        r.invite = Some(InviteWindow {
+            joined_at: "2026-12-01T08:00:00Z".into(),
+            access_until: "2026-12-31T08:00:00Z".into(),
+        });
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v["invite"]["joined_at"],
+            serde_json::json!("2026-12-01T08:00:00Z")
+        );
+        assert_eq!(
+            v["invite"]["access_until"],
+            serde_json::json!("2026-12-31T08:00:00Z")
+        );
+        let back: VisibleDeviceRow = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(back, r);
+
+        let mut old = v;
+        old.as_object_mut().unwrap().remove("invite");
+        let parsed: VisibleDeviceRow = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.invite, None);
     }
 
     #[test]

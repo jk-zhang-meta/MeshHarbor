@@ -45,7 +45,8 @@ use std::time::{Duration, Instant};
 use meshharbor_node_core::management_path::Candidate;
 use meshharbor_remote_control::models::{OsKind, VisibleDeviceRow, VisibleDevicesPage};
 use tunnel_core::localapi::{
-    DeviceRowLite, DevicesPage, DevicesQuery, GpuFleetPage, GpuUsersPage, MeshView, Response,
+    DeviceInviteWindow, DeviceRowLite, DevicesPage, DevicesQuery, GpuFleetPage, GpuUsersPage,
+    MeshView, Response,
 };
 
 use crate::config::{AgentConfig, OrgEntry, PRIMARY_ORG_LABEL};
@@ -1250,6 +1251,7 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         tags,
         reachable,
         ephemeral,
+        invite,
         is_self,
         rdp_available,
         rdp_port,
@@ -1289,6 +1291,10 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         tags,
         reachable,
         ephemeral,
+        invite: invite.map(|w| DeviceInviteWindow {
+            joined_at: w.joined_at,
+            access_until: w.access_until,
+        }),
         is_self,
         rdp_available,
         rdp_port,
@@ -1347,6 +1353,10 @@ mod tests {
             tags: vec!["lab".into(), "prod".into()],
             reachable: true,
             ephemeral: true,
+            invite: Some(meshharbor_remote_control::models::InviteWindow {
+                joined_at: "2026-09-20T09:00:00Z".into(),
+                access_until: "2026-10-20T09:00:00Z".into(),
+            }),
             is_self: true,
             rdp_available: Some(true),
             rdp_port: Some(13389),
@@ -1401,6 +1411,10 @@ mod tests {
                 tags: vec!["lab".into(), "prod".into()],
                 reachable: true,
                 ephemeral: true,
+                invite: Some(DeviceInviteWindow {
+                    joined_at: "2026-09-20T09:00:00Z".into(),
+                    access_until: "2026-10-20T09:00:00Z".into(),
+                }),
                 is_self: true,
                 rdp_available: Some(true),
                 rdp_port: Some(13389),

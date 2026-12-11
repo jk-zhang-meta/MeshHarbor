@@ -23,7 +23,9 @@ use axum::{
     extract::{Path, Query, State},
 };
 use bson::oid::ObjectId;
-use meshharbor_remote_control::models::{Agent, AgentStatus, NodeRef, OsKind, TunnelClient};
+use meshharbor_remote_control::models::{
+    Agent, AgentStatus, InviteWindow, NodeRef, OsKind, TunnelClient,
+};
 use serde::{Deserialize, Serialize};
 
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
@@ -113,6 +115,10 @@ pub struct DeviceRow {
     /// permanent device omit it).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// Present only for a device in this org through a live invitation: when
+    /// it joined and when its access ends (the grid's "invited" badge).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<InviteWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rdp_available: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -277,13 +283,15 @@ pub async fn list_devices(
     }
 
     let fresh = agent_presence_batch(fleet, &agents).await;
+    let mut invites = invite_windows(fleet, tid).await;
 
     let mut rows: Vec<DeviceRow> = Vec::with_capacity(agents.len() + clients.len());
     for a in agents {
-        let redis_fresh = a.id.map(|i| fresh.contains(&i)).unwrap_or(false);
+        let aid = a.id;
+        let redis_fresh = aid.map(|i| fresh.contains(&i)).unwrap_or(false);
         let (presence, is_online) = derive_agent_presence(fleet, &a, redis_fresh);
-        let node = a.id.and_then(|i| node_by_agent.get(&i).copied());
-        rows.push(agent_row(
+        let node = aid.and_then(|i| node_by_agent.get(&i).copied());
+        let mut row = agent_row(
             fleet,
             &zones,
             a,
@@ -291,7 +299,9 @@ pub async fn list_devices(
             is_online,
             node,
             dns_domain.as_deref(),
-        ));
+        );
+        row.invite = aid.and_then(|i| invites.remove(&i));
+        rows.push(row);
     }
     for c in clients {
         let node = c.id.and_then(|i| node_by_client.get(&i).copied());
@@ -313,6 +323,22 @@ pub async fn list_devices(
         "per_page": page.per_page,
         "total_pages": page.total_pages,
     })))
+}
+
+/// The tenant's invited devices → their access windows, for the "invited"
+/// badge. A decoration, so a storage failure lists the devices without it
+/// rather than failing the whole listing.
+pub async fn invite_windows(
+    fleet: &meshharbor_mod_fleet::FleetState,
+    tenant_id: ObjectId,
+) -> std::collections::HashMap<ObjectId, InviteWindow> {
+    match meshharbor_mod_fleet::device_invite::invite_windows_in_tenant(fleet, tenant_id).await {
+        Ok(windows) => windows,
+        Err(e) => {
+            tracing::warn!(%tenant_id, error = %e, "device list: invitation windows unavailable");
+            std::collections::HashMap::new()
+        }
+    }
 }
 
 /// The sort keys a listing accepts. Anything else is a 400, never a silent
@@ -546,6 +572,8 @@ pub(crate) fn agent_row(
         overlay_public_key: node.map(|n| n.wg_public_key.clone()),
         overlay_key_epoch: node.map(|n| n.key_epoch),
         ephemeral: a.ephemeral,
+        // Filled in by the listing, which reads the tenant's invitations once.
+        invite: None,
         rdp_available,
         rdp_port,
         rdp_cert_sha256,
@@ -627,6 +655,8 @@ pub(crate) fn client_row(
         overlay_key_epoch: node.map(|n| n.key_epoch),
         // Tunnel clients have no ephemeral kind (FR-51 P5 decides theirs).
         ephemeral: false,
+        // Invitations bind agents only.
+        invite: None,
         rdp_available: None,
         rdp_port: None,
         rdp_cert_sha256: None,
