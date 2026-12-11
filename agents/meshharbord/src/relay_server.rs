@@ -151,6 +151,10 @@ const DERP_BRIDGE_TICK: std::time::Duration = std::time::Duration::from_secs(2);
 const DERP_MEMBER_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// FR-142 — the most side members a relay remembers at once.
 const DERP_MEMBERS_MAX: usize = 8192;
+/// FR-142 — the most sessions one `/derp` identity may hold side addresses
+/// for (one per peer it relays through us), so a single node claiming VNIs
+/// cannot fill the table for everyone else.
+const DERP_MEMBERS_PER_KEY: usize = 256;
 /// FR-142 — the bridge's queues, each way.
 const DERP_BRIDGE_QUEUE: usize = 1024;
 
@@ -169,19 +173,33 @@ async fn derp_bridge_loop(
     use std::time::Instant;
     use tunnel_core::transport::derp::{DerpMux, ORG_TO_MEMBER_MAGIC, org_frame_vni};
 
-    /// Clears the sink from the mux this task last armed, however it ends.
-    struct Armed(std::sync::Weak<DerpMux>);
+    /// The mux this task armed. Clears ONLY this task's own sink, however the
+    /// task ends: a replacement bridge (a listener restart) arms the same mux
+    /// with its own channel, and an aborted task's late drop must not undo it.
+    struct Armed {
+        mux: std::sync::Weak<DerpMux>,
+        tx: tunnel_core::transport::derp::OrgRelaySink,
+    }
+    impl Armed {
+        fn disarm(&mut self) {
+            if let Some(m) = std::mem::take(&mut self.mux).upgrade() {
+                m.clear_org_relay_sink_if(&self.tx);
+            }
+        }
+    }
     impl Drop for Armed {
         fn drop(&mut self) {
-            if let Some(m) = self.0.upgrade() {
-                m.set_org_relay_sink(None);
-            }
+            self.disarm();
         }
     }
 
     let (org_tx, mut org_rx) = tokio::sync::mpsc::channel(DERP_BRIDGE_QUEUE);
-    let mut armed = Armed(std::sync::Weak::new());
+    let mut armed = Armed {
+        mux: std::sync::Weak::new(),
+        tx: org_tx.clone(),
+    };
     let mut members: HashMap<std::net::SocketAddr, ([u8; 32], Instant)> = HashMap::new();
+    let mut per_key: HashMap<[u8; 32], usize> = HashMap::new();
     let mut tick = tokio::time::interval(DERP_BRIDGE_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -190,33 +208,46 @@ async fn derp_bridge_loop(
                 let mux = crate::overlay::primary_derp_tunnel_handle().map(|h| h.mux);
                 match mux {
                     Some(m) => {
-                        let same = armed.0.upgrade().is_some_and(|a| Arc::ptr_eq(&a, &m));
+                        let same = armed.mux.upgrade().is_some_and(|a| Arc::ptr_eq(&a, &m));
                         if !same || !m.has_org_relay_sink() {
+                            // Retire the old arming first, then install: the
+                            // other order would clear what was just set.
+                            armed.disarm();
                             m.set_org_relay_sink(Some(org_tx.clone()));
-                            armed = Armed(Arc::downgrade(&m));
+                            armed.mux = Arc::downgrade(&m);
                             tracing::info!("org-relay: taking members over /derp on the primary org's socket (FR-142)");
                         }
                     }
-                    None => armed = Armed(std::sync::Weak::new()),
+                    None => armed.disarm(),
                 }
                 let now = Instant::now();
                 members.retain(|_, (_, seen)| now.duration_since(*seen) < DERP_MEMBER_IDLE);
+                per_key.clear();
+                for (key, _) in members.values() {
+                    *per_key.entry(*key).or_default() += 1;
+                }
             }
             Some((key, frame)) = org_rx.recv() => {
                 // The mux only sinks a well-formed frame; a VNI it could not
                 // read never gets here.
                 let Some(vni) = org_frame_vni(&frame) else { continue };
                 let addr = orgrelay::server::side_addr(&key, vni);
-                if members.len() >= DERP_MEMBERS_MAX && !members.contains_key(&addr) {
-                    continue; // full: a new member waits for an idle one to age out
+                if let Some(entry) = members.get_mut(&addr) {
+                    entry.1 = Instant::now();
+                } else {
+                    let held = per_key.entry(key).or_default();
+                    if members.len() >= DERP_MEMBERS_MAX || *held >= DERP_MEMBERS_PER_KEY {
+                        continue; // full: a new member waits for an idle one to age out
+                    }
+                    *held += 1;
+                    members.insert(addr, (key, Instant::now()));
                 }
-                members.insert(addr, (key, Instant::now()));
                 let _ = side_in.try_send((addr, frame));
             }
             out = side_out.recv() => {
                 let Some((addr, bytes)) = out else { break };
                 let Some((key, _)) = members.get(&addr) else { continue };
-                if let Some(m) = armed.0.upgrade() {
+                if let Some(m) = armed.mux.upgrade() {
                     let _ = m.send_org(key, ORG_TO_MEMBER_MAGIC, &bytes);
                 }
             }

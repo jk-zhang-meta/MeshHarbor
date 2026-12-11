@@ -2691,6 +2691,10 @@ async fn connect_once(
         hello_caps.rdp_mesh_reachable,
     );
     let mut last_announced_relay_server = hello_caps.rpc.iter().any(|word| word == "relay-server");
+    // FR-142 — the bridge arms a moment after the listener (it needs the
+    // primary org's `/derp` mux), so the hello often says no; the beat must
+    // carry the change or the server never offers the bridge at all.
+    let mut last_announced_relay_derp = hello_caps.rpc.iter().any(|word| word == "org-relay-derp");
     let mut last_announced_mgmt_entry_port = hello_caps.management_entry_port;
     let mut last_announced_default_route_vpn = hello_caps.default_route_vpn;
     // A session's verdict on the software VP9 4:4:4 cell, as the hello carried it.
@@ -3055,7 +3059,9 @@ async fn connect_once(
     let mut relay_readiness = Some(crate::relay_server::readiness());
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     let mut relay_readiness: Option<watch::Receiver<Option<u16>>> = None;
-    if relay_server_ready() != last_announced_relay_server {
+    if relay_server_ready() != last_announced_relay_server
+        || relay_derp_bridge_ready() != last_announced_relay_derp
+    {
         heartbeat.reset_immediately();
     }
     let mut sys_sampler = crate::telemetry::SysSampler::new();
@@ -3556,6 +3562,7 @@ async fn connect_once(
                     (Some(r.available), r.port, r.cert_sha256, Some(reachable))
                 };
                 let relay_server_now = relay_server_ready();
+                let relay_derp_now = relay_derp_bridge_ready();
                 let mgmt_entry_port_now = if ctx.is_primary {
                     crate::mgmt_entry::listening_port()
                 } else {
@@ -3564,6 +3571,7 @@ async fn connect_once(
                 let default_route_vpn_now = crate::egress_probe::default_route_vpn();
                 let sw_now = crate::encode::sw_capacity::libvpx_444_sustain_fps();
                 let caps = if relay_server_now == last_announced_relay_server
+                    && relay_derp_now == last_announced_relay_derp
                     && mgmt_entry_port_now == last_announced_mgmt_entry_port
                     && default_route_vpn_now == last_announced_default_route_vpn
                     && sw_now == last_announced_sw
@@ -3581,6 +3589,7 @@ async fn connect_once(
                     None
                 } else {
                     last_announced_relay_server = relay_server_now;
+                    last_announced_relay_derp = relay_derp_now;
                     last_announced_mgmt_entry_port = mgmt_entry_port_now;
                     last_announced_default_route_vpn = default_route_vpn_now;
                     last_announced_permissions = caps_now.clone();
@@ -8875,6 +8884,20 @@ fn relay_server_ready() -> bool {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
         crate::relay_server::listening_port().is_some()
+    }
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    {
+        false
+    }
+}
+
+/// FR-142 — whether the caps carry `org-relay-derp` now (the relay serves
+/// and its `/derp` bridge is armed). Compared by the heartbeat like
+/// [`relay_server_ready`].
+fn relay_derp_bridge_ready() -> bool {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        crate::relay_server::derp_bridge_ready()
     }
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     {

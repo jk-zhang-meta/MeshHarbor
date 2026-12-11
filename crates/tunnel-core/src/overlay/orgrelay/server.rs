@@ -572,7 +572,7 @@ impl RelayServer {
                         continue;
                     }
                     if let Some(o) = self.handle_guarded(src, &buf[..n], Instant::now()) {
-                        emit(&sock, side_out.as_ref(), o).await;
+                        emit(&sock, side_out.as_ref(), o, true).await;
                     }
                 }
                 side = recv_side(&mut side_in) => {
@@ -581,7 +581,7 @@ impl RelayServer {
                         // would let the side channel speak for a UDP member.
                         Some((src, frame)) if is_side_addr(&src) && frame.len() <= READ_BUF => {
                             if let Some(o) = self.handle_guarded(src, &frame, Instant::now()) {
-                                emit(&sock, side_out.as_ref(), o).await;
+                                emit(&sock, side_out.as_ref(), o, false).await;
                             }
                         }
                         Some(_) => {
@@ -603,11 +603,14 @@ impl RelayServer {
 
 /// FR-142 — put `o` on the wire it belongs to: a side member's frame on the
 /// side channel (dropped when full, like a UDP send into a full buffer),
-/// anything else on the UDP socket.
+/// anything else on the UDP socket. A frame that came off the side channel
+/// never waits for the socket (`wait == false`): the loop must keep serving
+/// UDP members, commands and the reaper while one side member's peer is slow.
 async fn emit(
     sock: &tokio::net::UdpSocket,
     side_out: Option<&mpsc::Sender<SideFrame>>,
     o: Outbound,
+    wait: bool,
 ) {
     if is_side_addr(&o.to) {
         if let Some(tx) = side_out {
@@ -615,7 +618,12 @@ async fn emit(
         }
         return;
     }
-    if let Err(e) = sock.send_to(&o.bytes, o.to).await {
+    let sent = if wait {
+        sock.send_to(&o.bytes, o.to).await
+    } else {
+        sock.try_send_to(&o.bytes, o.to)
+    };
+    if let Err(e) = sent {
         tracing::debug!(to = %o.to, error = %e, "org-relay send failed");
     }
 }

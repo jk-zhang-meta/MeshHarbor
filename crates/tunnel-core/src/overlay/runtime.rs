@@ -1521,6 +1521,7 @@ fn spawn_org_bind(
 ) {
     use crate::overlay::orgrelay::client::{DerpLeg, OrgRelayConn, bind_any, bind_derp};
     tokio::spawn(async move {
+        let mut per_endpoint = job.per_endpoint;
         // FR-142 — this network cuts our UDP to org relays: try the relay over
         // `/derp` first. A failure there falls through to the UDP bind below,
         // so a relay whose bridge is not up costs one bind budget, never the pair.
@@ -1531,7 +1532,16 @@ fn spawn_org_bind(
             const DERP_BIND_MAX: Duration = Duration::from_secs(10);
             let leg = DerpLeg::new(mux, key, job.vni);
             let budget = job.per_endpoint.min(DERP_BIND_MAX);
-            match bind_derp(&leg, job.vni, job.generation, &job.secret, budget).await {
+            let started = Instant::now();
+            let result = bind_derp(&leg, job.vni, job.generation, &job.secret, budget).await;
+            // UDP gets what is left of the grant's bind window, not a fresh
+            // one: the relay stops waiting for a bind when the window ends.
+            let n = u32::try_from(job.endpoints.len().max(1)).unwrap_or(u32::MAX);
+            per_endpoint = job
+                .per_endpoint
+                .saturating_sub(started.elapsed() / n)
+                .max(crate::overlay::orgrelay::member::MIN_PER_ENDPOINT);
+            match result {
                 Ok(rtt) => {
                     info!(peer = %job.node_id, vni = job.vni, relay = %job.relay_node_id,
                         rtt_ms = rtt.as_millis() as u64,
@@ -1569,7 +1579,7 @@ fn spawn_org_bind(
             job.vni,
             job.generation,
             &job.secret,
-            job.per_endpoint,
+            per_endpoint,
         )
         .await
         {

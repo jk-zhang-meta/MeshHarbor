@@ -903,6 +903,16 @@ impl OrgRelayConn {
         self
     }
 
+    /// FR-142 — how long after the carrier was built its relay last spoke
+    /// on it (a forwarded peer frame or a Challenge); `None` without
+    /// liveness or before it has spoken since the bind. A UDP leg whose relay
+    /// still speaks a minute in is evidence the network carries UDP flows.
+    pub fn relay_heard_at(&self) -> Option<Duration> {
+        let live = self.liveness.as_ref()?;
+        let ms = live.last_relay_rx.load(Ordering::Relaxed);
+        (ms > 1).then(|| Duration::from_millis(ms - 1))
+    }
+
     /// One liveness poll: cheap, never blocks, and safe to call at any rate.
     /// Sends at most one bind. On [`LivenessPoll::Dead`] the carrier is
     /// already closed and every later poll answers [`LivenessPoll::Quiet`].

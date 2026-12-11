@@ -93,9 +93,11 @@ impl UdpHostility {
         self.note_udp_death(Duration::ZERO, now)
     }
 
-    /// A UDP carrier has been alive `age`. At [`HEALTHY_AGE`] it contradicts
-    /// the mark — the network is not cutting UDP soon after a bind — so the
-    /// mark clears and the backoff starts over.
+    /// A UDP carrier's relay last spoke `age` after the bind. At
+    /// [`HEALTHY_AGE`] it contradicts the mark — the network is not cutting
+    /// UDP soon after a bind — so the mark clears and the backoff starts over.
+    /// The caller passes when the relay was last HEARD, never the bare age:
+    /// an idle leg on a cut flow grows old without proving anything.
     pub fn note_udp_alive(&mut self, age: Duration) {
         if age >= HEALTHY_AGE {
             self.until = None;
@@ -195,7 +197,10 @@ mod tests {
         assert_eq!(h.note_udp_death(S, later + S), Some(FIRST_BACKOFF * 2));
         assert!(h.active(later + 2 * S));
         h.note_udp_alive(HEALTHY_AGE);
-        assert!(!h.active(later + 2 * S), "a healthy UDP carrier clears the mark");
+        assert!(
+            !h.active(later + 2 * S),
+            "a healthy UDP carrier clears the mark"
+        );
         let later = later + 3 * S;
         h.note_udp_death(S, later);
         assert_eq!(h.note_udp_death(S, later + S), Some(FIRST_BACKOFF));

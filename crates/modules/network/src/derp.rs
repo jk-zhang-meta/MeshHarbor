@@ -826,8 +826,10 @@ fn forward_frame(
         return;
     }
     // R4 — shape tunnel-class payloads (see the bucket's doc); WG + disco
-    // frames pass untouched.
+    // frames pass untouched, and so does a bridged org-relay frame (FR-142):
+    // it is WireGuard on its way to a zone gateway, not a QUIC tunnel.
     if !tunnel_core::transport::derp::payload_is_wg_or_disco(payload)
+        && meshharbor_remote_control::derp_frame::org_bridge_inner(payload).is_none()
         && !tunnel_budget_permits(network_id, src_pubkey, frame.len())
     {
         let total = DERP_TUNNEL_SHAPED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;

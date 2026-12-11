@@ -1617,7 +1617,9 @@ impl RelayCoordinator {
     /// Report one closed window of the stream `peer` sends us over its ORG
     /// session (`rx_loss`) for the server to judge, returning the session's
     /// `relay_node_id` so the runtime can record local edge demotion. `None`
-    /// when no session is held for the peer.
+    /// when no session is held for the peer — or when our leg rides `/derp`
+    /// (FR-142): loss there is a queue on a TCP path, not the relay's UDP
+    /// edge, and must neither demote nor penalise the relay.
     pub(crate) async fn report_org_loss(
         &self,
         peer: ObjectId,
@@ -1627,6 +1629,7 @@ impl RelayCoordinator {
         let (vni, relay_node_id) = self
             .org_sessions
             .get(&peer)
+            .filter(|s| !s.conn.as_ref().is_some_and(|c| c.is_derp()))
             .map(|s| (s.vni, s.relay_node_id))?;
         let sent = matches!(
             tokio::time::timeout(
@@ -2298,18 +2301,19 @@ impl RelayCoordinator {
                 continue;
             };
             let over_derp = conn.is_derp();
-            match conn.poll_liveness() {
-                LivenessPoll::Quiet => {
-                    if !over_derp {
-                        self.udp_hostility.note_udp_alive(conn.age());
-                    }
-                }
-                LivenessPoll::Watching => {
-                    watching = true;
-                    if !over_derp {
-                        self.udp_hostility.note_udp_alive(conn.age());
-                    }
-                }
+            let poll = conn.poll_liveness();
+            // Age alone proves nothing (an idle leg on a cut flow looks the
+            // same): only the relay still SPEAKING a minute after the bind
+            // contradicts the mark.
+            if !over_derp
+                && !matches!(poll, LivenessPoll::Dead { .. })
+                && let Some(heard) = conn.relay_heard_at()
+            {
+                self.udp_hostility.note_udp_alive(heard);
+            }
+            match poll {
+                LivenessPoll::Quiet => {}
+                LivenessPoll::Watching => watching = true,
                 LivenessPoll::Dead { binds, silent } => {
                     let age = conn.age();
                     if !over_derp

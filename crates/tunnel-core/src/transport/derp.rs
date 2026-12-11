@@ -205,18 +205,15 @@ pub const HIVE_MAGIC: &[u8; 8] = b"RMHIVE01";
 /// takes standby copies: an older receiver would route it as a demotion.
 pub const STANDBY_MAGIC: &[u8; 8] = b"RMSTBY01";
 
-/// FR-142 — an org-relay frame (`overlay::orgrelay::wire`, the whole UDP
-/// datagram a member would have sent) carried from a MEMBER to its RELAY over
-/// `/derp`, because the member's network cuts its UDP flows to the relay. The
-/// relay's mux hands it to the relay server's sink ([`DerpMux::set_org_relay_sink`])
-/// and nowhere else. Sent only to a relay that advertised `org-relay-derp`: an
-/// older mux would read it as a demoted WG peer to follow.
-pub const ORG_TO_RELAY_MAGIC: &[u8; 8] = b"RMORGR01";
-
-/// FR-142 — the relay's frame back to a member that reached it over `/derp`,
+/// FR-142 — the org-relay bridge magics, defined with the classifier the
+/// centre shapes by. [`ORG_TO_RELAY_MAGIC`]: a member's org-relay frame to its
+/// relay, which this mux hands to the relay server's sink
+/// ([`DerpMux::set_org_relay_sink`]) and nowhere else — sent only to a relay
+/// that advertised `org-relay-derp`, because an older mux would read it as a
+/// demoted WG peer to follow. [`ORG_TO_MEMBER_MAGIC`]: the relay's frame back,
 /// routed by `(relay pubkey, VNI)` to that session's member route
-/// ([`DerpMux::org_member_route`]). A miss is a counted drop, never `Unrouted`.
-pub const ORG_TO_MEMBER_MAGIC: &[u8; 8] = b"RMORGM01";
+/// ([`DerpMux::org_member_route`]); a miss is a counted drop, never `Unrouted`.
+pub use meshharbor_remote_control::derp_frame::{ORG_TO_MEMBER_MAGIC, ORG_TO_RELAY_MAGIC};
 
 /// FR-142 — where a relay's mux hands [`ORG_TO_RELAY_MAGIC`] frames: the
 /// sender's pubkey and the whole org-relay frame.
@@ -731,6 +728,18 @@ impl DerpMux {
             .org_relay_sink
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// FR-142 — remove the relay sink only if it is still `tx`'s channel: a
+    /// retiring bridge must never clear the sink its replacement installed.
+    pub fn clear_org_relay_sink_if(&self, tx: &OrgRelaySink) {
+        let mut slot = self
+            .org_relay_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|cur| cur.same_channel(tx)) {
+            *slot = None;
+        }
     }
 
     /// FR-142 — is a live relay sink installed?

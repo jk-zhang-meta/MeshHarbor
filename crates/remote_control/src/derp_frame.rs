@@ -15,6 +15,29 @@
 /// never drift (`transport` must compile without the `overlay` feature).
 pub const DISCO_MAGIC: &[u8; 8] = b"RMDISCO1";
 
+/// FR-142 — an org-relay frame (the whole UDP datagram a member would have
+/// sent its relay) carried from a MEMBER to its zone-gateway RELAY over
+/// `/derp`, because the member's network cuts its UDP flows to the relay.
+pub const ORG_TO_RELAY_MAGIC: &[u8; 8] = b"RMORGR01";
+
+/// FR-142 — the relay's org-relay frame back to a member that reached it
+/// over `/derp`.
+pub const ORG_TO_MEMBER_MAGIC: &[u8; 8] = b"RMORGM01";
+
+/// Length of an org-relay frame's own header (`overlay::orgrelay::wire`);
+/// a data frame's WireGuard packet starts right after it.
+const ORG_HEADER_LEN: usize = 8;
+
+/// FR-142 — the org-relay frame inside a bridge payload, `None` for anything
+/// else. It is WireGuard ciphertext (or the relay's bind exchange) on its way
+/// to the same relay UDP would have reached, so it is carrier traffic like a
+/// WireGuard frame — never tunnel-class, which the centre caps at ~3 Mbit/s.
+pub fn org_bridge_inner(payload: &[u8]) -> Option<&[u8]> {
+    payload
+        .strip_prefix(ORG_TO_RELAY_MAGIC.as_slice())
+        .or_else(|| payload.strip_prefix(ORG_TO_MEMBER_MAGIC.as_slice()))
+}
+
 /// Which consumer an inbound DERP payload belongs to. WireGuard frames start
 /// with their LE u32 message type — `[1..=4, 0, 0, 0]` — and disco frames
 /// with the 8-byte `RMDISCO1` magic (designed disjoint from WG, doc'd in
@@ -53,7 +76,14 @@ pub fn is_wg_header(payload: &[u8]) -> bool {
 /// and disco are control, and pass whatever the allowance says: a throttle
 /// that delayed a handshake past its retry window would turn "slow" into
 /// "down" for exactly the hosts with no other path.
+///
+/// FR-142 — a bridged org-relay frame is bulk exactly when it carries
+/// WireGuard transport data: the relay's bind exchange and a wrapped
+/// handshake are control.
 pub fn frame_is_bulk(payload: &[u8]) -> bool {
+    if let Some(inner) = org_bridge_inner(payload) {
+        return matches!(inner.get(ORG_HEADER_LEN..), Some([4, 0, 0, 0, ..]));
+    }
     !payload_is_wg_or_disco(payload) || matches!(payload, [4, 0, 0, 0, ..])
 }
 
@@ -87,6 +117,31 @@ mod tests {
             frame_is_bulk(&[1, 0, 0, 1]),
             "one byte off WireGuard's header is not WireGuard"
         );
+    }
+
+    /// FR-142 — a bridged org-relay frame is carrier traffic: bulk only when
+    /// its data frame wraps WireGuard transport data.
+    #[test]
+    fn a_bridged_org_frame_is_bulk_only_for_wireguard_data() {
+        let header = [0u8, 0, 0x77, 0x88, 0, 0, 7, 0];
+        for magic in [ORG_TO_RELAY_MAGIC, ORG_TO_MEMBER_MAGIC] {
+            let wrap = |body: &[u8]| {
+                let mut p = magic.to_vec();
+                p.extend_from_slice(&header);
+                p.extend_from_slice(body);
+                p
+            };
+            assert!(frame_is_bulk(&wrap(&[4, 0, 0, 0, 9, 9])), "wrapped WG data");
+            assert!(
+                !frame_is_bulk(&wrap(&[1, 0, 0, 0, 9, 9])),
+                "wrapped handshake"
+            );
+            assert!(!frame_is_bulk(&wrap(&[2, 9, 9])), "the bind exchange");
+            assert!(!frame_is_bulk(magic), "a bare magic");
+            assert_eq!(org_bridge_inner(&wrap(&[5])).map(<[u8]>::len), Some(9));
+        }
+        assert_eq!(org_bridge_inner(b"RMORGX01\0\0"), None);
+        assert_eq!(org_bridge_inner(&[4, 0, 0, 0]), None);
     }
 
     /// #2002 — the whole header, never the first byte alone.

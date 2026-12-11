@@ -98,8 +98,10 @@ sequenceDiagram
    that dies < 30 s after its bind is an early death, and so is a UDP bind no
    endpoint answered (a first-packet blackhole never lets a carrier bind); 2
    within 120 s mark UDP hostile for 5 min, doubling to 30 min on each
-   re-mark; a UDP carrier alive ≥ 60 s contradicts the mark and clears it
-   with the backoff; a major network change clears everything. **Never
+   re-mark; a UDP carrier whose relay is still heard ≥ 60 s after its bind
+   contradicts the mark and clears it with the backoff (age alone does not:
+   an idle leg on a cut flow just grows old); a major network change clears
+   everything. **Never
    ratchet:** when the mark lapses the next bind tries UDP again.
 7. **No same-session cutover.** While marked, a session that offers the
    bridge binds over `/derp` first (`spawn_org_bind`), then UDP if that
@@ -113,6 +115,29 @@ sequenceDiagram
    steer the pair away from the one relay it can use.
 9. **Rendering.** A `/derp` leg is `RelayKind::Org` with
    `RelayTransport::Tcp`: `mh peers` shows `relay:org/tcp`.
+10. **Carrier class at the centre.** A bridged frame wraps WireGuard (or the
+    relay's bind exchange), so the centre's `/derp` exempts it from the
+    ~3 Mbit/s tunnel shaper meant for QUIC tunnels
+    (`crates/remote_control/src/derp_frame.rs` `org_bridge_inner`); for the
+    relay allowance it is bulk only when it wraps WG transport data. Loss on
+    a `/derp` leg is never reported as `sustained_udp_loss`.
+
+### Review (Codex, static) — what was taken, what was not
+
+| Finding | Decision |
+|---|---|
+| Bridge readiness never re-announced after the hello | fixed: the heartbeat compares it |
+| A retiring bridge could clear its replacement's sink | fixed: clear only a matching sender |
+| `/derp` try could eat the UDP bind window | fixed: UDP gets the remainder |
+| One identity could fill the side-member table | fixed: ≤ 256 per `/derp` identity |
+| Age alone cleared the mark | fixed: the relay must be heard ≥ 60 s in |
+| `/derp`-leg loss booked as UDP loss | fixed: not reported, no demotion |
+| Tunnel shaper caps the bridge at ~3 Mbit/s | fixed: carrier class at the centre |
+| Side → UDP forward could stall the relay loop | fixed: `try_send_to` |
+| Old build reached during a rollback | accepted: discarded or a brief DERP follow, self-heals (see the doc's rollback note) |
+| A dead bridge keeps winning the next mint | accepted for v1: `/derp` binds that fail fall through to UDP, whose failures are reported as before |
+| Pod split between member and gateway `/derp` | not applicable to the single-pod deployment; follow-up for multi-pod |
+| `mh peers --json` shows a synthetic endpoint | cosmetic; follow-up |
 
 ## Phases
 

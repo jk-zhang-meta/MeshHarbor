@@ -54,8 +54,9 @@ already carries only ciphertext.
 | Hostility mark | `crates/tunnel-core/src/overlay/orgrelay/hostility.rs:42` | early deaths and failed UDP binds → a backoff mark (below) |
 | Bind order | `crates/tunnel-core/src/overlay/runtime.rs:1500` `org_bind_derp_leg`, `:1515` `spawn_org_bind` | while marked and offered: `/derp` first, then UDP |
 | No false blame | `crates/tunnel-core/src/overlay/relay_link.rs:2337` | a `/derp` leg's death, or a UDP death while the bridge was available, is not reported as `org_relay_dead` |
-| Bridge | `agents/meshharbord/src/relay_server.rs:165` `derp_bridge_loop` | finds the primary org's mux every 2 s (weakly held), arms the sink, maps side address → key (≤ 8192, 10 min idle) |
-| Honest capability | `relay_server.rs:139` `derp_bridge_ready`, `agents/meshharbord/src/encode/caps.rs:662` | `org-relay-derp` only with `relay-server`, only while the sink is on a live mux |
+| Bridge | `agents/meshharbord/src/relay_server.rs:165` `derp_bridge_loop` | finds the primary org's mux every 2 s (weakly held), arms the sink, maps side address → key (≤ 8192, ≤ 256 per `/derp` identity, 10 min idle); a retiring bridge clears only its OWN sink (`clear_org_relay_sink_if`) |
+| Centre classifier | `crates/remote_control/src/derp_frame.rs` `org_bridge_inner`, `crates/modules/network/src/derp.rs:830` | a bridged frame is carrier traffic: exempt from the ~3 Mbit/s tunnel shaper; for the relay allowance, bulk only when it wraps WG transport data |
+| Honest capability | `relay_server.rs:139` `derp_bridge_ready`, `agents/meshharbord/src/encode/caps.rs:662`, `agents/meshharbord/src/signaling.rs` `relay_derp_bridge_ready` | `org-relay-derp` only with `relay-server`, only while the sink is on a live mux; the heartbeat re-announces every change (the bridge arms after the hello) |
 | Wire verb | `crates/remote_control/src/models.rs:1200` | `RpcCap::OrgRelayDerp`, equality-matched |
 | Server offer | `crates/modules/fleet/src/hub.rs:4562`, `crates/modules/network/src/org_relay.rs:6154` `member_message` | the flag is read LIVE for member *i*'s own leg relay at every push; `relay_derp_bridge` is omitted when false (`crates/remote_control/src/signaling.rs:4464`) |
 | Kill switch | `crates/tunnel-core/src/overlay/direct.rs:1786` | `MESHHARBORD_OVERLAY_ORG_RELAY_DERP=0` — a member never marks; a relay never advertises |
@@ -68,7 +69,7 @@ stateDiagram-v2
     Clear --> Clear: early death or failed UDP bind (1st in 120 s)
     Clear --> Marked: 2nd within 120 s → mark for backoff (5 min, ×2, ≤ 30 min)
     Marked --> Clear: backoff lapses → next bind tries UDP (never ratchet)
-    Marked --> Clear: a UDP carrier alive ≥ 60 s (contradicts the mark; backoff resets)
+    Marked --> Clear: a UDP carrier's relay heard ≥ 60 s after its bind (contradicts the mark; backoff resets)
     Marked --> Clear: major network change (everything resets)
 ```
 
@@ -77,8 +78,9 @@ stateDiagram-v2
 | UDP carrier dies < 30 s after its bind | early death |
 | UDP bind: no endpoint answered | early death |
 | UDP carrier dies ≥ 30 s after its bind | nothing |
-| UDP carrier alive ≥ 60 s | clears the mark and the backoff |
+| UDP carrier's relay heard ≥ 60 s after its bind | clears the mark and the backoff — the relay must still be *speaking*; an idle leg on a cut flow merely grows old |
 | `/derp` leg dies | nothing (and not reported as a relay death) |
+| loss on a `/derp` leg | nothing: not reported as `sustained_udp_loss`, no local demotion (a TCP queue is not the relay's UDP edge) |
 
 > ⚠️ The mark lives in process memory only. A restart starts clear, which costs
 > at most two early deaths to re-learn.
@@ -94,6 +96,16 @@ stateDiagram-v2
   offered, so its mux never sees an org magic it would read as a demoted peer.
 - **Same-session cutover:** none. A live session's transport is never
   switched; a death drops the session and the next one binds the new way.
+- **The bind window:** a `/derp` try is capped at 10 s and UDP gets only
+  what is left of the grant's window (≥ 3 s per endpoint), never a fresh one.
+
+> ⚠️ **Rollback window.** If a gateway is rolled BACK to a build without the
+> bridge while a member still holds a session that offered it, the member's
+> `RMORGR01` frames reach an old mux: boringtun or QUIC discards them, or —
+> with no route for the member — the old gateway follows the member onto
+> DERP for that pair. Harmless and transient: the leg dies, the re-request
+> is minted against the gateway's new caps (no `org-relay-derp`), and the
+> next bind is UDP.
 
 ## Reading it in the field
 
