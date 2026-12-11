@@ -2,8 +2,10 @@
 
 ## Status
 
-In progress — claimed 2026-12-11. P1–P3 implemented and unit-tested; field
-verification pending.
+In progress — claimed 2026-12-11. P1–P3 shipped in **0.6.2** (server deployed
+and agent published 2026-12-11 18:30–18:33 SGT; every zone gateway rolled
+by 19:10). AC1 and AC5 verified in the field; AC2–AC4 open (see the field log
+and [Known gaps](#known-gaps-field-062)).
 
 ## Goal
 
@@ -146,27 +148,34 @@ sequenceDiagram
 | P1 | Wire: `org-relay-derp` verb, `relay_derp_bridge` on the push, hub flag, live per-leg computation | relay stops advertising (`MESHHARBORD_OVERLAY_ORG_RELAY_DERP=0` on the relay) | implemented, unit-tested |
 | P2 | Relay: side channel in `RelayServer`, daemon bridge, honest advertisement | same, on the relay | implemented, unit-tested |
 | P3 | Member: hostility tracker, `/derp` leg (`DerpLeg`, `bind_derp`, `OrgRelayConn::over_derp`), bind order, no-blame death | `MESHHARBORD_OVERLAY_ORG_RELAY_DERP=0` on the member: never marks, binds UDP only | implemented, unit-tested |
-| P4 | Field: a UDP-hostile device ↔ CN-zone peer, shown failing on the current deploy first | — | pending |
-| P5 | Docs: `docs/overlay-org-relay-derp-bridge.md`, `docs/README.md` row | — | pending |
+| P4 | Field: a UDP-hostile device ↔ CN-zone peer, shown failing on the current deploy first | — | AC1 passed on 0.6.2 (2026-12-11); AC2–AC4 open |
+| P5 | Docs: `docs/overlay-org-relay-derp-bridge.md`, `docs/README.md` row | — | done |
 
 ## Acceptance criteria
 
-- [ ] AC1 — On a device whose network cuts UDP flows to org relays (field, or
+- [x] AC1 — On a device whose network cuts UDP flows to org relays (field, or
       a test device with an nftables rule dropping UDP flows after a few
       packets), a peer in another `router_only` zone goes from `blocked` on
       the current deploy to connected (`relay:org/tcp`) after the roll; both
-      runs recorded.
+      runs recorded. *(2026-12-11, 0.6.2: in-network flow cut 0/21 `blocked`
+      with the member's switch off → 21/21 `relay:org/tcp` with it on;
+      first-packet block 20/21. The local send-refusal variant is a known
+      gap, below.)*
 - [ ] AC2 — The same device's log shows the mark ("this network cuts our UDP
       flows to org relays") and, after the backoff, a UDP retry (never
       ratchet).
+      *(2026-12-11: the mark is logged and lapses on time, but a lapse only
+      changes the NEXT bind — a healthy `/derp` leg was kept 16+ min after
+      the lapse; gap G4. Open until a pair is seen back on UDP.)*
 - [ ] AC3 — A device on a healthy network never marks: its org-relay legs
       stay `relay:org` (UDP), checked on a fleet sample after the roll.
 - [ ] AC4 — A relay that is not serving the bridge (older build, or kill
       switch) never gets a `RMORGR01` frame: the server omits
       `relay_derp_bridge` for it (unit-tested; field: hub flag read on a
       gateway with the switch off).
-- [ ] AC5 — Docs: `docs/overlay-org-relay-derp-bridge.md` in house style
+- [x] AC5 — Docs: `docs/overlay-org-relay-derp-bridge.md` in house style
       (mermaid, tables, `file:line` anchors) and a `docs/README.md` index row.
+      *(2 mermaid diagrams, 15 anchors, index row — 2026-12-11.)*
 
 ## Open decisions
 
@@ -181,8 +190,27 @@ sequenceDiagram
 - Same-session transport cutover.
 - Persisting the hostility mark across restarts.
 
+## Known gaps (field, 0.6.2)
+
+| # | Gap | Evidence | Cost today | Next step |
+|---|---|---|---|---|
+| G1 | **A local send refusal is not booked.** A host firewall that lets a flow's first packets out and then refuses the socket's sends (`EPERM`) kills the leg through the health sweep's *send hard-errored* path (`runtime/establish.rs`, `DeathReason::HardDead` → `drop_dead_org_session`), which never reaches `scan_org_liveness`, so the mark is never set | 0.6.2, 18:43–18:48 SGT: output-side `ct original packets gt 3` rule → every org leg hard-errored every ~35 s, no mark, the CN peer `blocked` (0/22) | Same as 0.6.1 for that variant. An in-network cut (what DPI does) and a first-packet block are both covered | Have the UDP leg record that its last send failed with an OS refusal (not our own `close()`, which also fails sends after a revoke), and book that death as early in the `HardDead` branch. Not a fix to rush: a revoke-closed young session must not count |
+| G2 | **`/derp` legs use the UDP liveness round.** A round of 3 unanswered binds (~1.6 s) convicts a `/derp` leg on an ordinary TCP stall | 4 `/derp`-leg deaths in 6 min on the test node while marked (ages 37–268 s); each re-bound over `/derp` at once, so probes still read 20/21 | A brief blip per death | A longer round for `over_derp` legs |
+| G3 | **One restart-time mark on a healthy gateway.** A CN gateway marked once 8 s after its own restart: two sessions to the other CN gateway's relay went silent 5 s after their bind, while that relay installed 92 re-minted sessions in 20 s | 19:05:42 SGT, during the release roll; the mark lapsed at 19:10:42 and the gateway had 0 `relay:org/tcp` legs at the AC3 check | ≤ 5 min of `/derp`-first binds to bridged relays, on a restart | Find why those binds went unanswered before choosing a fix (a start grace would delay the real case at boot) |
+| G4 | **A lapse changes only the next bind.** Once the network heals and the mark lapses, a healthy `/derp` leg is kept until its session ends (`MAX_LIFETIME_SECS`, 1 h), so the pair stays on the slower path that long. Not a ratchet, but not the relentless re-upgrade the other tiers get | 19:29–19:51 SGT (AC2 run): mark lapsed 19:34:38; all three CN peers still `relay:org/tcp` at 19:50:55 | Up to 1 h at `/derp` latency (here ~230 ms against ~123 ms) after the network heals | On lapse, re-request the org session of every pair whose leg is `/derp`, make-before-break: bind UDP and keep `/derp` until the UDP leg answers |
+
 ## Field verification log
 
 | When (SGT) | Build | Test | Result |
 |---|---|---|---|
 | 2026-12-11 16:50–17:20 | 0.6.1 | flow-kill probes from the affected device (table above) | UDP, TCP and self-signed TLS all cut within seconds; centre `/derp` sustained |
+| 2026-12-11 17:56–17:58 | 0.6.1 (current deploy) | **AC1 control.** A non-CN-zone Linux node (userspace netstack mode) gets a temporary nftables rule letting each UDP flow to `:3478` send only 3 packets (auto-removed); its peer is a CN-zone node | `ping` 0/100; the peer reads `blocked`; 1 553 packets dropped by the rule. After removal the pair took ~4 min to come back (`relay:org/udp`, 115 ms) |
+| 2026-12-11 18:03–18:05 | 0.6.1 (current deploy) | AC1 control again with the userspace probe (`mh ping` every ~13 s for 2 min; plain `ping` is not meaningful in netstack mode) | `mh ping` **0/9**; the peer reads `stalled`; 2 097 drops. Healthy baseline minutes earlier: 6/6 at ~115 ms |
+| 2026-12-11 18:30–18:40 | 0.6.2 | Server deployed (18:30), agent published (18:33); the six non-CN gateways rolled one at a time, the Centre's second gateway last | Each back in ≤ 6 s with `server connected`; all six advertise `org-relay-derp` (read from the server's capability record) and log "taking members over /derp"; fleet 25/27 online before and after |
+| 2026-12-11 18:43–18:48 | 0.6.2 | Test node on 0.6.2, healthy baseline `mh ping` 6/6 at ~123 ms `relay:org/udp`. **Output-side** rule again (`udp dport 3478 ct original packets gt 3 drop`: from the 4th packet the node's own sends fail with `EPERM`) | **Still `blocked`, 0/22.** Every org leg "send hard-errored" every ~35 s and no mark was set — gap G1. After removal ~4 min to `relay:org/udp`, as on 0.6.1 |
+| 2026-12-11 18:53–18:57 | 0.6.2 | **AC1 after.** **Input-side** rule (`udp sport 3478 ct reply packets gt 3 drop`: the relay's replies stop after 3 while our sends still succeed — the in-network cut the affected device showed) | Mark 7 s after the rule ("this network cuts our UDP flows…", `backoff_s=300`); every CN-zone peer `relay:org/tcp` from the first probe at +10 s; **`mh ping` 21/21** (190–326 ms, against 123 ms over UDP); 397 drops |
+| 2026-12-11 18:58–19:02 | 0.6.2 | First-packet block (`udp dport 3478 drop`: no UDP to any relay at all) | Mark ("drops our UDP binds") at +5 s; `relay:org/tcp` from +23 s; **20/21** (the miss was the probe at +13 s) |
+| 2026-12-11 19:02–19:10 | 0.6.2 | CN gateways, the Centre gateway and the IPLC line node rolled one at a time | All back in ≤ 6 s; fleet 25/27 online, 11 on 0.6.2 |
+| 2026-12-11 19:10–19:13 | 0.6.2 | Post-roll sweep from a member: `mh exec` + overlay ping to 9 nodes; **AC3 sample** of the 10 gateways (marks in the log, `relay:org/tcp` vs `relay:org/udp` legs) | exec 9/9, overlay ping 8/9 at first — the miss, a CN peer momentarily `stalled`, answered 3/3 at 57 ms on re-check. 9 gateways never marked, 0 `relay:org/tcp`, 11–23 UDP org legs each; one CN gateway marked once at its own restart — gap G3 |
+| 2026-12-11 19:16–19:26 | 0.6.2, member switch **off** | **AC1 control on the same build.** `MESHHARBORD_OVERLAY_ORG_RELAY_DERP=0` on the test node (systemd drop-in under `/run`, auto-undo timer), the same input-side rule | **0/21, `blocked` throughout**; 5 730 drops. Switch removed and daemon restarted: `relay:org/udp` 124 ms within 30 s |
+| 2026-12-11 19:29–19:51 | 0.6.2 | **AC2.** The input-side rule for 70 s, then removed; the three CN-zone peers' carriers read every 20 s for 20 min | Mark at +7 s (`backoff_s=300`), all three `relay:org/tcp` by +10 s; rule off at +70 s; the mark lapsed at 19:34:38, but all three stayed `relay:org/tcp` through 19:50:55 — their `/derp` legs stayed healthy (one unrelated `/derp`-leg death in the window), and a lapse changes only the next bind. Gap G4; AC2 open |
