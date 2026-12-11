@@ -114,6 +114,8 @@ struct ServingGuard {
     bridges: Arc<Mutex<HashMap<ObjectId, NativeBridge>>>,
     readiness: watch::Sender<Option<u16>>,
     reporter: tokio::task::JoinHandle<()>,
+    /// FR-142 — the `/derp` side channel, when this relay serves one.
+    derp_bridge: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for ServingGuard {
@@ -124,6 +126,101 @@ impl Drop for ServingGuard {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.reporter.abort();
+        if let Some(t) = self.derp_bridge.take() {
+            t.abort();
+        }
+    }
+}
+
+/// FR-142 — does this relay take members over `/derp` right now? Listening,
+/// the bridge is on, and the primary org's `/derp` socket is up with the
+/// bridge's sink on it. Feeds the `org-relay-derp` capability word, which is
+/// what makes a server offer the bridge to this relay's members at all.
+pub fn derp_bridge_ready() -> bool {
+    listening_port().is_some()
+        && tunnel_core::overlay::direct::org_relay_derp_enabled()
+        && crate::overlay::primary_derp_tunnel_handle()
+            .is_some_and(|h| h.mux.is_alive() && h.mux.has_org_relay_sink())
+}
+
+/// FR-142 — how often the bridge re-finds the primary org's `/derp` mux (it is
+/// replaced when the overlay restarts) and ages out quiet members.
+const DERP_BRIDGE_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+/// FR-142 — a side member not heard from this long is forgotten; its next
+/// frame re-learns it. Longer than any session's bind-to-first-data gap.
+const DERP_MEMBER_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// FR-142 — the most side members a relay remembers at once.
+const DERP_MEMBERS_MAX: usize = 8192;
+/// FR-142 — the bridge's queues, each way.
+const DERP_BRIDGE_QUEUE: usize = 1024;
+
+/// FR-142 — carry frames between the primary org's `/derp` socket and the
+/// relay server's side channel. A member's frame becomes a side datagram from
+/// [`orgrelay::server::side_addr`] (its pubkey + the frame's VNI); the
+/// server's frame to a side address goes back to that pubkey over `/derp`.
+///
+/// Holds the mux only weakly: the overlay owns it, and a restart replaces it.
+/// Every queue is bounded and every send is `try_`: a slow `/derp` costs
+/// frames, never the relay loop.
+async fn derp_bridge_loop(
+    side_in: tokio::sync::mpsc::Sender<orgrelay::server::SideFrame>,
+    mut side_out: tokio::sync::mpsc::Receiver<orgrelay::server::SideFrame>,
+) {
+    use std::time::Instant;
+    use tunnel_core::transport::derp::{DerpMux, ORG_TO_MEMBER_MAGIC, org_frame_vni};
+
+    /// Clears the sink from the mux this task last armed, however it ends.
+    struct Armed(std::sync::Weak<DerpMux>);
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            if let Some(m) = self.0.upgrade() {
+                m.set_org_relay_sink(None);
+            }
+        }
+    }
+
+    let (org_tx, mut org_rx) = tokio::sync::mpsc::channel(DERP_BRIDGE_QUEUE);
+    let mut armed = Armed(std::sync::Weak::new());
+    let mut members: HashMap<std::net::SocketAddr, ([u8; 32], Instant)> = HashMap::new();
+    let mut tick = tokio::time::interval(DERP_BRIDGE_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let mux = crate::overlay::primary_derp_tunnel_handle().map(|h| h.mux);
+                match mux {
+                    Some(m) => {
+                        let same = armed.0.upgrade().is_some_and(|a| Arc::ptr_eq(&a, &m));
+                        if !same || !m.has_org_relay_sink() {
+                            m.set_org_relay_sink(Some(org_tx.clone()));
+                            armed = Armed(Arc::downgrade(&m));
+                            tracing::info!("org-relay: taking members over /derp on the primary org's socket (FR-142)");
+                        }
+                    }
+                    None => armed = Armed(std::sync::Weak::new()),
+                }
+                let now = Instant::now();
+                members.retain(|_, (_, seen)| now.duration_since(*seen) < DERP_MEMBER_IDLE);
+            }
+            Some((key, frame)) = org_rx.recv() => {
+                // The mux only sinks a well-formed frame; a VNI it could not
+                // read never gets here.
+                let Some(vni) = org_frame_vni(&frame) else { continue };
+                let addr = orgrelay::server::side_addr(&key, vni);
+                if members.len() >= DERP_MEMBERS_MAX && !members.contains_key(&addr) {
+                    continue; // full: a new member waits for an idle one to age out
+                }
+                members.insert(addr, (key, Instant::now()));
+                let _ = side_in.try_send((addr, frame));
+            }
+            out = side_out.recv() => {
+                let Some((addr, bytes)) = out else { break };
+                let Some((key, _)) = members.get(&addr) else { continue };
+                if let Some(m) = armed.0.upgrade() {
+                    let _ = m.send_org(key, ORG_TO_MEMBER_MAGIC, &bytes);
+                }
+            }
+        }
     }
 }
 
@@ -387,6 +484,18 @@ async fn start_listener(
     }
     let stats = Arc::new(RelayStats::default());
     let (server, handle) = RelayServer::new(CookieKey::from_bytes(key), stats.clone());
+    // FR-142 — members whose network cuts their UDP to us reach the same
+    // server over the primary org's `/derp`, through a bounded side channel.
+    let (server, derp_bridge) = if tunnel_core::overlay::direct::org_relay_derp_enabled() {
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(DERP_BRIDGE_QUEUE);
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(DERP_BRIDGE_QUEUE);
+        (
+            server.with_side_channel(in_rx, out_tx),
+            Some(tokio::spawn(derp_bridge_loop(in_tx, out_rx))),
+        )
+    } else {
+        (server, None)
+    };
     let bridges = Arc::new(Mutex::new(HashMap::new()));
     let running = Running {
         listening: addr.to_string(),
@@ -399,6 +508,7 @@ async fn start_listener(
         bridges,
         reporter: tokio::spawn(report_loop(stats)),
         readiness: readiness.clone(),
+        derp_bridge,
     };
     // Published only once the socket and server exist. The captured guard
     // clears it even if the task is cancelled before its first poll.

@@ -205,6 +205,72 @@ pub const HIVE_MAGIC: &[u8; 8] = b"RMHIVE01";
 /// takes standby copies: an older receiver would route it as a demotion.
 pub const STANDBY_MAGIC: &[u8; 8] = b"RMSTBY01";
 
+/// FR-142 — an org-relay frame (`overlay::orgrelay::wire`, the whole UDP
+/// datagram a member would have sent) carried from a MEMBER to its RELAY over
+/// `/derp`, because the member's network cuts its UDP flows to the relay. The
+/// relay's mux hands it to the relay server's sink ([`DerpMux::set_org_relay_sink`])
+/// and nowhere else. Sent only to a relay that advertised `org-relay-derp`: an
+/// older mux would read it as a demoted WG peer to follow.
+pub const ORG_TO_RELAY_MAGIC: &[u8; 8] = b"RMORGR01";
+
+/// FR-142 — the relay's frame back to a member that reached it over `/derp`,
+/// routed by `(relay pubkey, VNI)` to that session's member route
+/// ([`DerpMux::org_member_route`]). A miss is a counted drop, never `Unrouted`.
+pub const ORG_TO_MEMBER_MAGIC: &[u8; 8] = b"RMORGM01";
+
+/// FR-142 — where a relay's mux hands [`ORG_TO_RELAY_MAGIC`] frames: the
+/// sender's pubkey and the whole org-relay frame.
+pub type OrgRelaySink = mpsc::Sender<(DerpPubKey, Vec<u8>)>;
+
+/// FR-142 — the member routes for [`ORG_TO_MEMBER_MAGIC`] frames, by the
+/// relay's pubkey and the session's VNI.
+type OrgMemberTable = Arc<Mutex<HashMap<(DerpPubKey, u32), mpsc::Sender<Vec<u8>>>>>;
+
+/// The 24-bit VNI of an org-relay frame (`overlay::orgrelay::wire`'s Geneve
+/// header: `0x00`, flags, protocol `0x7788`, VNI, reserved). `None` for
+/// anything that is not that shape, so a malformed payload routes nowhere.
+pub fn org_frame_vni(frame: &[u8]) -> Option<u32> {
+    if frame.len() < 8
+        || frame[0] != 0
+        || frame[1] & 0x7F != 0
+        || frame[2..4] != [0x77, 0x88]
+        || frame[7] != 0
+    {
+        return None;
+    }
+    Some((u32::from(frame[4]) << 16) | (u32::from(frame[5]) << 8) | u32::from(frame[6]))
+}
+
+/// FR-142 — one org-relay session's inbound route on a MEMBER's mux: the
+/// frames its relay sends back over `/derp`. Retires its own route on drop
+/// (and never a newer one registered for the same session).
+pub struct OrgMemberRoute {
+    table: OrgMemberTable,
+    key: (DerpPubKey, u32),
+    tx: mpsc::Sender<Vec<u8>>,
+    rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
+}
+
+impl OrgMemberRoute {
+    /// The next frame the relay sent for this session; `None` once the route
+    /// was replaced or the mux dropped it.
+    pub async fn recv(&self) -> Option<Vec<u8>> {
+        self.rx.lock().await.recv().await
+    }
+}
+
+impl Drop for OrgMemberRoute {
+    fn drop(&mut self) {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if table
+            .get(&self.key)
+            .is_some_and(|tx| tx.same_channel(&self.tx))
+        {
+            table.remove(&self.key);
+        }
+    }
+}
+
 /// Item 3 kill switch, the transport half: `OVERLAY_INPLACE_RELAY=0` keeps
 /// an unrouted data frame out of the standby sink (the pre-item-3 drop). The
 /// overlay runtime reads the same switch for the in-place carrier swap.
@@ -455,6 +521,14 @@ pub struct DerpMux {
     /// sent them. `None` until the runtime arms it; echoes then stay
     /// ordinary standby payloads, as on a build without the feature.
     echo_tx: Mutex<Option<mpsc::Sender<PathEcho>>>,
+    /// FR-142 — member routes for frames a relay sends back over `/derp`.
+    org_member: OrgMemberTable,
+    /// FR-142 — this node's relay server, when it bridges members that reach
+    /// it over `/derp`: `(member pubkey as the relay stamped it, frame)`.
+    org_relay_sink: Mutex<Option<OrgRelaySink>>,
+    /// FR-142 — org-relay frames with nowhere to go (no route or sink, a full
+    /// queue, a malformed frame).
+    dropped_org: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DerpMux {
@@ -477,6 +551,9 @@ impl DerpMux {
             dropped_hive: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dropped_standby: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             echo_tx: Mutex::new(None),
+            org_member: Arc::new(Mutex::new(HashMap::new())),
+            org_relay_sink: Mutex::new(None),
+            dropped_org: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
         (mux, ws_out_rx)
     }
@@ -630,6 +707,102 @@ impl DerpMux {
         self.ws_out.try_send((Instant::now(), frame)).is_ok()
     }
 
+    /// FR-142 — register the MEMBER route for one org-relay session whose
+    /// relay is `relay`: the relay's [`ORG_TO_MEMBER_MAGIC`] frames for `vni`
+    /// arrive on it. A later registration for the same session replaces it.
+    pub fn org_member_route(&self, relay: DerpPubKey, vni: u32) -> OrgMemberRoute {
+        let (tx, rx) = mpsc::channel(INBOUND_QUEUE);
+        self.org_member
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((relay, vni), tx.clone());
+        OrgMemberRoute {
+            table: Arc::clone(&self.org_member),
+            key: (relay, vni),
+            tx,
+            rx: AsyncMutex::new(rx),
+        }
+    }
+
+    /// FR-142 — install (`Some`) or remove (`None`) the relay server's sink
+    /// for [`ORG_TO_RELAY_MAGIC`] frames. Without one they are counted drops.
+    pub fn set_org_relay_sink(&self, tx: Option<OrgRelaySink>) {
+        *self
+            .org_relay_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// FR-142 — is a live relay sink installed?
+    pub fn has_org_relay_sink(&self) -> bool {
+        self.org_relay_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// FR-142 — org-relay frames dropped on this mux, cumulative.
+    pub fn org_drops(&self) -> u64 {
+        self.dropped_org.load(Ordering::Relaxed)
+    }
+
+    /// FR-142 — send one org-relay frame to `dst` behind `magic`
+    /// ([`ORG_TO_RELAY_MAGIC`] or [`ORG_TO_MEMBER_MAGIC`]). Loss-tolerant like
+    /// every DERP send: a full queue drops the frame and is NOT an error; a
+    /// down WS or a gone writer is, so the carrier above learns it is dead.
+    pub fn send_org(&self, dst: &DerpPubKey, magic: &[u8; 8], frame: &[u8]) -> io::Result<()> {
+        if !self.alive.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "derp ws down",
+            ));
+        }
+        let mut out = Vec::with_capacity(32 + magic.len() + frame.len());
+        out.extend_from_slice(dst);
+        out.extend_from_slice(magic);
+        out.extend_from_slice(frame);
+        match self.ws_out.try_send((Instant::now(), out)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "derp ws closed",
+            )),
+        }
+    }
+
+    /// FR-142 — route an org-relay payload. `true` when `payload` was one
+    /// (delivered or counted as dropped), so [`Self::deliver`] stops there.
+    fn deliver_org(&self, src: &DerpPubKey, payload: &[u8]) -> bool {
+        if let Some(frame) = payload.strip_prefix(ORG_TO_MEMBER_MAGIC.as_slice()) {
+            let tx = org_frame_vni(frame).and_then(|vni| {
+                self.org_member
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(*src, vni))
+                    .cloned()
+            });
+            if tx.is_none_or(|tx| tx.try_send(frame.to_vec()).is_err()) {
+                self.dropped_org.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
+        }
+        if let Some(frame) = payload.strip_prefix(ORG_TO_RELAY_MAGIC.as_slice()) {
+            let tx = self
+                .org_relay_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let ok = org_frame_vni(frame).is_some()
+                && tx.is_some_and(|tx| tx.try_send((*src, frame.to_vec())).is_ok());
+            if !ok {
+                self.dropped_org.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
+        }
+        false
+    }
+
     fn build_conn(
         &self,
         peer_pubkey: DerpPubKey,
@@ -684,6 +857,12 @@ impl DerpMux {
         let mut src = [0u8; 32];
         src.copy_from_slice(&frame[..32]);
         let payload = &frame[32..];
+        // FR-142 — an org-relay frame goes to its session's member route or
+        // to the relay server's sink, and nowhere else: never `Unrouted`,
+        // which would send the runtime after a WG peer that did not demote.
+        if self.deliver_org(&src, payload) {
+            return;
+        }
         // FR-90 P2d-2c — a Hive stream's frame goes to the route its tag
         // names, and nowhere else. A miss is counted, never `Unrouted`: that
         // event means a WG peer to follow onto DERP, and a Hive stream that
@@ -1108,6 +1287,140 @@ mod tests {
 
     /// FR-90 P2d-2c — a Hive conn frames each payload as
     /// `[peer || HIVE_MAGIC || tag || packet]`.
+    /// An org-relay frame's Geneve-shaped header for `vni`, then `body`.
+    fn org(vni: u32, body: &[u8]) -> Vec<u8> {
+        let v = vni.to_be_bytes();
+        let mut f = vec![0, 0, 0x77, 0x88, v[1], v[2], v[3], 0];
+        f.extend_from_slice(body);
+        f
+    }
+
+    fn magic(m: &[u8; 8], f: &[u8]) -> Vec<u8> {
+        let mut p = m.to_vec();
+        p.extend_from_slice(f);
+        p
+    }
+
+    /// FR-142 — a relay's frame reaches only the member route registered for
+    /// that relay AND that VNI; everything else is a counted drop that never
+    /// reports `Unrouted` (the runtime would chase a WG peer that never
+    /// demoted). A replaced route survives its predecessor's drop.
+    #[tokio::test]
+    async fn an_org_frame_reaches_only_its_session_route_and_never_reports_unrouted() {
+        let (mux, _out) = DerpMux::new(pk(1));
+        let (ev_tx, mut ev_rx) = mpsc::channel(DerpMux::EVENT_SINK_DEPTH);
+        mux.set_event_sink(ev_tx);
+        let relay = pk(2);
+        let route = mux.org_member_route(relay, 7);
+
+        let f = org(7, &[0xAA, 0xBB]);
+        mux.deliver(&frame(relay, &magic(ORG_TO_MEMBER_MAGIC, &f)));
+        assert_eq!(
+            route.recv().await.unwrap(),
+            f,
+            "magic stripped, frame whole"
+        );
+
+        mux.deliver(&frame(pk(3), &magic(ORG_TO_MEMBER_MAGIC, &f)));
+        mux.deliver(&frame(relay, &magic(ORG_TO_MEMBER_MAGIC, &org(8, &[1]))));
+        mux.deliver(&frame(relay, &magic(ORG_TO_MEMBER_MAGIC, &[9, 9, 9])));
+        assert_eq!(mux.org_drops(), 3, "another relay, another VNI, malformed");
+
+        let newer = mux.org_member_route(relay, 7);
+        drop(route);
+        mux.deliver(&frame(relay, &magic(ORG_TO_MEMBER_MAGIC, &f)));
+        assert_eq!(
+            newer.recv().await.unwrap(),
+            f,
+            "the older route's drop left the newer"
+        );
+        drop(newer);
+        mux.deliver(&frame(relay, &magic(ORG_TO_MEMBER_MAGIC, &f)));
+        assert_eq!(mux.org_drops(), 4, "a retired session is a drop");
+        assert!(
+            ev_rx.try_recv().is_err(),
+            "no org frame ever reports Unrouted"
+        );
+    }
+
+    /// FR-142 — a member's frame reaches the relay sink stamped with the
+    /// member's key, and nowhere else; with no sink, or malformed, it is a
+    /// counted drop that reports nothing.
+    #[tokio::test]
+    async fn a_member_frame_reaches_only_the_relay_sink() {
+        let (mux, _out) = DerpMux::new(pk(2));
+        let (ev_tx, mut ev_rx) = mpsc::channel(DerpMux::EVENT_SINK_DEPTH);
+        mux.set_event_sink(ev_tx);
+        let f = org(7, &[1, 2, 3]);
+        mux.deliver(&frame(pk(1), &magic(ORG_TO_RELAY_MAGIC, &f)));
+        assert_eq!(mux.org_drops(), 1, "no sink yet");
+        assert!(!mux.has_org_relay_sink());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        mux.set_org_relay_sink(Some(tx));
+        assert!(mux.has_org_relay_sink());
+        mux.deliver(&frame(pk(1), &magic(ORG_TO_RELAY_MAGIC, &f)));
+        assert_eq!(rx.recv().await.unwrap(), (pk(1), f.clone()));
+        mux.deliver(&frame(pk(1), &magic(ORG_TO_RELAY_MAGIC, &[0xFF; 4])));
+        assert_eq!(mux.org_drops(), 2, "malformed never reaches the relay");
+        let wg = mux.conn_for(pk(1));
+        mux.deliver(&frame(pk(1), &magic(ORG_TO_RELAY_MAGIC, &f)));
+        assert_eq!(rx.recv().await.unwrap().1, f);
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wg.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "the WG consumer never sees an org frame"
+        );
+        drop(rx);
+        assert!(!mux.has_org_relay_sink(), "a gone server is not a sink");
+        mux.set_org_relay_sink(None);
+        assert!(ev_rx.try_recv().is_err());
+    }
+
+    /// FR-142 — `send_org` frames `[dst || magic || frame]`, treats a full
+    /// queue as loss (Ok) and a down WS as an error the carrier must see.
+    #[tokio::test]
+    async fn send_org_frames_dst_magic_frame_and_fails_when_down() {
+        let (mux, mut out) = DerpMux::new(pk(1));
+        let f = org(7, &[5]);
+        mux.send_org(&pk(2), ORG_TO_RELAY_MAGIC, &f).unwrap();
+        let (_, wire) = out.recv().await.unwrap();
+        assert_eq!(&wire[..32], &pk(2));
+        assert_eq!(&wire[32..40], ORG_TO_RELAY_MAGIC);
+        assert_eq!(&wire[40..], &f[..]);
+        mux.mark_down();
+        assert!(mux.send_org(&pk(2), ORG_TO_RELAY_MAGIC, &f).is_err());
+        mux.mark_up();
+        drop(out);
+        assert!(
+            mux.send_org(&pk(2), ORG_TO_RELAY_MAGIC, &f).is_err(),
+            "writer gone"
+        );
+    }
+
+    #[test]
+    fn org_frame_vni_reads_only_the_org_header() {
+        assert_eq!(org_frame_vni(&org(0x00AB_CDEF, &[])), Some(0x00AB_CDEF));
+        assert_eq!(org_frame_vni(&[0, 0, 0x77, 0x88, 0, 0, 1]), None, "short");
+        assert_eq!(
+            org_frame_vni(&[0, 0, 0x65, 0x58, 0, 0, 1, 0]),
+            None,
+            "not ours"
+        );
+        assert_eq!(
+            org_frame_vni(&[1, 0, 0x77, 0x88, 0, 0, 1, 0]),
+            None,
+            "version"
+        );
+        assert_eq!(
+            org_frame_vni(&[0, 0, 0x77, 0x88, 0, 0, 1, 1]),
+            None,
+            "reserved"
+        );
+    }
+
     /// F2 — a STANDBY copy reaches the peer's standby sink, magic stripped,
     /// and no other consumer; with no sink it is a counted drop that reports
     /// no `Unrouted` (#27 must not follow a suspicion); a WG conn retiring

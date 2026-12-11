@@ -650,16 +650,25 @@ pub fn detect() -> AgentCaps {
         .clone();
     // Listener lifetime is not part of the expensive encoder probe cache.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    let caps = with_relay_server_readiness(caps, crate::relay_server::listening_port().is_some());
+    let caps = with_relay_server_readiness(
+        caps,
+        crate::relay_server::listening_port().is_some(),
+        crate::relay_server::derp_bridge_ready(),
+    );
     caps
 }
 
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-fn with_relay_server_readiness(mut caps: AgentCaps, ready: bool) -> AgentCaps {
+fn with_relay_server_readiness(mut caps: AgentCaps, ready: bool, derp_bridge: bool) -> AgentCaps {
     use meshharbor_remote_control::models::RpcCap;
-    caps.rpc.retain(|cap| cap != RpcCap::RelayServer.wire());
+    caps.rpc
+        .retain(|cap| cap != RpcCap::RelayServer.wire() && cap != RpcCap::OrgRelayDerp.wire());
     if ready {
         caps.rpc.push(RpcCap::RelayServer.wire().to_owned());
+        // FR-142 — only a serving relay bridges, and only while it does.
+        if derp_bridge {
+            caps.rpc.push(RpcCap::OrgRelayDerp.wire().to_owned());
+        }
     }
     caps
 }
@@ -4302,8 +4311,29 @@ mod tests {
             rpc: vec!["ssh".into(), "files".into()],
             ..Default::default()
         };
-        let ready = with_relay_server_readiness(caps.clone(), true);
+        let ready = with_relay_server_readiness(caps.clone(), true, false);
         assert_eq!(ready.rpc, vec!["ssh", "files", "relay-server"]);
-        assert_eq!(with_relay_server_readiness(ready, false).rpc, caps.rpc);
+        assert_eq!(
+            with_relay_server_readiness(ready, false, false).rpc,
+            caps.rpc
+        );
+    }
+
+    /// FR-142 — `org-relay-derp` rides only with `relay-server`, and both go
+    /// the moment the listener does, whatever the bridge says.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    #[test]
+    fn org_relay_derp_is_advertised_only_by_a_serving_bridging_relay() {
+        let caps = AgentCaps {
+            rpc: vec!["ssh".into()],
+            ..Default::default()
+        };
+        let both = with_relay_server_readiness(caps.clone(), true, true);
+        assert_eq!(both.rpc, vec!["ssh", "relay-server", "org-relay-derp"]);
+        assert_eq!(
+            with_relay_server_readiness(both.clone(), true, false).rpc,
+            vec!["ssh", "relay-server"]
+        );
+        assert_eq!(with_relay_server_readiness(both, false, true).rpc, caps.rpc);
     }
 }

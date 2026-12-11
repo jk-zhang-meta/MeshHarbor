@@ -1777,6 +1777,16 @@ pub fn org_relay_enabled() -> bool {
     crate::env::flag("OVERLAY_ORG_RELAY", true)
 }
 
+/// FR-142 — carry org-relay member legs over `/derp` when this node's
+/// network cuts its UDP flows to org relays (as a member), and take such legs
+/// from members (as a relay). `MESHHARBORD_OVERLAY_ORG_RELAY_DERP`; on by
+/// default. Off on a member: it never marks UDP hostile and binds UDP only,
+/// the pre-FR-142 behaviour. Off on a relay: it stops advertising
+/// `org-relay-derp`, so no server offers its members the bridge.
+pub fn org_relay_derp_enabled() -> bool {
+    crate::env::flag("OVERLAY_ORG_RELAY_DERP", true)
+}
+
 /// Phase A (overlay v3) — DERP always-on floor: open this node's central
 /// `/derp` mux at startup UNCONDITIONALLY (not just when the srflx gather
 /// came up empty), advertise `supports_derp_floor`, and (A2) install the

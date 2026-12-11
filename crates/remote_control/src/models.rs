@@ -1192,6 +1192,12 @@ pub enum RpcCap {
     /// continuity (`rc:ended { limit: "restart" }` + `Request.continues`
     /// verified against device-local HMAC-sealed continuity record). Equality-matched.
     RcContinue,
+    /// FR-142 — this device's org-relay server also takes a member's frames
+    /// over the node's `/derp` socket (`RMORGR01`/`RMORGM01` payloads), so a
+    /// member whose UDP to the relay is flow-killed can still bind its leg.
+    /// Advertised only while the relay server listens. ⚠️ Equality-matched:
+    /// `relay-server` is NOT a prefix test for this verb, nor this for it.
+    OrgRelayDerp,
 }
 
 impl RpcCap {
@@ -1241,11 +1247,12 @@ impl RpcCap {
             Self::GpuAlerts => "gpu-alerts",
             Self::SshResume => "ssh-resume",
             Self::RcContinue => "rc-continue",
+            Self::OrgRelayDerp => "org-relay-derp",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 38] = [
+    pub const ALL: [RpcCap; 39] = [
         Self::DeviceNameSync,
         Self::OrganizationNameAlias,
         Self::Exec,
@@ -1284,6 +1291,7 @@ impl RpcCap {
         Self::GpuAlerts,
         Self::SshResume,
         Self::RcContinue,
+        Self::OrgRelayDerp,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see

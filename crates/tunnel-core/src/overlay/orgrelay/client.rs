@@ -85,6 +85,7 @@ use tracing::debug;
 
 use super::bind::{BindSecret, Nonce, tag1, tag2};
 use super::wire::{ControlFrame, build_data, parse_data};
+use crate::transport::derp::{DerpMux, DerpPubKey, ORG_TO_RELAY_MAGIC, OrgMemberRoute};
 use crate::transport::relay::{RelayConn, RelayTransport};
 
 /// Receive buffer for control frames. A challenge is one fixed-size frame; a
@@ -200,6 +201,59 @@ pub async fn bind(
     secret: &BindSecret,
     deadline: Duration,
 ) -> Result<Duration, BindError> {
+    bind_on(&UdpPath { sock, relay }, vni, generation, secret, deadline).await
+}
+
+/// FR-142 — the member's half of the bind over its `/derp` socket instead of
+/// UDP: the same three frames, the same MACs and retransmits, carried as
+/// [`ORG_TO_RELAY_MAGIC`] payloads to the relay's pubkey. The relay answers
+/// over `/derp` and binds the member by its pubkey, not by an address.
+pub async fn bind_derp(
+    leg: &DerpLeg,
+    vni: u32,
+    generation: u64,
+    secret: &BindSecret,
+    deadline: Duration,
+) -> Result<Duration, BindError> {
+    bind_on(leg, vni, generation, secret, deadline).await
+}
+
+/// Where a bind's control frames go and come from. Static dispatch only.
+trait CtrlPath {
+    /// Send one frame to the relay.
+    async fn send_ctrl(&self, frame: &[u8]) -> io::Result<()>;
+    /// The next frame FROM THE RELAY (anything else is skipped here). An
+    /// error is the path reporting the relay unreachable.
+    async fn recv_ctrl(&self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+struct UdpPath<'a> {
+    sock: &'a UdpSocket,
+    relay: SocketAddr,
+}
+
+impl CtrlPath for UdpPath<'_> {
+    async fn send_ctrl(&self, frame: &[u8]) -> io::Result<()> {
+        self.sock.send_to(frame, self.relay).await.map(|_| ())
+    }
+
+    async fn recv_ctrl(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let (n, from) = self.sock.recv_from(buf).await?;
+            if from == self.relay {
+                return Ok(n);
+            }
+        }
+    }
+}
+
+async fn bind_on(
+    path: &impl CtrlPath,
+    vni: u32,
+    generation: u64,
+    secret: &BindSecret,
+    deadline: Duration,
+) -> Result<Duration, BindError> {
     // A Serve push and this member's first UDP Bind arrive over independent
     // connections. Loss/reordering must not strand a valid candidate for the
     // entire budget. Retransmit one fresh attempt's EXACT Bind, never expand
@@ -223,7 +277,7 @@ pub async fn bind(
         if sent < MAX_SENDS && elapsed >= next_send {
             match timeout(
                 deadline.saturating_sub(started.elapsed()),
-                sock.send_to(&request, relay),
+                path.send_ctrl(&request),
             )
             .await
             {
@@ -245,16 +299,14 @@ pub async fn bind(
         if wait.is_zero() {
             continue;
         }
-        let (n, from) = match timeout(wait, sock.recv_from(&mut buf)).await {
-            Ok(Ok(r)) => r,
+        let n = match timeout(wait, path.recv_ctrl(&mut buf)).await {
+            Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(BindError::Unreachable(e)),
             Err(_) => continue,
         };
         // Receiving noise cannot reset the retry timer or the original budget.
-        // Only the exact relay, VNI, and this attempt's nonce can challenge us.
-        if from != relay {
-            continue;
-        }
+        // Only the exact relay (filtered by the path), VNI, and this attempt's
+        // nonce can challenge us.
         match ControlFrame::decode(&buf[..n]) {
             Some((
                 v,
@@ -276,14 +328,13 @@ pub async fn bind(
     }
     match timeout(
         remaining,
-        sock.send_to(
+        path.send_ctrl(
             &ControlFrame::Answer {
                 nonce,
                 cookie,
                 tag2: t2,
             }
             .encode(vni),
-            relay,
         ),
     )
     .await
@@ -367,11 +418,122 @@ pub async fn bind_any(
     Err((BindError::Timeout, outcomes))
 }
 
+/// FR-142 — a member's leg to its relay over the node's `/derp` socket: the
+/// relay's pubkey to send to, and this session's route for what it sends back.
+pub struct DerpLeg {
+    mux: Arc<DerpMux>,
+    relay_key: DerpPubKey,
+    route: OrgMemberRoute,
+    /// Stable placeholder for the relay's address (the DERP convention: a
+    /// loopback v4 derived from the key). Never dialled.
+    synth_relay: SocketAddr,
+}
+
+impl DerpLeg {
+    /// Register this session's route on `mux` toward the relay `relay_key`.
+    pub fn new(mux: Arc<DerpMux>, relay_key: DerpPubKey, vni: u32) -> Self {
+        let route = mux.org_member_route(relay_key, vni);
+        let synth_relay = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                127,
+                relay_key[0],
+                relay_key[1],
+                relay_key[2].max(1),
+            )),
+            u16::from_be_bytes([relay_key[3], relay_key[4]]) | 0x8000,
+        );
+        Self {
+            mux,
+            relay_key,
+            route,
+            synth_relay,
+        }
+    }
+
+    fn send(&self, frame: &[u8]) -> io::Result<()> {
+        self.mux
+            .send_org(&self.relay_key, ORG_TO_RELAY_MAGIC, frame)
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.route.recv().await {
+            Some(frame) => {
+                let n = frame.len().min(buf.len());
+                buf[..n].copy_from_slice(&frame[..n]);
+                Ok(n)
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "org-relay derp route closed",
+            )),
+        }
+    }
+}
+
+impl CtrlPath for DerpLeg {
+    async fn send_ctrl(&self, frame: &[u8]) -> io::Result<()> {
+        self.send(frame)
+    }
+
+    async fn recv_ctrl(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.recv(buf).await
+    }
+}
+
+/// How a member carrier's frames reach its relay.
+enum Leg {
+    /// The bound UDP socket and the relay endpoint it bound to.
+    Udp {
+        sock: Arc<UdpSocket>,
+        relay: SocketAddr,
+    },
+    /// FR-142 — the node's `/derp` socket.
+    Derp(DerpLeg),
+}
+
+impl Leg {
+    async fn send(&self, frame: &[u8]) -> io::Result<()> {
+        match self {
+            Leg::Udp { sock, relay } => sock.send_to(frame, *relay).await.map(|_| ()),
+            Leg::Derp(d) => d.send(frame),
+        }
+    }
+
+    /// Never blocks; `false` when the frame was not taken.
+    fn try_send(&self, frame: &[u8]) -> bool {
+        match self {
+            Leg::Udp { sock, relay } => sock.try_send_to(frame, *relay).is_ok(),
+            Leg::Derp(d) => d.send(frame).is_ok(),
+        }
+    }
+
+    /// The next frame from the relay.
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Leg::Udp { sock, relay } => loop {
+                let (n, from) = sock.recv_from(buf).await?;
+                if from == *relay {
+                    return Ok(n);
+                }
+            },
+            Leg::Derp(d) => d.recv(buf).await,
+        }
+    }
+
+    fn relay_addr(&self) -> SocketAddr {
+        match self {
+            Leg::Udp { relay, .. } => *relay,
+            Leg::Derp(d) => d.synth_relay,
+        }
+    }
+}
+
 /// A bound member's carrier: WireGuard ciphertext in, org-relay data frames
 /// out, and back.
 pub struct OrgRelayConn {
-    sock: Arc<UdpSocket>,
-    relay: SocketAddr,
+    leg: Leg,
+    /// When the carrier was built — FR-142 judges how soon a UDP leg died.
+    born: Instant,
     vni: u32,
     /// The stable placeholder `dst` a `Carrier::Relay` is built with. The
     /// carrier discards it on recv — a session is one peer by construction —
@@ -682,14 +844,23 @@ impl OrgRelayConn {
     /// Wrap an already-bound socket. `synth_peer` is derived from the VNI so
     /// two sessions on one node never share a placeholder.
     pub fn new(sock: Arc<UdpSocket>, relay: SocketAddr, vni: u32, label: String) -> Self {
+        Self::with_leg(Leg::Udp { sock, relay }, vni, label)
+    }
+
+    /// FR-142 — a carrier whose leg to the relay rides `/derp`.
+    pub fn over_derp(leg: DerpLeg, vni: u32, label: String) -> Self {
+        Self::with_leg(Leg::Derp(leg), vni, label)
+    }
+
+    fn with_leg(leg: Leg, vni: u32, label: String) -> Self {
         let v = vni.to_be_bytes();
         let synth_peer = SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, v[1], v[2], v[3].max(1))),
             0x8000 | u16::from(v[3]),
         );
         Self {
-            sock,
-            relay,
+            leg,
+            born: Instant::now(),
             vni,
             synth_peer,
             label,
@@ -762,11 +933,7 @@ impl OrgRelayConn {
                 let nonce = fresh_nonce();
                 // A bind the socket did not take was not sent: the round
                 // keeps its previous state and the next poll tries again.
-                if self
-                    .sock
-                    .try_send_to(&rebind.bind_frame(self.vni, nonce), self.relay)
-                    .is_ok()
-                {
+                if self.leg.try_send(&rebind.bind_frame(self.vni, nonce)) {
                     if round.binds == 1 {
                         held.1.clear();
                     }
@@ -803,8 +970,20 @@ impl OrgRelayConn {
         self.vni
     }
 
+    /// The relay endpoint this carrier sends to; a stable placeholder for a
+    /// leg over `/derp` ([`Self::is_derp`]).
     pub fn relay_addr(&self) -> SocketAddr {
-        self.relay
+        self.leg.relay_addr()
+    }
+
+    /// FR-142 — does this carrier reach its relay over `/derp`?
+    pub fn is_derp(&self) -> bool {
+        matches!(self.leg, Leg::Derp(_))
+    }
+
+    /// FR-142 — how long ago the carrier was built (bound).
+    pub fn age(&self) -> Duration {
+        self.born.elapsed()
     }
 
     /// Stop the carrier: the next `recv_from`/`send_to` fails, which is how the
@@ -833,11 +1012,9 @@ impl RelayConn for OrgRelayConn {
             .as_ref()
             .and_then(|r| r.bind_before_send(self.vni))
         {
-            self.sock.send_to(&bind, self.relay).await?;
+            self.leg.send(&bind).await?;
         }
-        self.sock
-            .send_to(&build_data(self.vni, buf), self.relay)
-            .await?;
+        self.leg.send(&build_data(self.vni, buf)).await?;
         if let Some(live) = &self.liveness {
             live.on_send();
         }
@@ -853,13 +1030,11 @@ impl RelayConn for OrgRelayConn {
                     "org-relay session closed",
                 ));
             }
-            let (n, from) = self.sock.recv_from(&mut tmp).await?;
-            // Only the relay, only our session's data. Control frames (a
-            // re-challenge, a probe echo) and anything from elsewhere are
-            // not the peer's ciphertext and never reach the decapsulator.
-            if from != self.relay {
-                continue;
-            }
+            // Only the relay (the leg filters), only our session's data.
+            // Control frames (a re-challenge, a probe echo) and anything from
+            // elsewhere are not the peer's ciphertext and never reach the
+            // decapsulator.
+            let n = self.leg.recv(&mut tmp).await?;
             if let Some(r) = &self.rebind
                 && let Some((vni, ControlFrame::Challenge { nonce, cookie })) =
                     ControlFrame::decode(&tmp[..n])
@@ -878,7 +1053,7 @@ impl RelayConn for OrgRelayConn {
                         if let Some(live) = &self.liveness {
                             live.on_challenge();
                         }
-                        let _ = self.sock.send_to(&answer, self.relay).await;
+                        let _ = self.leg.send(&answer).await;
                     }
                 }
                 continue;
@@ -899,11 +1074,18 @@ impl RelayConn for OrgRelayConn {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.local_addr()
+        match &self.leg {
+            Leg::Udp { sock, .. } => sock.local_addr(),
+            Leg::Derp(d) => Ok(d.synth_relay),
+        }
     }
 
     fn relay_transport(&self) -> RelayTransport {
-        RelayTransport::Udp
+        match self.leg {
+            Leg::Udp { .. } => RelayTransport::Udp,
+            // `/derp` is a WebSocket: `relay:org/tcp` in `mh peers`.
+            Leg::Derp(_) => RelayTransport::Tcp,
+        }
     }
 
     fn relay_server(&self) -> Option<String> {
@@ -1250,6 +1432,169 @@ mod tests {
         assert_eq!(&buf[..n], b"reply");
         assert_eq!(a.relay_transport(), RelayTransport::Udp);
         assert_eq!(a.relay_server().as_deref(), Some("relay-a"));
+    }
+
+    /// FR-142 — member A's network cuts its UDP to the relay, so it binds and
+    /// carries over `/derp` (two in-process muxes joined by a pump, standing
+    /// in for the centre's DERP relay); member B stays on UDP. The relay
+    /// server is the real one, fed by a side channel exactly as the daemon's
+    /// bridge feeds it: same bind, same MACs, same session table.
+    #[tokio::test]
+    async fn a_member_binds_over_derp_and_bytes_cross_to_a_udp_member() {
+        use crate::overlay::orgrelay::server::side_addr;
+        use crate::transport::derp::{DerpMux, ORG_TO_MEMBER_MAGIC};
+        use std::collections::HashMap;
+        use tokio::sync::mpsc;
+
+        let (ka, kr) = ([0xA1u8; 32], [0xB2u8; 32]);
+        let (mux_a, mut out_a) = DerpMux::new(ka);
+        let (mux_r, mut out_r) = DerpMux::new(kr);
+        // The centre: forward each mux's outbound to the other, re-stamped
+        // with the sender's key as the DERP server does.
+        for (mut out, src, dst_key, dst) in [
+            (
+                std::mem::replace(&mut out_a, mpsc::channel(1).1),
+                ka,
+                kr,
+                Arc::clone(&mux_r),
+            ),
+            (
+                std::mem::replace(&mut out_r, mpsc::channel(1).1),
+                kr,
+                ka,
+                Arc::clone(&mux_a),
+            ),
+        ] {
+            tokio::spawn(async move {
+                while let Some((_, wire)) = out.recv().await {
+                    if wire[..32] == dst_key {
+                        let mut f = src.to_vec();
+                        f.extend_from_slice(&wire[32..]);
+                        dst.deliver(&f);
+                    }
+                }
+            });
+        }
+
+        // The relay: the real server on UDP, plus the side channel and a
+        // bridge that does what the daemon's does.
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay = sock.local_addr().unwrap();
+        let (server, handle) = RelayServer::new(
+            CookieKey::from_bytes([7; 32]),
+            Arc::new(RelayStats::default()),
+        );
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (side_out_tx, mut side_out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
+        tokio::spawn(server.with_side_channel(in_rx, side_out_tx).serve(sock));
+        assert!(handle.install(retry_fixture_session()));
+        let (sink_tx, mut sink_rx) = mpsc::channel(64);
+        mux_r.set_org_relay_sink(Some(sink_tx));
+        let bridge_mux = Arc::clone(&mux_r);
+        tokio::spawn(async move {
+            let mut members = HashMap::new();
+            loop {
+                tokio::select! {
+                    Some((key, frame)) = sink_rx.recv() => {
+                        let vni = crate::transport::derp::org_frame_vni(&frame).unwrap();
+                        let addr = side_addr(&key, vni);
+                        members.insert(addr, key);
+                        in_tx.send((addr, frame)).await.unwrap();
+                    }
+                    Some((addr, bytes)) = side_out_rx.recv() => {
+                        let key = members[&addr];
+                        bridge_mux.send_org(&key, ORG_TO_MEMBER_MAGIC, &bytes).unwrap();
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        let leg = DerpLeg::new(Arc::clone(&mux_a), kr, VNI);
+        let rtt = bind_derp(
+            &leg,
+            VNI,
+            GEN,
+            &BindSecret::from_bytes([1; 32]),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("a binds over /derp");
+        assert!(rtt < Duration::from_secs(1));
+        let b_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        bind(
+            &b_sock,
+            relay,
+            VNI,
+            GEN,
+            &BindSecret::from_bytes([2; 32]),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("b binds over UDP");
+
+        let a = OrgRelayConn::over_derp(leg, VNI, "relay-a".into());
+        let b = OrgRelayConn::new(b_sock, relay, VNI, "relay-a".into());
+        assert!(a.is_derp() && !b.is_derp());
+        assert_eq!(
+            a.relay_transport(),
+            RelayTransport::Tcp,
+            "renders relay:org/tcp"
+        );
+        let mut buf = [0u8; 256];
+        let mut received = None;
+        for _ in 0..20 {
+            a.send_to(b"over derp", a.synth_peer()).await.unwrap();
+            if let Ok(r) = timeout(Duration::from_millis(250), b.recv_from(&mut buf)).await {
+                received = Some(r.unwrap());
+                break;
+            }
+        }
+        let (n, _) = received.expect("b receives what a sent over /derp");
+        assert_eq!(&buf[..n], b"over derp");
+        b.send_to(b"over udp", b.synth_peer()).await.unwrap();
+        let (n, from) = timeout(Duration::from_secs(5), a.recv_from(&mut buf))
+            .await
+            .expect("a receives over /derp")
+            .unwrap();
+        assert_eq!(&buf[..n], b"over udp");
+        assert_eq!(from, a.synth_peer());
+    }
+
+    /// FR-142 — a bind over `/derp` with the wrong secret is as silent as one
+    /// over UDP, and a down mux fails at once rather than at the deadline.
+    #[tokio::test]
+    async fn a_derp_bind_to_a_relay_that_never_answers_times_out_and_a_down_mux_fails_fast() {
+        use crate::transport::derp::DerpMux;
+        let (mux, _out) = DerpMux::new([1; 32]);
+        let leg = DerpLeg::new(Arc::clone(&mux), [2; 32], VNI);
+        let t0 = Instant::now();
+        let e = bind_derp(
+            &leg,
+            VNI,
+            GEN,
+            &BindSecret::from_bytes([1; 32]),
+            Duration::from_millis(600),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, BindError::Timeout), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        mux.mark_down();
+        let t0 = Instant::now();
+        let e = bind_derp(
+            &leg,
+            VNI,
+            GEN,
+            &BindSecret::from_bytes([1; 32]),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "{e}: a down mux is not a 5 s wait"
+        );
     }
 
     /// The relay never answers a bind it will not honour, so a wrong secret

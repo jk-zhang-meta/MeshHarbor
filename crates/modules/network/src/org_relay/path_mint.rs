@@ -408,7 +408,7 @@ pub(super) async fn mint(
             });
         return Err(Deny::PolicyUnreadable);
     }
-    let Some(member0) = member_message(&session, 0) else {
+    let Some(member0) = member_message(state, &session, 0) else {
         revoke_where(state, "nhop_delivery_expired", |current| {
             current.pair_key == session.pair_key
                 && current.vni == session.vni
@@ -417,7 +417,7 @@ pub(super) async fn mint(
         .await;
         return Err(Deny::PolicyUnreadable);
     };
-    let Some(member1) = member_message(&session, 1) else {
+    let Some(member1) = member_message(state, &session, 1) else {
         revoke_where(state, "nhop_delivery_expired", |current| {
             current.pair_key == session.pair_key
                 && current.vni == session.vni
@@ -728,7 +728,7 @@ pub(super) async fn repush(
     let Some(index) = requester.id.and_then(|id| session.member_index(id)) else {
         return RepushOutcome::Denied;
     };
-    let Some(message) = member_message(session, index) else {
+    let Some(message) = member_message(state, session, index) else {
         return RepushOutcome::Denied;
     };
     #[cfg(feature = "path-planner-test-support")]

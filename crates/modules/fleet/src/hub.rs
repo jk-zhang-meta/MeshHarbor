@@ -234,6 +234,9 @@ pub struct ConnectedAgent {
     /// Current connection's `relay-server` capability word (updated on hello
     /// and heartbeat so org-relay eligibility sees runtime flips immediately).
     pub supports_relay_server: bool,
+    /// FR-142 — current connection's `org-relay-derp` word: its relay server
+    /// also bridges members that reach it over `/derp` (hello + heartbeat).
+    pub supports_org_relay_derp: bool,
     /// FR-128 — the agent advertises `management-path` in `AgentCaps.rpc`: it
     /// parses `rc:agent.management_path`.
     pub supports_management_path: bool,
@@ -1920,6 +1923,7 @@ impl Hub {
             supports_relay_control: false,
             supports_relay_regions: false,
             supports_relay_server: false,
+            supports_org_relay_derp: false,
             supports_management_path: false,
             supports_management_entry: false,
             management_entry_port: None,
@@ -4543,6 +4547,23 @@ impl Hub {
             return prev != supports;
         }
         false
+    }
+
+    /// FR-142 — record the connection's `org-relay-derp` word.
+    pub fn set_agent_org_relay_derp_support(&self, agent_id: ObjectId, supports: bool) {
+        if let Some(mut entry) = self.inner.agents.get_mut(&agent_id) {
+            entry.supports_org_relay_derp = supports;
+        }
+    }
+
+    /// FR-142 — does this agent's relay server take members over `/derp`?
+    /// `false` for an agent not connected to this pod: the flag only tells a
+    /// member it MAY try, and a relay it cannot see is not one to promise.
+    pub fn agent_supports_org_relay_derp(&self, agent_id: ObjectId) -> bool {
+        self.inner
+            .agents
+            .get(&agent_id)
+            .is_some_and(|a| a.supports_org_relay_derp)
     }
 
     pub fn set_agent_management_path_support(&self, agent_id: ObjectId, supports: bool) {

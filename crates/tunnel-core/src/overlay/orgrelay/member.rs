@@ -45,6 +45,9 @@ pub struct OrgSession {
     /// The bound carrier once the bind committed; `close()`d on revoke or
     /// expiry so the owning carrier's dead latch fires.
     pub conn: Option<Arc<OrgRelayConn>>,
+    /// FR-142 — the relay also takes this member over `/derp`
+    /// (`relay_derp_bridge` on the push).
+    pub relay_derp_bridge: bool,
 }
 
 impl OrgSession {
@@ -83,7 +86,14 @@ impl OrgSession {
             bind_budget: Duration::from_secs(u64::from(bind_secs)).min(MAX_BIND_BUDGET),
             expires_at: now + Duration::from_secs(u64::from(max_lifetime_secs)).min(MAX_LIFETIME),
             conn: None,
+            relay_derp_bridge: false,
         })
+    }
+
+    /// FR-142 — record the push's `relay_derp_bridge`.
+    pub fn with_derp_bridge(mut self, bridge: bool) -> Self {
+        self.relay_derp_bridge = bridge;
+        self
     }
 }
 
@@ -102,6 +112,10 @@ pub struct OrgBindJob {
     pub endpoints: Vec<SocketAddr>,
     pub secret: BindSecret,
     pub per_endpoint: Duration,
+    /// FR-142 — bind over the node's `/derp` socket first (UDP to org relays
+    /// is marked hostile here and the relay bridges `/derp`); UDP is still
+    /// tried after it.
+    pub via_derp: bool,
 }
 
 /// Split the bind budget across the endpoints to try, never below

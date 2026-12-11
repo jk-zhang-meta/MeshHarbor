@@ -442,6 +442,9 @@ pub async fn handle_agent_socket(
         .set_agent_relay_server_support(agent_id, caps.has_rpc(RpcCap::RelayServer));
     state
         .rc_hub
+        .set_agent_org_relay_derp_support(agent_id, caps.has_rpc(RpcCap::OrgRelayDerp));
+    state
+        .rc_hub
         .set_agent_management_path_support(agent_id, crate::management_path::advertises(&caps));
     state
         .rc_hub
@@ -1263,6 +1266,10 @@ pub async fn handle_agent_socket(
                                             on_agent_vpn_flag_changed(&state, tenant_id, agent_id)
                                                 .await;
                                         }
+                                        state.rc_hub.set_agent_org_relay_derp_support(
+                                            agent_id,
+                                            caps.has_rpc(RpcCap::OrgRelayDerp),
+                                        );
                                         if state.rc_hub.set_agent_relay_server_support(
                                             agent_id,
                                             caps.has_rpc(RpcCap::RelayServer),

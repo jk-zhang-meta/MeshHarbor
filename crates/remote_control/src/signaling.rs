@@ -4456,6 +4456,12 @@ pub enum ServerMsg {
         bind_secs: u32,
         /// Absolute session lifetime in seconds, independent of traffic.
         max_lifetime_secs: u32,
+        /// FR-142 — the relay this member binds also takes the member's
+        /// frames over `/derp` (it advertises `org-relay-derp`). A member whose
+        /// UDP to the relay keeps being cut may bind over its `/derp` socket
+        /// instead. Absent (false) from servers and relays that predate it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relay_derp_bridge: bool,
     },
 
     /// FR-19 — the same session, pushed to the RELAY node with BOTH members'
@@ -9710,9 +9716,13 @@ mod tests {
             bind_secret: "AAAA".into(),
             bind_secs: 30,
             max_lifetime_secs: 3600,
+            relay_derp_bridge: false,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:overlay.relay_session""#), "{s}");
+        // FR-142 — additive: absent when false, so an old agent sees the
+        // frame it always saw, and a frame without it reads as false.
+        assert!(!s.contains("relay_derp_bridge"), "{s}");
         assert!(
             s.contains(r#""peer_node_id":"507f1f77bcf86cd799439011""#),
             "ObjectIds must be raw hex, not $oid: {s}"
@@ -9724,6 +9734,17 @@ mod tests {
             panic!("relay_session must round-trip");
         };
         assert_eq!((vni, generation), (0x0042_4242, 3));
+        let with_bridge = s.replace(
+            r#""max_lifetime_secs":3600"#,
+            r#""max_lifetime_secs":3600,"relay_derp_bridge":true"#,
+        );
+        let ServerMsg::OverlayRelaySession {
+            relay_derp_bridge, ..
+        } = serde_json::from_str(&with_bridge).unwrap()
+        else {
+            panic!("relay_session with the FR-142 flag must parse");
+        };
+        assert!(relay_derp_bridge);
 
         let m = ServerMsg::OverlayRelayServe {
             vni: 7,

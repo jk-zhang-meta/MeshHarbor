@@ -1482,6 +1482,10 @@ fn commit_current_org_bind(
     match done.conn {
         Some(conn) => relay.commit_org_bind(done.node_id, done.generation, conn),
         None => {
+            // FR-142 — every endpoint was tried over UDP and none answered.
+            if !done.outcomes.is_empty() {
+                relay.note_org_udp_bind_failed();
+            }
             relay.org_bind_failed(&done.node_id);
             None
         }
@@ -1491,14 +1495,75 @@ fn commit_current_org_bind(
 /// Run one org-relay bind off-loop and hand the result to the commit arm.
 /// The socket is fresh per session: the relay binds a member by its observed
 /// source, so every session needs its own.
+/// FR-142 — the `/derp` leg a bind job asked for (`via_derp`), if this node's
+/// mux is up and the relay is a netmap peer whose key it can address.
+fn org_bind_derp_leg(
+    job: &crate::overlay::orgrelay::member::OrgBindJob,
+    relay: &RelayCoordinator,
+    current_peers: &HashMap<ObjectId, NetmapPeer>,
+) -> Option<(Arc<crate::transport::derp::DerpMux>, [u8; 32])> {
+    if !job.via_derp {
+        return None;
+    }
+    let mux = relay.derp_mux_handle().filter(|m| m.is_alive())?;
+    let key = current_peers
+        .get(&job.relay_node_id)
+        .and_then(|p| super::decode_public(&p.wg_public_key))?;
+    Some((mux, key))
+}
+
 fn spawn_org_bind(
     job: crate::overlay::orgrelay::member::OrgBindJob,
     relay_label: String,
     epoch: u64,
     tx: mpsc::Sender<OrgBindDone>,
+    derp: Option<(Arc<crate::transport::derp::DerpMux>, [u8; 32])>,
 ) {
-    use crate::overlay::orgrelay::client::{OrgRelayConn, bind_any};
+    use crate::overlay::orgrelay::client::{DerpLeg, OrgRelayConn, bind_any, bind_derp};
     tokio::spawn(async move {
+        // FR-142 — this network cuts our UDP to org relays: try the relay over
+        // `/derp` first. A failure there falls through to the UDP bind below,
+        // so a relay whose bridge is not up costs one bind budget, never the pair.
+        if let Some((mux, key)) = derp {
+            // A bridge that answers does so in a few `/derp` round trips; one
+            // that does not must not spend the whole bind budget before UDP
+            // gets its turn.
+            const DERP_BIND_MAX: Duration = Duration::from_secs(10);
+            let leg = DerpLeg::new(mux, key, job.vni);
+            let budget = job.per_endpoint.min(DERP_BIND_MAX);
+            match bind_derp(&leg, job.vni, job.generation, &job.secret, budget).await {
+                Ok(rtt) => {
+                    info!(peer = %job.node_id, vni = job.vni, relay = %job.relay_node_id,
+                        rtt_ms = rtt.as_millis() as u64,
+                        "overlay relay: org-relay bound over /derp (this network cuts our UDP to the relay) (FR-142)");
+                    let conn = OrgRelayConn::over_derp(leg, job.vni, relay_label.clone())
+                        .with_rebind(job.generation, job.secret.clone());
+                    let conn = if crate::overlay::relay_link::org_liveness_enabled() {
+                        conn.with_liveness(rtt)
+                    } else {
+                        conn
+                    };
+                    let _ = tx
+                        .send(OrgBindDone {
+                            epoch,
+                            generation: job.generation,
+                            peer_public_key: job.peer_public_key,
+                            peer_overlay_ip: job.peer_overlay_ip,
+                            node_id: job.node_id,
+                            relay_node_id: job.relay_node_id,
+                            conn: Some(Arc::new(conn)),
+                            // No UDP endpoint was measured: nothing to report.
+                            outcomes: Vec::new(),
+                        })
+                        .await;
+                    return;
+                }
+                Err(e) => {
+                    info!(peer = %job.node_id, vni = job.vni, relay = %job.relay_node_id, %e,
+                        "overlay relay: org-relay bind over /derp failed — trying UDP (FR-142)");
+                }
+            }
+        }
         let (conn, outcomes) = match bind_any(
             &job.endpoints,
             job.vni,
@@ -1664,6 +1729,8 @@ pub enum OverlayEvent {
         bind_secret: String,
         bind_secs: u32,
         max_lifetime_secs: u32,
+        /// FR-142 — the relay bridges members over `/derp`.
+        relay_derp_bridge: bool,
     },
     /// FR-19 P4b — the server tore a session down (`rc:overlay.relay_revoke`:
     /// org mode off, an ACL edit, the relay's approval cleared, a party gone).
@@ -5042,7 +5109,9 @@ impl OverlayRuntime {
                     if let Some(r) = relay.as_mut() {
                         let (dead, watching) = r.scan_org_liveness(Instant::now());
                         for death in &dead {
-                            r.report_org_relay_dead(death).await;
+                            if death.report {
+                                r.report_org_relay_dead(death).await;
+                            }
                             org_q.invalidate(&death.peer);
                             cancel_org_upgrade_candidate(&death.peer, &mut wg, &mut by_node);
                         }
@@ -5756,7 +5825,8 @@ impl OverlayRuntime {
                         for job in r.take_org_jobs() {
                             let label = current_peers.get(&job.relay_node_id).map(|p| p.name.clone()).unwrap_or_else(|| job.relay_node_id.to_hex());
                             let epoch = org_q.stamp(job.node_id);
-                            spawn_org_bind(job, label, epoch, org_q.tx.clone());
+                            let derp = org_bind_derp_leg(&job, r, &current_peers);
+                            spawn_org_bind(job, label, epoch, org_q.tx.clone(), derp);
                         }
                     }
                     // P8 — resume-from-suspend: wall-vs-monotonic skew across
@@ -6292,6 +6362,9 @@ impl OverlayRuntime {
                                 super::netcheck::invalidate_on_network_change();
                                 netcheck_next = Instant::now() + Duration::from_secs(60);
                                 if let Some(coord) = relay.as_mut() {
+                                    // FR-142 — the old network's UDP verdict
+                                    // says nothing about this one.
+                                    coord.reset_udp_hostility();
                                     coord.set_udp_dialer_ok(super::dialer::udp_dialer_ok());
                                     // B3 — the invalidate above just emptied
                                     // the slot; mirror the absence so roles
@@ -7491,7 +7564,7 @@ impl OverlayRuntime {
                         }
                         self.publish_view(&self_ip, &by_node, &current_peers, &upgrade_probes, exit_node_status(self.exit_node.as_deref(), &exit_state), &wg, &path_trials, server_path_trial_v1);
                     }
-                    Some(OverlayEvent::OrgRelaySession { vni, generation, peer_node_id, relay_node_id, relay_endpoints, bind_secret, bind_secs, max_lifetime_secs }) => {
+                    Some(OverlayEvent::OrgRelaySession { vni, generation, peer_node_id, relay_node_id, relay_endpoints, bind_secret, bind_secs, max_lifetime_secs, relay_derp_bridge }) => {
                         let t_arm = Instant::now();
                         if self.path_trial_managed.lock().unwrap_or_else(|e|e.into_inner()).contains(&peer_node_id) { continue; }
                         if by_node.get(&peer_node_id).is_some_and(|e| wg.org_recovery_held(&e.pubkey)) {
@@ -7500,7 +7573,7 @@ impl OverlayRuntime {
                             continue;
                         }
                         if let Some(r) = relay.as_mut() {
-                            match crate::overlay::orgrelay::member::OrgSession::from_wire(vni, generation, relay_node_id, &relay_endpoints, &bind_secret, bind_secs, max_lifetime_secs) {
+                            match crate::overlay::orgrelay::member::OrgSession::from_wire(vni, generation, relay_node_id, &relay_endpoints, &bind_secret, bind_secs, max_lifetime_secs).map(|s| s.with_derp_bridge(relay_derp_bridge)) {
                                 Some(session) => {
                                     let standby = by_node.get(&peer_node_id).is_some_and(|e| {
                                         e.is_direct && wg.wants_multipath_standby(&e.pubkey)
@@ -7517,7 +7590,8 @@ impl OverlayRuntime {
                                     for job in r.take_org_jobs() {
                                         let label = current_peers.get(&job.relay_node_id).map(|p| p.name.clone()).unwrap_or_else(|| job.relay_node_id.to_hex());
                                         let epoch = org_q.stamp(job.node_id);
-                                        spawn_org_bind(job, label, epoch, org_q.tx.clone());
+                                        let derp = org_bind_derp_leg(&job, r, &current_peers);
+                                        spawn_org_bind(job, label, epoch, org_q.tx.clone(), derp);
                                     }
                                 }
                                 None => warn!(peer = %peer_node_id, vni,
@@ -14530,6 +14604,7 @@ mod tests {
                 bind_budget: Duration::from_secs(3),
                 expires_at: Instant::now() + Duration::from_secs(60),
                 conn: None,
+                relay_derp_bridge: false,
             },
         );
         relay.org_request_bind(nid, pc);
@@ -14712,6 +14787,7 @@ mod tests {
             bind_budget: Duration::from_secs(3),
             expires_at: Instant::now() + Duration::from_secs(60),
             conn: None,
+            relay_derp_bridge: false,
         };
         let (tx, _rx) = mpsc::channel(8);
         let mut alloc = RelayAllocQueue {
@@ -14763,6 +14839,7 @@ mod tests {
             bind_budget: Duration::from_secs(3),
             expires_at: Instant::now() + Duration::from_secs(60),
             conn: None,
+            relay_derp_bridge: false,
         };
         let (tx, _rx) = mpsc::channel(8);
         let mut alloc = RelayAllocQueue {
@@ -14833,6 +14910,7 @@ mod tests {
             bind_budget: Duration::from_secs(3),
             expires_at: Instant::now() + Duration::from_secs(60),
             conn: None,
+            relay_derp_bridge: false,
         };
         let (tx, _rx) = mpsc::channel(8);
         let mut alloc = RelayAllocQueue {
@@ -17290,6 +17368,7 @@ mod org_upgrade_tests {
                 bind_budget: Duration::from_secs(30),
                 expires_at: now + Duration::from_secs(3600),
                 conn: None,
+                relay_derp_bridge: false,
             },
         );
         coord.org_request_bind(peer_id, peer_cfg);

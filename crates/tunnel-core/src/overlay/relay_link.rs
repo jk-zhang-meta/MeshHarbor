@@ -293,6 +293,12 @@ pub(crate) struct OrgCarrierDeath {
     /// The relay endpoint the carrier was bound to.
     pub endpoint: SocketAddr,
     pub vni: u32,
+    /// FR-142 — whether to tell the server this node cannot reach the relay.
+    /// `false` for a leg over `/derp` (its endpoint is a placeholder) and for
+    /// a UDP leg this node's network cut while a `/derp` bind to the same
+    /// relay is open to it: the relay is fine, the path is not, and a
+    /// reported death would only steer the pair away from a relay it can use.
+    pub report: bool,
 }
 
 /// A relay allocation made for one peer, awaiting that peer's relayed
@@ -450,6 +456,8 @@ pub struct RelayCoordinator {
     /// session, so the decision is symmetric without the wire, and the stamp
     /// (which only changes on the next netmap event) cannot lag behind it.
     org_sessions: HashMap<ObjectId, OrgSession>,
+    /// FR-142 — whether this node's network cuts its UDP flows to org relays.
+    udp_hostility: super::orgrelay::hostility::UdpHostility,
     /// The peer config captured when the org bind was requested — what the
     /// `ReadyLink` is built from at commit time (refreshed by `maybe_complete`).
     org_peers: HashMap<ObjectId, PeerConfig>,
@@ -635,6 +643,7 @@ impl RelayCoordinator {
             roles: HashMap::new(),
             forced_derp_until: HashMap::new(),
             org_sessions: HashMap::new(),
+            udp_hostility: Default::default(),
             org_peers: HashMap::new(),
             org_binding: HashSet::new(),
             org_jobs: Vec::new(),
@@ -2283,22 +2292,49 @@ impl RelayCoordinator {
         if !self.org_liveness {
             return (dead, watching);
         }
+        let derp_up = self.derp_mux.as_ref().is_some_and(|m| m.is_alive());
         for (peer, s) in &self.org_sessions {
             let Some(conn) = &s.conn else {
                 continue;
             };
+            let over_derp = conn.is_derp();
             match conn.poll_liveness() {
-                LivenessPoll::Quiet => {}
-                LivenessPoll::Watching => watching = true,
+                LivenessPoll::Quiet => {
+                    if !over_derp {
+                        self.udp_hostility.note_udp_alive(conn.age());
+                    }
+                }
+                LivenessPoll::Watching => {
+                    watching = true;
+                    if !over_derp {
+                        self.udp_hostility.note_udp_alive(conn.age());
+                    }
+                }
                 LivenessPoll::Dead { binds, silent } => {
+                    let age = conn.age();
+                    if !over_derp
+                        && super::direct::org_relay_derp_enabled()
+                        && let Some(backoff) = self.udp_hostility.note_udp_death(age, now)
+                    {
+                        warn!(
+                            backoff_s = backoff.as_secs(),
+                            "overlay relay: this network cuts our UDP flows to org relays soon after they bind — new binds to a relay that bridges /derp ride /derp until the mark lapses (FR-142)"
+                        );
+                    }
+                    let path_cut = !over_derp
+                        && s.relay_derp_bridge
+                        && derp_up
+                        && self.udp_hostility.active(now);
                     warn!(peer = %peer, vni = s.vni, relay = %s.relay_node_id,
                         binds, silent_ms = silent.as_millis() as u64,
-                        "overlay relay: org-relay carrier stopped answering (every bind of a liveness round went unanswered with traffic waiting) — falling to the DERP floor and reporting the relay unreachable");
+                        age_ms = age.as_millis() as u64, over_derp,
+                        "overlay relay: org-relay carrier stopped answering (every bind of a liveness round went unanswered with traffic waiting) — dropping the session; the pair re-requests");
                     dead.push(OrgCarrierDeath {
                         peer: *peer,
                         relay_node_id: s.relay_node_id,
                         endpoint: conn.relay_addr(),
                         vni: s.vni,
+                        report: !over_derp && !path_cut,
                     });
                 }
             }
@@ -2336,6 +2372,32 @@ impl RelayCoordinator {
             .await,
             Ok(Ok(()))
         )
+    }
+
+    /// FR-142 — the node moved networks (a netstate change): whatever the old
+    /// network did to UDP is not evidence about this one.
+    pub fn reset_udp_hostility(&mut self) {
+        self.udp_hostility.reset();
+    }
+
+    /// FR-142 — an off-loop org bind found no relay endpoint that answered
+    /// over UDP (and none over `/derp`, if it tried). Feeds the hostility
+    /// mark; the caller still drops the session as before.
+    pub fn note_org_udp_bind_failed(&mut self) {
+        if !super::direct::org_relay_derp_enabled() {
+            return;
+        }
+        if let Some(backoff) = self.udp_hostility.note_udp_bind_failed(Instant::now()) {
+            warn!(
+                backoff_s = backoff.as_secs(),
+                "overlay relay: this network drops our UDP binds to org relays — new binds to a relay that bridges /derp try /derp first until the mark lapses (FR-142)"
+            );
+        }
+    }
+
+    /// FR-142 — is UDP to org relays marked hostile on this network now?
+    pub fn udp_hostile(&self, now: Instant) -> bool {
+        self.udp_hostility.active(now)
     }
 
     /// The off-loop bind for `peer` failed on every endpoint: the session is
@@ -2439,6 +2501,10 @@ impl RelayCoordinator {
             endpoints: s.endpoints.clone(),
             secret: s.secret.clone(),
             per_endpoint: per_endpoint_budget(s.bind_budget, s.endpoints.len()),
+            via_derp: s.relay_derp_bridge
+                && super::direct::org_relay_derp_enabled()
+                && self.udp_hostility.active(Instant::now())
+                && self.derp_mux.as_ref().is_some_and(|m| m.is_alive()),
         };
         self.org_binding.insert(peer);
         self.org_peers.insert(peer, peer_cfg);
@@ -2931,6 +2997,7 @@ mod tests {
             bind_budget: Duration::from_secs(30),
             expires_at: Instant::now() + Duration::from_secs(secs),
             conn: None,
+            relay_derp_bridge: false,
         }
     }
 
@@ -3094,6 +3161,7 @@ mod tests {
                 relay_node_id,
                 endpoint: relay_addr,
                 vni: 7,
+                report: true,
             }]
         );
         assert!(!conn.is_alive(), "the carrier is closed");

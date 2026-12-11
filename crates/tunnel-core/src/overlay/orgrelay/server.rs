@@ -207,6 +207,37 @@ impl RelayHandle {
     }
 }
 
+/// FR-142 — the source address a relay gives a member that reached it over a
+/// side channel (the member's `/derp` socket) rather than UDP: a stable IPv6
+/// address in `100::/64`, the discard-only prefix (RFC 6666), derived from
+/// the member's pubkey and the session's VNI.
+///
+/// The relay's UDP socket is IPv4-only, so no datagram it receives can carry
+/// such a source: a side address cannot be forged from the network, and a
+/// forward to one can only leave by the side channel. Per (member, VNI), like
+/// the UDP path's socket per session, so the per-source control budget is
+/// what one UDP session would have had.
+pub fn side_addr(member: &[u8; 32], vni: u32) -> SocketAddr {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"meshharbor/fr142/side-addr/v1");
+    h.update(member);
+    h.update(vni.to_be_bytes());
+    let d = h.finalize();
+    let seg = |i: usize| u16::from_be_bytes([d[i], d[i + 1]]);
+    let ip = std::net::Ipv6Addr::new(0x0100, 0, 0, 0, seg(0), seg(2), seg(4), seg(6));
+    SocketAddr::new(std::net::IpAddr::V6(ip), seg(8) | 0x8000)
+}
+
+/// FR-142 — is `a` a side-channel member address ([`side_addr`])?
+pub fn is_side_addr(a: &SocketAddr) -> bool {
+    matches!(a.ip(), std::net::IpAddr::V6(v6) if v6.segments()[..4] == [0x0100, 0, 0, 0])
+}
+
+/// FR-142 — frames a relay takes from, and puts back on, a side channel:
+/// `(side address, whole org-relay frame)`.
+pub type SideFrame = (SocketAddr, Vec<u8>);
+
 /// Something to put on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outbound {
@@ -219,6 +250,11 @@ pub struct RelayServer {
     sessions: SessionTable,
     stats: Arc<RelayStats>,
     cmd_rx: Option<mpsc::UnboundedReceiver<RelayCommand>>,
+    /// FR-142 — frames from members on a side channel ([`side_addr`]
+    /// sources), and where frames for such members go. Both `None` unless the
+    /// host wires one ([`Self::with_side_channel`]).
+    side_in: Option<mpsc::Receiver<SideFrame>>,
+    side_out: Option<mpsc::Sender<SideFrame>>,
     /// Test-only: make `handle` panic on this VNI, so `catch_unwind` is
     /// verified rather than assumed.
     #[cfg(test)]
@@ -234,11 +270,26 @@ impl RelayServer {
                 sessions: SessionTable::new(BindVerifier::new(cookie_key, None)),
                 stats,
                 cmd_rx: Some(rx),
+                side_in: None,
+                side_out: None,
                 #[cfg(test)]
                 panic_on_vni: None,
             },
             RelayHandle { tx },
         )
+    }
+
+    /// FR-142 — also serve members whose frames arrive on `side_in` from a
+    /// [`side_addr`] source; frames for such a member are put on `side_out`
+    /// (never blocking the relay: a full queue drops, like UDP).
+    pub fn with_side_channel(
+        mut self,
+        side_in: mpsc::Receiver<SideFrame>,
+        side_out: mpsc::Sender<SideFrame>,
+    ) -> Self {
+        self.side_in = Some(side_in);
+        self.side_out = Some(side_out);
+        self
     }
 
     pub fn sessions_active(&self) -> usize {
@@ -457,6 +508,25 @@ impl RelayServer {
         }
     }
 
+    /// [`Self::handle`] under `catch_unwind`: one bad frame costs one frame.
+    fn handle_guarded(&mut self, src: SocketAddr, pkt: &[u8], now: Instant) -> Option<Outbound> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(src, pkt, now)))
+        {
+            Ok(out) => out,
+            Err(_) => {
+                let n_panics = self.stats.panics_caught.fetch_add(1, Ordering::Relaxed) + 1;
+                // Every one is a bug worth a report; a flood of them is not
+                // worth a flood of log lines.
+                if n_panics <= 10 || n_panics.is_multiple_of(1000) {
+                    tracing::error!(%src, len = pkt.len(), n_panics,
+                        "org-relay: handler PANICKED on a datagram -- caught, the relay \
+                         keeps serving. This is a parser bug: report it with the len.");
+                }
+                None
+            }
+        }
+    }
+
     /// Own `sock` and serve until it dies.
     ///
     /// The loop shape is the one the P1 responder earned the hard way (#832):
@@ -472,6 +542,8 @@ impl RelayServer {
              upstream of the socket)"
         );
         let mut cmd_rx = self.cmd_rx.take().expect("serve is called once");
+        let mut side_in = self.side_in.take();
+        let side_out = self.side_out.clone();
         const READ_BUF: usize = 2048;
         const MAX_CONSECUTIVE_ERRORS: u32 = 64;
         let mut buf = [0u8; READ_BUF];
@@ -494,27 +566,28 @@ impl RelayServer {
                             continue;
                         }
                     };
-                    let now = Instant::now();
-                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.handle(src, &buf[..n], now)
-                    }));
-                    match out {
-                        Ok(Some(o)) => {
-                            if let Err(e) = sock.send_to(&o.bytes, o.to).await {
-                                tracing::debug!(to = %o.to, error = %e, "org-relay send failed");
+                    // A UDP datagram never carries a side source (the socket
+                    // is IPv4); the check keeps that structural, not assumed.
+                    if is_side_addr(&src) {
+                        continue;
+                    }
+                    if let Some(o) = self.handle_guarded(src, &buf[..n], Instant::now()) {
+                        emit(&sock, side_out.as_ref(), o).await;
+                    }
+                }
+                side = recv_side(&mut side_in) => {
+                    match side {
+                        // Only a side source may arrive here; anything else
+                        // would let the side channel speak for a UDP member.
+                        Some((src, frame)) if is_side_addr(&src) && frame.len() <= READ_BUF => {
+                            if let Some(o) = self.handle_guarded(src, &frame, Instant::now()) {
+                                emit(&sock, side_out.as_ref(), o).await;
                             }
                         }
-                        Ok(None) => {}
-                        Err(_) => {
-                            let n_panics = self.stats.panics_caught.fetch_add(1, Ordering::Relaxed) + 1;
-                            // Every one is a bug worth a report; a flood of
-                            // them is not worth a flood of log lines.
-                            if n_panics <= 10 || n_panics.is_multiple_of(1000) {
-                                tracing::error!(%src, len = n, n_panics,
-                                    "org-relay: handler PANICKED on a datagram -- caught, the relay \
-                                     keeps serving. This is a parser bug: report it with the len.");
-                            }
+                        Some(_) => {
+                            self.stats.refused_not_shaped.fetch_add(1, Ordering::Relaxed);
                         }
+                        None => side_in = None,
                     }
                 }
                 Some(cmd) = cmd_rx.recv() => {
@@ -525,6 +598,33 @@ impl RelayServer {
                 }
             }
         }
+    }
+}
+
+/// FR-142 — put `o` on the wire it belongs to: a side member's frame on the
+/// side channel (dropped when full, like a UDP send into a full buffer),
+/// anything else on the UDP socket.
+async fn emit(
+    sock: &tokio::net::UdpSocket,
+    side_out: Option<&mpsc::Sender<SideFrame>>,
+    o: Outbound,
+) {
+    if is_side_addr(&o.to) {
+        if let Some(tx) = side_out {
+            let _ = tx.try_send((o.to, o.bytes));
+        }
+        return;
+    }
+    if let Err(e) = sock.send_to(&o.bytes, o.to).await {
+        tracing::debug!(to = %o.to, error = %e, "org-relay send failed");
+    }
+}
+
+/// The next side frame, or never when there is no side channel (or it closed).
+async fn recv_side(rx: &mut Option<mpsc::Receiver<SideFrame>>) -> Option<SideFrame> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 

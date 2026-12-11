@@ -13,6 +13,7 @@ pub mod bind;
 pub mod client;
 pub mod demotion;
 pub(crate) mod discovery;
+pub mod hostility;
 pub mod member;
 pub mod prober;
 pub mod responder;

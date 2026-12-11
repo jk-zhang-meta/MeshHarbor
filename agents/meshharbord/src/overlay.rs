@@ -2591,6 +2591,7 @@ fn classify_intercept(
             bind_secret,
             bind_secs,
             max_lifetime_secs,
+            relay_derp_bridge,
         } => OverlayEvent::OrgRelaySession {
             vni,
             generation,
@@ -2600,6 +2601,7 @@ fn classify_intercept(
             bind_secret,
             bind_secs,
             max_lifetime_secs,
+            relay_derp_bridge,
         },
         // The RELAY's copy: install into this node's relay server, if it is
         // serving. Never reaches the member runtime.

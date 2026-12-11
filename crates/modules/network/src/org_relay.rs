@@ -1100,6 +1100,9 @@ pub struct LineLeg {
 /// What one member binds: its relay, VNI, listener port, and endpoints.
 struct MemberLeg<'a> {
     relay_node_id: ObjectId,
+    /// FR-142 — the relay's backing agent, whose live capabilities say
+    /// whether it bridges members over `/derp`.
+    relay_agent_id: ObjectId,
     vni: u32,
     generation: u64,
     relay_port: u16,
@@ -1246,6 +1249,7 @@ impl OrgRelaySession {
         match self.hops.last() {
             Some(l) if i == 1 => MemberLeg {
                 relay_node_id: l.relay.node_id,
+                relay_agent_id: l.relay_agent_id,
                 vni: l.vni,
                 generation: l.generation,
                 relay_port: l.relay_port,
@@ -1253,6 +1257,7 @@ impl OrgRelaySession {
             },
             _ => MemberLeg {
                 relay_node_id: self.relay.node_id,
+                relay_agent_id: self.relay_agent_id,
                 vni: self.vni,
                 generation: self.generation,
                 relay_port: self.relay_port,
@@ -6142,7 +6147,23 @@ async fn mint_plan(
 /// `rc:overlay.relay_session` to member `i`, naming the OTHER member as its
 /// peer and carrying only its own secret and its own relay (on a line, each
 /// member's is in its own zone).
-fn member_message(s: &OrgRelaySession, i: usize) -> Option<ServerMsg> {
+///
+/// FR-142 — `relay_derp_bridge` is read from the member's relay's LIVE
+/// capabilities at each push, never stored with the session: a relay that
+/// stopped serving, or reconnected as an older build, stops being offered.
+fn member_message(state: &NetworkState, s: &OrgRelaySession, i: usize) -> Option<ServerMsg> {
+    let relay_derp_bridge = state
+        .fleet
+        .rc_hub
+        .agent_supports_org_relay_derp(s.member_leg(i).relay_agent_id);
+    member_message_with(s, i, relay_derp_bridge)
+}
+
+fn member_message_with(
+    s: &OrgRelaySession,
+    i: usize,
+    relay_derp_bridge: bool,
+) -> Option<ServerMsg> {
     let remaining = s
         .expires_at
         .saturating_duration_since(Instant::now())
@@ -6163,11 +6184,12 @@ fn member_message(s: &OrgRelaySession, i: usize) -> Option<ServerMsg> {
         bind_secret: me.bind_secret.clone(),
         bind_secs: limits::BIND_SECS,
         max_lifetime_secs: remaining,
+        relay_derp_bridge,
     })
 }
 
 async fn push_member(state: &NetworkState, s: &OrgRelaySession, i: usize) {
-    if let Some(message) = member_message(s, i) {
+    if let Some(message) = member_message(state, s, i) {
         send_to_node_ref(state, &s.members[i].party.node_ref, message).await;
     }
 }
