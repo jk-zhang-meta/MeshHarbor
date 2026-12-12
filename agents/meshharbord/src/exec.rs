@@ -920,12 +920,26 @@ fn resolve_shell(requested: &str) -> Result<(&'static str, Vec<&'static str>), S
         // into stdout and make output non-deterministic across hosts. A
         // command that needs profile PATH can source it explicitly.
         match want.as_str() {
-            "" | "auto" | "bash" => Ok(("bash", vec!["-c"])),
+            "" | "auto" | "bash" => {
+                Ok((bash_or_sh(std::env::var_os("PATH").as_deref()), vec!["-c"]))
+            }
             "sh" => Ok(("sh", vec!["-c"])),
             other => Err(format!(
                 "unsupported shell {other:?} on this device (have: bash, sh)"
             )),
         }
+    }
+}
+
+/// `bash`, or `sh` on a device that has none (a home router, Alpine). The
+/// server turns "no shell asked for" into `bash` for every Linux device
+/// (`ExecPolicy::resolve_shell`), so refusing here refused every plain
+/// `mh exec` and every `mh ssh <device> <command>` on such a device.
+#[cfg(not(windows))]
+fn bash_or_sh(path: Option<&std::ffi::OsStr>) -> &'static str {
+    match path {
+        Some(p) if !std::env::split_paths(p).any(|d| d.join("bash").is_file()) => "sh",
+        _ => "bash",
     }
 }
 
@@ -3227,6 +3241,21 @@ mod tests {
         // must still report the command's own exit code.
         let out = engine().run(req("exit 7"), &Redactor::default()).await;
         assert_eq!(out.exit_code, Some(7), "error: {:?}", out.error);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_device_without_bash_runs_sh() {
+        let root = std::env::temp_dir().join(format!("mh-nobash-{}", std::process::id()));
+        let (bare, full) = (root.join("bare"), root.join("full"));
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("bash"), "").unwrap();
+        let both = std::env::join_paths([&bare, &full]).unwrap();
+        assert_eq!(bash_or_sh(Some(bare.as_os_str())), "sh");
+        assert_eq!(bash_or_sh(Some(&both)), "bash");
+        assert_eq!(bash_or_sh(None), "bash");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
