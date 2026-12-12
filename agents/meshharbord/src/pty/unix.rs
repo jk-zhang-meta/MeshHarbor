@@ -103,6 +103,13 @@ fn is_locale_env_key(key: &str) -> bool {
     key == "LANG" || key.starts_with("LC_")
 }
 
+/// `libc` defines no `LC_ALL_MASK` for musl; the value is the one in musl's
+/// own `locale.h`.
+#[cfg(target_env = "musl")]
+const LC_ALL_MASK: libc::c_int = 0x7fff_ffff;
+#[cfg(not(target_env = "musl"))]
+const LC_ALL_MASK: libc::c_int = libc::LC_ALL_MASK;
+
 /// Probe whether `value` is an installed locale on this host for `key` via
 /// thread-safe POSIX `newlocale(3)` / `freelocale(3)`.
 fn locale_is_available(key: &str, value: &str) -> bool {
@@ -119,7 +126,7 @@ fn locale_is_available(key: &str, value: &str) -> bool {
         "LC_COLLATE" => libc::LC_COLLATE_MASK,
         "LC_MONETARY" => libc::LC_MONETARY_MASK,
         "LC_MESSAGES" => libc::LC_MESSAGES_MASK,
-        _ => libc::LC_ALL_MASK,
+        _ => LC_ALL_MASK,
     };
     // SAFETY: `c_val` is NUL-terminated; `newlocale` with a null base tests the
     // locale without mutating global process state, and we immediately free it.

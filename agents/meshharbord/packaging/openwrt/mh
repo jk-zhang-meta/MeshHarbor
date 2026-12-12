@@ -1,0 +1,3 @@
+#!/bin/sh
+# `mh` on a router: the same program, hosted by the daemon binary.
+HOME=/tmp/meshharbor/home exec /tmp/meshharbor/meshharbord cli "$@"

@@ -448,6 +448,11 @@ drm = { version = "0.15", optional = true }
 # headless hosts" hazard, and this does not. Already in the lockfile.
 zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"], optional = true }
 
+# The `router` build only: OpenSSL compiled from `openssl-src` and linked
+# statically. reqwest's native-tls needs OpenSSL on Linux, and a router's
+# firmware carries none this binary could load.
+openssl = { version = "0.10", features = ["vendored"], optional = true }
+
 # FR-27 — the native macOS consent panel (`viewer-indicator-macos`). All three
 # are already in the lockfile (tauri pulls them for the desktop companion), so
 # this is a target-scoped direct dep rather than new supply-chain surface.
@@ -826,6 +831,11 @@ overlay-netstack = ["meshharbor-tunnel-core/overlay-netstack", "meshharbor-node-
 # second, parallel primitive stack and ~99 extra crates. That is the honest
 # price of the feature and the reason it is opt-in per build.
 ssh-server = ["dep:russh", "dep:russh-sftp", "dep:zeroize", "overlay-netstack"]
+
+# Home routers (OpenWrt-class firmware: musl, no systemd, a few MiB of flash).
+# The mesh, SSH and Fleet RPC, with no desktop, media or input code, as ONE
+# static binary for `aarch64-unknown-linux-musl`. `docs/router.md`.
+router = ["overlay-l3", "overlay-netstack", "ssh-server", "dep:openssl"]
 
 # FR-52 — cross-org remote access: the device half of gate 4. +7 crates (see
 # the opaque-ke dep comment).
