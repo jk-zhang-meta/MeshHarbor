@@ -591,7 +591,7 @@ FR-117 P1 gives it the daemon's version through the same owner, trust path and c
   customer needs `dnf` to own the install. (The COMPANION's `.rpm` is another matter:
   it exists, and FR-117 moves it, above.)
 - **musl / Alpine** — the payload is glibc-linked. A musl target is a separate
-  build, not a packaging change.
+  build, not a packaging change: [router.md](router.md) is one, updated by hand.
 - **arm64 FFmpeg** — the aarch64 build ships without `ffmpeg-encoder` (no
   linux-arm64 vendored FFmpeg exists, and its encoders dispatch to
   nvenc/qsv/amf, none of which exist on these hosts). Unrelated to install.
