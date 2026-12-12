@@ -96,6 +96,24 @@ netstack_socks_port = 19080  # userspace mode: no interface, no route, no firewa
 - **Pause**: create `/data/meshharbor/disabled`, then stop the service.
 - **Remove**: `/data/meshharbor/uninstall.sh` (`--keep-identity` keeps the config).
 
+### SSH and remote commands
+
+Both are off until the device and an administrator allow them, as on any device:
+
+```bash
+/data/meshharbor/mh config set exec_enabled true
+/data/meshharbor/mh config set ssh_enabled true
+/etc/init.d/meshharbord restart
+```
+
+Then the administrator turns on the device's exec and SSH policies. Sessions run
+as root: these routers have no other account. `mh scp` and `mh sftp` use the
+daemon's own SFTP server.
+
+These routers have no `bash`. A command that asks for `bash`, which is what the
+server sends when nobody chose a shell, runs in `sh` there (`bash_or_sh`,
+`agents/meshharbord/src/exec.rs`).
+
 ## LAN and uplink detection
 
 The interface rules in `crates/tunnel-core/src/overlay/direct.rs` drop virtual
@@ -112,16 +130,8 @@ gathers no public candidate: every peer, the ones on its own LAN included,
 reaches it through a relay. Container bridges, other PPP devices and tunnels
 stay excluded.
 
-## Reaching the rest of the home LAN
+## The LAN behind the router stays private
 
-In userspace mode only the router is on the mesh. To let mesh devices reach
-everything behind it, the router must be a subnet router:
-
-1. Remove `netstack_socks_port`, so the daemon creates `meshharbor0`.
-2. Create `/data/meshharbor/lan-access` and run `boot.sh rule`. fw3 ends
-   `FORWARD` with a reject, so the daemon's own appended rule is never reached;
-   `boot.sh` puts one in `forwarding_rule`, the chain fw3 reserves for the owner.
-3. An administrator approves the LAN's route (Admin → Subnet routes).
-
-⚠️ Approval gives the route to every device in the org that the zones allow, not
-only to the owner's. ⚠️ This path has not been field-tested.
+Only the router itself is on the mesh. The package creates no interface, route
+or forwarding rule, so mesh devices cannot reach the other hosts of the LAN. To
+put one of those on the mesh, install MeshHarbor on it.

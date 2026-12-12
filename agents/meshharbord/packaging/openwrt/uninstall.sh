@@ -4,7 +4,6 @@ set -u
 BASE=/data/meshharbor
 [ -x /etc/init.d/meshharbord ] && /etc/init.d/meshharbord stop
 rm -f /etc/init.d/meshharbord /etc/rc.d/*meshharbord
-iptables -D forwarding_rule -i meshharbor0 -o br-lan -j ACCEPT 2>/dev/null
 uci -q delete firewall.meshharbor && uci commit firewall
 rm -rf /tmp/meshharbor
 if [ "${1:-}" = --keep-identity ]; then

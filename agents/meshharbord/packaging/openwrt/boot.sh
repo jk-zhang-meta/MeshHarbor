@@ -1,27 +1,13 @@
 #!/bin/sh
-# Brings MeshHarbor up after a boot, and puts its one firewall rule back after a
-# firewall reload. fw3 runs this as a script include on both; it can be run by
-# hand at any time and does nothing that is already done.
-#
-#   boot.sh          firewall rule, then start the daemon in the background
-#   boot.sh rule     only the firewall rule
+# Brings MeshHarbor up after a boot. fw3 runs this as a script include at every
+# boot and firewall reload; it can be run by hand at any time and does nothing
+# that is already done.
 #
 # Flash holds the compressed program, the identity and the config. The program
 # itself runs from RAM, and so do its logs.
 
 BASE=/data/meshharbor
 RUN=/tmp/meshharbor
-LAN=br-lan
-TUN=meshharbor0
-
-forward_rule() {
-	# fw3 ends FORWARD with a reject, so the daemon's own appended ACCEPT is
-	# never reached. `forwarding_rule` is the chain fw3 reserves for the owner.
-	# Replies are already covered by fw3's RELATED,ESTABLISHED rule.
-	[ -e "$BASE/lan-access" ] || return 0
-	iptables -C forwarding_rule -i "$TUN" -o "$LAN" -j ACCEPT 2>/dev/null ||
-		iptables -I forwarding_rule 1 -i "$TUN" -o "$LAN" -j ACCEPT
-}
 
 start_daemon() {
 	[ -e "$BASE/disabled" ] && return 0
@@ -51,5 +37,4 @@ start_daemon() {
 	pidof meshharbord >/dev/null || /etc/init.d/meshharbord start
 }
 
-forward_rule
-[ "$1" = rule ] || start_daemon >/dev/null 2>&1 &
+start_daemon >/dev/null 2>&1 &

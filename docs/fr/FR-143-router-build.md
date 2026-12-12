@@ -2,8 +2,8 @@
 
 ## Status
 
-In progress — claimed 2026-12-12. P1–P4 and P6 done and field-verified on one
-router; P5 (the LAN behind the router) is built but not tested.
+In progress — claimed 2026-12-12. Installed and field-verified on one router;
+a real reboot (AC4) and a full removal (AC6) have not been run.
 
 ## Goal
 
@@ -41,16 +41,20 @@ The first router build connected to every online peer, all through the org relay
   (`lan_bridge_at`). PPPoE is told apart by netifd's device name, because the
   kernel reports the same link type for every PPP device.
 
+- **No `bash` means `sh`.** The server resolves "no shell asked for" to `bash` on
+  Linux, so on these routers every plain `mh exec` and `mh ssh <device>
+  <command>` was refused. The device now falls back.
+
 ## Phases
 
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
 | P1 | Static musl build: feature and profile `router` | — | done |
 | P2 | LAN bridge and PPPoE uplink detection | `MESHHARBORD_OVERLAY_LAN_IFACE_FILTER=0` turns the whole filter off | done, field-verified |
-| P3 | `packaging/openwrt`: install, boot, update, uninstall | `/data/meshharbor/disabled` | done, field-verified except a real reboot (AC4) and full removal (AC8) |
+| P3 | `packaging/openwrt`: install, boot, update, uninstall | `/data/meshharbor/disabled` | done, field-verified except a real reboot (AC4) and full removal (AC6) |
 | P4 | Userspace mode on a live router | stop the service | done, field-verified |
-| P5 | Subnet router for the LAN behind it | remove `lan-access`; withdraw the route | built, not tested; needs the owner's decision |
-| P6 | Docs: [`docs/router.md`](../router.md), `docs/README.md` row | — | done |
+| P5 | Docs: [`docs/router.md`](../router.md), `docs/README.md` row | — | done |
+| P6 | `sh` where there is no `bash` | — | done, field-verified |
 
 ## Acceptance criteria
 
@@ -67,23 +71,31 @@ The first router build connected to every online peer, all through the org relay
   `/data` (less than the program needs). `uninstall.sh --keep-identity` removes
   the process, the RAM files, the service and the fw3 include, and a reinstall
   comes back as the same device.
-- [ ] AC6 — A mesh device elsewhere reaches a LAN host behind the router (P5).
-- [ ] AC8 — `uninstall.sh` without the flag, which also deletes
+- [ ] AC6 — `uninstall.sh` without the flag, which also deletes
   `/data/meshharbor`, leaves nothing behind. Not run.
 - [x] AC7 — Docs: `docs/router.md` with diagram, linked from `docs/README.md`.
-
-## Open decisions
-
-- Whether the LAN behind the router is opened to the mesh, and to which devices.
-  An approved route goes to every device the zones allow.
+- [x] AC8 — With exec and SSH allowed, `mh exec`, `mh ssh` (a command with its
+  exit code, and a terminal) and `mh scp` both ways work against the router with
+  no option given. Before P6, `mh exec` and `mh ssh <device> <command>` failed
+  with "shell bash is not installed on this device".
 
 ## Out of scope
 
+- The LAN behind the router. The owner decided on 2026-12-12 that MeshHarbor
+  connects the mesh's own devices only; the router is not a subnet router.
 - Self-update on the router, 32-bit and MIPS routers, an `.ipk` package, a page
   in the router's own admin UI.
 
 ## Known gaps
 
+- `mh ssh <device> <command>` and `mh scp`, run ON the router, fail: they start
+  the system's OpenSSH client, and these routers carry Dropbear. `mh exec` works
+  from there.
+- For 120 s after an SSH policy change the device refuses new SSH sessions, the
+  ones granted after the change included: the org-wide revocation marker
+  (`REVOKED_SSH_ORGS`) matches every grant instead of only older ones. The client
+  sees "authentication rejected" or a closed connection. Every device has this;
+  it belongs to the next SSH batch.
 - `ssh_shared_stream`'s test
   `shared_ssh_pty_hup_ignore_revocation_kills_owned_parent_and_child` fails on
   the build host, on unmodified master as well (2 of 2 runs). Not caused here.
