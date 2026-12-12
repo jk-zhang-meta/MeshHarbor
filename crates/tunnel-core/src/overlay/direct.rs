@@ -384,7 +384,7 @@ fn gather_lan_interfaces_raw(allow_wsl_mirrored: bool) -> Vec<(String, Ipv4Addr,
                     // restores the unfiltered gather. `None` (lookup failed /
                     // non-Windows) keeps the name-only checks as the deciders.
                     let tunnel = linux_tunnel_iface(&a.name);
-                    if lan_iface_denied(&a.name, desc) || hardware == Some(false) || tunnel {
+                    if iface_denied(&a.name, desc) || hardware == Some(false) || tunnel {
                         tracing::debug!(
                             iface = %a.name, %ip, desc = %desc, hardware = ?hardware, tunnel,
                             "overlay: LAN gather — skipping virtual/host-only interface"
@@ -435,8 +435,7 @@ pub fn gather_global_v6() -> Vec<Ipv6Addr> {
             if filter {
                 let info = a.index.and_then(iface_info);
                 let desc = info.as_ref().map(|(d, _)| d.as_str()).unwrap_or_default();
-                if lan_iface_denied(&a.name, desc) || info.as_ref().map(|(_, h)| *h) == Some(false)
-                {
+                if iface_denied(&a.name, desc) || info.as_ref().map(|(_, h)| *h) == Some(false) {
                     continue;
                 }
             }
@@ -926,7 +925,63 @@ pub fn is_vpn_or_virtual_iface(name: &str, index: Option<u32>) -> bool {
     let info = index.and_then(iface_info);
     let desc = info.as_ref().map(|(d, _)| d.as_str()).unwrap_or_default();
     let hardware = info.as_ref().map(|(_, h)| *h);
-    lan_iface_denied(name, desc) || hardware == Some(false) || linux_tunnel_iface(name)
+    if linux_pppoe_uplink(name) {
+        return false;
+    }
+    iface_denied(name, desc) || hardware == Some(false) || linux_tunnel_iface(name)
+}
+
+/// [`lan_iface_denied`], except for a bridge that carries a real NIC: the name
+/// rule is about container and host-only bridges (`br-4f5e6d`, `virbr0`), and
+/// an OpenWrt-class router calls its LAN `br-lan`. Denied, such a router had
+/// no LAN address, so no direct socket and no srflx either: every peer, the
+/// ones on its own LAN included, reached it through a relay (field 2026-12-12).
+fn iface_denied(name: &str, description: &str) -> bool {
+    lan_iface_denied(name, description) && !linux_lan_bridge(name)
+}
+
+/// Linux — `true` for a bridge with at least one physical member, directly
+/// (`eth1`) or under a VLAN (`eth2.3` on `eth2`). A container bridge has only
+/// veth members, or none.
+#[cfg(target_os = "linux")]
+fn linux_lan_bridge(name: &str) -> bool {
+    lan_bridge_at(std::path::Path::new("/sys/class/net"), name)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_lan_bridge(_name: &str) -> bool {
+    false
+}
+
+/// [`linux_lan_bridge`] against a given sysfs `class/net` root (tests).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn lan_bridge_at(sys_class_net: &std::path::Path, name: &str) -> bool {
+    let physical = |iface: &str| sys_class_net.join(iface).join("device").exists();
+    let names = |dir: std::path::PathBuf| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect::<Vec<_>>()
+    };
+    names(sys_class_net.join(name).join("brif"))
+        .iter()
+        .any(|member| {
+            physical(member)
+                || names(sys_class_net.join(member))
+                    .iter()
+                    .filter_map(|f| f.strip_prefix("lower_"))
+                    .any(physical)
+        })
+}
+
+/// Linux — a PPPoE session is the internet uplink itself, not a VPN over one,
+/// although the kernel gives both the same PPP link type. OpenWrt's netifd
+/// names each PPP device by its protocol (`pppoe-wan`, against `pptp-office`
+/// or `l2tp-office`), which is the only place the difference shows.
+fn linux_pppoe_uplink(name: &str) -> bool {
+    cfg!(target_os = "linux") && name.starts_with("pppoe-")
 }
 
 /// Windows — the interface ALIAS + DESCRIPTION + hardware bit for an OS ifindex via
@@ -3076,6 +3131,47 @@ mod tests {
             assert_eq!(tunnel_iface_at(&root, name), want, "{name}");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A router's LAN bridge is a LAN; a container bridge is not, whatever is
+    /// plugged into it.
+    #[test]
+    fn a_bridge_with_a_real_nic_is_a_lan() {
+        let root = std::env::temp_dir().join(format!("mh-sysbr-{}", std::process::id()));
+        let mk = |p: &str| std::fs::create_dir_all(root.join(p)).unwrap();
+        mk("eth1/device");
+        mk("eth2/device");
+        mk("eth2.3/lower_eth2");
+        mk("veth9");
+        mk("wl13");
+        mk("br-lan/brif/eth1");
+        mk("br-vlan/brif/eth2.3");
+        mk("br-4f5e6d/brif/veth9");
+        mk("br-docker/brif");
+        for (name, want) in [
+            ("br-lan", true),
+            ("br-vlan", true),
+            ("br-4f5e6d", false),
+            ("br-docker", false),
+            ("eth1", false),
+            ("absent0", false),
+        ] {
+            assert_eq!(lan_bridge_at(&root, name), want, "{name}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A PPPoE default route is the ISP line; the other PPP devices, and a
+    /// device that merely has PPPoE in its name, stay VPN-class.
+    #[test]
+    fn pppoe_is_the_uplink_and_other_ppp_is_a_vpn() {
+        assert_eq!(
+            is_vpn_or_virtual_iface("pppoe-wan", None),
+            !cfg!(target_os = "linux")
+        );
+        for vpn in ["ppp0", "tun0", "wg0", "br-4f5e6d"] {
+            assert!(is_vpn_or_virtual_iface(vpn, None), "{vpn}");
+        }
     }
 
     /// rc.275 hygiene — the filter is DEFAULT-ON with an explicit kill-switch,
