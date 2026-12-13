@@ -1836,7 +1836,7 @@ async fn join_cmd(
                 bail!("choose capabilities with --features before accepting an invitation");
             }
             println!(
-                "Choose: desktop_view,desktop_control,clipboard,files,ssh,exec,rdp,network, or all/none."
+                "Choose: desktop_view,desktop_control,clipboard,files,ssh,exec,network, or all/none."
             );
             println!(
                 "SSH/exec may run as root/SYSTEM. Network can reach other listening services. OS permission and local OFF choices still apply."
@@ -2429,7 +2429,6 @@ async fn invite_features_cmd(
         );
         if (selected.ssh && !cfg.ssh_enabled)
             || (selected.exec && !cfg.exec_enabled)
-            || (selected.rdp && !cfg.rdp_over_mesh)
         {
             println!(
                 "Some selected services remain disabled locally. Enable them in this device's settings if intended; the invitation cannot override a local OFF."
@@ -6262,13 +6261,6 @@ async fn run_cmd(
     let netstack_pinger = meshharbord::overlay::netstack_pinger(&cfg);
     #[cfg(not(feature = "overlay-netstack"))]
     let netstack_pinger: Option<std::sync::Arc<dyn localapi_state::NetstackPinger>> = None;
-    // RDP over the mesh: report `rdp_mesh_reachable`, and on a netstack node
-    // forward the owner-opted-in RDP port (`rdp_over_mesh`, default off) to
-    // loopback only. FR-43 P3 — not in an unenrolled worker: the mesh, and so
-    // any RDP through it, is the root daemon's, and the opt-in lives in ITS file.
-    if !unenrolled_worker {
-        meshharbord::rdp_mesh::start(&cfg, config_path);
-    }
     // S1b — ONE pinger for BOTH the interactive `Ping` verb and the RTT
     // prober: netstack when the userspace stack runs, OS ICMP fallback
     // otherwise. The verb previously got the raw Option (no fallback)

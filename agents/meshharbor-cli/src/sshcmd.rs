@@ -31,23 +31,72 @@
 //! run through the built-in `russh` + `crossterm` client (`crate::ssh_resume`)
 //! speaking `meshharbor-pty@v1` so sessions survive Wi-Fi drops, DERP failover,
 //! and target `meshharbord` restarts/updates with a non-corrupting top-row
-//! recovery banner. OpenSSH flags (`-L/-R/-D/-W/-J/-N/-A/-X/-o`), `scp`,
-//! `sftp`, `--no-resume`, and non-TTY invocations keep the byte-for-byte
-//! unchanged system OpenSSH exec path below.
+//! recovery banner. OpenSSH flags (`-L/-R/-D/-W/-J/-N/-A/-X/-o`),
+//! `<user>@<device>`, `--no-resume`, and non-TTY invocations use the system
+//! OpenSSH exec path below (with per-user `ControlMaster` socket pooling on Unix
+//! and multi-connection netstack SOCKS5 bridging). File transfer is served by
+//! `mh cp` (`crate::cpcmd`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use sha2::{Digest, Sha256};
 
 use crate::localclient;
 
-/// Username presented to the target. Cosmetic: the meshharbor SSH server
-/// authenticates by KEY and resolves the local account from the device's
-/// policy (`account_mode`), so this never selects an identity. A fixed,
-/// recognisable value beats echoing the local username, which would imply a
-/// correspondence that does not exist.
+/// Default username presented to the target when no `<user>@` prefix is given.
 const SSH_USER: &str = "meshharbor";
+
+/// Parsed `mh ssh` target (`[user@]<device>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget<'a> {
+    pub requested_user: Option<&'a str>,
+    pub device: &'a str,
+}
+
+/// Split `[user@]<device>` into optional requested SSH username and device selector.
+///
+/// Uses `rsplit_once('@')` so usernames containing `@` (e.g. `alice@corp@devbox`)
+/// keep the full user part. Rejects empty user/device, leading `-`, `/`,
+/// whitespace, or control characters in `user` to prevent option/arg injection.
+pub fn parse_ssh_target(raw: &str) -> Result<SshTarget<'_>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("SSH target cannot be empty");
+    }
+    let (requested_user, raw_device) = match trimmed.rsplit_once('@') {
+        Some((user, dev)) => {
+            if user.is_empty() {
+                bail!("empty username before `@` in SSH target {raw:?}");
+            }
+            if dev.is_empty() {
+                bail!("missing device after `@` in SSH target {raw:?}");
+            }
+            if user.starts_with('-')
+                || user
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/')
+            {
+                bail!("invalid SSH username {user:?} in target {raw:?}");
+            }
+            (Some(user), dev)
+        }
+        None => (None, trimmed),
+    };
+    let device = if let Some(inner) = raw_device.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && inner.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        inner
+    } else {
+        raw_device
+    };
+    Ok(SshTarget {
+        requested_user,
+        device,
+    })
+}
 
 pub async fn run(device: &str, session_secs: u64, args: &[String]) -> Result<i32> {
     run_with_options(device, session_secs, args, false, false).await
@@ -60,11 +109,16 @@ pub async fn run_with_options(
     no_resume: bool,
     ephemeral: bool,
 ) -> Result<i32> {
-    if let crate::ssh_resume::RouteDecision::BuiltinPty { command } =
-        crate::ssh_resume::decide_route(args, no_resume, crate::ssh_resume::stdin_is_tty())
+    let parsed = parse_ssh_target(device)?;
+    if parsed.requested_user.is_none()
+        && let Some(plan) = crate::ssh_resume::parse_builtin_route(
+            args,
+            no_resume,
+            crate::ssh_resume::stdin_is_tty(),
+        )
     {
-        crate::ssh_resume::hint_detached_sessions(device);
-        let (node, socks_port) = localclient::ssh_target(device).await?;
+        crate::ssh_resume::hint_detached_sessions(parsed.device);
+        let (node, socks_port) = localclient::ssh_target(parsed.device).await?;
         let key = mint_session_key().context("minting a session key")?;
         let public_openssh = key
             .public_key()
@@ -80,71 +134,46 @@ pub async fn run_with_options(
         };
         let Some(host_pubkey) = grant.host_pubkey else {
             bail!(
-                "{device} has not published an SSH host key, so this connection cannot be \
+                "{} has not published an SSH host key, so this connection cannot be \
                  verified.\nRefusing rather than trusting it on first use. The device needs \
-                 an agent that has had SSH enabled at least once (rc.444+)."
+                 an agent that has had SSH enabled at least once (rc.444+).",
+                parsed.device
             );
         };
-        return crate::ssh_resume::client::run_open(crate::ssh_resume::client::OpenParams {
-            device: device.to_string(),
+        crate::ssh_config::record_verified_host_key(
+            &node,
+            parsed.device,
+            Some(&address),
+            port,
+            &host_pubkey,
+        );
+        return crate::ssh_resume::run_builtin_pty(crate::ssh_resume::BuiltinPtyOptions {
+            device: parsed.device.to_string(),
             address,
             port,
             socks_port,
             host_pubkey,
             session_key: key,
-            command,
+            command: plan.command,
             ephemeral,
             resume_allowed: grant.resume,
+            forwards: plan.forwards,
+            tenant_id: None,
+            user_id: None,
+            agent_id: Some(node),
         })
         .await;
     }
 
-    let grant = Grant::obtain(device, session_secs).await?;
+    let grant = Grant::obtain_with_user(parsed.device, session_secs, parsed.requested_user).await?;
+    let ssh_user = parsed.requested_user.unwrap_or(SSH_USER);
     let mut cmd = tokio::process::Command::new("ssh");
-    cmd.args(grant.client_options())
+    cmd.args(grant.client_options_for_args(args))
         .arg("-p")
         .arg(grant.ssh_port.to_string())
-        .arg(format!("{SSH_USER}@{}", grant.ssh_address))
+        .arg(format!("{ssh_user}@{}", grant.ssh_address))
         .args(args);
     grant.launch("ssh", cmd).await
-}
-
-/// `mh scp [options] <source>… <target>` — the system `scp` under a grant
-/// (MeshHarbor). Exactly one device takes part, written `<device>:<path>`;
-/// everything else is a local path. No password and no key to set up, for the
-/// same reason `mh ssh` needs none: the identity is minted for this one
-/// connection and the host key comes with the grant.
-pub async fn run_scp(session_secs: u64, args: &[String]) -> Result<i32> {
-    let plan = ScpPlan::parse(args)?;
-    let grant = Grant::obtain(&plan.device, session_secs).await?;
-    let host = grant.scp_host();
-    let mut cmd = tokio::process::Command::new("scp");
-    cmd.args(grant.client_options())
-        .arg("-P")
-        .arg(grant.ssh_port.to_string())
-        .args(&plan.options)
-        .arg("--")
-        .args(plan.operands(&host));
-    grant.launch("scp", cmd).await
-}
-
-/// `mh sftp <device> [-- options]` — the system `sftp` under a grant.
-pub async fn run_sftp(device: &str, session_secs: u64, args: &[String]) -> Result<i32> {
-    let options = screen_options("sftp", args, SFTP_FLAGS, SFTP_VALUED_OK)?;
-    if let Some(stray) = options.operands.first() {
-        bail!(
-            "`mh sftp` takes the device and options only; {stray:?} is neither. \
-             Write `mh sftp {device} -- -b <batchfile>` for a batch."
-        );
-    }
-    let grant = Grant::obtain(device, session_secs).await?;
-    let mut cmd = tokio::process::Command::new("sftp");
-    cmd.args(grant.client_options())
-        .arg("-P")
-        .arg(grant.ssh_port.to_string())
-        .args(&options.options)
-        .arg(grant.scp_host());
-    grant.launch("sftp", cmd).await
 }
 
 /// One connection's worth of grant: a single-use identity, the place to dial,
@@ -160,10 +189,22 @@ struct Grant {
     socks_port: Option<u16>,
     address: String,
     port: u16,
+    /// Unix-only ControlMaster socket path (skipped on Windows OpenSSH).
+    mux_socket: Option<PathBuf>,
+    mux_persist_secs: u64,
 }
 
 impl Grant {
+    #[allow(dead_code)]
     async fn obtain(device: &str, session_secs: u64) -> Result<Self> {
+        Self::obtain_with_user(device, session_secs, None).await
+    }
+
+    async fn obtain_with_user(
+        device: &str,
+        session_secs: u64,
+        requested_user: Option<&str>,
+    ) -> Result<Self> {
         let (node, socks_port) = localclient::ssh_target(device).await?;
         // 1. A fresh identity per session. Never reused, never written anywhere
         //    but the private temp dir below, and the daemon never sees the
@@ -196,9 +237,16 @@ impl Grant {
                  an agent that has had SSH enabled at least once (rc.444+)."
             );
         };
+        crate::ssh_config::record_verified_host_key(
+            &node,
+            device,
+            Some(&address),
+            port,
+            &host_pubkey,
+        );
 
-        // The netstack installs no OS route. Own one loopback connection for this
-        // client process and bridge it through the primary's existing SOCKS front.
+        // The netstack installs no OS route. Own a loopback listener for this
+        // client process and bridge connections through the primary's SOCKS front.
         let front = if socks_port.is_some() {
             Some(tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?)
         } else {
@@ -224,6 +272,9 @@ impl Grant {
         )
         .context("writing known_hosts")?;
 
+        let (mux_socket, mux_persist_secs) =
+            resolve_mux_socket(&node, requested_user.unwrap_or(SSH_USER), session_secs);
+
         Ok(Self {
             dir,
             ssh_address,
@@ -232,14 +283,19 @@ impl Grant {
             socks_port,
             address,
             port,
+            mux_socket,
+            mux_persist_secs,
         })
     }
 
-    /// The options every OpenSSH client (`ssh`, `scp`, `sftp`) takes for a
-    /// grant. The port flag is NOT here: `ssh` spells it `-p`, the others `-P`.
-    fn client_options(&self) -> Vec<std::ffi::OsString> {
+    fn client_options_for_args(&self, user_args: &[String]) -> Vec<std::ffi::OsString> {
+        let include_mux = !user_overrides_mux(user_args);
+        self.build_client_options(include_mux)
+    }
+
+    fn build_client_options(&self, include_mux: bool) -> Vec<std::ffi::OsString> {
         let kh = self.dir.path().join("known_hosts");
-        vec![
+        let mut opts: Vec<std::ffi::OsString> = vec![
             // The grant supplies this session's settings. Ignore ambient config,
             // including system Includes that the current user cannot read.
             "-F".into(),
@@ -264,16 +320,18 @@ impl Grant {
             "PasswordAuthentication=no".into(),
             "-o".into(),
             "KbdInteractiveAuthentication=no".into(),
-        ]
-    }
-
-    /// `user@host` as `scp` and `sftp` read it: an IPv6 address in brackets.
-    fn scp_host(&self) -> String {
-        if self.ssh_address.contains(':') {
-            format!("{SSH_USER}@[{}]", self.ssh_address)
-        } else {
-            format!("{SSH_USER}@{}", self.ssh_address)
+        ];
+        if include_mux && let Some(sock) = &self.mux_socket {
+            opts.extend([
+                "-o".into(),
+                "ControlMaster=auto".into(),
+                "-o".into(),
+                format!("ControlPersist={}s", self.mux_persist_secs).into(),
+                "-o".into(),
+                format!("ControlPath={}", sock.display()).into(),
+            ]);
         }
+        opts
     }
 
     /// Run `cmd` and the bridge it may need; answer the client's exit code.
@@ -299,15 +357,27 @@ impl Grant {
             port,
             ..
         } = self;
+        let has_bridge = front.is_some() && socks_port.is_some();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let bridge_guard = BridgeGuard(cancel_tx);
         let bridge = async {
             match (front, socks_port) {
-                (Some(front), Some(socks)) => socks_bridge(front, socks, &address, port).await,
+                (Some(front), Some(socks)) => {
+                    socks_bridge(front, socks, &address, port, BridgeCancel(cancel_rx)).await
+                }
                 _ => std::future::pending::<Result<()>>().await,
             }
         };
+        let mut bridge_fut = std::pin::pin!(bridge);
         let status = tokio::select! {
-            status = child.wait() => status.with_context(|| format!("waiting for {program}"))?,
-            result = bridge => {
+            status = child.wait() => {
+                drop(bridge_guard);
+                if has_bridge {
+                    let _ = bridge_fut.await;
+                }
+                status.with_context(|| format!("waiting for {program}"))?
+            }
+            result = &mut bridge_fut => {
                 if let Err(error) = result {
                     let _ = child.kill().await;
                     return Err(error);
@@ -324,136 +394,155 @@ impl Grant {
     }
 }
 
-/// `scp` flags that take no value (OpenSSH 9/10).
-const SCP_FLAGS: &str = "346ABCOpqRrsTv";
-/// `scp` options with a value that are safe beside a grant: cipher, limit,
-/// sftp option.
-const SCP_VALUED_OK: &str = "clX";
-/// `sftp` flags that take no value.
-const SFTP_FLAGS: &str = "46AaCfNpqrv";
-/// `sftp` options with a value that are safe beside a grant: buffer, batch
-/// file, cipher, limit, requests.
-const SFTP_VALUED_OK: &str = "BbclR";
-
-/// Options and operands, split. Options the grant itself sets, and ones that
-/// would route around it, are refused with a reason.
-struct Screened {
-    options: Vec<String>,
-    operands: Vec<String>,
-}
-
-fn screen_options(tool: &str, args: &[String], flags: &str, valued_ok: &str) -> Result<Screened> {
-    let mut options = Vec::new();
-    let mut operands = Vec::new();
+fn user_overrides_mux(args: &[String]) -> bool {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if arg == "--" {
-            operands.extend(it.by_ref().cloned());
             break;
         }
-        let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty()) else {
-            operands.push(arg.clone());
+        if arg == "-S" || arg.starts_with("-S") || arg == "-O" || arg.starts_with("-O") {
+            return true;
+        }
+        if arg == "-o" {
+            if let Some(val) = it.next() {
+                let lc = val.to_ascii_lowercase();
+                if lc.starts_with("controlmaster")
+                    || lc.starts_with("controlpath")
+                    || lc.starts_with("controlpersist")
+                {
+                    return true;
+                }
+            }
+        } else if let Some(rest) = arg.strip_prefix("-o") {
+            let lc = rest.to_ascii_lowercase();
+            if lc.starts_with("controlmaster")
+                || lc.starts_with("controlpath")
+                || lc.starts_with("controlpersist")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mux_enabled_by_env() -> bool {
+    if let Ok(v) = std::env::var("MESHHARBOR_SSH_MUX") {
+        let t = v.trim();
+        return !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"));
+    }
+    true
+}
+
+#[cfg(unix)]
+fn default_mux_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = std::env::var("MESHHARBOR_SSH_MUX_DIR")
+        && !override_dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(override_dir.trim()));
+    }
+    directories::BaseDirs::new().map(|b| b.home_dir().join(".cache").join("meshharbor").join("ssh-mux"))
+}
+
+#[cfg(unix)]
+fn resolve_mux_socket(
+    device_id: &str,
+    requested_user: &str,
+    session_secs: u64,
+) -> (Option<PathBuf>, u64) {
+    if !mux_enabled_by_env() {
+        return (None, 0);
+    }
+    let Some(dir) = default_mux_dir() else {
+        return (None, 0);
+    };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    resolve_mux_socket_in(&dir, device_id, requested_user, session_secs, now_secs)
+}
+
+#[cfg(not(unix))]
+fn resolve_mux_socket(
+    _device_id: &str,
+    _requested_user: &str,
+    _session_secs: u64,
+) -> (Option<PathBuf>, u64) {
+    (None, 0)
+}
+
+#[cfg(unix)]
+fn resolve_mux_socket_in(
+    dir: &Path,
+    device_id: &str,
+    requested_user: &str,
+    session_secs: u64,
+    now_secs: u64,
+) -> (Option<PathBuf>, u64) {
+    use std::os::unix::fs::PermissionsExt;
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return (None, 0);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(dir).is_err() {
+                return (None, 0);
+            }
+        }
+        Err(_) => return (None, 0),
+    }
+    if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+        return (None, 0);
+    }
+
+    prune_expired_mux_sockets(dir, now_secs);
+
+    let effective_session_secs = if session_secs == 0 {
+        12 * 3600
+    } else {
+        session_secs.min(12 * 3600)
+    };
+    let persist_secs = effective_session_secs.min(120).max(1);
+    let bucket = now_secs / persist_secs;
+    let bucket_expires = (bucket + 1).saturating_mul(persist_secs);
+
+    let mut hasher = Sha256::new();
+    hasher.update(device_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(requested_user.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(bucket.to_le_bytes());
+    let digest = hasher.finalize();
+    let tag = hex::encode(&digest[..8]);
+
+    let sock_path = dir.join(format!("m-{bucket_expires}-{tag}.sock"));
+    if sock_path.as_os_str().len() > 96 {
+        return (None, 0);
+    }
+    (Some(sock_path), persist_secs)
+}
+
+#[cfg(unix)]
+fn prune_expired_mux_sockets(dir: &Path, now_secs: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else {
             continue;
         };
-        if arg.starts_with("--") {
-            bail!("`mh {tool}` does not take {arg:?}");
+        if let Some(rest) = name_str.strip_prefix("m-")
+            && let Some((exp_str, _)) = rest.split_once('-')
+            && let Ok(exp) = exp_str.parse::<u64>()
+            && exp <= now_secs
+        {
+            let _ = std::fs::remove_file(ent.path());
         }
-        // `-rp`, `-l100`, `-rl 100`: flags cluster; a valued option ends the
-        // cluster and takes the rest of the word, or else the next one.
-        let mut took_value = false;
-        for (i, c) in cluster.char_indices() {
-            if flags.contains(c) {
-                continue;
-            }
-            if valued_ok.contains(c) {
-                options.push(arg.clone());
-                if cluster[i + c.len_utf8()..].is_empty() {
-                    let Some(value) = it.next() else {
-                        bail!("`mh {tool}`: `-{c}` needs a value");
-                    };
-                    options.push(value.clone());
-                }
-                took_value = true;
-                break;
-            }
-            let why = match c {
-                'F' | 'i' | 'P' | 'o' => "is set by meshharbor for this session's grant",
-                'J' | 'S' | 'D' | 's' => "would route the connection around meshharbor",
-                _ => "is not an option this tool knows",
-            };
-            bail!("`mh {tool}`: `-{c}` {why}");
-        }
-        if !took_value {
-            options.push(arg.clone());
-        }
-    }
-    Ok(Screened { options, operands })
-}
-
-/// What `mh scp` will run: the options it passes on and the operands, with
-/// the one device's operands still in `<device>:<path>` form.
-#[derive(Debug, PartialEq)]
-struct ScpPlan {
-    device: String,
-    options: Vec<String>,
-    /// Each operand: `Some(path)` on the device, `None` for a local one
-    /// (kept as written in `local`).
-    operands: Vec<(Option<String>, String)>,
-}
-
-impl ScpPlan {
-    fn parse(args: &[String]) -> Result<Self> {
-        let screened = screen_options("scp", args, SCP_FLAGS, SCP_VALUED_OK)?;
-        if screened.operands.len() < 2 {
-            bail!(
-                "`mh scp` needs a source and a target, one of them on a device: \
-                 `mh scp report.pdf build-box:/tmp/` or `mh scp build-box:~/log.txt .`"
-            );
-        }
-        let mut device: Option<String> = None;
-        let mut operands = Vec::new();
-        for raw in screened.operands {
-            match remote_part(&raw) {
-                None => operands.push((None, raw)),
-                Some((dev, path)) => {
-                    if dev.contains('@') {
-                        bail!(
-                            "{raw:?}: write `<device>:<path>` without a user — the account \
-                             comes from the device's own SSH policy, not from the command line"
-                        );
-                    }
-                    match &device {
-                        Some(d) if d != dev => bail!(
-                            "`mh scp` copies between this machine and ONE device; {d:?} and \
-                             {dev:?} are two. Copy through this machine in two steps."
-                        ),
-                        _ => device = Some(dev.to_string()),
-                    }
-                    operands.push((Some(home_relative(path)), raw.clone()));
-                }
-            }
-        }
-        let Some(device) = device else {
-            bail!(
-                "no operand names a device. Write the remote one as `<device>:<path>`, \
-                 e.g. `mh scp report.pdf build-box:/tmp/`"
-            );
-        };
-        Ok(Self {
-            device,
-            options: screened.options,
-            operands,
-        })
-    }
-
-    fn operands(&self, host: &str) -> Vec<String> {
-        self.operands
-            .iter()
-            .map(|(remote, local)| match remote {
-                Some(path) => format!("{host}:{path}"),
-                None => local.clone(),
-            })
-            .collect()
     }
 }
 
@@ -486,66 +575,140 @@ pub(crate) fn home_relative(path: &str) -> String {
     path.strip_prefix("~/").unwrap_or(path).to_string()
 }
 
-/// One session, one accepted connection; dropping this future closes both
-/// sockets and its listener. A SOCKS failure never falls back to an OS route.
+#[derive(Clone)]
+struct BridgeCancel(tokio::sync::watch::Receiver<bool>);
+
+impl BridgeCancel {
+    async fn cancelled(&mut self) {
+        if *self.0.borrow() {
+            return;
+        }
+        let _ = self.0.changed().await;
+    }
+}
+
+struct BridgeGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+enum BridgeConnError {
+    Handshake(anyhow::Error),
+    Io,
+}
+
+/// Multi-connection loopback->SOCKS5 bridge bounded by session lifetime
+/// cancellation (`cancel`). Supports OpenSSH `ControlMaster`, `ProxyJump`,
+/// `-D`/`-W`, and reconnects over netstack SOCKS5 without dropping the
+/// listener after the first connection. Never falls back to an OS route.
 async fn socks_bridge(
     listener: tokio::net::TcpListener,
     socks_port: u16,
     address: &str,
     port: u16,
+    mut cancel: BridgeCancel,
 ) -> Result<()> {
-    let (mut client, _) = listener
-        .accept()
-        .await
-        .context("accepting local SSH client")?;
+    let mut tasks: tokio::task::JoinSet<std::result::Result<(), BridgeConnError>> =
+        tokio::task::JoinSet::new();
+    let target_addr = address.to_string();
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            accept_res = listener.accept() => {
+                let (mut client, _) = accept_res.context("accepting local SSH client")?;
+                let socks_port = socks_port;
+                let addr = target_addr.clone();
+                let mut conn_cancel = cancel.clone();
+                tasks.spawn(async move {
+                    let dial_fut = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                        let mut stream = tokio::net::TcpStream::connect((
+                            std::net::Ipv4Addr::LOCALHOST,
+                            socks_port,
+                        ))
+                        .await
+                        .context("connecting to the daemon's overlay SOCKS5 front")?;
+                        tunnel_core::socks5::client_connect(&mut stream, &addr, port).await?;
+                        Ok::<_, anyhow::Error>(stream)
+                    });
+                    let mut upstream = tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => return Ok(()),
+                        res = dial_fut => match res {
+                            Ok(Ok(stream)) => stream,
+                            Ok(Err(e)) => return Err(BridgeConnError::Handshake(e)),
+                            Err(_) => return Err(BridgeConnError::Handshake(anyhow!(
+                                "overlay SOCKS5 connection timed out"
+                            ))),
+                        }
+                    };
+                    let _ = client.set_nodelay(true);
+                    let _ = upstream.set_nodelay(true);
+                    tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => Ok(()),
+                        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+                            if res.is_err() {
+                                Err(BridgeConnError::Io)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    }
+                });
+            }
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Ok(Err(BridgeConnError::Handshake(err))) = joined
+                    && tasks.is_empty()
+                {
+                    drop(listener);
+                    tasks.abort_all();
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     drop(listener);
-    let mut upstream = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let mut stream =
-            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, socks_port))
-                .await
-                .context("connecting to the daemon's overlay SOCKS5 front")?;
-        tunnel_core::socks5::client_connect(&mut stream, address, port).await?;
-        Ok::<_, anyhow::Error>(stream)
-    })
-    .await
-    .context("overlay SOCKS5 connection timed out")??;
-    let _ = client.set_nodelay(true);
-    let _ = upstream.set_nodelay(true);
-    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
     Ok(())
 }
 
-/// `mh proxy <host> <port>` — a stdio↔TCP pipe for OpenSSH's
-/// `ProxyCommand` (P6c).
+/// `mh proxy [--grant] <host> [port]` — a stdio↔TCP pipe for OpenSSH's
+/// `ProxyCommand` (and VS Code Remote-SSH / JetBrains / `git` / `rsync`).
 ///
 /// ```text
-/// Host *.meshharbor
+/// Host *.mh
 ///   ProxyCommand mh proxy %h %p
 ///   Port 2222
 /// ```
 ///
-/// `%h` arrives as `corplap-3.meshharbor`; the lookup strips that suffix, and a
-/// MagicDNS name's, before matching (#1573 — before it did, this very recipe
-/// failed for every host). `Port 2222` is meshharbor SSH's default intercept
-/// port; without it `%p` is 22, which reaches only a device's own `sshd`.
+/// `%h` arrives as `corplap-3`, `corplap-3.mh`, `corplap-3.meshharbor`, or a
+/// MagicDNS name; the lookup strips owned suffixes before matching. `Port 2222`
+/// is meshharbor SSH's default intercept port (`2222` is also the default when
+/// `[port]` is omitted).
 ///
-/// This is TRANSPORT AND NAME RESOLUTION ONLY, and the distinction matters.
-/// `ProxyCommand` hands the client a byte pipe; it cannot supply an identity
-/// or a host key, because by the time it runs, `ssh` has already decided which
-/// key to offer and which `known_hosts` to check. A meshharbor grant is a
-/// single-use key with a ~60 s life, so it cannot live in a static
-/// `~/.ssh/config` either — which is exactly why [`run`] exists and why this
-/// is a *different* tool rather than the same one.
+/// Without `--grant`, this is TRANSPORT AND NAME RESOLUTION ONLY (keys you
+/// already manage in `ssh_authorized_keys` or an OS `sshd`). With `--grant`,
+/// `mh proxy` looks up your local `ssh-ed25519` key (in `ssh-agent` or
+/// `~/.ssh/id_ed25519.pub`), obtains a MeshHarbor grant via the daemon, records
+/// the verified host key, and proxies the authorized session.
 ///
-/// So: use this to reach a device **by name** with keys you already manage —
-/// a host running its own `sshd`, or a meshharbor-SSH device where your key is in
-/// `ssh_authorized_keys` (the break-glass path). Use `mh ssh` when you
-/// want the grant, the policy-resolved account, and host-key verification
-/// handled for you.
-///
-/// A literal IP passes straight through, so `%h` works whether the user wrote
-/// a device name or an address.
+/// A literal overlay IP passes straight through.
 pub async fn proxy(host: &str, port: u16) -> Result<()> {
+    proxy_with_grant(host, port, false).await
+}
+
+pub async fn proxy_with_grant(host: &str, port: u16, grant: bool) -> Result<()> {
+    if grant {
+        return proxy_grant(host).await;
+    }
+
     // An address is already an answer. Only a NAME needs the daemon, so a
     // proxy to a literal address keeps working when the daemon is busy.
     let literal = host.parse::<std::net::IpAddr>().ok();
@@ -556,8 +719,8 @@ pub async fn proxy(host: &str, port: u16) -> Result<()> {
             Some(ip) => ip,
             None => bail!(
                 "no device named {host:?} on this mesh (or it has no overlay address). \
-                 A device is matched by its bare name, as <name>.meshharbor, or by its \
-                 MagicDNS name; `mh peers` lists what is reachable."
+                 A device is matched by its bare name, as <name>.mh, <name>.meshharbor, \
+                 or by its MagicDNS name; `mh peers` lists what is reachable."
             ),
         }
     };
@@ -592,6 +755,86 @@ pub async fn proxy(host: &str, port: u16) -> Result<()> {
     let _ = sock.set_nodelay(true);
 
     pump(sock, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+async fn proxy_grant(host: &str) -> Result<()> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && !is_overlay_address(ip)
+    {
+        bail!("cannot obtain a MeshHarbor grant for {ip}{HOSTNAME_BEFORE_PERCENT_H}");
+    }
+
+    let public_openssh = discover_local_ed25519_pubkey().await?;
+    let target = localclient::strip_mesh_suffix(host).await;
+    let (node, socks_port) = localclient::ssh_target(&target).await?;
+    let grant = localclient::ssh_session(&node, &public_openssh, 0).await?;
+    if let Some(err) = grant.error {
+        bail!("{err}");
+    }
+    let (address, grant_port) = match (grant.address, grant.port) {
+        (Some(a), Some(p)) => (a, p),
+        _ => bail!("the server did not say where to dial and gave no reason"),
+    };
+    let Some(host_pubkey) = grant.host_pubkey else {
+        bail!(
+            "{target} has not published an SSH host key, so this connection cannot be \
+             verified.\nRefusing rather than trusting it on first use."
+        );
+    };
+    crate::ssh_config::record_verified_host_key(
+        &node,
+        &target,
+        Some(&address),
+        grant_port,
+        &host_pubkey,
+    );
+
+    let sock = dial(&address, grant_port, socks_port)
+        .await
+        .with_context(|| format!("connecting to {address}:{grant_port}"))?;
+    let _ = sock.set_nodelay(true);
+    pump(sock, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+async fn discover_local_ed25519_pubkey() -> Result<String> {
+    if let Ok(env_pk) = std::env::var("MESHHARBOR_PROXY_PUBKEY")
+        && let Some(valid) = crate::ssh_config::validate_openssh_pubkey(&env_pk)
+        && valid.starts_with("ssh-ed25519 ")
+    {
+        return Ok(valid);
+    }
+
+    if let Ok(out) = tokio::process::Command::new("ssh-add").arg("-L").output().await
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some(valid) = crate::ssh_config::validate_openssh_pubkey(line)
+                && valid.starts_with("ssh-ed25519 ")
+            {
+                return Ok(valid);
+            }
+        }
+    }
+
+    if let Some(base) = directories::BaseDirs::new() {
+        let pub_path = base.home_dir().join(".ssh").join("id_ed25519.pub");
+        if let Ok(text) = tokio::fs::read_to_string(&pub_path).await {
+            for line in text.lines() {
+                if let Some(valid) = crate::ssh_config::validate_openssh_pubkey(line)
+                    && valid.starts_with("ssh-ed25519 ")
+                {
+                    return Ok(valid);
+                }
+            }
+        }
+    }
+
+    bail!(
+        "`mh proxy --grant` requires a local ssh-ed25519 public key (in ssh-agent or \
+         ~/.ssh/id_ed25519.pub) so OpenSSH can authenticate the grant; run \
+         `ssh-keygen -t ed25519` or use `mh ssh` directly"
+    )
 }
 
 /// Reach `addr:port` for [`proxy`]: through the daemon's overlay SOCKS5 front
@@ -763,6 +1006,15 @@ mod tests {
         let local = front.local_addr().unwrap();
         let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socks_port = socks.local_addr().unwrap().port();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let bridge_guard = BridgeGuard(cancel_tx);
+        let bridge = socks_bridge(
+            front,
+            socks_port,
+            "100.64.0.9",
+            2222,
+            BridgeCancel(cancel_rx),
+        );
         let server = async {
             let (mut stream, _) = socks.accept().await.unwrap();
             assert_eq!(
@@ -785,12 +1037,80 @@ mod tests {
             let mut data = Vec::new();
             stream.read_to_end(&mut data).await.unwrap();
             assert_eq!(data, b"SSH-reply");
+            drop(bridge_guard);
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (bridge, (), ()) = tokio::join!(bridge, server, client);
+            bridge.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn netstack_bridge_supports_multiple_concurrent_and_sequential_connections() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = front.local_addr().unwrap();
+        let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks.local_addr().unwrap().port();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let bridge_guard = BridgeGuard(cancel_tx);
+
+        let server = async {
+            for i in 0..3u8 {
+                let (mut stream, _) = socks.accept().await.unwrap();
+                assert_eq!(
+                    tunnel_core::socks5::accept_connect(&mut stream)
+                        .await
+                        .unwrap(),
+                    ("100.64.0.9".into(), 2222)
+                );
+                tunnel_core::socks5::reply(&mut stream, tunnel_core::socks5::REP_SUCCESS).await;
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    stream.read_to_end(&mut buf).await.unwrap();
+                    assert_eq!(buf, vec![b'a' + i]);
+                    stream.write_all(&[b'A' + i]).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                });
+            }
+        };
+
+        let clients = async {
+            // 2 concurrent connections (e.g. ProxyJump + ControlMaster)
+            let mut c1 = TcpStream::connect(local).await.unwrap();
+            let mut c2 = TcpStream::connect(local).await.unwrap();
+            c1.write_all(b"a").await.unwrap();
+            c1.shutdown().await.unwrap();
+            c2.write_all(b"b").await.unwrap();
+            c2.shutdown().await.unwrap();
+            let mut r1 = Vec::new();
+            let mut r2 = Vec::new();
+            c1.read_to_end(&mut r1).await.unwrap();
+            c2.read_to_end(&mut r2).await.unwrap();
+            assert_eq!(r1, b"A");
+            assert_eq!(r2, b"B");
+
+            // 1 sequential reconnect on the same bridge
+            let mut c3 = TcpStream::connect(local).await.unwrap();
+            c3.write_all(b"c").await.unwrap();
+            c3.shutdown().await.unwrap();
+            let mut r3 = Vec::new();
+            c3.read_to_end(&mut r3).await.unwrap();
+            assert_eq!(r3, b"C");
+
+            drop(bridge_guard);
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (bridge, (), ()) = tokio::join!(
-                socks_bridge(front, socks_port, "100.64.0.9", 2222),
+                socks_bridge(front, socks_port, "100.64.0.9", 2222, BridgeCancel(cancel_rx)),
                 server,
-                client
+                clients
             );
             bridge.unwrap();
         })
@@ -826,8 +1146,15 @@ mod tests {
                 let mut stream = TcpStream::connect(local).await.unwrap();
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             };
+            let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let (bridge, (), ()) = tokio::join!(
-                socks_bridge(front, socks_port, "127.0.0.1", target),
+                socks_bridge(
+                    front,
+                    socks_port,
+                    "127.0.0.1",
+                    target,
+                    BridgeCancel(cancel_rx)
+                ),
                 server,
                 client
             );
@@ -852,10 +1179,17 @@ mod tests {
             let local = front.local_addr().unwrap();
             let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let socks_port = socks.local_addr().unwrap().port();
-            let bridge =
-                tokio::spawn(
-                    async move { socks_bridge(front, socks_port, "100.64.0.9", 2222).await },
-                );
+            let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let bridge = tokio::spawn(async move {
+                socks_bridge(
+                    front,
+                    socks_port,
+                    "100.64.0.9",
+                    2222,
+                    BridgeCancel(cancel_rx),
+                )
+                .await
+            });
             let mut client = TcpStream::connect(local).await.unwrap();
             let (mut upstream, _) = socks.accept().await.unwrap();
             let mut greeting = [0; 3];
@@ -1141,39 +1475,87 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// MeshHarbor — `mh scp` rewrites only the device's operands, keeps every
-    /// local one as written, and passes the safe options through.
     #[test]
-    fn scp_rewrites_the_device_side_and_nothing_else() {
-        let plan = ScpPlan::parse(&args(&[
-            "-r",
-            "-l",
-            "800",
-            "./site",
-            "a.txt",
-            "build-box:www",
-        ]))
-        .unwrap();
-        assert_eq!(plan.device, "build-box");
-        assert_eq!(plan.options, args(&["-r", "-l", "800"]));
+    fn parse_ssh_target_supports_user_at_device_and_rejects_injection() {
         assert_eq!(
-            plan.operands("meshharbor@100.64.0.9"),
-            args(&["./site", "a.txt", "meshharbor@100.64.0.9:www"])
+            parse_ssh_target("devbox").unwrap(),
+            SshTarget {
+                requested_user: None,
+                device: "devbox",
+            }
         );
+        assert_eq!(
+            parse_ssh_target("alice@devbox").unwrap(),
+            SshTarget {
+                requested_user: Some("alice"),
+                device: "devbox",
+            }
+        );
+        assert_eq!(
+            parse_ssh_target("alice@corp.example@Office PC").unwrap(),
+            SshTarget {
+                requested_user: Some("alice@corp.example"),
+                device: "Office PC",
+            }
+        );
+        assert_eq!(
+            parse_ssh_target("alice@[fd72:6f6f:6d6c::1]").unwrap(),
+            SshTarget {
+                requested_user: Some("alice"),
+                device: "fd72:6f6f:6d6c::1",
+            }
+        );
+        for bad in [
+            "",
+            "   ",
+            "@devbox",
+            "alice@",
+            "-oProxyCommand=evil@devbox",
+            "alice bob@devbox",
+            "alice\n@devbox",
+            "alice/bob@devbox",
+        ] {
+            assert!(parse_ssh_target(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 
-        let down = ScpPlan::parse(&args(&["-rp", "build-box:~/logs/today.txt", "."])).unwrap();
-        assert_eq!(down.options, args(&["-rp"]));
-        // `~/` is home-relative, which is where the device's server starts.
-        assert_eq!(
-            down.operands("meshharbor@[2001:db8::9]"),
-            args(&["meshharbor@[2001:db8::9]:logs/today.txt", "."])
-        );
-        let home = ScpPlan::parse(&args(&["f", "box:~"])).unwrap();
-        assert_eq!(home.operands("h"), args(&["f", "h:"]));
+    #[cfg(unix)]
+    #[test]
+    fn mux_socket_pool_is_keyed_private_and_prunes_expired_buckets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mux_dir = tmp.path().join("ssh-mux");
+
+        std::fs::create_dir_all(&mux_dir).unwrap();
+        let expired = mux_dir.join("m-100-deadbeefdeadbeef.sock");
+        let live = mux_dir.join("m-9999999999-cafebabecafebabe.sock");
+        std::fs::write(&expired, b"").unwrap();
+        std::fs::write(&live, b"").unwrap();
+
+        let (p_alice_1, ttl_1) = resolve_mux_socket_in(&mux_dir, "dev1", "alice", 0, 1_000);
+        let (p_alice_2, _) = resolve_mux_socket_in(&mux_dir, "dev1", "alice", 0, 1_050);
+        let (p_bob, _) = resolve_mux_socket_in(&mux_dir, "dev1", "bob", 0, 1_000);
+        let (p_other_dev, _) = resolve_mux_socket_in(&mux_dir, "dev2", "alice", 0, 1_000);
+        let (p_next_bucket, _) = resolve_mux_socket_in(&mux_dir, "dev1", "alice", 0, 1_200);
+        let (p_short_ttl, ttl_short) = resolve_mux_socket_in(&mux_dir, "dev1", "alice", 30, 1_000);
+
+        assert_eq!(ttl_1, 120);
+        assert_eq!(ttl_short, 30);
+        assert!(p_alice_1.is_some());
+        assert_eq!(p_alice_1, p_alice_2, "same bucket + user + device shares socket");
+        assert_ne!(p_alice_1, p_bob, "different user must not share mux socket");
+        assert_ne!(p_alice_1, p_other_dev, "different device must not share mux socket");
+        assert_ne!(p_alice_1, p_next_bucket, "new expiry bucket must rotate mux socket");
+        assert!(p_short_ttl.is_some());
+        assert!(!expired.exists(), "expired mux socket must be pruned");
+        assert!(live.exists(), "unexpired mux socket must stay");
+        let mode = std::fs::metadata(&mux_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]
-    fn scp_reads_operands_by_openssh_rules() {
+    fn remote_part_reads_operands_by_openssh_rules() {
         assert_eq!(remote_part("box:/tmp/x"), Some(("box", "/tmp/x")));
         assert_eq!(remote_part("box:"), Some(("box", "")));
         assert_eq!(remote_part("./a:b"), None, "a colon after a slash is local");
@@ -1185,51 +1567,10 @@ mod tests {
     }
 
     #[test]
-    fn scp_refuses_what_would_bypass_or_confuse_the_grant() {
-        for bad in [
-            &["-i", "k", "a", "box:"][..],
-            &["-P", "22", "a", "box:"],
-            &["-o", "ProxyCommand=x", "a", "box:"],
-            &["-F", "cfg", "a", "box:"],
-            &["-J", "jump", "a", "box:"],
-            &["-S", "prog", "a", "box:"],
-            &["-ri", "k", "a", "box:"],
-        ] {
-            let err = ScpPlan::parse(&args(bad)).unwrap_err().to_string();
-            assert!(err.contains("meshharbor"), "{bad:?}: {err}");
-        }
-        // Two devices, a user part, no device at all, one operand.
-        assert!(ScpPlan::parse(&args(&["a:x", "b:y"])).is_err());
-        assert!(
-            ScpPlan::parse(&args(&["f", "root@box:/x"]))
-                .unwrap_err()
-                .to_string()
-                .contains("without a user")
-        );
-        assert!(ScpPlan::parse(&args(&["a", "b"])).is_err());
-        assert!(ScpPlan::parse(&args(&["box:x"])).is_err());
-        // The same device twice is still one device.
-        assert!(ScpPlan::parse(&args(&["box:a", "box:b", "."])).is_ok());
-    }
-
-    #[test]
-    fn options_after_a_double_dash_are_operands() {
-        let plan = ScpPlan::parse(&args(&["-q", "--", "-odd-name", "box:/tmp/"])).unwrap();
-        assert_eq!(plan.options, args(&["-q"]));
-        assert_eq!(plan.operands("h"), args(&["-odd-name", "h:/tmp/"]));
-    }
-
-    #[test]
-    fn sftp_takes_options_and_no_operands() {
-        let s = screen_options(
-            "sftp",
-            &args(&["-b", "batch.txt", "-r"]),
-            SFTP_FLAGS,
-            SFTP_VALUED_OK,
-        )
-        .unwrap();
-        assert_eq!(s.options, args(&["-b", "batch.txt", "-r"]));
-        assert!(s.operands.is_empty());
-        assert!(screen_options("sftp", &args(&["-s", "x"]), SFTP_FLAGS, SFTP_VALUED_OK).is_err());
+    fn user_overrides_mux_detects_explicit_control_flags() {
+        assert!(!user_overrides_mux(&args(&["-v", "uptime"])));
+        assert!(user_overrides_mux(&args(&["-S", "none"])));
+        assert!(user_overrides_mux(&args(&["-o", "ControlMaster=no"])));
+        assert!(user_overrides_mux(&args(&["-oControlPath=none"])));
     }
 }

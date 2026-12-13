@@ -3764,7 +3764,7 @@ pub fn person_may(req: &Request) -> bool {
         // Connection column and Overview's count read. Read-only, and served
         // without the endpoints and probe detail (`person_view`).
         | Request::Peers
-        // `mh ssh` / `mh scp` / `mh sftp` from the person at the screen of a
+        // `mh ssh` / `mh cp` from the person at the screen of a
         // system install (a Mac's root half, a Linux root daemon). Before this
         // they had to type `sudo`, which also ran the user's whole `ssh` as
         // root. The daemon only relays the caller's one-session PUBLIC key to
@@ -3898,7 +3898,7 @@ fn not_on_the_person_socket() -> Response {
         message: "this is the person-at-the-device socket of a system install: it shows who is \
                   viewing this screen, ends it, answers consent prompts, and lists the devices \
                   this machine's private network reaches and its links to them, and opens \
-                  `mh ssh` / `mh scp` / `mh sftp`. Everything else goes to the daemon's own \
+                  `mh ssh` / `mh cp`. Everything else goes to the daemon's own \
                   socket — run `sudo mh …`"
             .into(),
     }
@@ -8918,7 +8918,7 @@ mod tests {
             r#"{"t":"mesh","d":{"org":"primary"}}"#,
             // FR-97 P2h — and its live links, without the endpoints.
             r#"{"t":"peers"}"#,
-            // `mh ssh` / `scp` / `sftp` without sudo: the server's SSH gates decide.
+            // `mh ssh` / `mh cp` without sudo: the server's SSH gates decide.
             r#"{"t":"ssh_session","d":{"node":"winhost-a","public_key":"ssh-ed25519 AAAA x"}}"#,
             // Desktop companion liveness hello/bye from the console user's tray.
             r#"{"t":"companion_hello","d":{"version":"0.4.214","pid":1234}}"#,

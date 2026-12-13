@@ -21,7 +21,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -31,22 +31,33 @@ use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+
+#[path = "cp/mod.rs"]
+pub mod cp;
+pub use cp::args::{CpCliArgs, ProgressMode};
+pub use cp::run_args;
 
 use crate::localclient;
 use crate::sshcmd::{home_relative, mint_session_key, remote_part};
 
 const SSH_USER: &str = "meshharbor";
+const MH_SFTP_SUBSYSTEM: &str = "mh-sftp@meshharbor.net";
 const CHUNK_SIZE: usize = 64 * 1024;
+const MAX_LIMITS_CHUNK_SIZE: u64 = 256 * 1024;
+const DEFAULT_CONCURRENCY: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const SFTP_OP_TIMEOUT_SECS: u64 = 20;
+pub(crate) const SFTP_OP_TIMEOUT_SECS: u64 = 20;
 const MAX_META_BYTES: u64 = 4096;
 const META_CHECKPOINT_INTERVAL: u64 = 1024 * 1024;
-const RETRY_BACKOFF_MS: &[u64] = &[250, 500, 1000, 2000, 4000, 5000];
+pub(crate) const RETRY_BACKOFF_MS: &[u64] = &[250, 500, 1000, 2000, 4000, 5000];
 const POSIX_RENAME_EXT: &str = "posix-rename@openssh.com";
+const STATVFS_EXT: &str = "statvfs@openssh.com";
 const HASH_FILE_EXT: &str = "hash-file@meshharbor.net";
 const HASH_HANDLE_EXT: &str = "hash-handle@meshharbor.net";
-const COMMIT_HANDLE_EXT: &str = "commit-handle@meshharbor.net";
+pub(crate) const COMMIT_HANDLE_EXT: &str = "commit-handle@meshharbor.net";
+const WRITE_DEFLATE_EXT: &str = "write-deflate@meshharbor.net";
+const READ_DEFLATE_EXT: &str = "read-deflate@meshharbor.net";
 
 /// Parsed options for `mh cp`.
 #[derive(Debug, Clone)]
@@ -138,14 +149,18 @@ pub enum ConnectFailure {
 /// `hash-file@meshharbor.net` for 1-RTT server-side SHA-256 verification.
 pub struct SftpClient {
     raw: RawSftpSession,
-    has_posix_rename: bool,
-    has_fsync: bool,
-    has_hash_file: bool,
-    has_hash_handle: bool,
-    has_commit_handle: bool,
-    max_read_len: usize,
-    max_write_len: usize,
-    op_timeout_secs: u64,
+    pub(crate) has_posix_rename: bool,
+    pub(crate) has_fsync: bool,
+    pub(crate) has_hash_file: bool,
+    pub(crate) has_hash_handle: bool,
+    pub(crate) has_commit_handle: bool,
+    pub(crate) has_statvfs: bool,
+    pub(crate) has_write_deflate: bool,
+    pub(crate) has_read_deflate: bool,
+    pub(crate) max_read_len: usize,
+    pub(crate) max_write_len: usize,
+    pub(crate) max_open_handles: Option<u64>,
+    pub(crate) op_timeout_secs: u64,
 }
 
 impl SftpClient {
@@ -154,10 +169,8 @@ impl SftpClient {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let raw = RawSftpSession::new(stream);
-        let op_timeout_secs = timeout_secs.unwrap_or(SFTP_OP_TIMEOUT_SECS);
-        if let Some(secs) = timeout_secs {
-            raw.set_timeout(secs).await;
-        }
+        let op_timeout_secs = timeout_secs.unwrap_or(SFTP_OP_TIMEOUT_SECS).max(1);
+        raw.set_timeout(op_timeout_secs).await;
         let version = raw.init().await?;
         let has_posix_rename = version
             .extensions
@@ -179,8 +192,21 @@ impl SftpClient {
             .extensions
             .get(COMMIT_HANDLE_EXT)
             .is_some_and(|v| v == "1");
+        let has_statvfs = version
+            .extensions
+            .get(STATVFS_EXT)
+            .is_some_and(|v| v == "1" || v == "2");
+        let has_write_deflate = version
+            .extensions
+            .get(WRITE_DEFLATE_EXT)
+            .is_some_and(|v| v == "1");
+        let has_read_deflate = version
+            .extensions
+            .get(READ_DEFLATE_EXT)
+            .is_some_and(|v| v == "1");
         let mut max_read_len = CHUNK_SIZE;
         let mut max_write_len = CHUNK_SIZE;
+        let mut max_open_handles = None;
         if version
             .extensions
             .get("limits@openssh.com")
@@ -188,14 +214,21 @@ impl SftpClient {
             && let Ok(limits) = raw.limits().await
         {
             // Never exceed a server's advertised positive request limit, even
-            // when it is smaller than 4096 bytes.
+            // when it is smaller than 4096 bytes; cap up to 256 KiB.
             if limits.max_read_len > 0 {
-                max_read_len = (limits.max_read_len.min(128 * 1024) as usize).max(1);
+                max_read_len = (limits.max_read_len.min(MAX_LIMITS_CHUNK_SIZE) as usize).max(1);
             }
             if limits.max_write_len > 0 {
-                max_write_len = (limits.max_write_len.min(128 * 1024) as usize).max(1);
+                max_write_len = (limits.max_write_len.min(MAX_LIMITS_CHUNK_SIZE) as usize).max(1);
+            }
+            if limits.max_open_handles > 0 {
+                max_open_handles = Some(limits.max_open_handles);
             }
         }
+        // Raise the inner session timeout ceiling once so concurrent operations
+        // on one SFTP session never mutate shared timeout state; each operation
+        // enforces its own independent `tokio::time::timeout`.
+        raw.set_timeout(op_timeout_secs.max(300)).await;
         Ok(Self {
             raw,
             has_posix_rename,
@@ -203,14 +236,34 @@ impl SftpClient {
             has_hash_file,
             has_hash_handle,
             has_commit_handle,
+            has_statvfs,
+            has_write_deflate,
+            has_read_deflate,
             max_read_len,
             max_write_len,
+            max_open_handles,
             op_timeout_secs,
         })
     }
 
+    async fn run_with_timeout<T, F>(
+        &self,
+        secs: u64,
+        fut: F,
+    ) -> std::result::Result<T, SftpError>
+    where
+        F: std::future::Future<Output = std::result::Result<T, SftpError>>,
+    {
+        match tokio::time::timeout(Duration::from_secs(secs.max(1)), fut).await {
+            Ok(res) => res,
+            Err(_) => Err(SftpError::Timeout),
+        }
+    }
+
     pub async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError> {
-        let name = self.raw.realpath(path).await?;
+        let name = self
+            .run_with_timeout(self.op_timeout_secs, self.raw.realpath(path))
+            .await?;
         name.files
             .into_iter()
             .next()
@@ -219,15 +272,34 @@ impl SftpClient {
     }
 
     pub async fn stat(&self, path: &str) -> std::result::Result<FileAttributes, SftpError> {
-        Ok(self.raw.stat(path).await?.attrs)
+        Ok(self
+            .run_with_timeout(self.op_timeout_secs, self.raw.stat(path))
+            .await?
+            .attrs)
     }
 
     pub async fn lstat(&self, path: &str) -> std::result::Result<FileAttributes, SftpError> {
-        Ok(self.raw.lstat(path).await?.attrs)
+        Ok(self
+            .run_with_timeout(self.op_timeout_secs, self.raw.lstat(path))
+            .await?
+            .attrs)
     }
 
     pub async fn fstat(&self, handle: &str) -> std::result::Result<FileAttributes, SftpError> {
-        Ok(self.raw.fstat(handle).await?.attrs)
+        Ok(self
+            .run_with_timeout(self.op_timeout_secs, self.raw.fstat(handle))
+            .await?
+            .attrs)
+    }
+
+    pub async fn setstat(
+        &self,
+        path: &str,
+        attrs: FileAttributes,
+    ) -> std::result::Result<(), SftpError> {
+        self.run_with_timeout(self.op_timeout_secs, self.raw.setstat(path, attrs))
+            .await
+            .map(|_| ())
     }
 
     pub async fn fsetstat(
@@ -235,7 +307,9 @@ impl SftpClient {
         handle: &str,
         attrs: FileAttributes,
     ) -> std::result::Result<(), SftpError> {
-        self.raw.fsetstat(handle, attrs).await.map(|_| ())
+        self.run_with_timeout(self.op_timeout_secs, self.raw.fsetstat(handle, attrs))
+            .await
+            .map(|_| ())
     }
 
     pub async fn open(
@@ -244,7 +318,48 @@ impl SftpClient {
         flags: OpenFlags,
         attrs: FileAttributes,
     ) -> std::result::Result<String, SftpError> {
-        Ok(self.raw.open(path, flags, attrs).await?.handle)
+        Ok(self
+            .run_with_timeout(self.op_timeout_secs, self.raw.open(path, flags, attrs))
+            .await?
+            .handle)
+    }
+
+    pub async fn opendir(&self, path: &str) -> std::result::Result<String, SftpError> {
+        Ok(self
+            .run_with_timeout(self.op_timeout_secs, self.raw.opendir(path))
+            .await?
+            .handle)
+    }
+
+    pub async fn readdir(
+        &self,
+        handle: &str,
+    ) -> std::result::Result<Vec<russh_sftp::protocol::File>, SftpError> {
+        Ok(self
+            .run_with_timeout(self.op_timeout_secs, self.raw.readdir(handle))
+            .await?
+            .files)
+    }
+
+    pub async fn readlink(&self, path: &str) -> std::result::Result<String, SftpError> {
+        let name = self
+            .run_with_timeout(self.op_timeout_secs, self.raw.readlink(path))
+            .await?;
+        name.files
+            .into_iter()
+            .next()
+            .map(|f| f.filename)
+            .ok_or_else(|| SftpError::UnexpectedBehavior("empty readlink reply".into()))
+    }
+
+    pub async fn symlink(&self, target: &str, linkpath: &str) -> std::result::Result<(), SftpError> {
+        // OpenSSH & MeshHarbor wire order passes `(target, linkpath)`.
+        self.run_with_timeout(
+            self.op_timeout_secs,
+            self.raw.symlink(target, linkpath),
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn read_chunk(
@@ -253,7 +368,10 @@ impl SftpClient {
         offset: u64,
         len: u32,
     ) -> std::result::Result<Vec<u8>, SftpError> {
-        match self.raw.read(handle, offset, len).await {
+        match self
+            .run_with_timeout(self.op_timeout_secs, self.raw.read(handle, offset, len))
+            .await
+        {
             Ok(data) => Ok(data.data),
             Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -266,14 +384,127 @@ impl SftpClient {
         offset: u64,
         data: Vec<u8>,
     ) -> std::result::Result<(), SftpError> {
-        self.raw.write(handle, offset, data).await.map(|_| ())
+        self.run_with_timeout(
+            self.op_timeout_secs,
+            self.raw.write(handle, offset, data),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn write_deflate_chunk(
+        &self,
+        handle: &str,
+        offset: u64,
+        raw_len: u32,
+        compressed: Vec<u8>,
+    ) -> std::result::Result<(), SftpError> {
+        let h_len = u32::try_from(handle.len())
+            .map_err(|_| SftpError::UnexpectedBehavior("handle exceeds u32".into()))?;
+        let c_len = u32::try_from(compressed.len())
+            .map_err(|_| SftpError::UnexpectedBehavior("compressed chunk exceeds u32".into()))?;
+        let mut payload = Vec::with_capacity(20 + handle.len() + compressed.len());
+        payload.extend_from_slice(&h_len.to_be_bytes());
+        payload.extend_from_slice(handle.as_bytes());
+        payload.extend_from_slice(&offset.to_be_bytes());
+        payload.extend_from_slice(&raw_len.to_be_bytes());
+        payload.extend_from_slice(&c_len.to_be_bytes());
+        payload.extend_from_slice(&compressed);
+        match self
+            .run_with_timeout(
+                self.op_timeout_secs,
+                self.raw.extended(WRITE_DEFLATE_EXT, payload),
+            )
+            .await?
+        {
+            Packet::Status(s) if s.status_code == StatusCode::Ok => Ok(()),
+            Packet::Status(s) => Err(SftpError::Status(s)),
+            other => Err(SftpError::UnexpectedBehavior(format!(
+                "unexpected reply to {WRITE_DEFLATE_EXT}: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn read_deflate_chunk(
+        &self,
+        handle: &str,
+        offset: u64,
+        len: u32,
+    ) -> std::result::Result<Vec<u8>, SftpError> {
+        let h_len = u32::try_from(handle.len())
+            .map_err(|_| SftpError::UnexpectedBehavior("handle exceeds u32".into()))?;
+        let mut payload = Vec::with_capacity(16 + handle.len());
+        payload.extend_from_slice(&h_len.to_be_bytes());
+        payload.extend_from_slice(handle.as_bytes());
+        payload.extend_from_slice(&offset.to_be_bytes());
+        payload.extend_from_slice(&len.to_be_bytes());
+        match self
+            .run_with_timeout(
+                self.op_timeout_secs,
+                self.raw.extended(READ_DEFLATE_EXT, payload),
+            )
+            .await
+        {
+            Ok(Packet::ExtendedReply(reply)) => {
+                if reply.data.len() < 5 {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "truncated reply from {READ_DEFLATE_EXT}"
+                    )));
+                }
+                let raw_len =
+                    u32::from_be_bytes([reply.data[0], reply.data[1], reply.data[2], reply.data[3]])
+                        as usize;
+                let compressed_flag = reply.data[4];
+                let body = &reply.data[5..];
+                if compressed_flag == 0 {
+                    if body.len() != raw_len {
+                        return Err(SftpError::UnexpectedBehavior(format!(
+                            "{READ_DEFLATE_EXT} raw len mismatch: expected {raw_len}, got {}",
+                            body.len()
+                        )));
+                    }
+                    Ok(body.to_vec())
+                } else {
+                    cp::pipeline::inflate_chunk_bounded(body, raw_len).map_err(|e| {
+                        SftpError::IO(format!("{READ_DEFLATE_EXT} inflate failed: {e}"))
+                    })
+                }
+            }
+            Ok(Packet::Status(s)) if s.status_code == StatusCode::Eof => Ok(Vec::new()),
+            Ok(Packet::Status(s)) => Err(SftpError::Status(s)),
+            Ok(other) => Err(SftpError::UnexpectedBehavior(format!(
+                "unexpected reply to {READ_DEFLATE_EXT}: {other:?}"
+            ))),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn statvfs(
+        &self,
+        path: &str,
+    ) -> std::result::Result<Option<russh_sftp::extensions::Statvfs>, SftpError> {
+        if !self.has_statvfs {
+            return Ok(None);
+        }
+        match self
+            .run_with_timeout(self.op_timeout_secs, self.raw.statvfs(path))
+            .await
+        {
+            Ok(sv) => Ok(Some(sv)),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn fsync(&self, handle: &str) -> std::result::Result<(), SftpError> {
         if !self.has_fsync {
             return Ok(());
         }
-        match self.raw.fsync(handle).await {
+        match self
+            .run_with_timeout(self.op_timeout_secs, self.raw.fsync(handle))
+            .await
+        {
             Ok(_) => Ok(()),
             Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => Ok(()),
             Err(e) => Err(e),
@@ -281,11 +512,15 @@ impl SftpClient {
     }
 
     pub async fn close_handle(&self, handle: &str) -> std::result::Result<(), SftpError> {
-        self.raw.close(handle).await.map(|_| ())
+        self.run_with_timeout(self.op_timeout_secs, self.raw.close(handle))
+            .await
+            .map(|_| ())
     }
 
     pub async fn rename(&self, old: &str, new: &str) -> std::result::Result<(), SftpError> {
-        self.raw.rename(old, new).await.map(|_| ())
+        self.run_with_timeout(self.op_timeout_secs, self.raw.rename(old, new))
+            .await
+            .map(|_| ())
     }
 
     pub async fn posix_rename(&self, old: &str, new: &str) -> std::result::Result<(), SftpError> {
@@ -298,7 +533,13 @@ impl SftpClient {
         payload.extend_from_slice(old.as_bytes());
         payload.extend_from_slice(&new_len.to_be_bytes());
         payload.extend_from_slice(new.as_bytes());
-        match self.raw.extended(POSIX_RENAME_EXT, payload).await? {
+        match self
+            .run_with_timeout(
+                self.op_timeout_secs,
+                self.raw.extended(POSIX_RENAME_EXT, payload),
+            )
+            .await?
+        {
             Packet::Status(s) if s.status_code == StatusCode::Ok => Ok(()),
             Packet::Status(s) => Err(SftpError::Status(s)),
             other => Err(SftpError::UnexpectedBehavior(format!(
@@ -315,6 +556,10 @@ impl SftpClient {
         offset: u64,
         length: u64,
     ) -> std::result::Result<String, SftpError> {
+        let base_timeout = self.op_timeout_secs.max(1);
+        let hash_timeout_secs = base_timeout
+            .saturating_add(length / (4 * 1024 * 1024))
+            .clamp(base_timeout, 300);
         let path_len = u32::try_from(path.len())
             .map_err(|_| SftpError::UnexpectedBehavior("hash path exceeds u32".into()))?;
         let mut payload = Vec::with_capacity(4 + path.len() + 16);
@@ -322,7 +567,13 @@ impl SftpClient {
         payload.extend_from_slice(path.as_bytes());
         payload.extend_from_slice(&offset.to_be_bytes());
         payload.extend_from_slice(&length.to_be_bytes());
-        match self.raw.extended(HASH_FILE_EXT, payload).await? {
+        match self
+            .run_with_timeout(
+                hash_timeout_secs,
+                self.raw.extended(HASH_FILE_EXT, payload),
+            )
+            .await?
+        {
             Packet::ExtendedReply(reply) if reply.data.len() == 32 => Ok(hex::encode(reply.data)),
             Packet::Status(s) => Err(SftpError::Status(s)),
             other => Err(SftpError::UnexpectedBehavior(format!(
@@ -351,10 +602,13 @@ impl SftpClient {
         payload.extend_from_slice(handle.as_bytes());
         payload.extend_from_slice(&offset.to_be_bytes());
         payload.extend_from_slice(&length.to_be_bytes());
-        self.raw.set_timeout(hash_timeout_secs).await;
-        let reply = self.raw.extended(HASH_HANDLE_EXT, payload).await;
-        self.raw.set_timeout(base_timeout).await;
-        match reply? {
+        match self
+            .run_with_timeout(
+                hash_timeout_secs,
+                self.raw.extended(HASH_HANDLE_EXT, payload),
+            )
+            .await?
+        {
             Packet::ExtendedReply(reply) if reply.data.len() == 32 => Ok(hex::encode(reply.data)),
             Packet::Status(s) => Err(SftpError::Status(s)),
             other => Err(SftpError::UnexpectedBehavior(format!(
@@ -380,7 +634,13 @@ impl SftpClient {
         payload.extend_from_slice(handle.as_bytes());
         payload.extend_from_slice(&d_len.to_be_bytes());
         payload.extend_from_slice(dest_path.as_bytes());
-        match self.raw.extended(COMMIT_HANDLE_EXT, payload).await? {
+        match self
+            .run_with_timeout(
+                self.op_timeout_secs,
+                self.raw.extended(COMMIT_HANDLE_EXT, payload),
+            )
+            .await?
+        {
             Packet::Status(s) if s.status_code == StatusCode::Ok => Ok(()),
             Packet::Status(s) => Err(SftpError::Status(s)),
             other => Err(SftpError::UnexpectedBehavior(format!(
@@ -390,7 +650,9 @@ impl SftpClient {
     }
 
     pub async fn remove(&self, path: &str) -> std::result::Result<(), SftpError> {
-        self.raw.remove(path).await.map(|_| ())
+        self.run_with_timeout(self.op_timeout_secs, self.raw.remove(path))
+            .await
+            .map(|_| ())
     }
 
     pub async fn mkdir(
@@ -398,11 +660,15 @@ impl SftpClient {
         path: &str,
         attrs: FileAttributes,
     ) -> std::result::Result<(), SftpError> {
-        self.raw.mkdir(path, attrs).await.map(|_| ())
+        self.run_with_timeout(self.op_timeout_secs, self.raw.mkdir(path, attrs))
+            .await
+            .map(|_| ())
     }
 
     pub async fn rmdir(&self, path: &str) -> std::result::Result<(), SftpError> {
-        self.raw.rmdir(path).await.map(|_| ())
+        self.run_with_timeout(self.op_timeout_secs, self.raw.rmdir(path))
+            .await
+            .map(|_| ())
     }
 
     pub fn close_session(&self) -> std::result::Result<(), SftpError> {
@@ -431,6 +697,14 @@ impl ConnectedSftp {
 pub trait SftpConnector: Send {
     fn target_scope(&self) -> &str {
         "default"
+    }
+
+    fn pinned_node_id(&self) -> Option<&str> {
+        None
+    }
+
+    fn pinned_host_pubkey_openssh(&self) -> Option<String> {
+        None
     }
 
     async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure>;
@@ -497,7 +771,7 @@ fn is_fatal_grant_error(msg: &str) -> bool {
         || lower.contains("has not published an ssh host key")
 }
 
-struct MeshHarborSftpConnector {
+pub(crate) struct MeshHarborSftpConnector {
     device: String,
     session_secs: u64,
     /// Pinned resolved device ID (`node_id`) after first successful verification
@@ -507,10 +781,69 @@ struct MeshHarborSftpConnector {
     pinned_host_key: Option<PublicKey>,
 }
 
+impl MeshHarborSftpConnector {
+    pub(crate) fn new(device: String, session_secs: u64) -> Self {
+        Self {
+            device,
+            session_secs,
+            pinned_node: None,
+            pinned_host_key: None,
+        }
+    }
+
+    pub(crate) fn with_pinned(
+        device: String,
+        session_secs: u64,
+        pinned_node: Option<String>,
+        pinned_host_pubkey_openssh: Option<String>,
+    ) -> Result<Self> {
+        let pinned_host_key = match pinned_host_pubkey_openssh {
+            Some(ref s) => Some(
+                PublicKey::from_openssh(s.trim())
+                    .context("parsing pinned SSH host public key from job journal")?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            device,
+            session_secs,
+            pinned_node,
+            pinned_host_key,
+        })
+    }
+}
+
+async fn wait_subsystem_accepted(channel: &mut russh::Channel<russh::client::Msg>) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, channel.wait()).await {
+            Ok(Some(russh::ChannelMsg::Success)) => return true,
+            Ok(Some(russh::ChannelMsg::Failure))
+            | Ok(Some(russh::ChannelMsg::Close))
+            | Ok(Some(russh::ChannelMsg::Eof))
+            | Ok(None)
+            | Err(_) => return false,
+            _ => continue,
+        }
+    }
+    false
+}
+
 #[async_trait]
 impl SftpConnector for MeshHarborSftpConnector {
     fn target_scope(&self) -> &str {
         self.pinned_node.as_deref().unwrap_or(&self.device)
+    }
+
+    fn pinned_node_id(&self) -> Option<&str> {
+        self.pinned_node.as_deref()
+    }
+
+    fn pinned_host_pubkey_openssh(&self) -> Option<String> {
+        self.pinned_host_key
+            .as_ref()
+            .and_then(|k| k.to_openssh().ok())
     }
 
     async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
@@ -653,18 +986,46 @@ impl SftpConnector for MeshHarborSftpConnector {
                 )));
             }
 
-            let channel = handle
+            let mut channel = handle
                 .channel_open_session()
                 .await
                 .map_err(|e| ConnectFailure::Transient(anyhow!("open SSH channel: {e}")))?;
-            channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(|e| ConnectFailure::Transient(anyhow!("request sftp subsystem: {e}")))?;
+            let mh_accepted = match channel.request_subsystem(true, MH_SFTP_SUBSYSTEM).await {
+                Ok(()) => wait_subsystem_accepted(&mut channel).await,
+                Err(_) => false,
+            };
 
-            let sftp = SftpClient::init(channel.into_stream(), Some(SFTP_OP_TIMEOUT_SECS))
-                .await
-                .map_err(|e| ConnectFailure::Transient(anyhow!("initialize SFTP session: {e}")))?;
+            let sftp = if mh_accepted {
+                match SftpClient::init(channel.into_stream(), Some(SFTP_OP_TIMEOUT_SECS)).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let fallback = handle.channel_open_session().await.map_err(|e| {
+                            ConnectFailure::Transient(anyhow!("open fallback SSH channel: {e}"))
+                        })?;
+                        fallback.request_subsystem(true, "sftp").await.map_err(|e| {
+                            ConnectFailure::Transient(anyhow!("request sftp subsystem: {e}"))
+                        })?;
+                        SftpClient::init(fallback.into_stream(), Some(SFTP_OP_TIMEOUT_SECS))
+                            .await
+                            .map_err(|e| {
+                                ConnectFailure::Transient(anyhow!("initialize SFTP session: {e}"))
+                            })?
+                    }
+                }
+            } else {
+                drop(channel);
+                let fallback = handle.channel_open_session().await.map_err(|e| {
+                    ConnectFailure::Transient(anyhow!("open fallback SSH channel: {e}"))
+                })?;
+                fallback.request_subsystem(true, "sftp").await.map_err(|e| {
+                    ConnectFailure::Transient(anyhow!("request sftp subsystem: {e}"))
+                })?;
+                SftpClient::init(fallback.into_stream(), Some(SFTP_OP_TIMEOUT_SECS))
+                    .await
+                    .map_err(|e| {
+                        ConnectFailure::Transient(anyhow!("initialize SFTP session: {e}"))
+                    })?
+            };
 
             Ok(ConnectedSftp::new(sftp, Some(Box::new(handle))))
         };
@@ -684,81 +1045,47 @@ impl SftpConnector for MeshHarborSftpConnector {
     }
 }
 
-/// Execute `mh cp`.
+/// Execute `mh cp` (legacy options wrapper around [`run_args`]).
 pub async fn run(opts: CpOptions) -> Result<i32> {
-    let plan = CpPlan::parse(&opts.src, &opts.dst)?;
-    let device = match &plan {
-        CpPlan::Upload { device, .. } | CpPlan::Download { device, .. } => device.clone(),
-    };
-    let mut connector = MeshHarborSftpConnector {
-        device,
+    let args = CpCliArgs {
+        paths: vec![opts.src, opts.dst],
         session_secs: opts.session_secs,
-        pinned_node: None,
-        pinned_host_key: None,
+        max_retries: opts.max_retries,
+        quiet: opts.quiet,
+        literal: true,
+        ..Default::default()
     };
-    let outcome = match plan {
-        CpPlan::Upload {
-            local_src,
-            remote_dst,
-            ..
-        } => {
-            upload_with_connector(
-                &mut connector,
-                &local_src,
-                &remote_dst,
-                opts.max_retries,
-                opts.quiet,
-                RETRY_BACKOFF_MS,
-            )
-            .await?
-        }
-        CpPlan::Download {
-            remote_src,
-            local_dst,
-            ..
-        } => {
-            download_with_connector(
-                &mut connector,
-                &remote_src,
-                &local_dst,
-                opts.max_retries,
-                opts.quiet,
-                RETRY_BACKOFF_MS,
-            )
-            .await?
-        }
-    };
-    if !opts.quiet {
-        eprintln!(
-            "done: {} bytes (sha256: {}, reconnects: {})",
-            outcome.bytes,
-            &outcome.sha256_hex[..16],
-            outcome.reconnects
-        );
-    }
-    Ok(0)
+    run_args(args).await
 }
 
 /// Classify whether an SFTP error is an identifiable transient transport drop.
 /// Permanent storage / filesystem errors (including `StatusCode::Failure` such
 /// as ENOSPC, EROFS, EDQUOT, EISDIR) are NEVER retried so we never loop
 /// re-minting grants on deterministic errors.
-fn is_transient_sftp_err(err: &SftpError) -> bool {
+pub(crate) fn is_transient_sftp_err(err: &SftpError) -> bool {
     match err {
         SftpError::IO(_) | SftpError::Timeout => true,
         SftpError::Status(s) => matches!(
             s.status_code,
             StatusCode::ConnectionLost | StatusCode::NoConnection
         ),
+        SftpError::UnexpectedBehavior(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("session closed")
+                || lower.contains("recv none message")
+                || lower.contains("senderror:")
+                || lower.contains("recverror:")
+                || lower.contains("channel closed")
+        }
         _ => false,
     }
 }
 
-fn is_not_found_sftp_err(err: &SftpError) -> bool {
+pub(crate) fn is_not_found_sftp_err(err: &SftpError) -> bool {
     matches!(err, SftpError::Status(s) if s.status_code == StatusCode::NoSuchFile)
 }
 
-fn part_tag(kind: &str, scope: &str, a: &str, b: &str) -> String {
+pub(crate) fn part_tag(kind: &str, scope: &str, a: &str, b: &str) -> String {
     let mut h = Sha256::new();
     h.update(kind.as_bytes());
     h.update(b"\0");
@@ -770,13 +1097,13 @@ fn part_tag(kind: &str, scope: &str, a: &str, b: &str) -> String {
     hex::encode(&h.finalize()[..8])
 }
 
-fn generate_run_id() -> String {
+pub(crate) fn generate_run_id() -> String {
     let mut bytes = [0u8; 8];
     rand::rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 
-fn remote_join(dir: &str, name: &str) -> String {
+pub(crate) fn remote_join(dir: &str, name: &str) -> String {
     if dir.is_empty() || dir == "." {
         name.to_string()
     } else if dir.ends_with('/') {
@@ -786,7 +1113,7 @@ fn remote_join(dir: &str, name: &str) -> String {
     }
 }
 
-fn remote_parent_and_name(path: &str) -> (&str, &str) {
+pub(crate) fn remote_parent_and_name(path: &str) -> (&str, &str) {
     let trimmed = path.trim_end_matches('/');
     match trimmed.rsplit_once('/') {
         Some(("", name)) => ("/", name),
@@ -804,7 +1131,7 @@ fn remote_part_path(remote_dst: &str, tag: &str, run_id: &str) -> String {
     remote_join(&remote_stage_dir_path(remote_dst, tag, run_id), "data.part")
 }
 
-fn local_stage_dir_path(local_dst: &Path, tag: &str) -> PathBuf {
+pub(crate) fn local_stage_dir_path(local_dst: &Path, tag: &str) -> PathBuf {
     let parent = local_dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -827,12 +1154,12 @@ fn local_meta_path(part: &Path) -> PathBuf {
 /// held open without `FILE_SHARE_DELETE` on Windows). All opens, truncations,
 /// metadata updates, unlinks, and atomic commits operate relative to this pinned
 /// directory so a writable parent can never redirect staging operations.
-struct PinnedStageDir {
+pub(crate) struct PinnedStageDir {
     #[cfg(unix)]
     fd: libc::c_int,
     #[cfg(windows)]
     handle: std::fs::File,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 #[cfg(unix)]
@@ -849,7 +1176,7 @@ impl PinnedStageDir {
     /// directory (`openat(..., O_NOFOLLOW | O_CLOEXEC, 0o600)` on Unix;
     /// owner-verified + final-path-verified handle on Windows), WITHOUT
     /// truncating before validation.
-    fn open_private_file(
+    pub(crate) fn open_private_file(
         &self,
         leaf: &str,
         read: bool,
@@ -974,7 +1301,7 @@ impl PinnedStageDir {
 /// Create (or verify) and PIN a private `0700` (Unix) / owner-only protected
 /// DACL (Windows, held without `FILE_SHARE_DELETE`) per-transfer staging
 /// directory inside the destination's parent.
-fn open_local_private_stage_dir_pinned(stage_dir: &Path) -> Result<PinnedStageDir> {
+pub(crate) fn open_local_private_stage_dir_pinned(stage_dir: &Path) -> Result<PinnedStageDir> {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -1116,7 +1443,7 @@ fn ensure_local_private_stage_dir(stage_dir: &Path) -> Result<()> {
 /// Stable per-user lock directory (`0700` on Unix) holding non-unlinked OS lock
 /// inodes so concurrent `mh cp` runs never suffer the Unix `flock` unlink race
 /// AND never leave `.lock` clutter in user destination folders.
-fn local_lock_path(tag: &str) -> Result<PathBuf> {
+pub(crate) fn local_lock_path(tag: &str) -> Result<PathBuf> {
     #[cfg(unix)]
     let dir_name = {
         let uid = unsafe { libc::geteuid() };
@@ -1218,7 +1545,7 @@ fn validate_windows_basename(name: &str) -> Result<()> {
 /// Validate one normal filename component according to destination platform rules:
 /// - On Unix: reject empty, `.`, `..`, `/`, and `\0` (preserving legal POSIX names such as colons).
 /// - On Windows: enforce full Windows component and reserved device-name rules.
-fn validate_safe_basename(name: &str) -> Result<()> {
+pub(crate) fn validate_safe_basename(name: &str) -> Result<()> {
     #[cfg(windows)]
     {
         validate_windows_basename(name)
@@ -1240,7 +1567,7 @@ fn validate_safe_basename(name: &str) -> Result<()> {
 /// current-user ownership, single link (`nlink == 1` on Unix so a hardlink to an
 /// unrelated file can never be truncated), and explicitly tightens mode to `0600`
 /// on Unix whenever opened for writing.
-fn open_local_private_no_follow(
+pub(crate) fn open_local_private_no_follow(
     path: &Path,
     read: bool,
     write: bool,
@@ -1901,12 +2228,12 @@ fn process_umask() -> u32 {
 /// concurrent `mh cp` processes targeting the same destination.
 /// Intentionally keeps the lock inode intact on drop to eliminate the classic
 /// Unix `flock` unlink/inode race.
-struct LocalLockGuard {
+pub(crate) struct LocalLockGuard {
     _file: std::fs::File,
 }
 
 impl LocalLockGuard {
-    fn acquire(lock_path: &Path) -> Result<Self> {
+    pub(crate) fn acquire(lock_path: &Path) -> Result<Self> {
         let file = open_local_private_no_follow(lock_path, true, true, true)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
@@ -1924,13 +2251,13 @@ impl LocalLockGuard {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-struct DownloadMeta {
-    remote_size: u64,
-    remote_mtime: Option<u32>,
+pub(crate) struct DownloadMeta {
+    pub(crate) remote_size: u64,
+    pub(crate) remote_mtime: Option<u32>,
     #[serde(default)]
-    prefix_bytes: u64,
+    pub(crate) prefix_bytes: u64,
     #[serde(default)]
-    prefix_sha256: String,
+    pub(crate) prefix_sha256: String,
 }
 
 fn read_bounded_meta_in_stage(stage: &PinnedStageDir, leaf: &str) -> Option<DownloadMeta> {
@@ -1988,7 +2315,7 @@ fn hash_handle_prefix(
     Ok((hex_digest, hasher))
 }
 
-fn hash_file_sha256(path: &Path) -> Result<String> {
+pub(crate) fn hash_file_sha256(path: &Path) -> Result<String> {
     let mut f = std::fs::File::open(path)
         .with_context(|| format!("opening {} for SHA-256", path.display()))?;
     let mut hasher = Sha256::new();
@@ -2032,24 +2359,17 @@ fn hash_local_prefix(path: &Path, prefix_len: u64, private_no_follow: bool) -> R
 }
 
 /// Compute SHA-256 of `[offset, offset+len)` on the remote SFTP server.
-/// Uses the 1-RTT `hash-file@meshharbor.net` extension with a length-scaled
-/// timeout when advertised, falling back seamlessly to streaming SFTP reads on
-/// `OpUnsupported` OR `Timeout` (e.g. slow disk on a large file).
-async fn hash_remote_range(
+/// Uses the 1-RTT `hash-file@meshharbor.net` extension with a per-call timeout
+/// (never mutating shared SFTP session timeout state), falling back seamlessly to
+/// pipelined streaming SFTP reads on `OpUnsupported` OR `Timeout`.
+pub(crate) async fn hash_remote_range(
     sftp: &SftpClient,
     path: &str,
     offset: u64,
     len: u64,
 ) -> std::result::Result<String, SftpError> {
     if sftp.has_hash_file {
-        let base_timeout = sftp.op_timeout_secs.max(1);
-        let hash_timeout_secs = base_timeout
-            .saturating_add(len / (4 * 1024 * 1024))
-            .clamp(base_timeout, 300);
-        sftp.raw.set_timeout(hash_timeout_secs).await;
-        let ext_res = sftp.hash_file(path, offset, len).await;
-        sftp.raw.set_timeout(base_timeout).await;
-        match ext_res {
+        match sftp.hash_file(path, offset, len).await {
             Ok(hex_sha) => return Ok(hex_sha),
             Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {}
             Err(SftpError::Timeout) => {}
@@ -2064,32 +2384,25 @@ async fn hash_remote_range(
     res
 }
 
-async fn hash_remote_handle_range(
+pub(crate) async fn hash_remote_handle_range(
     sftp: &SftpClient,
     handle: &str,
     label: &str,
     start_offset: u64,
     len: u64,
 ) -> std::result::Result<String, SftpError> {
-    let mut hasher = Sha256::new();
-    let mut offset = start_offset;
-    let end = start_offset.saturating_add(len);
-    while offset < end {
-        let want = (end - offset).min(sftp.max_read_len as u64) as u32;
-        let chunk = sftp.read_chunk(handle, offset, want).await?;
-        if chunk.is_empty() {
-            return Err(SftpError::IO(format!(
-                "remote file {label} ended early at {offset}/{end}"
-            )));
-        }
-        let take = (chunk.len() as u64).min(end - offset) as usize;
-        hasher.update(&chunk[..take]);
-        offset += take as u64;
-    }
-    Ok(hex::encode(hasher.finalize()))
+    cp::pipeline::hash_remote_handle_pipelined(
+        sftp,
+        handle,
+        label,
+        start_offset,
+        len,
+        DEFAULT_CONCURRENCY,
+    )
+    .await
 }
 
-fn is_remote_regular(attrs: &FileAttributes) -> bool {
+pub(crate) fn is_remote_regular(attrs: &FileAttributes) -> bool {
     !attrs.is_symlink() && !attrs.is_dir() && (attrs.permissions.is_none() || attrs.is_regular())
 }
 
@@ -2117,7 +2430,7 @@ fn emit_progress(quiet: bool, label: &str, done: u64, total: u64, started: Insta
 /// Validate a local basename before joining it onto a remote directory so a
 /// Unix filename containing `\` or traversal segments can never escape a
 /// Windows remote target directory.
-fn validate_remote_upload_leaf(name: &str) -> Result<()> {
+pub(crate) fn validate_remote_upload_leaf(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." {
         bail!("unsafe upload leaf name {name:?}");
     }
@@ -2125,6 +2438,35 @@ fn validate_remote_upload_leaf(name: &str) -> Result<()> {
         bail!("unsafe upload leaf name {name:?} (path separator)");
     }
     Ok(())
+}
+
+fn system_time_to_sftp_secs(t: SystemTime) -> Option<u32> {
+    t.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u32::try_from(d.as_secs()).ok())
+}
+
+pub(crate) struct UploadFileState {
+    pub scope: String,
+    pub run_id: String,
+    pub local_src: PathBuf,
+    pub local_name: String,
+    pub total_size: u64,
+    pub initial_mtime: Option<SystemTime>,
+    pub local_atime: Option<SystemTime>,
+    pub local_mode: Option<u32>,
+    pub preserve: bool,
+    pub compress: bool,
+    pub verify: bool,
+    pub concurrency: usize,
+    pub bw: Option<Arc<cp::pipeline::BandwidthLimiter>>,
+    pub remote_dst_raw: String,
+    pub initial_resumed_from: Option<u64>,
+    pub active_remote_part: Option<String>,
+    pub active_remote_uid: Option<u32>,
+    pub known_contiguous_offset: Option<u64>,
+    pub computed_sha256: Option<String>,
+    pub resumed_from_journal: bool,
 }
 
 /// Resumable SFTP upload with per-invocation staging isolation, end-to-end
@@ -2149,6 +2491,7 @@ pub async fn upload_with_connector<C: SftpConnector>(
     }
     let total_size = local_meta.len();
     let initial_mtime = local_meta.modified().ok();
+    let local_atime = local_meta.accessed().ok();
     #[cfg(unix)]
     let local_mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -2162,18 +2505,32 @@ pub async fn upload_with_connector<C: SftpConnector>(
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("local path {} has no file name", local_src.display()))?
         .to_string();
-    let local_sha256 = hash_file_sha256(local_src)?;
-    // Unique per-invocation run ID so concurrent `mh cp` runs stage to separate
-    // `.part` files (zero lock-stealing / clobbering) while reconnect attempts
-    // of THIS invocation resume their own `.part` file cleanly.
-    let mut run_id = generate_run_id();
+
+    let mut state = UploadFileState {
+        scope: String::new(),
+        run_id: generate_run_id(),
+        local_src: local_src.to_path_buf(),
+        local_name,
+        total_size,
+        initial_mtime,
+        local_atime,
+        local_mode,
+        preserve: false,
+        compress: false,
+        verify: false,
+        concurrency: DEFAULT_CONCURRENCY,
+        bw: None,
+        remote_dst_raw: remote_dst_raw.to_string(),
+        initial_resumed_from: None,
+        active_remote_part: None,
+        active_remote_uid: None,
+        known_contiguous_offset: None,
+        computed_sha256: None,
+        resumed_from_journal: false,
+    };
 
     let mut reconnects = 0usize;
-    let mut initial_resumed_from: Option<u64> = None;
-    let mut active_remote_part: Option<String> = None;
-    let mut active_remote_uid: Option<u32> = None;
     let started = Instant::now();
-    let mut last_progress = Instant::now() - Duration::from_secs(1);
 
     for attempt in 0..=max_retries {
         if attempt > 0 {
@@ -2202,41 +2559,22 @@ pub async fn upload_with_connector<C: SftpConnector>(
                 continue;
             }
         };
-        let scope = connector.target_scope().to_string();
+        state.scope = connector.target_scope().to_string();
 
-        let attempt_res = upload_one_attempt(
-            &conn.sftp,
-            &scope,
-            &mut run_id,
-            local_src,
-            &local_name,
-            total_size,
-            initial_mtime,
-            local_mode,
-            &local_sha256,
-            remote_dst_raw,
-            &mut initial_resumed_from,
-            &mut active_remote_part,
-            &mut active_remote_uid,
-            quiet,
-            started,
-            &mut last_progress,
-        )
-        .await;
-
-        match attempt_res {
-            Ok(()) => {
+        match upload_file_over_session(&conn.sftp, &mut state, None).await {
+            Ok((bytes, sha256_hex)) => {
                 let _ = conn.sftp.close_session();
+                emit_progress(quiet, "upload", bytes, bytes, started);
                 return Ok(CpOutcome {
-                    bytes: total_size,
-                    resumed_from: initial_resumed_from.unwrap_or(0),
+                    bytes,
+                    resumed_from: state.initial_resumed_from.unwrap_or(0),
                     reconnects,
-                    sha256_hex: local_sha256,
+                    sha256_hex,
                 });
             }
             Err(TransferAttemptErr::Fatal(e)) => {
-                if let Some(ref part) = active_remote_part {
-                    safe_cleanup_remote_stage(&conn.sftp, part, active_remote_uid).await;
+                if let Some(ref part) = state.active_remote_part {
+                    safe_cleanup_remote_stage(&conn.sftp, part, state.active_remote_uid).await;
                 }
                 let _ = conn.sftp.close_session();
                 return Err(e);
@@ -2244,12 +2582,15 @@ pub async fn upload_with_connector<C: SftpConnector>(
             Err(TransferAttemptErr::Transient(e)) => {
                 let _ = conn.sftp.close_session();
                 if attempt >= max_retries {
-                    // Best-effort verified cleanup of our invocation's private
-                    // stage dir on final failure (never deletes unowned files!).
-                    if let Some(ref part) = active_remote_part
+                    if let Some(ref part) = state.active_remote_part
                         && let Ok(clean_conn) = connector.connect().await
                     {
-                        safe_cleanup_remote_stage(&clean_conn.sftp, part, active_remote_uid).await;
+                        safe_cleanup_remote_stage(
+                            &clean_conn.sftp,
+                            part,
+                            state.active_remote_uid,
+                        )
+                        .await;
                         let _ = clean_conn.sftp.close_session();
                     }
                     return Err(e.context("upload interrupted and exceeded max retries"));
@@ -2261,12 +2602,13 @@ pub async fn upload_with_connector<C: SftpConnector>(
     bail!("upload exceeded max retries")
 }
 
-enum TransferAttemptErr {
+#[derive(Debug)]
+pub(crate) enum TransferAttemptErr {
     Transient(anyhow::Error),
     Fatal(anyhow::Error),
 }
 
-fn classify_sftp(err: SftpError, ctx: &str) -> TransferAttemptErr {
+pub(crate) fn classify_sftp(err: SftpError, ctx: &str) -> TransferAttemptErr {
     if is_transient_sftp_err(&err) {
         TransferAttemptErr::Transient(anyhow!("{ctx}: {err}"))
     } else {
@@ -2274,21 +2616,21 @@ fn classify_sftp(err: SftpError, ctx: &str) -> TransferAttemptErr {
     }
 }
 
-fn private_remote_attrs() -> FileAttributes {
+pub(crate) fn private_remote_attrs() -> FileAttributes {
     FileAttributes {
         permissions: Some(0o600),
         ..FileAttributes::empty()
     }
 }
 
-fn private_remote_dir_attrs() -> FileAttributes {
+pub(crate) fn private_remote_dir_attrs() -> FileAttributes {
     FileAttributes {
         permissions: Some(0o700),
         ..FileAttributes::empty()
     }
 }
 
-fn is_remote_private_dir(meta: &FileAttributes, expected_uid: Option<u32>) -> bool {
+pub(crate) fn is_remote_private_dir(meta: &FileAttributes, expected_uid: Option<u32>) -> bool {
     if !meta.is_dir() || meta.is_symlink() {
         return false;
     }
@@ -2314,7 +2656,7 @@ fn is_remote_private_dir(meta: &FileAttributes, expected_uid: Option<u32>) -> bo
 /// - OR sticky (`(perms & 0o1000) != 0`) AND owned by `root` (`uid == 0`) or
 ///   `expected_uid` (per POSIX `rename(2)`, the owner of a sticky directory CAN
 ///   rename entries inside it, so foreign-owned sticky dirs are NOT swap-safe!).
-fn is_remote_parent_swap_safe(parent_meta: &FileAttributes, expected_uid: Option<u32>) -> bool {
+pub(crate) fn is_remote_parent_swap_safe(parent_meta: &FileAttributes, expected_uid: Option<u32>) -> bool {
     if !parent_meta.is_dir() || parent_meta.is_symlink() {
         return false;
     }
@@ -2327,7 +2669,7 @@ fn is_remote_parent_swap_safe(parent_meta: &FileAttributes, expected_uid: Option
     expected_uid == Some(puid) && (perms & 0o022) == 0
 }
 
-async fn resolve_remote_parent_canon(sftp: &SftpClient, parent: &str) -> Option<String> {
+pub(crate) async fn resolve_remote_parent_canon(sftp: &SftpClient, parent: &str) -> Option<String> {
     let query = if parent.is_empty() { "." } else { parent };
     // Verify via OS-level `stat` that `query` genuinely resolves to an existing
     // directory (preventing any server from lexically collapsing `missing/..`)
@@ -2350,7 +2692,7 @@ async fn resolve_remote_parent_canon(sftp: &SftpClient, parent: &str) -> Option<
 ///    have expected type, owner UID, and private directory permissions.
 /// When `realpath` fails or the parent is NOT swap-safe, refuses pathname
 /// `remove` and fails closed.
-async fn safe_cleanup_remote_stage(
+pub(crate) async fn safe_cleanup_remote_stage(
     sftp: &SftpClient,
     remote_part: &str,
     expected_uid: Option<u32>,
@@ -2396,7 +2738,7 @@ async fn safe_cleanup_remote_stage(
 /// NEVER moves an existing destination aside: if the destination already exists
 /// and the server does not support atomic `posix-rename@openssh.com`, fails
 /// closed leaving the original destination completely intact.
-async fn commit_remote_atomic(
+pub(crate) async fn commit_remote_atomic(
     sftp: &SftpClient,
     remote_part: &str,
     remote_dst: &str,
@@ -2438,25 +2780,71 @@ async fn commit_remote_atomic(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn upload_one_attempt(
+async fn truncate_verified_remote_handle(
     sftp: &SftpClient,
-    scope: &str,
-    run_id: &mut String,
-    local_src: &Path,
-    local_name: &str,
-    total_size: u64,
-    initial_mtime: Option<SystemTime>,
-    local_mode: Option<u32>,
-    local_sha256: &str,
-    remote_dst_raw: &str,
-    initial_resumed_from: &mut Option<u64>,
-    active_remote_part: &mut Option<String>,
-    active_remote_uid: &mut Option<u32>,
-    quiet: bool,
-    started: Instant,
-    last_progress: &mut Instant,
+    handle: &str,
+    remote_part: &str,
+    expected_uid: Option<u32>,
+    target_size: u64,
+    context: &str,
 ) -> std::result::Result<(), TransferAttemptErr> {
+    sftp.fsetstat(
+        handle,
+        FileAttributes {
+            size: Some(target_size),
+            ..FileAttributes::empty()
+        },
+    )
+    .await
+    .map_err(|e| classify_sftp(e, context))?;
+
+    let trunc_meta = sftp
+        .fstat(handle)
+        .await
+        .map_err(|e| classify_sftp(e, "fstat truncated remote partial"))?;
+    if !is_remote_regular(&trunc_meta)
+        || trunc_meta.size != Some(target_size)
+        || (expected_uid.is_some() && trunc_meta.uid != expected_uid)
+    {
+        return Err(TransferAttemptErr::Fatal(anyhow!(
+            "remote partial {remote_part} failed in-place truncation verification"
+        )));
+    }
+    Ok(())
+}
+
+async fn hash_verified_remote_handle_or_path(
+    sftp: &SftpClient,
+    handle: &str,
+    remote_part: &str,
+    parent_swap_safe: bool,
+    len: u64,
+    ctx: &str,
+) -> std::result::Result<String, TransferAttemptErr> {
+    if sftp.has_hash_handle {
+        sftp.hash_handle(handle, 0, len)
+            .await
+            .map_err(|e| classify_sftp(e, ctx))
+    } else if sftp.has_hash_file && parent_swap_safe {
+        hash_remote_range(sftp, remote_part, 0, len)
+            .await
+            .map_err(|e| classify_sftp(e, ctx))
+    } else {
+        hash_remote_handle_range(sftp, handle, remote_part, 0, len)
+            .await
+            .map_err(|e| classify_sftp(e, ctx))
+    }
+}
+
+pub(crate) async fn upload_file_over_session(
+    sftp: &SftpClient,
+    state: &mut UploadFileState,
+    progress: Option<(&cp::progress::ProgressTracker, usize)>,
+) -> std::result::Result<(u64, String), TransferAttemptErr> {
+    let remote_dst_raw = state.remote_dst_raw.as_str();
+    let local_name = state.local_name.as_str();
+    let total_size = state.total_size;
+
     // 1. Resolve final remote path (preserve `/` root; append validated local_name for dirs).
     let remote_dst = if remote_dst_raw == "/" {
         validate_remote_upload_leaf(local_name).map_err(TransferAttemptErr::Fatal)?;
@@ -2497,59 +2885,135 @@ async fn upload_one_attempt(
         )));
     };
     let remote_dst = remote_join(&canon_parent, &dst_leaf);
-    let tag = part_tag("up", scope, local_sha256, &remote_dst);
+    let tag = part_tag(
+        "up",
+        &state.scope,
+        &state.local_src.to_string_lossy(),
+        &remote_dst,
+    );
+
+    // Preflight remote free space when `statvfs@openssh.com` is advertised.
+    if sftp.has_statvfs && total_size > state.known_contiguous_offset.unwrap_or(0) {
+        if let Ok(Some(vfs)) = sftp.statvfs(&canon_parent).await {
+            let unit = vfs.fragment_size.max(vfs.block_size);
+            if vfs.blocks > 0 && unit > 0 {
+                let avail_bytes = (vfs.blocks_avail as u128).saturating_mul(unit as u128);
+                let needed =
+                    total_size.saturating_sub(state.known_contiguous_offset.unwrap_or(0)) as u128;
+                if avail_bytes < needed {
+                    return Err(TransferAttemptErr::Fatal(anyhow!(
+                        "insufficient remote free space in {canon_parent}: need {needed} bytes, available {avail_bytes} bytes"
+                    )));
+                }
+            }
+        }
+    }
 
     // On reconnect inside a replaceable parent (`!parent_swap_safe`, allowed
     // only when the server supports handle-bound `commit-handle@meshharbor.net`),
     // NEVER reopen or truncate an existing `data.part` by pathname because a
     // peer could have swapped in another transfer's stage under the same UID!
     // Rotate to a fresh exclusive `run_id` instead.
-    if active_remote_part.is_some() {
+    if state.active_remote_part.is_some() {
         let still_swap_safe = sftp
             .lstat(&canon_parent)
             .await
             .ok()
-            .is_some_and(|pm| is_remote_parent_swap_safe(&pm, *active_remote_uid));
+            .is_some_and(|pm| is_remote_parent_swap_safe(&pm, state.active_remote_uid));
         if !still_swap_safe {
-            *run_id = generate_run_id();
-            *active_remote_part = None;
+            state.run_id = generate_run_id();
+            state.active_remote_part = None;
+            state.known_contiguous_offset = None;
         }
     }
 
-    let remote_stage_dir = remote_stage_dir_path(&remote_dst, &tag, run_id);
-    let remote_part = remote_part_path(&remote_dst, &tag, run_id);
+    let mut remote_stage_dir = remote_stage_dir_path(&remote_dst, &tag, &state.run_id);
+    let mut remote_part = remote_part_path(&remote_dst, &tag, &state.run_id);
 
     // 2. Create or verify the private `0700` staging directory, then verify
     //    parent swap-safety when the server lacks `commit-handle@meshharbor.net`
     //    before opening `data.part` inside it.
-    //    CRITICAL: do NOT mark `*active_remote_part = Some(...)` until
-    //    `open(CREATE | EXCLUDE)` actually succeeds, so a swapped pre-existing
-    //    file in a freshly created stage NEVER enters the resume/truncate branch!
-    if active_remote_part.as_deref() != Some(remote_part.as_str()) {
-        sftp.mkdir(&remote_stage_dir, private_remote_dir_attrs())
-            .await
-            .map_err(|e| classify_sftp(e, "create private remote staging directory"))?;
-        let dmeta = sftp
-            .lstat(&remote_stage_dir)
-            .await
-            .map_err(|e| classify_sftp(e, "lstat newly created remote staging directory"))?;
-        if !is_remote_private_dir(&dmeta, None) {
-            return Err(TransferAttemptErr::Fatal(anyhow!(
-                "remote staging directory {remote_stage_dir} is not a private 0700 directory"
-            )));
+    if state.active_remote_part.as_deref() != Some(remote_part.as_str()) {
+        if let Some(ref existing_part) = state.active_remote_part
+            && state.resumed_from_journal
+        {
+            // Journal may point to a stage created in a prior process under a
+            // previous `local_src` spelling/canonical path: honor it if present,
+            // else reset cleanly if already removed.
+            let (existing_stage_dir, _) = remote_parent_and_name(existing_part);
+            match sftp.lstat(existing_stage_dir).await {
+                Ok(dmeta) if is_remote_private_dir(&dmeta, state.active_remote_uid) => {
+                    if state.active_remote_uid.is_none() {
+                        state.active_remote_uid = dmeta.uid;
+                    }
+                    remote_stage_dir = existing_stage_dir.to_string();
+                    remote_part = existing_part.clone();
+                }
+                Ok(_) => {
+                    state.active_remote_part = None;
+                    state.active_remote_uid = None;
+                    state.known_contiguous_offset = None;
+                }
+                Err(ref e) if is_not_found_sftp_err(e) => {
+                    state.active_remote_part = None;
+                    state.active_remote_uid = None;
+                    state.known_contiguous_offset = None;
+                }
+                Err(e) => {
+                    return Err(classify_sftp(e, "lstat journaled remote staging directory"));
+                }
+            }
         }
-        *active_remote_uid = dmeta.uid;
+        if state.active_remote_part.as_deref() != Some(remote_part.as_str()) {
+            sftp.mkdir(&remote_stage_dir, private_remote_dir_attrs())
+                .await
+                .map_err(|e| classify_sftp(e, "create private remote staging directory"))?;
+            let dmeta = sftp
+                .lstat(&remote_stage_dir)
+                .await
+                .map_err(|e| classify_sftp(e, "lstat newly created remote staging directory"))?;
+            if !is_remote_private_dir(&dmeta, None) {
+                return Err(TransferAttemptErr::Fatal(anyhow!(
+                    "remote staging directory {remote_stage_dir} is not a private 0700 directory"
+                )));
+            }
+            state.active_remote_uid = dmeta.uid;
+        }
     } else {
-        let dmeta = sftp
-            .lstat(&remote_stage_dir)
-            .await
-            .map_err(|e| classify_sftp(e, "lstat remote staging directory on resume"))?;
-        if !is_remote_private_dir(&dmeta, *active_remote_uid) {
-            *active_remote_part = None;
-            *active_remote_uid = None;
-            return Err(TransferAttemptErr::Fatal(anyhow!(
-                "remote staging directory {remote_stage_dir} changed type, owner, or permissions across reconnect"
-            )));
+        match sftp.lstat(&remote_stage_dir).await {
+            Ok(dmeta) => {
+                if !is_remote_private_dir(&dmeta, state.active_remote_uid) {
+                    state.active_remote_part = None;
+                    state.active_remote_uid = None;
+                    return Err(TransferAttemptErr::Fatal(anyhow!(
+                        "remote staging directory {remote_stage_dir} changed type, owner, or permissions across reconnect"
+                    )));
+                }
+                if state.active_remote_uid.is_none() {
+                    state.active_remote_uid = dmeta.uid;
+                }
+            }
+            Err(ref e) if state.resumed_from_journal && is_not_found_sftp_err(e) => {
+                state.active_remote_part = None;
+                state.active_remote_uid = None;
+                state.known_contiguous_offset = None;
+                sftp.mkdir(&remote_stage_dir, private_remote_dir_attrs())
+                    .await
+                    .map_err(|ce| classify_sftp(ce, "recreate private remote staging directory"))?;
+                let dmeta = sftp
+                    .lstat(&remote_stage_dir)
+                    .await
+                    .map_err(|ce| classify_sftp(ce, "lstat remote staging directory"))?;
+                if !is_remote_private_dir(&dmeta, None) {
+                    return Err(TransferAttemptErr::Fatal(anyhow!(
+                        "remote staging directory {remote_stage_dir} is not a private 0700 directory"
+                    )));
+                }
+                state.active_remote_uid = dmeta.uid;
+            }
+            Err(e) => {
+                return Err(classify_sftp(e, "lstat remote staging directory on resume"));
+            }
         }
     }
 
@@ -2557,11 +3021,11 @@ async fn upload_one_attempt(
         .lstat(&canon_parent)
         .await
         .ok()
-        .is_some_and(|pm| is_remote_parent_swap_safe(&pm, *active_remote_uid));
+        .is_some_and(|pm| is_remote_parent_swap_safe(&pm, state.active_remote_uid));
     if !sftp.has_commit_handle && !parent_swap_safe {
         let _ = sftp.rmdir(&remote_stage_dir).await;
-        *active_remote_part = None;
-        *active_remote_uid = None;
+        state.active_remote_part = None;
+        state.active_remote_uid = None;
         return Err(TransferAttemptErr::Fatal(anyhow!(
             "refusing unsafe remote staging in non-sticky shared writable directory \
              {canon_parent} without server support for handle-bound {COMMIT_HANDLE_EXT}"
@@ -2579,30 +3043,29 @@ async fn upload_one_attempt(
         .await
     {
         Ok(h) => {
-            *active_remote_part = Some(remote_part.clone());
+            state.active_remote_part = Some(remote_part.clone());
             let fmeta = sftp
                 .fstat(&h)
                 .await
                 .map_err(|e| classify_sftp(e, "fstat newly created remote partial"))?;
             if !is_remote_regular(&fmeta)
-                || (active_remote_uid.is_some() && fmeta.uid != *active_remote_uid)
+                || (state.active_remote_uid.is_some() && fmeta.uid != state.active_remote_uid)
             {
                 let _ = sftp.close_handle(&h).await;
-                *active_remote_part = None;
-                *active_remote_uid = None;
+                state.active_remote_part = None;
+                state.active_remote_uid = None;
                 return Err(TransferAttemptErr::Fatal(anyhow!(
                     "remote partial {remote_part} is not a regular file owned by uploader"
                 )));
             }
-            if active_remote_uid.is_none() {
-                *active_remote_uid = fmeta.uid;
+            if state.active_remote_uid.is_none() {
+                state.active_remote_uid = fmeta.uid;
             }
+            state.known_contiguous_offset = Some(0);
             h
         }
         Err(SftpError::Status(s)) if s.status_code == StatusCode::Failure => {
-            // Only resume a partial that THIS invocation exclusively created
-            // on an earlier attempt; refuse any pre-existing foreign file.
-            if active_remote_part.as_deref() != Some(remote_part.as_str()) {
+            if state.active_remote_part.as_deref() != Some(remote_part.as_str()) {
                 return Err(TransferAttemptErr::Fatal(anyhow!(
                     "remote staging path {remote_part} already exists and was not created by this upload"
                 )));
@@ -2612,8 +3075,8 @@ async fn upload_one_attempt(
                 .await
                 .map_err(|e| classify_sftp(e, "lstat existing remote partial"))?;
             if !is_remote_regular(&lmeta) {
-                *active_remote_part = None;
-                *active_remote_uid = None;
+                state.active_remote_part = None;
+                state.active_remote_uid = None;
                 return Err(TransferAttemptErr::Fatal(anyhow!(
                     "refusing non-regular remote staging file {remote_part}"
                 )));
@@ -2634,46 +3097,61 @@ async fn upload_one_attempt(
                 }
             };
             if !is_remote_regular(&fmeta)
-                || (active_remote_uid.is_some() && fmeta.uid != *active_remote_uid)
+                || (state.active_remote_uid.is_some() && fmeta.uid != state.active_remote_uid)
             {
                 let _ = sftp.close_handle(&h).await;
-                // Ownership lost — revoke cleanup permission so fatal teardown
-                // NEVER deletes a replacement file we no longer own!
-                *active_remote_part = None;
-                *active_remote_uid = None;
+                state.active_remote_part = None;
+                state.active_remote_uid = None;
                 return Err(TransferAttemptErr::Fatal(anyhow!(
                     "remote partial {remote_part} changed type or owner across reconnect"
                 )));
             }
-            let rlen = fmeta.size.unwrap_or(0);
+
+            let server_size = fmeta.size.unwrap_or(0);
+            let target_rlen = match state.known_contiguous_offset {
+                Some(contig) => server_size.min(contig),
+                None => server_size,
+            };
+            // Truncate back any out-of-order pipelined tail beyond our verified
+            // contiguous checkpoint before hashing the prefix.
+            if server_size > target_rlen
+                && let Err(e) = truncate_verified_remote_handle(
+                    sftp,
+                    &h,
+                    &remote_part,
+                    state.active_remote_uid,
+                    target_rlen,
+                    "truncate out-of-order pipelined tail to contiguous checkpoint",
+                )
+                .await
+            {
+                let _ = sftp.close_handle(&h).await;
+                if matches!(e, TransferAttemptErr::Fatal(_)) {
+                    state.active_remote_part = None;
+                    state.active_remote_uid = None;
+                }
+                return Err(e);
+            }
+
+            let rlen = target_rlen;
             let mut valid_resume = false;
             if rlen > 0 && rlen <= total_size {
-                let remote_prefix_sha = if sftp.has_hash_handle {
-                    match sftp.hash_handle(&h, 0, rlen).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = sftp.close_handle(&h).await;
-                            return Err(classify_sftp(e, "verify remote partial SHA-256 via handle"));
-                        }
-                    }
-                } else if sftp.has_hash_file && parent_swap_safe {
-                    match hash_remote_range(sftp, &remote_part, 0, rlen).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = sftp.close_handle(&h).await;
-                            return Err(classify_sftp(e, "verify remote partial SHA-256"));
-                        }
-                    }
-                } else {
-                    match hash_remote_handle_range(sftp, &h, &remote_part, 0, rlen).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = sftp.close_handle(&h).await;
-                            return Err(classify_sftp(e, "verify remote partial SHA-256"));
-                        }
+                let remote_prefix_sha = match hash_verified_remote_handle_or_path(
+                    sftp,
+                    &h,
+                    &remote_part,
+                    parent_swap_safe,
+                    rlen,
+                    "verify remote partial SHA-256",
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = sftp.close_handle(&h).await;
+                        return Err(e);
                     }
                 };
-                // Re-verify open handle metadata didn't drift while hashing.
                 let fmeta2 = match sftp.fstat(&h).await {
                     Ok(m) => m,
                     Err(e) => {
@@ -2682,66 +3160,61 @@ async fn upload_one_attempt(
                     }
                 };
                 let (local_prefix_sha, local_prefix_hasher) =
-                    hash_local_prefix(local_src, rlen, false)
+                    hash_local_prefix(&state.local_src, rlen, false)
                         .map_err(TransferAttemptErr::Fatal)?;
                 if fmeta2.size == Some(rlen)
-                    && (active_remote_uid.is_none() || fmeta2.uid == *active_remote_uid)
+                    && (state.active_remote_uid.is_none() || fmeta2.uid == state.active_remote_uid)
                     && remote_prefix_sha == local_prefix_sha
                 {
                     resume_offset = rlen;
                     stream_hasher = local_prefix_hasher;
+                    state.known_contiguous_offset = Some(rlen);
                     valid_resume = true;
                 }
             }
             if valid_resume {
                 h
             } else {
-                // Corrupt partial: truncate IN PLACE through the ALREADY-OPEN
-                // verified handle `h` via handle-bound `fsetstat(size=0)` —
-                // NEVER call `sftp.remove(&remote_part)` by pathname!
-                if let Err(e) = sftp
-                    .fsetstat(
-                        &h,
-                        FileAttributes {
-                            size: Some(0),
-                            ..FileAttributes::empty()
-                        },
-                    )
-                    .await
+                if let Err(e) = truncate_verified_remote_handle(
+                    sftp,
+                    &h,
+                    &remote_part,
+                    state.active_remote_uid,
+                    0,
+                    "truncate corrupt remote partial via handle",
+                )
+                .await
                 {
                     let _ = sftp.close_handle(&h).await;
-                    return Err(classify_sftp(e, "truncate corrupt remote partial via handle"));
-                }
-                let trunc_meta = match sftp.fstat(&h).await {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let _ = sftp.close_handle(&h).await;
-                        return Err(classify_sftp(e, "fstat truncated remote partial"));
+                    if matches!(e, TransferAttemptErr::Fatal(_)) {
+                        state.active_remote_part = None;
+                        state.active_remote_uid = None;
                     }
-                };
-                if !is_remote_regular(&trunc_meta)
-                    || trunc_meta.size != Some(0)
-                    || (active_remote_uid.is_some() && trunc_meta.uid != *active_remote_uid)
-                {
-                    let _ = sftp.close_handle(&h).await;
-                    *active_remote_part = None;
-                    *active_remote_uid = None;
-                    return Err(TransferAttemptErr::Fatal(anyhow!(
-                        "remote partial {remote_part} failed in-place truncation verification"
-                    )));
+                    return Err(e);
                 }
+                state.known_contiguous_offset = Some(0);
                 h
             }
         }
         Err(e) => return Err(classify_sftp(e, "create remote partial exclusively")),
     };
 
-    if initial_resumed_from.is_none() {
-        *initial_resumed_from = Some(resume_offset);
+    let was_uninitialized_resume = state.initial_resumed_from.is_none();
+    if was_uninitialized_resume {
+        state.initial_resumed_from = Some(resume_offset);
+    }
+    if resume_offset > 0
+        && let Some((prog, slot)) = progress
+    {
+        if was_uninitialized_resume && state.resumed_from_journal {
+            prog.add_resumed_bytes(resume_offset);
+        }
+        prog.advance_worker(slot, 0, resume_offset);
     }
 
-    // 3. Stream remaining bytes from local_src starting at resume_offset.
-    let mut local_file = tokio::fs::File::open(local_src)
+    // 3. Stream remaining bytes from local_src starting at resume_offset via
+    //    pipelined async SFTP writes (single local disk read on fresh uploads!).
+    let mut local_file = tokio::fs::File::open(&state.local_src)
         .await
         .map_err(|e| TransferAttemptErr::Fatal(anyhow!("open local source: {e}")))?;
     if resume_offset > 0 {
@@ -2751,63 +3224,69 @@ async fn upload_one_attempt(
             .map_err(|e| TransferAttemptErr::Fatal(anyhow!("seek local source: {e}")))?;
     }
 
-    let write_chunk_len = sftp.max_write_len;
-    let mut offset = resume_offset;
-    let mut buf = vec![0u8; write_chunk_len];
-    while offset < total_size {
-        let to_read = (total_size - offset).min(write_chunk_len as u64) as usize;
-        let n = local_file
-            .read(&mut buf[..to_read])
-            .await
-            .map_err(|e| TransferAttemptErr::Fatal(anyhow!("read local source: {e}")))?;
-        if n == 0 {
-            let _ = sftp.close_handle(&handle).await;
-            return Err(TransferAttemptErr::Fatal(anyhow!(
-                "local source file shrank during upload at offset {offset}/{total_size}"
-            )));
-        }
-        if let Err(e) = sftp.write_chunk(&handle, offset, buf[..n].to_vec()).await {
-            let _ = sftp.close_handle(&handle).await;
-            return Err(classify_sftp(e, &format!("SFTP write at {offset}")));
-        }
-        stream_hasher.update(&buf[..n]);
-        offset += n as u64;
-        if last_progress.elapsed() >= Duration::from_millis(200) || offset >= total_size {
-            emit_progress(quiet, "upload", offset, total_size, started);
-            *last_progress = Instant::now();
-        }
+    let use_compress = state.compress
+        && !cp::filters::is_already_compressed_path(&state.local_src.to_string_lossy());
+    let (stream_hasher, contiguous_acked, pipe_res) = cp::pipeline::pipelined_upload_range(
+        sftp,
+        &handle,
+        &mut local_file,
+        resume_offset,
+        total_size,
+        stream_hasher,
+        state.concurrency,
+        use_compress,
+        state.bw.as_ref(),
+        progress,
+    )
+    .await;
+    state.known_contiguous_offset = Some(contiguous_acked);
+    if let Err(err) = pipe_res {
+        let _ = sftp.close_handle(&handle).await;
+        return Err(err);
     }
 
-    // 4. Preserve existing REGULAR-FILE destination permissions via handle-bound
-    //    `fsetstat` BEFORE closing (NEVER copy a symlink's 0777 mode onto a
-    //    newly uploaded regular file, and never chmod by mutable pathname!),
-    //    then fsync and wait for explicit SFTP close ACK.
-    let target_perms = match sftp.lstat(&remote_dst).await {
-        Ok(existing) => {
-            if existing.is_dir() {
+    // 4. Set permissions (and `-p` timestamps) BEFORE closing via handle-bound
+    //    `fsetstat` (never chmod/utime by mutable pathname!), then fsync.
+    let target_perms = if state.preserve {
+        state.local_mode.or(Some(0o644))
+    } else {
+        match sftp.lstat(&remote_dst).await {
+            Ok(existing) => {
+                if existing.is_dir() {
+                    let _ = sftp.close_handle(&handle).await;
+                    return Err(TransferAttemptErr::Fatal(anyhow!(
+                        "remote destination {remote_dst} is a directory"
+                    )));
+                }
+                if existing.is_symlink() {
+                    state.local_mode.or(Some(0o644))
+                } else {
+                    existing.permissions.map(|p| p & 0o777)
+                }
+            }
+            Err(ref e) if is_not_found_sftp_err(e) => state.local_mode.or(Some(0o644)),
+            Err(e) => {
                 let _ = sftp.close_handle(&handle).await;
-                return Err(TransferAttemptErr::Fatal(anyhow!(
-                    "remote destination {remote_dst} is a directory"
-                )));
+                return Err(classify_sftp(e, "lstat remote destination"));
             }
-            if existing.is_symlink() {
-                local_mode.or(Some(0o644))
-            } else {
-                existing.permissions.map(|p| p & 0o777)
-            }
-        }
-        Err(ref e) if is_not_found_sftp_err(e) => local_mode.or(Some(0o644)),
-        Err(e) => {
-            let _ = sftp.close_handle(&handle).await;
-            return Err(classify_sftp(e, "lstat remote destination"));
         }
     };
-    if let Some(perms) = target_perms {
+    let (preserve_atime, preserve_mtime) = if state.preserve {
+        (
+            state.local_atime.and_then(system_time_to_sftp_secs),
+            state.initial_mtime.and_then(system_time_to_sftp_secs),
+        )
+    } else {
+        (None, None)
+    };
+    if target_perms.is_some() || preserve_atime.is_some() || preserve_mtime.is_some() {
         match sftp
             .fsetstat(
                 &handle,
                 FileAttributes {
-                    permissions: Some(perms),
+                    permissions: target_perms,
+                    atime: preserve_atime,
+                    mtime: preserve_mtime,
                     ..FileAttributes::empty()
                 },
             )
@@ -2817,7 +3296,7 @@ async fn upload_one_attempt(
             Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {}
             Err(e) => {
                 let _ = sftp.close_handle(&handle).await;
-                return Err(classify_sftp(e, "fsetstat permissions on remote partial"));
+                return Err(classify_sftp(e, "fsetstat attributes on remote partial"));
             }
         }
     }
@@ -2827,22 +3306,30 @@ async fn upload_one_attempt(
     }
 
     // 5. Verify source immutability + exact whole-file remote staged SHA-256
-    //    BEFORE closing the handle (handle-bound fstat + handle-bound hash on
-    //    standard SFTP; fast server hash verified against open handle metadata).
+    //    BEFORE closing/committing the handle.
     let combined_sha = hex::encode(stream_hasher.finalize());
-    let after_local = tokio::fs::metadata(local_src)
+    if let Some(ref prev_sha) = state.computed_sha256
+        && *prev_sha != combined_sha
+    {
+        let _ = sftp.close_handle(&handle).await;
+        return Err(TransferAttemptErr::Fatal(anyhow!(
+            "local source file {} changed across upload retries — aborted without committing",
+            state.local_src.display()
+        )));
+    }
+    let after_local = tokio::fs::metadata(&state.local_src)
         .await
         .map_err(|e| TransferAttemptErr::Fatal(anyhow!("re-stat local source: {e}")))?;
-    if combined_sha != local_sha256
-        || after_local.len() != total_size
-        || (initial_mtime.is_some() && after_local.modified().ok() != initial_mtime)
+    if after_local.len() != total_size
+        || (state.initial_mtime.is_some() && after_local.modified().ok() != state.initial_mtime)
     {
         let _ = sftp.close_handle(&handle).await;
         return Err(TransferAttemptErr::Fatal(anyhow!(
             "local source file {} changed during upload — aborted without committing partial data",
-            local_src.display()
+            state.local_src.display()
         )));
     }
+    state.computed_sha256 = Some(combined_sha.clone());
 
     let handle_meta = match sftp.fstat(&handle).await {
         Ok(m) => m,
@@ -2853,42 +3340,33 @@ async fn upload_one_attempt(
     };
     if !is_remote_regular(&handle_meta)
         || handle_meta.size != Some(total_size)
-        || (active_remote_uid.is_some() && handle_meta.uid != *active_remote_uid)
+        || (state.active_remote_uid.is_some() && handle_meta.uid != state.active_remote_uid)
     {
         let _ = sftp.close_handle(&handle).await;
-        *active_remote_part = None;
-        *active_remote_uid = None;
+        state.active_remote_part = None;
+        state.active_remote_uid = None;
         return Err(TransferAttemptErr::Fatal(anyhow!(
             "remote partial handle metadata mismatch after upload: expected size={total_size}, got {:?}",
             handle_meta.size
         )));
     }
-    let remote_staged_sha = if sftp.has_hash_handle {
-        match sftp.hash_handle(&handle, 0, total_size).await {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = sftp.close_handle(&handle).await;
-                return Err(classify_sftp(e, "verify remote staged whole-file SHA-256 via handle"));
-            }
-        }
-    } else if sftp.has_hash_file && parent_swap_safe {
-        match hash_remote_range(sftp, &remote_part, 0, total_size).await {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = sftp.close_handle(&handle).await;
-                return Err(classify_sftp(e, "verify remote staged whole-file SHA-256"));
-            }
-        }
-    } else {
-        match hash_remote_handle_range(sftp, &handle, &remote_part, 0, total_size).await {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = sftp.close_handle(&handle).await;
-                return Err(classify_sftp(e, "verify remote staged whole-file SHA-256"));
-            }
+    let remote_staged_sha = match hash_verified_remote_handle_or_path(
+        sftp,
+        &handle,
+        &remote_part,
+        parent_swap_safe,
+        total_size,
+        "verify remote staged whole-file SHA-256",
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = sftp.close_handle(&handle).await;
+            return Err(e);
         }
     };
-    if remote_staged_sha != local_sha256 {
+    if remote_staged_sha != combined_sha {
         let _ = sftp
             .fsetstat(
                 &handle,
@@ -2900,17 +3378,11 @@ async fn upload_one_attempt(
             .await;
         let _ = sftp.close_handle(&handle).await;
         return Err(TransferAttemptErr::Fatal(anyhow!(
-            "remote staged SHA-256 mismatch before commit: expected {local_sha256}, got {remote_staged_sha}"
+            "remote staged SHA-256 mismatch before commit: expected {combined_sha}, got {remote_staged_sha}"
         )));
     }
 
-    // 6. Commit atomically into destination:
-    //    - When `commit-handle@meshharbor.net` is advertised, commit the
-    //      ALREADY-OPEN verified handle directly without closing first!
-    //    - Otherwise (e.g. OpenSSH), re-verify the parent directory is STILL
-    //      swap-safe (sticky or private to uploader) so no peer can have
-    //      replaced `remote_stage_dir`, close `handle`, re-lstat, and commit
-    //      atomically via `posix-rename@openssh.com` / no-replace `rename`.
+    // 6. Commit atomically into destination.
     if sftp.has_commit_handle {
         if let Err(e) = sftp.commit_handle(&handle, &remote_dst).await {
             let _ = sftp.close_handle(&handle).await;
@@ -2921,7 +3393,7 @@ async fn upload_one_attempt(
             .lstat(&canon_parent)
             .await
             .ok()
-            .is_some_and(|pm| is_remote_parent_swap_safe(&pm, *active_remote_uid));
+            .is_some_and(|pm| is_remote_parent_swap_safe(&pm, state.active_remote_uid));
         if !parent_still_safe {
             let _ = sftp
                 .fsetstat(
@@ -2933,8 +3405,8 @@ async fn upload_one_attempt(
                 )
                 .await;
             let _ = sftp.close_handle(&handle).await;
-            *active_remote_part = None;
-            *active_remote_uid = None;
+            state.active_remote_part = None;
+            state.active_remote_uid = None;
             return Err(TransferAttemptErr::Fatal(anyhow!(
                 "remote destination parent {canon_parent} is no longer swap-safe before commit"
             )));
@@ -2949,10 +3421,10 @@ async fn upload_one_attempt(
             .map_err(|e| classify_sftp(e, "lstat completed remote partial"))?;
         if !is_remote_regular(&final_meta)
             || final_meta.size != Some(total_size)
-            || (active_remote_uid.is_some() && final_meta.uid != *active_remote_uid)
+            || (state.active_remote_uid.is_some() && final_meta.uid != state.active_remote_uid)
         {
-            *active_remote_part = None;
-            *active_remote_uid = None;
+            state.active_remote_part = None;
+            state.active_remote_uid = None;
             return Err(TransferAttemptErr::Fatal(anyhow!(
                 "remote partial metadata mismatch after upload: expected size={total_size}, got {:?}",
                 final_meta.size
@@ -2961,7 +3433,19 @@ async fn upload_one_attempt(
         commit_remote_atomic(sftp, &remote_part, &remote_dst).await?;
     }
     let _ = sftp.rmdir(&remote_stage_dir).await;
-    Ok(())
+
+    if state.verify {
+        let post_sha = hash_remote_range(sftp, &remote_dst, 0, total_size)
+            .await
+            .map_err(|e| classify_sftp(e, "post-commit --verify on remote destination"))?;
+        if post_sha != combined_sha {
+            return Err(TransferAttemptErr::Fatal(anyhow!(
+                "post-commit --verify SHA-256 mismatch on {remote_dst}: expected {combined_sha}, got {post_sha}"
+            )));
+        }
+    }
+
+    Ok((total_size, combined_sha))
 }
 
 /// Hash an already-open, validated local file handle from offset 0 to EOF
@@ -2984,13 +3468,16 @@ fn hash_handle_sha256(f: &mut std::fs::File) -> Result<(u64, String)> {
 
 /// Commit `part_leaf` inside `pinned_stage` -> `local_dst` atomically in ONE OS
 /// operation using the already-pinned stage directory handle (ZERO reopen of
-/// `stage_dir`!) and the already-open verified `part_file` handle.
-fn commit_local_atomic(
+/// `stage_dir`!) and the already-open verified `part_file` handle, optionally
+/// preserving mode and `(atime, mtime)` before atomic rename.
+pub(crate) fn commit_local_atomic_with_opts(
     part_file: std::fs::File,
     pinned_stage: &PinnedStageDir,
     part_leaf: &str,
     local_dst: &Path,
     remote_perms: Option<u32>,
+    preserve_mode: bool,
+    preserve_times: Option<(Option<SystemTime>, Option<SystemTime>)>,
 ) -> Result<()> {
     let local_part = pinned_stage.path.join(part_leaf);
     if let Ok(dst_meta) = std::fs::symlink_metadata(local_dst)
@@ -2999,24 +3486,46 @@ fn commit_local_atomic(
         bail!("local destination {} is a directory", local_dst.display());
     }
 
+    if let Some((atime, mtime)) = preserve_times
+        && (atime.is_some() || mtime.is_some())
+    {
+        let mut ft = std::fs::FileTimes::new();
+        if let Some(a) = atime {
+            ft = ft.set_accessed(a);
+        }
+        if let Some(m) = mtime {
+            ft = ft.set_modified(m);
+        }
+        part_file.set_times(ft).with_context(|| {
+            format!(
+                "setting destination timestamps on {}",
+                local_part.display()
+            )
+        })?;
+    }
+
     #[cfg(unix)]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let final_mode = match std::fs::symlink_metadata(local_dst) {
-            Ok(existing) if !existing.file_type().is_symlink() && existing.is_file() => {
-                existing.permissions().mode() & 0o777
-            }
-            _ => {
-                // Respect local process umask for newly created destinations so
-                // a restrictive umask (e.g. 0077) is never bypassed by remote mode.
-                let base = if remote_perms.is_some_and(|p| (p & 0o111) != 0) {
-                    0o777
-                } else {
-                    0o666
-                };
-                base & !process_umask()
+        let final_mode = if preserve_mode && let Some(rp) = remote_perms {
+            rp & 0o777
+        } else {
+            match std::fs::symlink_metadata(local_dst) {
+                Ok(existing) if !existing.file_type().is_symlink() && existing.is_file() => {
+                    existing.permissions().mode() & 0o777
+                }
+                _ => {
+                    // Respect local process umask for newly created destinations so
+                    // a restrictive umask (e.g. 0077) is never bypassed by remote mode.
+                    let base = if remote_perms.is_some_and(|p| (p & 0o111) != 0) {
+                        0o777
+                    } else {
+                        0o666
+                    };
+                    base & !process_umask()
+                }
             }
         };
         let part_meta = part_file
@@ -3205,6 +3714,20 @@ fn commit_local_atomic(
     Ok(())
 }
 
+pub(crate) struct DownloadFileState {
+    pub remote_src: String,
+    pub local_dst: PathBuf,
+    pub local_stage_dir: PathBuf,
+    pub pinned_stage: PinnedStageDir,
+    pub _local_lock: LocalLockGuard,
+    pub preserve: bool,
+    pub compress: bool,
+    pub verify: bool,
+    pub concurrency: usize,
+    pub bw: Option<Arc<cp::pipeline::BandwidthLimiter>>,
+    pub initial_resumed_from: Option<u64>,
+}
+
 /// Resumable SFTP download with full-prefix & whole-source SHA-256 verification,
 /// remote-mutation detection, stable non-unlinked exclusive local lock,
 /// transport-only auto-reconnect, and single-syscall atomic commit.
@@ -3245,12 +3768,24 @@ pub async fn download_with_connector<C: SftpConnector>(
     let local_stage_dir = local_stage_dir_path(&local_dst, &tag);
     let pinned_stage = open_local_private_stage_dir_pinned(&local_stage_dir)?;
     let lock_file = local_lock_path(&tag)?;
-    let _local_lock = LocalLockGuard::acquire(&lock_file)?;
+    let local_lock = LocalLockGuard::acquire(&lock_file)?;
+
+    let mut state = DownloadFileState {
+        remote_src: remote_src.to_string(),
+        local_dst,
+        local_stage_dir: local_stage_dir.clone(),
+        pinned_stage,
+        _local_lock: local_lock,
+        preserve: false,
+        compress: false,
+        verify: false,
+        concurrency: DEFAULT_CONCURRENCY,
+        bw: None,
+        initial_resumed_from: None,
+    };
 
     let mut reconnects = 0usize;
-    let mut initial_resumed_from: Option<u64> = None;
     let started = Instant::now();
-    let mut last_progress = Instant::now() - Duration::from_secs(1);
 
     for attempt in 0..=max_retries {
         if attempt > 0 {
@@ -3280,29 +3815,19 @@ pub async fn download_with_connector<C: SftpConnector>(
             }
         };
 
-        let attempt_res = download_one_attempt(
-            &conn.sftp,
-            remote_src,
-            &local_dst,
-            &pinned_stage,
-            &mut initial_resumed_from,
-            quiet,
-            started,
-            &mut last_progress,
-        )
-        .await;
-
-        match attempt_res {
+        match download_file_over_session(&conn.sftp, &mut state, None).await {
             Ok((total_size, sha256_hex)) => {
                 let _ = conn.sftp.close_session();
+                let resumed_from = state.initial_resumed_from.unwrap_or(0);
                 // Drop the pinned stage directory handle before removing the
                 // now-empty directory (required on Windows where an open dir
                 // handle without FILE_SHARE_DELETE prevents RemoveDirectoryW).
-                drop(pinned_stage);
+                drop(state);
                 let _ = tokio::fs::remove_dir(&local_stage_dir).await;
+                emit_progress(quiet, "download", total_size, total_size, started);
                 return Ok(CpOutcome {
                     bytes: total_size,
-                    resumed_from: initial_resumed_from.unwrap_or(0),
+                    resumed_from,
                     reconnects,
                     sha256_hex,
                 });
@@ -3323,19 +3848,15 @@ pub async fn download_with_connector<C: SftpConnector>(
     bail!("download exceeded max retries")
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn download_one_attempt(
+pub(crate) async fn download_file_over_session(
     sftp: &SftpClient,
-    remote_src: &str,
-    local_dst: &Path,
-    pinned_stage: &PinnedStageDir,
-    initial_resumed_from: &mut Option<u64>,
-    quiet: bool,
-    started: Instant,
-    last_progress: &mut Instant,
+    state: &mut DownloadFileState,
+    progress: Option<(&cp::progress::ProgressTracker, usize)>,
 ) -> std::result::Result<(u64, String), TransferAttemptErr> {
     const PART_LEAF: &str = "data.part";
     const META_LEAF: &str = "data.part.meta";
+    let pinned_stage = &state.pinned_stage;
+    let remote_src = state.remote_src.as_str();
     let local_part_label = pinned_stage.path.join(PART_LEAF);
 
     let rmeta = sftp
@@ -3344,7 +3865,7 @@ async fn download_one_attempt(
         .map_err(|e| classify_sftp(e, "stat remote source"))?;
     if rmeta.is_dir() {
         return Err(TransferAttemptErr::Fatal(anyhow!(
-            "remote source {remote_src:?} is a directory (single-file copy only)"
+            "remote source {remote_src:?} is a directory (use `-r` to copy directories)"
         )));
     }
     let total_size = rmeta
@@ -3352,10 +3873,9 @@ async fn download_one_attempt(
         .ok_or_else(|| TransferAttemptErr::Fatal(anyhow!("remote source size unknown")))?;
 
     // Open `data.part` ONCE strictly inside the pinned private stage directory
-    // (`openat` on Unix; final-path + owner-verified exclusive handle on
-    // Windows) WITHOUT pre-validation truncation. Inspect, hash any existing
-    // prefix, truncate/seek, write, verify whole-file SHA-256, and commit ALL
-    // through this exact single handle!
+    // WITHOUT pre-validation truncation. Inspect, hash any existing prefix,
+    // truncate/seek, write, verify whole-file SHA-256, and commit ALL through
+    // this exact single handle!
     let mut std_local = pinned_stage
         .open_private_file(PART_LEAF, true, true, true)
         .map_err(TransferAttemptErr::Fatal)?;
@@ -3390,8 +3910,17 @@ async fn download_one_attempt(
         }
     }
 
-    if initial_resumed_from.is_none() {
-        *initial_resumed_from = Some(resume_offset);
+    let was_uninitialized_resume = state.initial_resumed_from.is_none();
+    if was_uninitialized_resume {
+        state.initial_resumed_from = Some(resume_offset);
+    }
+    if resume_offset > 0
+        && let Some((prog, slot)) = progress
+    {
+        if was_uninitialized_resume {
+            prog.add_resumed_bytes(resume_offset);
+        }
+        prog.advance_worker(slot, 0, resume_offset);
     }
 
     std_local
@@ -3402,7 +3931,6 @@ async fn download_one_attempt(
         .map_err(|e| TransferAttemptErr::Fatal(anyhow!("seek local partial: {e}")))?;
     let mut local_file = tokio::fs::File::from_std(std_local);
 
-    // Record baseline sidecar metadata before streaming.
     let checkpoint = |bytes: u64, hasher: &Sha256| -> Result<()> {
         let meta = DownloadMeta {
             remote_size: total_size,
@@ -3423,57 +3951,29 @@ async fn download_one_attempt(
         .await
         .map_err(|e| classify_sftp(e, "open remote source"))?;
 
-    let mut offset = resume_offset;
-    let mut last_checkpoint_offset = resume_offset;
-    while offset < total_size {
-        let want = (total_size - offset).min(sftp.max_read_len as u64) as u32;
-        let chunk = match sftp.read_chunk(&remote_handle, offset, want).await {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = local_file.flush().await;
-                let _ = local_file.sync_all().await;
-                let _ = checkpoint(offset, &running_hasher);
-                let _ = sftp.close_handle(&remote_handle).await;
-                return Err(classify_sftp(e, &format!("SFTP read at {offset}")));
-            }
-        };
-        if chunk.is_empty() {
-            let _ = local_file.flush().await;
-            let _ = local_file.sync_all().await;
-            let _ = checkpoint(offset, &running_hasher);
-            let _ = sftp.close_handle(&remote_handle).await;
-            return Err(TransferAttemptErr::Transient(anyhow!(
-                "unexpected EOF reading remote file at {offset}/{total_size}"
-            )));
-        }
-        let take = (chunk.len() as u64).min(total_size - offset) as usize;
-        local_file
-            .write_all(&chunk[..take])
-            .await
-            .map_err(|e| TransferAttemptErr::Fatal(anyhow!("write local partial: {e}")))?;
-        running_hasher.update(&chunk[..take]);
-        offset += take as u64;
-        if offset - last_checkpoint_offset >= META_CHECKPOINT_INTERVAL {
-            local_file
-                .flush()
-                .await
-                .map_err(|e| TransferAttemptErr::Fatal(anyhow!("flush local partial: {e}")))?;
-            local_file
-                .sync_all()
-                .await
-                .map_err(|e| TransferAttemptErr::Fatal(anyhow!("fsync local partial: {e}")))?;
-            checkpoint(offset, &running_hasher).map_err(TransferAttemptErr::Fatal)?;
-            last_checkpoint_offset = offset;
-        }
-        if last_progress.elapsed() >= Duration::from_millis(200) || offset >= total_size {
-            emit_progress(quiet, "download", offset, total_size, started);
-            *last_progress = Instant::now();
-        }
+    let use_compress = state.compress && !cp::filters::is_already_compressed_path(remote_src);
+    let (_write_cursor, running_hasher, pipe_res) = cp::pipeline::pipelined_download_range(
+        sftp,
+        &remote_handle,
+        &mut local_file,
+        resume_offset,
+        total_size,
+        running_hasher,
+        state.concurrency,
+        use_compress,
+        state.bw.as_ref(),
+        progress,
+        META_CHECKPOINT_INTERVAL,
+        |bytes, h| checkpoint(bytes, h),
+    )
+    .await;
+    if let Err(err) = pipe_res {
+        let _ = sftp.close_handle(&remote_handle).await;
+        return Err(err);
     }
 
     // Probe 1 byte past `total_size` and fstat the retained remote handle to
-    // detect remote growth during download (prevents committing an old prefix as
-    // a complete whole-file copy).
+    // detect remote growth during download.
     let trailing_probe = sftp
         .read_chunk(&remote_handle, total_size, 1)
         .await
@@ -3505,7 +4005,6 @@ async fn download_one_attempt(
         .sync_all()
         .await
         .map_err(|e| TransferAttemptErr::Fatal(anyhow!("fsync local partial: {e}")))?;
-    // Hash directly through the SAME validated open local handle (no path reopen!).
     let mut std_part = local_file.into_std().await;
     let (final_local_len, disk_sha) =
         hash_handle_sha256(&mut std_part).map_err(TransferAttemptErr::Fatal)?;
@@ -3547,19 +4046,45 @@ async fn download_one_attempt(
         )));
     }
 
-    commit_local_atomic(std_part, pinned_stage, PART_LEAF, local_dst, rmeta.permissions)
-        .map_err(TransferAttemptErr::Fatal)?;
+    let preserve_times = if state.preserve {
+        let to_sys = |secs: u32| Some(UNIX_EPOCH + Duration::from_secs(u64::from(secs)));
+        Some((rmeta.atime.and_then(to_sys), rmeta.mtime.and_then(to_sys)))
+    } else {
+        None
+    };
+
+    commit_local_atomic_with_opts(
+        std_part,
+        pinned_stage,
+        PART_LEAF,
+        &state.local_dst,
+        rmeta.permissions,
+        state.preserve,
+        preserve_times,
+    )
+    .map_err(TransferAttemptErr::Fatal)?;
     pinned_stage.unlink_leaf(META_LEAF);
+
+    if state.verify {
+        let verified_sha = hash_file_sha256(&state.local_dst).map_err(TransferAttemptErr::Fatal)?;
+        if verified_sha != disk_sha {
+            return Err(TransferAttemptErr::Fatal(anyhow!(
+                "post-commit --verify SHA-256 mismatch on {}: expected {disk_sha}, got {verified_sha}",
+                state.local_dst.display()
+            )));
+        }
+    }
 
     Ok((total_size, disk_sha))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Status, Version};
     use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn parse_upload_and_download_plans() {
@@ -3618,21 +4143,35 @@ mod tests {
         assert!(validate_windows_basename("trailing.").is_err());
     }
 
+    #[derive(Clone, Default)]
+    struct TestSftpOptions {
+        advertise_posix_rename: bool,
+        advertise_hash_file: bool,
+        advertise_handle_ops: bool,
+        advertise_statvfs: bool,
+        advertise_deflate: bool,
+        limits_override: Option<(u64, u64)>,
+        statvfs_override: Option<(u64, u64, u64)>,
+        read_cap_per_call: Option<usize>,
+        fail_writes_with_failure: bool,
+        fail_writes_after: Option<usize>,
+        fail_symlink_op_unsupported: bool,
+    }
+
     /// Real in-process SFTP v3 server rooted in a temp directory for
     /// fault-injection tests (mirrors `meshharbord sftp-server`).
     struct TestSftpFs {
         root: PathBuf,
         handles: HashMap<String, (tokio::fs::File, PathBuf)>,
+        dir_handles: HashMap<String, Option<Vec<File>>>,
         next: u64,
-        advertise_posix_rename: bool,
-        advertise_hash_file: bool,
-        advertise_handle_ops: bool,
-        limits_override: Option<(u64, u64)>,
+        opts: TestSftpOptions,
         posix_rename_calls: Arc<AtomicUsize>,
         hash_file_calls: Arc<AtomicUsize>,
         commit_handle_calls: Arc<AtomicUsize>,
         remove_calls: Arc<AtomicUsize>,
-        fail_writes_with_failure: bool,
+        deflate_calls: Arc<AtomicUsize>,
+        write_calls: Arc<AtomicUsize>,
         modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
     }
 
@@ -3640,30 +4179,27 @@ mod tests {
         #[allow(clippy::too_many_arguments)]
         fn new(
             root: PathBuf,
-            advertise_posix_rename: bool,
-            advertise_hash_file: bool,
-            advertise_handle_ops: bool,
-            limits_override: Option<(u64, u64)>,
+            opts: TestSftpOptions,
             posix_rename_calls: Arc<AtomicUsize>,
             hash_file_calls: Arc<AtomicUsize>,
             commit_handle_calls: Arc<AtomicUsize>,
             remove_calls: Arc<AtomicUsize>,
-            fail_writes_with_failure: bool,
+            deflate_calls: Arc<AtomicUsize>,
+            write_calls: Arc<AtomicUsize>,
             modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
         ) -> Self {
             Self {
                 root,
                 handles: HashMap::new(),
+                dir_handles: HashMap::new(),
                 next: 0,
-                advertise_posix_rename,
-                advertise_hash_file,
-                advertise_handle_ops,
-                limits_override,
+                opts,
                 posix_rename_calls,
                 hash_file_calls,
                 commit_handle_calls,
                 remove_calls,
-                fail_writes_with_failure,
+                deflate_calls,
+                write_calls,
                 modes,
             }
         }
@@ -3673,7 +4209,13 @@ mod tests {
             let mut attrs = FileAttributes::from(meta);
             #[cfg(not(unix))]
             {
-                let ftype = if meta.is_dir() { 0o040000 } else { 0o100000 };
+                let ftype = if meta.file_type().is_symlink() {
+                    0o120000
+                } else if meta.is_dir() {
+                    0o040000
+                } else {
+                    0o100000
+                };
                 let default_mode = if meta.is_dir() { 0o755 } else { 0o644 };
                 let mode = self
                     .modes
@@ -3687,6 +4229,20 @@ mod tests {
             #[cfg(unix)]
             let _ = full;
             attrs
+        }
+
+        fn apply_attrs_times(file: &std::fs::File, attrs: &FileAttributes) -> Result<(), StatusCode> {
+            if attrs.atime.is_none() && attrs.mtime.is_none() {
+                return Ok(());
+            }
+            let mut ft = std::fs::FileTimes::new();
+            if let Some(a) = attrs.atime {
+                ft = ft.set_accessed(UNIX_EPOCH + Duration::from_secs(u64::from(a)));
+            }
+            if let Some(m) = attrs.mtime {
+                ft = ft.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(m)));
+            }
+            file.set_times(ft).map_err(Self::map_err)
         }
 
         fn resolve(&self, p: &str) -> PathBuf {
@@ -3746,6 +4302,54 @@ mod tests {
         Some((path, off, len))
     }
 
+    fn decode_write_deflate_req(mut buf: &[u8]) -> Option<(String, u64, u32, &[u8])> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let h_len = u32::from_be_bytes(buf[..4].try_into().ok()?) as usize;
+        buf = &buf[4..];
+        if buf.len() < h_len + 20 {
+            return None;
+        }
+        let handle = std::str::from_utf8(&buf[..h_len]).ok()?.to_string();
+        buf = &buf[h_len..];
+        let offset = u64::from_be_bytes(buf[..8].try_into().ok()?);
+        let raw_len = u32::from_be_bytes(buf[8..12].try_into().ok()?);
+        let c_len = u32::from_be_bytes(buf[12..16].try_into().ok()?) as usize;
+        buf = &buf[16..];
+        if buf.len() != c_len {
+            return None;
+        }
+        Some((handle, offset, raw_len, buf))
+    }
+
+    fn decode_read_deflate_req(mut buf: &[u8]) -> Option<(String, u64, u32)> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let h_len = u32::from_be_bytes(buf[..4].try_into().ok()?) as usize;
+        buf = &buf[4..];
+        if buf.len() != h_len + 12 {
+            return None;
+        }
+        let handle = std::str::from_utf8(&buf[..h_len]).ok()?.to_string();
+        buf = &buf[h_len..];
+        let offset = u64::from_be_bytes(buf[..8].try_into().ok()?);
+        let len = u32::from_be_bytes(buf[8..12].try_into().ok()?);
+        Some((handle, offset, len))
+    }
+
+    fn decode_one_sftp_string(buf: &[u8]) -> Option<String> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if buf.len() != 4 + len {
+            return None;
+        }
+        std::str::from_utf8(&buf[4..]).ok().map(str::to_string)
+    }
+
     impl russh_sftp::server::Handler for TestSftpFs {
         type Error = StatusCode;
 
@@ -3759,21 +4363,31 @@ mod tests {
             _extensions: HashMap<String, String>,
         ) -> std::result::Result<Version, Self::Error> {
             let mut v = Version::new();
-            if self.advertise_posix_rename {
+            if self.opts.advertise_posix_rename {
                 v.extensions
                     .insert(POSIX_RENAME_EXT.to_string(), "1".to_string());
             }
-            if self.advertise_hash_file {
+            if self.opts.advertise_hash_file {
                 v.extensions
                     .insert(HASH_FILE_EXT.to_string(), "1".to_string());
             }
-            if self.advertise_handle_ops {
+            if self.opts.advertise_handle_ops {
                 v.extensions
                     .insert(HASH_HANDLE_EXT.to_string(), "1".to_string());
                 v.extensions
                     .insert(COMMIT_HANDLE_EXT.to_string(), "1".to_string());
             }
-            if self.limits_override.is_some() {
+            if self.opts.advertise_statvfs {
+                v.extensions
+                    .insert(STATVFS_EXT.to_string(), "2".to_string());
+            }
+            if self.opts.advertise_deflate {
+                v.extensions
+                    .insert(WRITE_DEFLATE_EXT.to_string(), "1".to_string());
+                v.extensions
+                    .insert(READ_DEFLATE_EXT.to_string(), "1".to_string());
+            }
+            if self.opts.limits_override.is_some() {
                 v.extensions
                     .insert("limits@openssh.com".to_string(), "1".to_string());
             }
@@ -3811,6 +4425,9 @@ mod tests {
             id: u32,
             handle: String,
         ) -> std::result::Result<Status, Self::Error> {
+            if self.dir_handles.remove(&handle).is_some() {
+                return Ok(Self::ok_status(id));
+            }
             let Some((mut f, _)) = self.handles.remove(&handle) else {
                 return Err(StatusCode::Failure);
             };
@@ -3825,7 +4442,7 @@ mod tests {
             offset: u64,
             len: u32,
         ) -> std::result::Result<Data, Self::Error> {
-            if let Some((max_r, _)) = self.limits_override
+            if let Some((max_r, _)) = self.opts.limits_override
                 && u64::from(len) > max_r
             {
                 return Err(StatusCode::BadMessage);
@@ -3834,8 +4451,11 @@ mod tests {
             f.seek(SeekFrom::Start(offset))
                 .await
                 .map_err(Self::map_err)?;
-            let mut data = vec![0u8; (len as usize).min(256 * 1024)];
-            let n = f.read(&mut data).await.map_err(Self::map_err)?;
+            let cap = (len as usize)
+                .min(256 * 1024)
+                .min(self.opts.read_cap_per_call.unwrap_or(usize::MAX));
+            let mut data = vec![0u8; cap.max(1)];
+            let n = f.read(&mut data[..cap]).await.map_err(Self::map_err)?;
             if n == 0 {
                 return Err(StatusCode::Eof);
             }
@@ -3850,10 +4470,15 @@ mod tests {
             offset: u64,
             data: Vec<u8>,
         ) -> std::result::Result<Status, Self::Error> {
-            if self.fail_writes_with_failure {
+            if self.opts.fail_writes_with_failure {
                 return Err(StatusCode::Failure);
             }
-            if let Some((_, max_w)) = self.limits_override
+            if let Some(after) = self.opts.fail_writes_after
+                && self.write_calls.fetch_add(1, Ordering::SeqCst) >= after
+            {
+                return Err(StatusCode::Failure);
+            }
+            if let Some((_, max_w)) = self.opts.limits_override
                 && data.len() as u64 > max_w
             {
                 return Err(StatusCode::BadMessage);
@@ -3909,11 +4534,26 @@ mod tests {
             path: String,
             attrs: FileAttributes,
         ) -> std::result::Result<Status, Self::Error> {
+            let full = self.resolve(&path);
             if let Some(perms) = attrs.permissions {
                 self.modes
                     .lock()
                     .unwrap()
-                    .insert(self.resolve(&path), perms & 0o7777);
+                    .insert(full.clone(), perms & 0o7777);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(perms & 0o777))
+                        .map_err(Self::map_err)?;
+                }
+            }
+            if attrs.atime.is_some() || attrs.mtime.is_some() {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&full)
+                    .or_else(|_| std::fs::File::open(&full))
+                    .map_err(Self::map_err)?;
+                Self::apply_attrs_times(&f, &attrs)?;
             }
             Ok(Self::ok_status(id))
         }
@@ -3941,7 +4581,88 @@ mod tests {
                         .map_err(Self::map_err)?;
                 }
             }
+            if attrs.atime.is_some() || attrs.mtime.is_some() {
+                let cloned = f.try_clone().await.map_err(Self::map_err)?;
+                let std_f = cloned.into_std().await;
+                Self::apply_attrs_times(&std_f, &attrs)?;
+            }
             Ok(Self::ok_status(id))
+        }
+
+        async fn opendir(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> std::result::Result<Handle, Self::Error> {
+            let full = self.resolve(&path);
+            let rd = std::fs::read_dir(&full).map_err(Self::map_err)?;
+            let mut entries = Vec::new();
+            if let Ok(dmeta) = std::fs::symlink_metadata(&full) {
+                entries.push(File::new(".", self.attrs_for(&full, &dmeta)));
+                entries.push(File::new("..", self.attrs_for(&full, &dmeta)));
+            }
+            for item in rd.flatten() {
+                if let Ok(meta) = std::fs::symlink_metadata(item.path()) {
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    entries.push(File::new(name, self.attrs_for(&item.path(), &meta)));
+                }
+            }
+            self.next += 1;
+            let handle = format!("d{}", self.next);
+            self.dir_handles.insert(handle.clone(), Some(entries));
+            Ok(Handle { id, handle })
+        }
+
+        async fn readdir(
+            &mut self,
+            id: u32,
+            handle: String,
+        ) -> std::result::Result<Name, Self::Error> {
+            let Some(slot) = self.dir_handles.get_mut(&handle) else {
+                return Err(StatusCode::Failure);
+            };
+            match slot.take() {
+                Some(files) if !files.is_empty() => Ok(Name { id, files }),
+                _ => Err(StatusCode::Eof),
+            }
+        }
+
+        async fn readlink(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> std::result::Result<Name, Self::Error> {
+            let full = self.resolve(&path);
+            let target = tokio::fs::read_link(&full).await.map_err(Self::map_err)?;
+            Ok(Name {
+                id,
+                files: vec![File::dummy(target.to_string_lossy().into_owned())],
+            })
+        }
+
+        async fn symlink(
+            &mut self,
+            id: u32,
+            linkpath: String,
+            targetpath: String,
+        ) -> std::result::Result<Status, Self::Error> {
+            if self.opts.fail_symlink_op_unsupported {
+                return Err(StatusCode::OpUnsupported);
+            }
+            #[cfg(unix)]
+            {
+                // OpenSSH / MeshHarbor wire order passes `(target, linkpath)`.
+                let link_full = self.resolve(&targetpath);
+                tokio::fs::symlink(&linkpath, &link_full)
+                    .await
+                    .map_err(Self::map_err)?;
+                Ok(Self::ok_status(id))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (id, linkpath, targetpath);
+                Err(StatusCode::OpUnsupported)
+            }
         }
 
         async fn remove(
@@ -4013,7 +4734,7 @@ mod tests {
             data: Vec<u8>,
         ) -> std::result::Result<Packet, Self::Error> {
             if request == "limits@openssh.com"
-                && let Some((max_r, max_w)) = self.limits_override
+                && let Some((max_r, max_w)) = self.opts.limits_override
             {
                 let mut reply = Vec::with_capacity(32);
                 reply.extend_from_slice(&262_144u64.to_be_bytes());
@@ -4024,7 +4745,78 @@ mod tests {
                     russh_sftp::protocol::ExtendedReply { id, data: reply },
                 ));
             }
-            if request == POSIX_RENAME_EXT && self.advertise_posix_rename {
+            if request == STATVFS_EXT && self.opts.advertise_statvfs {
+                let path = decode_one_sftp_string(&data).ok_or(StatusCode::BadMessage)?;
+                let _ = self.resolve(&path);
+                let (frag, blocks, bavail) =
+                    self.opts.statvfs_override.unwrap_or((4096, 1_000_000, 900_000));
+                let mut reply = Vec::with_capacity(88);
+                for v in [
+                    frag, frag, blocks, bavail, bavail, 1_000_000, 900_000, 900_000, 1, 0, 255,
+                ] {
+                    reply.extend_from_slice(&v.to_be_bytes());
+                }
+                return Ok(Packet::ExtendedReply(
+                    russh_sftp::protocol::ExtendedReply { id, data: reply },
+                ));
+            }
+            if request == WRITE_DEFLATE_EXT && self.opts.advertise_deflate {
+                if self.opts.fail_writes_with_failure {
+                    return Err(StatusCode::Failure);
+                }
+                if let Some(after) = self.opts.fail_writes_after
+                    && self.write_calls.fetch_add(1, Ordering::SeqCst) >= after
+                {
+                    return Err(StatusCode::Failure);
+                }
+                let (handle, off, raw_len, compressed) =
+                    decode_write_deflate_req(&data).ok_or(StatusCode::BadMessage)?;
+                let mut decoder = flate2::read::DeflateDecoder::new(compressed);
+                let mut raw = Vec::new();
+                std::io::Read::read_to_end(&mut decoder, &mut raw)
+                    .map_err(|_| StatusCode::BadMessage)?;
+                if raw.len() != raw_len as usize {
+                    return Err(StatusCode::BadMessage);
+                }
+                let (f, _) = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
+                f.seek(SeekFrom::Start(off)).await.map_err(Self::map_err)?;
+                f.write_all(&raw).await.map_err(Self::map_err)?;
+                self.deflate_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Packet::Status(Self::ok_status(id)));
+            }
+            if request == READ_DEFLATE_EXT && self.opts.advertise_deflate {
+                let (handle, off, want_u32) =
+                    decode_read_deflate_req(&data).ok_or(StatusCode::BadMessage)?;
+                let len = (want_u32 as usize)
+                    .min(256 * 1024)
+                    .min(self.opts.read_cap_per_call.unwrap_or(usize::MAX));
+                let (f, _) = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
+                f.seek(SeekFrom::Start(off)).await.map_err(Self::map_err)?;
+                let mut raw = vec![0u8; len];
+                let n = f.read(&mut raw).await.map_err(Self::map_err)?;
+                if n == 0 {
+                    return Err(StatusCode::Eof);
+                }
+                raw.truncate(n);
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+                std::io::Write::write_all(&mut enc, &raw).map_err(|_| StatusCode::Failure)?;
+                let comp = enc.finish().map_err(|_| StatusCode::Failure)?;
+                self.deflate_calls.fetch_add(1, Ordering::SeqCst);
+                let mut reply = Vec::with_capacity(5 + comp.len().min(n));
+                reply.extend_from_slice(&(n as u32).to_be_bytes());
+                if comp.len() < n {
+                    reply.push(1);
+                    reply.extend_from_slice(&comp);
+                } else {
+                    reply.push(0);
+                    reply.extend_from_slice(&raw);
+                }
+                return Ok(Packet::ExtendedReply(
+                    russh_sftp::protocol::ExtendedReply { id, data: reply },
+                ));
+            }
+            if request == POSIX_RENAME_EXT && self.opts.advertise_posix_rename {
                 let (old, new) = decode_two_sftp_strings(&data).ok_or(StatusCode::BadMessage)?;
                 let from = self.resolve(&old);
                 let to = self.resolve(&new);
@@ -4038,7 +4830,7 @@ mod tests {
                 tokio::fs::rename(from, to).await.map_err(Self::map_err)?;
                 return Ok(Packet::Status(Self::ok_status(id)));
             }
-            if request == HASH_FILE_EXT && self.advertise_hash_file {
+            if request == HASH_FILE_EXT && self.opts.advertise_hash_file {
                 let (path, off, len) = decode_hash_file_req(&data).ok_or(StatusCode::BadMessage)?;
                 let full = self.resolve(&path);
                 let bytes = tokio::fs::read(&full).await.map_err(Self::map_err)?;
@@ -4052,7 +4844,7 @@ mod tests {
                     russh_sftp::protocol::ExtendedReply { id, data: digest },
                 ));
             }
-            if request == HASH_HANDLE_EXT && self.advertise_handle_ops {
+            if request == HASH_HANDLE_EXT && self.opts.advertise_handle_ops {
                 let (handle, off, len) =
                     decode_hash_file_req(&data).ok_or(StatusCode::BadMessage)?;
                 let (f, _) = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
@@ -4066,7 +4858,7 @@ mod tests {
                     russh_sftp::protocol::ExtendedReply { id, data: digest },
                 ));
             }
-            if request == COMMIT_HANDLE_EXT && self.advertise_handle_ops {
+            if request == COMMIT_HANDLE_EXT && self.opts.advertise_handle_ops {
                 let (handle, dest) = decode_two_sftp_strings(&data).ok_or(StatusCode::BadMessage)?;
                 let (mut f, src_full) = self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
                 f.flush().await.map_err(Self::map_err)?;
@@ -4101,25 +4893,33 @@ mod tests {
 
     /// Fault-injecting connector: cuts the real bidirectional SFTP pipe after a
     /// configured byte budget per attempt to prove multi-drop resume integrity.
-    struct FaultySftpConnector {
-        remote_root: PathBuf,
-        attempt_byte_caps: Vec<Option<usize>>,
-        attempt_idx: Arc<AtomicUsize>,
-        advertise_posix_rename: bool,
-        advertise_hash_file: bool,
-        advertise_handle_ops: bool,
-        limits_override: Option<(u64, u64)>,
-        posix_rename_calls: Arc<AtomicUsize>,
-        hash_file_calls: Arc<AtomicUsize>,
-        commit_handle_calls: Arc<AtomicUsize>,
-        remove_calls: Arc<AtomicUsize>,
-        fail_writes_with_failure: bool,
-        modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
-        on_attempt_start: Option<Box<dyn Fn(usize, &Path) + Send + Sync>>,
+    pub(crate) struct FaultySftpConnector {
+        pub(crate) remote_root: PathBuf,
+        pub(crate) attempt_byte_caps: Vec<Option<usize>>,
+        pub(crate) attempt_idx: Arc<AtomicUsize>,
+        pub(crate) advertise_posix_rename: bool,
+        pub(crate) advertise_hash_file: bool,
+        pub(crate) advertise_handle_ops: bool,
+        pub(crate) advertise_statvfs: bool,
+        pub(crate) advertise_deflate: bool,
+        pub(crate) limits_override: Option<(u64, u64)>,
+        pub(crate) statvfs_override: Option<(u64, u64, u64)>,
+        pub(crate) read_cap_per_call: Option<usize>,
+        pub(crate) posix_rename_calls: Arc<AtomicUsize>,
+        pub(crate) hash_file_calls: Arc<AtomicUsize>,
+        pub(crate) commit_handle_calls: Arc<AtomicUsize>,
+        pub(crate) remove_calls: Arc<AtomicUsize>,
+        pub(crate) deflate_calls: Arc<AtomicUsize>,
+        pub(crate) write_calls: Arc<AtomicUsize>,
+        pub(crate) fail_writes_with_failure: bool,
+        pub(crate) fail_writes_after: Option<usize>,
+        pub(crate) fail_symlink_op_unsupported: bool,
+        pub(crate) modes: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
+        pub(crate) on_attempt_start: Option<Box<dyn Fn(usize, &Path) + Send + Sync>>,
     }
 
     impl FaultySftpConnector {
-        fn new(remote_root: PathBuf, attempt_byte_caps: Vec<Option<usize>>) -> Self {
+        pub(crate) fn new(remote_root: PathBuf, attempt_byte_caps: Vec<Option<usize>>) -> Self {
             Self {
                 remote_root,
                 attempt_byte_caps,
@@ -4127,12 +4927,20 @@ mod tests {
                 advertise_posix_rename: true,
                 advertise_hash_file: true,
                 advertise_handle_ops: false,
+                advertise_statvfs: false,
+                advertise_deflate: false,
                 limits_override: None,
+                statvfs_override: None,
+                read_cap_per_call: None,
                 posix_rename_calls: Arc::new(AtomicUsize::new(0)),
                 hash_file_calls: Arc::new(AtomicUsize::new(0)),
                 commit_handle_calls: Arc::new(AtomicUsize::new(0)),
                 remove_calls: Arc::new(AtomicUsize::new(0)),
+                deflate_calls: Arc::new(AtomicUsize::new(0)),
+                write_calls: Arc::new(AtomicUsize::new(0)),
                 fail_writes_with_failure: false,
+                fail_writes_after: None,
+                fail_symlink_op_unsupported: false,
                 modes: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 on_attempt_start: None,
             }
@@ -4141,6 +4949,10 @@ mod tests {
 
     #[async_trait]
     impl SftpConnector for FaultySftpConnector {
+        fn target_scope(&self) -> &str {
+            self.remote_root.to_str().unwrap_or("default")
+        }
+
         async fn connect(&mut self) -> std::result::Result<ConnectedSftp, ConnectFailure> {
             let idx = self.attempt_idx.fetch_add(1, Ordering::SeqCst);
             if let Some(ref hook) = self.on_attempt_start {
@@ -4151,30 +4963,38 @@ mod tests {
             let (proxy_b, server_stream) = tokio::io::duplex(256 * 1024);
 
             let root = self.remote_root.clone();
-            let advertise = self.advertise_posix_rename;
-            let advertise_hash = self.advertise_hash_file;
-            let advertise_handle_ops = self.advertise_handle_ops;
-            let limits = self.limits_override;
+            let opts = TestSftpOptions {
+                advertise_posix_rename: self.advertise_posix_rename,
+                advertise_hash_file: self.advertise_hash_file,
+                advertise_handle_ops: self.advertise_handle_ops,
+                advertise_statvfs: self.advertise_statvfs,
+                advertise_deflate: self.advertise_deflate,
+                limits_override: self.limits_override,
+                statvfs_override: self.statvfs_override,
+                read_cap_per_call: self.read_cap_per_call,
+                fail_writes_with_failure: self.fail_writes_with_failure,
+                fail_writes_after: self.fail_writes_after,
+                fail_symlink_op_unsupported: self.fail_symlink_op_unsupported,
+            };
             let calls = self.posix_rename_calls.clone();
             let hash_calls = self.hash_file_calls.clone();
             let commit_calls = self.commit_handle_calls.clone();
             let remove_calls = self.remove_calls.clone();
-            let fail_writes = self.fail_writes_with_failure;
+            let deflate_calls = self.deflate_calls.clone();
+            let write_calls = self.write_calls.clone();
             let modes = self.modes.clone();
             tokio::spawn(async move {
                 russh_sftp::server::run(
                     server_stream,
                     TestSftpFs::new(
                         root,
-                        advertise,
-                        advertise_hash,
-                        advertise_handle_ops,
-                        limits,
+                        opts,
                         calls,
                         hash_calls,
                         commit_calls,
                         remove_calls,
-                        fail_writes,
+                        deflate_calls,
+                        write_calls,
                         modes,
                     ),
                 )
@@ -4756,5 +5576,790 @@ mod tests {
             "corrupt resume must truncate via fsetstat, never pathname remove"
         );
         assert_eq!(tokio::fs::read(remote_root.join("priv-out.bin")).await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn pipelined_short_reads_and_256k_limits_upload_and_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let src = tmp.path().join("big.bin");
+        let payload = make_pattern_bytes(600 * 1024 + 137, 19);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        tokio::fs::write(&src, &payload).await.unwrap();
+
+        let mut up_conn = FaultySftpConnector::new(
+            remote_root.clone(),
+            vec![Some(200 * 1024), None],
+        );
+        up_conn.limits_override = Some((256 * 1024, 256 * 1024));
+        up_conn.read_cap_per_call = Some(13_107);
+        let probe = up_conn.connect().await.unwrap();
+        assert_eq!(probe.sftp.max_read_len, 256 * 1024);
+        assert_eq!(probe.sftp.max_write_len, 256 * 1024);
+        let _ = probe.sftp.close_session();
+        up_conn.attempt_idx.store(0, Ordering::SeqCst);
+
+        let up_out = upload_with_connector(&mut up_conn, &src, "/big.bin", 3, true, &[10])
+            .await
+            .expect("256 KiB pipelined upload must resume cleanly");
+        assert_eq!(up_out.sha256_hex, expected_sha);
+
+        let dst = tmp.path().join("downloaded.bin");
+        let mut dn_conn = FaultySftpConnector::new(
+            remote_root.clone(),
+            vec![Some(190 * 1024), None],
+        );
+        dn_conn.limits_override = Some((256 * 1024, 256 * 1024));
+        dn_conn.read_cap_per_call = Some(13_107);
+        let dn_out = download_with_connector(&mut dn_conn, "/big.bin", &dst, 3, true, &[10])
+            .await
+            .expect("pipelined download with short reads must reassemble cleanly");
+        assert_eq!(dn_out.sha256_hex, expected_sha);
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn adaptive_compression_deflate_bypass_and_op_unsupported_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        // 1. Compressible file uses write-deflate & read-deflate.
+        let text_src = tmp.path().join("logs.txt");
+        let text_payload = vec![b'A'; 128 * 1024];
+        let text_sha = hex::encode(Sha256::digest(&text_payload));
+        tokio::fs::write(&text_src, &text_payload).await.unwrap();
+
+        let mut up_conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        up_conn.advertise_deflate = true;
+        let up_deflates = up_conn.deflate_calls.clone();
+        let sess = up_conn.connect().await.unwrap();
+        assert!(sess.sftp.has_write_deflate);
+        assert!(sess.sftp.has_read_deflate);
+
+        let mut up_state = UploadFileState {
+            scope: up_conn.target_scope().to_string(),
+            run_id: generate_run_id(),
+            local_src: text_src.clone(),
+            local_name: "logs.txt".into(),
+            total_size: text_payload.len() as u64,
+            initial_mtime: None,
+            local_atime: None,
+            local_mode: Some(0o644),
+            preserve: false,
+            compress: true,
+            verify: true,
+            concurrency: 8,
+            bw: None,
+            remote_dst_raw: "/logs.txt".into(),
+            initial_resumed_from: None,
+            active_remote_part: None,
+            active_remote_uid: None,
+            known_contiguous_offset: None,
+            computed_sha256: None,
+            resumed_from_journal: false,
+        };
+        let (up_bytes, up_sha) = upload_file_over_session(&sess.sftp, &mut up_state, None)
+            .await
+            .map_err(|e| match e {
+                TransferAttemptErr::Fatal(a) | TransferAttemptErr::Transient(a) => a,
+            })
+            .unwrap();
+        assert_eq!(up_bytes, text_payload.len() as u64);
+        assert_eq!(up_sha, text_sha);
+        assert!(
+            up_deflates.load(Ordering::SeqCst) > 0,
+            "compressible .txt upload must use write-deflate"
+        );
+
+        // Download with compress=true uses read-deflate.
+        let prev_deflates = up_deflates.load(Ordering::SeqCst);
+        let dn_dst = tmp.path().join("logs-dn.txt");
+        let dn_stage_dir = local_stage_dir_path(&dn_dst, "t1");
+        let dn_pinned = open_local_private_stage_dir_pinned(&dn_stage_dir).unwrap();
+        let dn_lock = LocalLockGuard::acquire(&local_lock_path("t1").unwrap()).unwrap();
+        let mut dn_state = DownloadFileState {
+            remote_src: "/logs.txt".into(),
+            local_dst: dn_dst.clone(),
+            local_stage_dir: dn_stage_dir.clone(),
+            pinned_stage: dn_pinned,
+            _local_lock: dn_lock,
+            preserve: false,
+            compress: true,
+            verify: true,
+            concurrency: 8,
+            bw: None,
+            initial_resumed_from: None,
+        };
+        let (dn_bytes, dn_sha) = download_file_over_session(&sess.sftp, &mut dn_state, None)
+            .await
+            .map_err(|e| match e {
+                TransferAttemptErr::Fatal(a) | TransferAttemptErr::Transient(a) => a,
+            })
+            .unwrap();
+        drop(dn_state);
+        let _ = tokio::fs::remove_dir(&dn_stage_dir).await;
+        assert_eq!(dn_bytes, text_payload.len() as u64);
+        assert_eq!(dn_sha, text_sha);
+        assert!(
+            up_deflates.load(Ordering::SeqCst) > prev_deflates,
+            "compressible .txt download must use read-deflate"
+        );
+
+        // 2. Already-compressed / ML weight extensions bypass deflate completely.
+        let bypass_before = up_deflates.load(Ordering::SeqCst);
+        for name in ["model.safetensors", "backup.tar.gz"] {
+            let p = tmp.path().join(name);
+            let data = vec![b'B'; 64 * 1024];
+            tokio::fs::write(&p, &data).await.unwrap();
+            let mut st = UploadFileState {
+                scope: up_conn.target_scope().to_string(),
+                run_id: generate_run_id(),
+                local_src: p,
+                local_name: name.into(),
+                total_size: data.len() as u64,
+                initial_mtime: None,
+                local_atime: None,
+                local_mode: Some(0o644),
+                preserve: false,
+                compress: true,
+                verify: false,
+                concurrency: 4,
+                bw: None,
+                remote_dst_raw: format!("/{name}"),
+                initial_resumed_from: None,
+                active_remote_part: None,
+                active_remote_uid: None,
+                known_contiguous_offset: None,
+                computed_sha256: None,
+                resumed_from_journal: false,
+            };
+            upload_file_over_session(&sess.sftp, &mut st, None)
+                .await
+                .map_err(|e| match e {
+                    TransferAttemptErr::Fatal(a) | TransferAttemptErr::Transient(a) => a,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            up_deflates.load(Ordering::SeqCst),
+            bypass_before,
+            ".safetensors and .tar.gz must bypass deflate"
+        );
+        let _ = sess.sftp.close_session();
+
+        // 3. Legacy server without deflate extensions falls back cleanly when compress=true.
+        let mut legacy = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        legacy.advertise_deflate = false;
+        let lsess = legacy.connect().await.unwrap();
+        assert!(!lsess.sftp.has_write_deflate);
+        let mut st = UploadFileState {
+            scope: legacy.target_scope().to_string(),
+            run_id: generate_run_id(),
+            local_src: text_src,
+            local_name: "logs.txt".into(),
+            total_size: text_payload.len() as u64,
+            initial_mtime: None,
+            local_atime: None,
+            local_mode: Some(0o644),
+            preserve: false,
+            compress: true,
+            verify: false,
+            concurrency: 4,
+            bw: None,
+            remote_dst_raw: "/logs-legacy.txt".into(),
+            initial_resumed_from: None,
+            active_remote_part: None,
+            active_remote_uid: None,
+            known_contiguous_offset: None,
+            computed_sha256: None,
+            resumed_from_journal: false,
+        };
+        let (lb, lsha) = upload_file_over_session(&lsess.sftp, &mut st, None)
+            .await
+            .map_err(|e| match e {
+                TransferAttemptErr::Fatal(a) | TransferAttemptErr::Transient(a) => a,
+            })
+            .unwrap();
+        assert_eq!(lb, text_payload.len() as u64);
+        assert_eq!(lsha, text_sha);
+        let _ = lsess.sftp.close_session();
+    }
+
+    #[tokio::test]
+    async fn statvfs_preflight_rejects_insufficient_remote_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let src = tmp.path().join("too-big.bin");
+        let payload = make_pattern_bytes(32 * 1024, 5);
+        tokio::fs::write(&src, &payload).await.unwrap();
+
+        let mut conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        conn.advertise_statvfs = true;
+        conn.statvfs_override = Some((4096, 100, 1)); // Only 4096 B free!
+        let sess = conn.connect().await.unwrap();
+        let mut st = UploadFileState {
+            scope: conn.target_scope().to_string(),
+            run_id: generate_run_id(),
+            local_src: src,
+            local_name: "too-big.bin".into(),
+            total_size: payload.len() as u64,
+            initial_mtime: None,
+            local_atime: None,
+            local_mode: Some(0o644),
+            preserve: false,
+            compress: false,
+            verify: false,
+            concurrency: 4,
+            bw: None,
+            remote_dst_raw: "/too-big.bin".into(),
+            initial_resumed_from: None,
+            active_remote_part: None,
+            active_remote_uid: None,
+            known_contiguous_offset: None,
+            computed_sha256: None,
+            resumed_from_journal: false,
+        };
+        let err = match upload_file_over_session(&sess.sftp, &mut st, None).await {
+            Err(TransferAttemptErr::Fatal(e)) => e,
+            other => panic!("expected fatal statvfs preflight error, got {other:?}"),
+        };
+        assert!(
+            err.to_string().contains("insufficient remote free space"),
+            "unexpected error: {err}"
+        );
+        assert!(!remote_root.join("too-big.bin").exists());
+        let _ = sess.sftp.close_session();
+    }
+
+    #[tokio::test]
+    async fn preserve_mode_and_timestamps_on_upload_and_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let src = tmp.path().join("script.sh");
+        let payload = b"#!/bin/sh\necho hi\n".to_vec();
+        tokio::fs::write(&src, &payload).await.unwrap();
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_456);
+        let atime = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+        let f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(atime)
+                .set_modified(mtime),
+        )
+        .unwrap();
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o751)).unwrap();
+        }
+
+        let mut conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        let sess = conn.connect().await.unwrap();
+        let mut up_state = UploadFileState {
+            scope: conn.target_scope().to_string(),
+            run_id: generate_run_id(),
+            local_src: src.clone(),
+            local_name: "script.sh".into(),
+            total_size: payload.len() as u64,
+            initial_mtime: Some(mtime),
+            local_atime: Some(atime),
+            local_mode: Some(0o751),
+            preserve: true,
+            compress: false,
+            verify: false,
+            concurrency: 4,
+            bw: None,
+            remote_dst_raw: "/script.sh".into(),
+            initial_resumed_from: None,
+            active_remote_part: None,
+            active_remote_uid: None,
+            known_contiguous_offset: None,
+            computed_sha256: None,
+            resumed_from_journal: false,
+        };
+        upload_file_over_session(&sess.sftp, &mut up_state, None)
+            .await
+            .map_err(|e| match e {
+                TransferAttemptErr::Fatal(a) | TransferAttemptErr::Transient(a) => a,
+            })
+            .unwrap();
+
+        let rmeta = std::fs::metadata(remote_root.join("script.sh")).unwrap();
+        assert_eq!(rmeta.modified().unwrap(), mtime);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(rmeta.permissions().mode() & 0o777, 0o751);
+        }
+
+        // Now download with preserve=true into a fresh local path.
+        let dn_dst = tmp.path().join("dn-script.sh");
+        let dn_stage = local_stage_dir_path(&dn_dst, "pres");
+        let dn_pinned = open_local_private_stage_dir_pinned(&dn_stage).unwrap();
+        let dn_lock = LocalLockGuard::acquire(&local_lock_path("pres").unwrap()).unwrap();
+        let mut dn_state = DownloadFileState {
+            remote_src: "/script.sh".into(),
+            local_dst: dn_dst.clone(),
+            local_stage_dir: dn_stage.clone(),
+            pinned_stage: dn_pinned,
+            _local_lock: dn_lock,
+            preserve: true,
+            compress: false,
+            verify: false,
+            concurrency: 4,
+            bw: None,
+            initial_resumed_from: None,
+        };
+        download_file_over_session(&sess.sftp, &mut dn_state, None)
+            .await
+            .map_err(|e| match e {
+                TransferAttemptErr::Fatal(a) | TransferAttemptErr::Transient(a) => a,
+            })
+            .unwrap();
+        drop(dn_state);
+        let _ = tokio::fs::remove_dir(&dn_stage).await;
+
+        let lmeta = std::fs::metadata(&dn_dst).unwrap();
+        assert_eq!(lmeta.modified().unwrap(), mtime);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(lmeta.permissions().mode() & 0o777, 0o751);
+        }
+        let _ = sess.sftp.close_session();
+    }
+
+    #[tokio::test]
+    async fn single_grant_jobs_4_multifile_upload_and_download_with_drop_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src_tree");
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(src_dir.join("sub")).await.unwrap();
+        tokio::fs::create_dir_all(remote_root.join("uploaded"))
+            .await
+            .unwrap();
+
+        let mut expected = Vec::new();
+        for i in 0..5 {
+            let rel = if i < 3 {
+                format!("f{i}.bin")
+            } else {
+                format!("sub/f{i}.bin")
+            };
+            let p = src_dir.join(&rel);
+            let data = make_pattern_bytes(48 * 1024 + i * 111, (i + 10) as u8);
+            tokio::fs::write(&p, &data).await.unwrap();
+            expected.push((rel, data));
+        }
+
+        // 1. Clean batch upload uses ONE single SFTP session/grant (`attempt_idx == 1`).
+        let args = CpCliArgs {
+            recursive: true,
+            jobs: 4,
+            quiet: true,
+            progress: ProgressMode::None,
+            ..Default::default()
+        };
+        let srcs = vec![cp::endpoint::Endpoint::Local {
+            path: src_dir.clone(),
+            raw: src_dir.to_string_lossy().into_owned(),
+        }];
+        let mut up_conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        cp::sync::run_local_to_remote_with_connector(
+            &args,
+            &mut up_conn,
+            &srcs,
+            "/uploaded/",
+            true,
+            &cp::filters::FilterSet::default(),
+            cp::walker::WalkOptions {
+                recursive: true,
+                copy_links: false,
+                preserve_links: false,
+                unsafe_links: false,
+                max_depth: None,
+            },
+            cp::sync::SyncPolicy {
+                sync: false,
+                update: false,
+                checksum: false,
+                ignore_existing: false,
+                modify_window: 1.0,
+            },
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            up_conn.attempt_idx.load(Ordering::SeqCst),
+            1,
+            "single-grant -j 4 upload must use only 1 SFTP connection"
+        );
+        for (rel, data) in &expected {
+            let landed = remote_root.join("uploaded/src_tree").join(rel);
+            assert_eq!(tokio::fs::read(&landed).await.unwrap(), *data);
+        }
+
+        // 2. Download directory with `-j 4` and simulated mid-batch drop recovers cleanly.
+        let dn_dir = tmp.path().join("dn_tree");
+        tokio::fs::create_dir_all(&dn_dir).await.unwrap();
+        let mut dn_conn = FaultySftpConnector::new(
+            remote_root.clone(),
+            vec![Some(110 * 1024), None],
+        );
+        let r_srcs = vec![cp::endpoint::Endpoint::Remote(
+            cp::endpoint::RemoteEndpoint {
+                user: None,
+                device: "box1".into(),
+                path: "/uploaded/src_tree".into(),
+                raw_path: "/uploaded/src_tree".into(),
+            },
+        )];
+        cp::sync::run_remote_to_local_with_connector(
+            &args,
+            &mut dn_conn,
+            &r_srcs,
+            &dn_dir,
+            true,
+            &cp::filters::FilterSet::default(),
+            cp::walker::WalkOptions {
+                recursive: true,
+                copy_links: false,
+                preserve_links: false,
+                unsafe_links: false,
+                max_depth: None,
+            },
+            cp::sync::SyncPolicy {
+                sync: false,
+                update: false,
+                checksum: false,
+                ignore_existing: false,
+                modify_window: 1.0,
+            },
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(dn_conn.attempt_idx.load(Ordering::SeqCst) >= 2);
+        for (rel, data) in &expected {
+            let landed = dn_dir.join("src_tree").join(rel);
+            assert_eq!(tokio::fs::read(&landed).await.unwrap(), *data);
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_local_disk_r2r_transfer_and_drop_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("devA");
+        let dst_root = tmp.path().join("devB");
+        tokio::fs::create_dir_all(&src_root).await.unwrap();
+        tokio::fs::create_dir_all(dst_root.join("out")).await.unwrap();
+
+        let payload = make_pattern_bytes(240 * 1024 + 55, 77);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        tokio::fs::write(src_root.join("ckpt.bin"), &payload)
+            .await
+            .unwrap();
+
+        let mut src_conn = FaultySftpConnector::new(src_root.clone(), vec![None, None]);
+        let mut dst_conn = FaultySftpConnector::new(dst_root.clone(), vec![Some(100 * 1024), None]);
+        dst_conn.advertise_handle_ops = true;
+
+        let out = cp::r2r::r2r_with_connectors(
+            &mut src_conn,
+            &mut dst_conn,
+            "/ckpt.bin",
+            "/out/ckpt.bin",
+            true,
+            false,
+            true,
+            8,
+            None,
+            4,
+            true,
+            &[10],
+        )
+        .await
+        .expect("r2r transfer must recover across mid-stream drop");
+
+        // Ensure `/out` exists first! Wait — if `/out` didn't exist, let's test `/ckpt-out.bin` too!
+        assert_eq!(out.sha256_hex, expected_sha);
+        assert_eq!(
+            tokio::fs::read(dst_root.join("out/ckpt.bin")).await.unwrap(),
+            payload
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_ops_ls_stat_tree_hash_mkdir_mv_rm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+
+        let mut conn = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        let sess = conn.connect().await.unwrap();
+
+        // mkdir -p
+        let mk = cp::remote_ops::mkdir_with_client(
+            &sess.sftp,
+            &["/a/b/c".into()],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mk.len(), 3);
+        assert!(remote_root.join("a/b/c").is_dir());
+
+        let data = b"hello-remote-ops".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&data));
+        tokio::fs::write(remote_root.join("a/b/file.txt"), &data)
+            .await
+            .unwrap();
+
+        // ls -r
+        let entries = cp::remote_ops::ls_with_client(
+            &sess.sftp,
+            &["/a".into()],
+            false,
+            true,
+            None,
+            &cp::filters::FilterSet::default(),
+        )
+        .await
+        .unwrap();
+        assert!(entries.iter().any(|e| e.path == "/a/b/file.txt"));
+
+        // stat --checksum
+        let stats = cp::remote_ops::stat_with_client(
+            &sess.sftp,
+            &["/a/b/file.txt".into()],
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats[0].size, Some(data.len() as u64));
+        assert_eq!(stats[0].sha256.as_deref(), Some(expected_sha.as_str()));
+
+        // tree
+        let trees = cp::remote_ops::tree_with_client(
+            &sess.sftp,
+            &["/a".into()],
+            false,
+            None,
+            &cp::filters::FilterSet::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(trees[0].name, "/a");
+        assert!(!trees[0].children.is_empty());
+
+        // hash
+        let hashes = cp::remote_ops::hash_with_client(
+            &sess.sftp,
+            &["/a/b/file.txt".into()],
+            false,
+            false,
+            &cp::filters::FilterSet::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hashes[0].sha256, expected_sha);
+
+        // mv
+        cp::remote_ops::mv_with_client(
+            &sess.sftp,
+            &["/a/b/file.txt".into()],
+            "/a/b/moved.txt",
+            false,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!remote_root.join("a/b/file.txt").exists());
+        assert!(remote_root.join("a/b/moved.txt").is_file());
+
+        // rm -n (dry-run leaves intact), then rm -r removes whole `/a`
+        cp::remote_ops::rm_with_client(&sess.sftp, &["/a".into()], false, true, true)
+            .await
+            .unwrap();
+        assert!(remote_root.join("a/b/moved.txt").exists());
+
+        cp::remote_ops::rm_with_client(&sess.sftp, &["/a".into()], false, true, false)
+            .await
+            .unwrap();
+        assert!(!remote_root.join("a").exists());
+        let _ = sess.sftp.close_session();
+    }
+
+    #[tokio::test]
+    async fn sync_incremental_checksum_dry_run_filters_glob_and_fail_closed_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&src_dir).await.unwrap();
+        tokio::fs::create_dir_all(remote_root.join("dst")).await.unwrap();
+
+        tokio::fs::write(src_dir.join("a.bin"), b"alpha-data").await.unwrap();
+        tokio::fs::write(src_dir.join("skip.tmp"), b"ignored").await.unwrap();
+        tokio::fs::write(src_dir.join("keep.tmp"), b"rescued").await.unwrap();
+
+        // Pre-populate destination with matching-size-different-bytes `a.bin` (same mtime)
+        // AND an extraneous `stale.bin`.
+        let stale = remote_root.join("dst/stale.bin");
+        tokio::fs::write(&stale, b"delete-me").await.unwrap();
+        let dst_a = remote_root.join("dst/a.bin");
+        tokio::fs::write(&dst_a, b"ALPHA-XXXX").await.unwrap();
+        let same_t = std::fs::metadata(src_dir.join("a.bin")).unwrap().modified().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dst_a)
+            .unwrap()
+            .set_modified(same_t)
+            .unwrap();
+
+        let filters = cp::filters::FilterSet::new(vec!["keep.tmp".into()], vec!["*.tmp".into()]);
+        let srcs = vec![cp::endpoint::Endpoint::Local {
+            path: src_dir.clone(),
+            raw: src_dir.to_string_lossy().into_owned(),
+        }];
+
+        // 1. Dry-run leaves destination untouched!
+        let mut dry_args = CpCliArgs {
+            recursive: true,
+            sync: true,
+            checksum: true,
+            delete: true,
+            dry_run: true,
+            quiet: true,
+            progress: ProgressMode::None,
+            ..Default::default()
+        };
+        let mut conn = FaultySftpConnector::new(remote_root.clone(), vec![None, None, None]);
+        cp::sync::run_local_to_remote_with_connector(
+            &dry_args,
+            &mut conn,
+            &srcs,
+            "/dst",
+            false,
+            &filters,
+            cp::walker::WalkOptions {
+                recursive: true,
+                copy_links: false,
+                preserve_links: false,
+                unsafe_links: false,
+                max_depth: None,
+            },
+            cp::sync::SyncPolicy {
+                sync: true,
+                update: false,
+                checksum: true,
+                ignore_existing: false,
+                modify_window: 1.0,
+            },
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&dst_a).await.unwrap(), b"ALPHA-XXXX");
+        assert!(stale.exists());
+
+        // 2. Real `--sync --checksum --delete`: updates same-size-same-mtime `a.bin`
+        //    via SHA-256 comparison, skips `skip.tmp`, rescues `keep.tmp`, deletes `stale.bin`.
+        dry_args.dry_run = false;
+        cp::sync::run_local_to_remote_with_connector(
+            &dry_args,
+            &mut conn,
+            &srcs,
+            "/dst",
+            false,
+            &filters,
+            cp::walker::WalkOptions {
+                recursive: true,
+                copy_links: false,
+                preserve_links: false,
+                unsafe_links: false,
+                max_depth: None,
+            },
+            cp::sync::SyncPolicy {
+                sync: true,
+                update: false,
+                checksum: true,
+                ignore_existing: false,
+                modify_window: 1.0,
+            },
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&dst_a).await.unwrap(), b"alpha-data");
+        assert!(remote_root.join("dst/keep.tmp").is_file());
+        assert!(!remote_root.join("dst/skip.tmp").exists());
+        assert!(!stale.exists(), "--delete must remove extraneous destination files after sync");
+
+        // 3. Remote glob download (`/dst/*.bin`) downloads only `a.bin`!
+        let glob_dst = tmp.path().join("glob_out");
+        tokio::fs::create_dir_all(&glob_dst).await.unwrap();
+        let glob_args = CpCliArgs {
+            quiet: true,
+            progress: ProgressMode::None,
+            ..Default::default()
+        };
+        let r_glob = vec![cp::endpoint::Endpoint::Remote(
+            cp::endpoint::RemoteEndpoint {
+                user: None,
+                device: "box".into(),
+                path: "/dst/*.bin".into(),
+                raw_path: "/dst/*.bin".into(),
+            },
+        )];
+        cp::sync::run_remote_to_local_with_connector(
+            &glob_args,
+            &mut conn,
+            &r_glob,
+            &glob_dst,
+            true,
+            &cp::filters::FilterSet::default(),
+            cp::walker::WalkOptions {
+                recursive: false,
+                copy_links: false,
+                preserve_links: false,
+                unsafe_links: false,
+                max_depth: None,
+            },
+            cp::sync::SyncPolicy {
+                sync: false,
+                update: false,
+                checksum: false,
+                ignore_existing: false,
+                modify_window: 1.0,
+            },
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(glob_dst.join("a.bin")).await.unwrap(), b"alpha-data");
+        assert!(!glob_dst.join("keep.tmp").exists());
     }
 }

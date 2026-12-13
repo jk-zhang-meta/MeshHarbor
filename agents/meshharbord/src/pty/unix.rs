@@ -451,6 +451,23 @@ impl PtyProcess {
         self.hard_kill = true;
     }
 
+    /// Signal the foreground / session process group on this still-unreaped PTY.
+    pub fn signal_group(&self, sig: libc::c_int) -> io::Result<()> {
+        if self.pgid <= 0 || self.child.id().is_none() {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        let target_pgid = if sig == libc::SIGINT {
+            let fg = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+            if fg > 0 { fg } else { self.pgid }
+        } else {
+            self.pgid
+        };
+        if unsafe { libc::killpg(target_pgid, sig) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Signal the whole process group, not just the shell.
     ///
     /// The shell is a session leader with children of its own; killing only it
@@ -512,18 +529,14 @@ impl PtyHandle {
         Ok(())
     }
 
-    /// Tell the terminal its new geometry.
-    ///
-    /// This is what makes a resized client window reflow rather than keep
-    /// drawing at the old size; the kernel also sends SIGWINCH to the
-    /// foreground group, which is how applications learn to redraw.
-    pub fn resize(&self, size: WinSize) -> io::Result<()> {
+    /// Tell the terminal its new geometry (including pixel dimensions when known).
+    pub fn resize_with_pixels(&self, size: WinSize, xpixel: u16, ypixel: u16) -> io::Result<()> {
         let size = size.sane();
         let ws = libc::winsize {
             ws_row: size.rows,
             ws_col: size.cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+            ws_xpixel: xpixel,
+            ws_ypixel: ypixel,
         };
         // SAFETY: a well-formed winsize for an fd this struct owns.
         let rc = unsafe {
@@ -537,6 +550,15 @@ impl PtyHandle {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Tell the terminal its new geometry.
+    ///
+    /// This is what makes a resized client window reflow rather than keep
+    /// drawing at the old size; the kernel also sends SIGWINCH to the
+    /// foreground group, which is how applications learn to redraw.
+    pub fn resize(&self, size: WinSize) -> io::Result<()> {
+        self.resize_with_pixels(size, 0, 0)
     }
 }
 

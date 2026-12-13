@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use crossterm::terminal;
 use meshharbor_node_core::pty_resume::{
-    MAX_C2S_QUEUE_BYTES, MAX_DATA_CHUNK, NoticeKind, RefuseReason, STREAM_STDIN, STREAM_STDOUT,
-    SUBSYSTEM_NAME, SessionMode,
+    MAX_C2S_QUEUE_BYTES, MAX_DATA_CHUNK, NoticeKind, RefuseReason, ReplayKind, STREAM_STDIN,
+    STREAM_STDOUT, SUBSYSTEM_NAME, SessionId, SessionMode,
     frame::{AttachFrame, AttachedFrame, FrameDecoder, OpenFrame, WireFrame},
     now_unix_ms,
     proof::{compute_client_proof, verify_server_proof},
@@ -26,12 +26,16 @@ use meshharbor_node_core::pty_resume::{
 };
 use rand::RngCore;
 use russh::keys::ssh_key::{PrivateKey, PublicKey};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::ResumeForwardSpec;
 use super::escape::{FilterAction, InputFilter};
-use super::overlay::{OverlayReason, prefers_zh, render_banner_ansi, restore_title_ansi};
+use super::overlay::{
+    OscTitleTracker, OverlayReason, prefers_zh, render_banner_ansi_with_state,
+    restore_title_ansi_preserving,
+};
 use super::store::{self, StoredSession};
 
 const SSH_USER: &str = "meshharbor";
@@ -45,6 +49,8 @@ const DIAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONSECUTIVE_AUTH_REJECTS: u32 = 3;
 const FAST_CADENCE_MAX_ATTEMPTS: usize = 30;
 const BACKOFF_MS: &[u64] = &[0, 250, 500, 1000, 2000, 4000, 5000];
+const STDOUT_ACK_BATCH_BYTES: u64 = 256 * 1024;
+const STDOUT_ACK_BATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Escape sequence emitted on exit/detach to reset mouse tracking, bracketed
 /// paste, alternate screen, cursor visibility, and SGR attributes so a TUI
@@ -56,9 +62,119 @@ const TERMINAL_RESET_SEQ: &[u8] =
 trait OverlayStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> OverlayStream for T {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveRemoteForward {
+    raw_bind_addr: String,
+    canonical_bind_addr: String,
+    assigned_port: u32,
+    target_host: String,
+    target_port: u16,
+}
+
+fn canonicalize_forward_bind_addr(addr: &str) -> String {
+    let trimmed = addr
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(addr.trim());
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "0.0.0.0" {
+        return "0.0.0.0".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return "localhost".to_string();
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn is_wildcard_bind(canon: &str) -> bool {
+    canon == "0.0.0.0" || canon == "::"
+}
+
+fn is_loopback_bind(canon: &str) -> bool {
+    matches!(canon, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn match_remote_forward_target(
+    active: &[ActiveRemoteForward],
+    connected_address: &str,
+    connected_port: u32,
+) -> Option<(String, u16)> {
+    let conn_canon = canonicalize_forward_bind_addr(connected_address);
+    // 1. Exact canonical `(bind_addr, assigned_port)` match.
+    if let Some(found) = active
+        .iter()
+        .find(|f| f.assigned_port == connected_port && f.canonical_bind_addr == conn_canon)
+    {
+        return Some((found.target_host.clone(), found.target_port));
+    }
+    // 2. Loopback alias match (`localhost` <-> `127.0.0.1` / `::1`).
+    if is_loopback_bind(&conn_canon)
+        && let Some(found) = active.iter().find(|f| {
+            f.assigned_port == connected_port
+                && ((f.canonical_bind_addr == "localhost"
+                    && matches!(conn_canon.as_str(), "127.0.0.1" | "::1"))
+                    || (conn_canon == "localhost"
+                        && matches!(f.canonical_bind_addr.as_str(), "127.0.0.1" | "::1")))
+        })
+    {
+        return Some((found.target_host.clone(), found.target_port));
+    }
+    // 3. Wildcard listener match (`""` / `"*"` / `"0.0.0.0"` / `"::"` bound on `assigned_port`).
+    active
+        .iter()
+        .find(|f| f.assigned_port == connected_port && is_wildcard_bind(&f.canonical_bind_addr))
+        .map(|f| (f.target_host.clone(), f.target_port))
+}
+
+struct ActiveForwardControl {
+    handle: tokio::sync::RwLock<Option<Arc<russh::client::Handle<PinnedHostKey>>>>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    remote_forwards: Arc<std::sync::RwLock<Vec<ActiveRemoteForward>>>,
+    paused_notified: AtomicBool,
+}
+
+impl ActiveForwardControl {
+    fn new(
+        handle: Arc<russh::client::Handle<PinnedHostKey>>,
+        remote_forwards: Arc<std::sync::RwLock<Vec<ActiveRemoteForward>>>,
+    ) -> Arc<Self> {
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
+            handle: tokio::sync::RwLock::new(Some(handle)),
+            cancel_tx,
+            remote_forwards,
+            paused_notified: AtomicBool::new(false),
+        })
+    }
+
+    async fn pause(&self) {
+        *self.handle.write().await = None;
+        if let Ok(mut guard) = self.remote_forwards.write() {
+            guard.clear();
+        }
+        let _ = self.cancel_tx.send(true);
+    }
+}
+
+async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 struct PinnedHostKey {
     expected: PublicKey,
     mismatch: Arc<AtomicBool>,
+    allow_agent_forward: bool,
+    remote_forwards: Arc<std::sync::RwLock<Vec<ActiveRemoteForward>>>,
 }
 
 impl russh::client::Handler for PinnedHostKey {
@@ -71,20 +187,98 @@ impl russh::client::Handler for PinnedHostKey {
         }
         Ok(ok)
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = self
+            .remote_forwards
+            .read()
+            .ok()
+            .and_then(|active| match_remote_forward_target(&active, connected_address, connected_port));
+        let Some((target_host, target_port)) = target else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        match tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await {
+            Ok(mut tcp) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut ssh_stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut tcp).await;
+                });
+            }
+            Err(_) => {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.allow_agent_forward {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            if let Some(sock_path) = std::env::var_os("SSH_AUTH_SOCK")
+                && let Ok(mut sock) = tokio::net::UnixStream::connect(&sock_path).await
+            {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut ssh_stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut sock).await;
+                });
+                return Ok(());
+            }
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = channel;
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+        }
+        Ok(())
+    }
 }
 
-/// RAII terminal raw-mode guard restoring the local TTY on every exit path.
+/// RAII terminal raw-mode guard restoring the local TTY on every exit path
+/// while preserving any custom `OSC 2` window title.
 struct RawModeGuard {
     active: bool,
-    device: String,
+    tracked_title: Arc<std::sync::Mutex<Option<String>>>,
+    title_pushed: Arc<AtomicBool>,
 }
 
 impl RawModeGuard {
-    fn enter(device: &str) -> Self {
+    fn enter(
+        tracked_title: Arc<std::sync::Mutex<Option<String>>>,
+        title_pushed: Arc<AtomicBool>,
+    ) -> Self {
         let active = terminal::enable_raw_mode().is_ok();
         Self {
             active,
-            device: device.to_string(),
+            tracked_title,
+            title_pushed,
         }
     }
 
@@ -94,7 +288,12 @@ impl RawModeGuard {
             let _ = terminal::disable_raw_mode();
             let mut out = std::io::stdout();
             let _ = out.write_all(TERMINAL_RESET_SEQ);
-            let _ = out.write_all(&restore_title_ansi(&self.device));
+            let tracked = self.tracked_title.lock().ok().and_then(|g| g.clone());
+            let pushed = self.title_pushed.swap(false, Ordering::SeqCst);
+            let title_seq = restore_title_ansi_preserving(tracked.as_deref(), pushed);
+            if !title_seq.is_empty() {
+                let _ = out.write_all(&title_seq);
+            }
             let _ = out.flush();
         }
     }
@@ -141,10 +340,11 @@ enum AttachError {
 }
 
 type AttachSuccess = (
-    russh::client::Handle<PinnedHostKey>,
+    Arc<russh::client::Handle<PinnedHostKey>>,
     russh::Channel<russh::client::Msg>,
     FrameDecoder,
     AttachedFrame,
+    bool,
 );
 type AttachResult = std::result::Result<AttachSuccess, AttachError>;
 
@@ -233,12 +433,15 @@ fn spawn_classic_keepalive<H: russh::client::Handler + 'static>(
 }
 
 /// Establish an authenticated `russh` session with pinned host-key verification.
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_auth(
     address: &str,
     port: u16,
     socks_port: Option<u16>,
     expected_host_key: &PublicKey,
     session_key: &PrivateKey,
+    allow_agent_forward: bool,
+    remote_forwards: Arc<std::sync::RwLock<Vec<ActiveRemoteForward>>>,
     timeout: Duration,
 ) -> std::result::Result<russh::client::Handle<PinnedHostKey>, ConnectError> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -249,6 +452,8 @@ async fn connect_and_auth(
     let handler = PinnedHostKey {
         expected: expected_host_key.clone(),
         mismatch: mismatch.clone(),
+        allow_agent_forward,
+        remote_forwards,
     };
     let config = Arc::new(ssh_client_config());
     let rem = || {
@@ -302,33 +507,315 @@ async fn connect_and_auth(
     Ok(handle)
 }
 
-/// Decide whether a `WireFrame::Refused` received during initial `Open` should
-/// fall back seamlessly to a classic shell on the same authenticated connection
-/// (never bypassing explicit operator consent denial).
-fn open_refusal_allows_classic_fallback(reason: &RefuseReason) -> bool {
+/// Explicit classification of an `Open` attempt over `meshharbor-pty@v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenOutcome {
+    Unsupported,
+    RejectedBeforeSpawn(RefuseReason),
+    Started(SessionId),
+    OutcomeUnknown(String),
+    DeniedOrRevoked(RefuseReason),
+}
+
+/// Classify a `WireFrame::Refused` received after sending `WireFrame::Open`.
+/// Never classifies `Internal` or post-spawn revocations as safe fallback.
+pub(crate) fn classify_open_refusal(reason: &RefuseReason) -> OpenOutcome {
     match reason {
-        RefuseReason::Busy { .. } | RefuseReason::Internal { .. } => true,
+        RefuseReason::UnsupportedProto { .. } => OpenOutcome::Unsupported,
+        RefuseReason::Internal { detail } => OpenOutcome::OutcomeUnknown(detail.clone()),
+        RefuseReason::Revoked { .. }
+        | RefuseReason::BadProof
+        | RefuseReason::Expired
+        | RefuseReason::Ended { .. }
+        | RefuseReason::UnknownSession => OpenOutcome::DeniedOrRevoked(reason.clone()),
+        RefuseReason::Busy { .. } => OpenOutcome::RejectedBeforeSpawn(reason.clone()),
         RefuseReason::Policy { detail } => {
             let lower = detail.to_ascii_lowercase();
             let is_consent_or_exec_deny = lower.contains("denied")
                 || lower.contains("declined")
                 || lower.contains("consent")
                 || lower.contains("ssh_max_privilege")
-                || lower.contains("ssh_account_mode");
-            !is_consent_or_exec_deny
+                || lower.contains("ssh_account_mode")
+                || lower.contains("revoked");
+            let is_pre_spawn_unsupported = !is_consent_or_exec_deny
                 && (lower.contains("disabled")
                     || lower.contains("not allow")
                     || lower.contains("not permit")
                     || lower.contains("not support")
-                    || lower.contains("unavailable"))
+                    || lower.contains("unavailable")
+                    || lower.contains("interactive pty"));
+            if is_pre_spawn_unsupported {
+                OpenOutcome::RejectedBeforeSpawn(reason.clone())
+            } else {
+                OpenOutcome::DeniedOrRevoked(reason.clone())
+            }
         }
-        _ => false,
+    }
+}
+
+/// Only `Unsupported` and pre-spawn feature-disabled `RejectedBeforeSpawn`
+/// may fall back cleanly to classic SSH on the same authenticated connection.
+/// `OutcomeUnknown` (`Internal` or transport drop after `Open`) and `DeniedOrRevoked`
+/// MUST NEVER fall back to classic SSH because that risks duplicate command execution.
+pub(crate) fn open_outcome_allows_classic_fallback(outcome: &OpenOutcome) -> bool {
+    matches!(
+        outcome,
+        OpenOutcome::Unsupported | OpenOutcome::RejectedBeforeSpawn(_)
+    )
+}
+
+async fn setup_remote_forwards(
+    handle: &russh::client::Handle<PinnedHostKey>,
+    forwards: &[ResumeForwardSpec],
+    remote_forwards_slot: &Arc<std::sync::RwLock<Vec<ActiveRemoteForward>>>,
+) -> Result<Vec<ActiveRemoteForward>> {
+    let mut established: Vec<ActiveRemoteForward> = Vec::new();
+    for spec in forwards {
+        if let ResumeForwardSpec::Remote {
+            bind_addr,
+            bind_port,
+            target_host,
+            target_port,
+        } = spec
+        {
+            let req_port = u32::from(*bind_port);
+            let returned_port = match handle.tcpip_forward(bind_addr, req_port).await {
+                Ok(p) => p,
+                Err(e) => {
+                    for prev in &established {
+                        let _ = handle
+                            .cancel_tcpip_forward(&prev.raw_bind_addr, prev.assigned_port)
+                            .await;
+                    }
+                    bail!(
+                        "remote forward {bind_addr}:{bind_port} -> {target_host}:{target_port} failed: {e}"
+                    );
+                }
+            };
+            let assigned_port = if *bind_port == 0 {
+                if returned_port == 0 {
+                    for prev in &established {
+                        let _ = handle
+                            .cancel_tcpip_forward(&prev.raw_bind_addr, prev.assigned_port)
+                            .await;
+                    }
+                    bail!(
+                        "remote forward {bind_addr}:0 -> {target_host}:{target_port}: server returned port 0"
+                    );
+                }
+                returned_port
+            } else if returned_port != 0 {
+                returned_port
+            } else {
+                req_port
+            };
+            established.push(ActiveRemoteForward {
+                raw_bind_addr: bind_addr.clone(),
+                canonical_bind_addr: canonicalize_forward_bind_addr(bind_addr),
+                assigned_port,
+                target_host: target_host.clone(),
+                target_port: *target_port,
+            });
+        }
+    }
+    if let Ok(mut guard) = remote_forwards_slot.write() {
+        *guard = established.clone();
+    }
+    Ok(established)
+}
+
+async fn start_local_forward_listeners(
+    ctrl: Arc<ActiveForwardControl>,
+    forwards: &[ResumeForwardSpec],
+) -> Result<Vec<JoinHandle<()>>> {
+    let mut tasks = Vec::new();
+    for spec in forwards {
+        match spec {
+            ResumeForwardSpec::Local {
+                bind_addr,
+                bind_port,
+                target_host,
+                target_port,
+            } => {
+                let listener = tokio::net::TcpListener::bind((bind_addr.as_str(), *bind_port))
+                    .await
+                    .with_context(|| format!("binding local forward {bind_addr}:{bind_port}"))?;
+                let ctrl_task = ctrl.clone();
+                let mut cancel_rx = ctrl.cancel_tx.subscribe();
+                let target_host = target_host.clone();
+                let target_port = *target_port;
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = wait_cancelled(&mut cancel_rx) => None,
+                            res = listener.accept() => res.ok(),
+                        };
+                        let Some((mut tcp, peer)) = accepted else {
+                            break;
+                        };
+                        let Some(h) = ctrl_task.handle.read().await.clone() else {
+                            tracing::warn!(
+                                %target_host,
+                                target_port,
+                                "local forward connection rejected: forwarding paused on resume-only reconnect"
+                            );
+                            let _ = tcp.shutdown().await;
+                            continue;
+                        };
+                        let th = target_host.clone();
+                        tokio::spawn(async move {
+                            if let Ok(ch) = h
+                                .channel_open_direct_tcpip(
+                                    th,
+                                    u32::from(target_port),
+                                    peer.ip().to_string(),
+                                    u32::from(peer.port()),
+                                )
+                                .await
+                            {
+                                let mut ssh_stream = ch.into_stream();
+                                let _ =
+                                    tokio::io::copy_bidirectional(&mut tcp, &mut ssh_stream)
+                                        .await;
+                            }
+                        });
+                    }
+                }));
+            }
+            ResumeForwardSpec::Dynamic {
+                bind_addr,
+                bind_port,
+            } => {
+                let listener = tokio::net::TcpListener::bind((bind_addr.as_str(), *bind_port))
+                    .await
+                    .with_context(|| {
+                        format!("binding SOCKS5 dynamic forward {bind_addr}:{bind_port}")
+                    })?;
+                let ctrl_task = ctrl.clone();
+                let mut cancel_rx = ctrl.cancel_tx.subscribe();
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = wait_cancelled(&mut cancel_rx) => None,
+                            res = listener.accept() => res.ok(),
+                        };
+                        let Some((mut tcp, peer)) = accepted else {
+                            break;
+                        };
+                        let Some(h) = ctrl_task.handle.read().await.clone() else {
+                            tracing::warn!(
+                                "SOCKS5 forward connection rejected: forwarding paused on resume-only reconnect"
+                            );
+                            let _ = tcp.shutdown().await;
+                            continue;
+                        };
+                        tokio::spawn(async move {
+                            let _ = handle_socks5_dynamic(tcp, peer, h).await;
+                        });
+                    }
+                }));
+            }
+            ResumeForwardSpec::Remote { .. } | ResumeForwardSpec::AgentForward => {}
+        }
+    }
+    Ok(tasks)
+}
+
+async fn handle_socks5_dynamic(
+    mut tcp: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    handle: Arc<russh::client::Handle<PinnedHostKey>>,
+) -> Result<()> {
+    let mut hdr = [0u8; 2];
+    tcp.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 {
+        bail!("unsupported SOCKS version {}", hdr[0]);
+    }
+    let mut methods = vec![0u8; usize::from(hdr[1])];
+    tcp.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        let _ = tcp.write_all(&[0x05, 0xff]).await;
+        bail!("SOCKS5 client does not accept no-auth");
+    }
+    tcp.write_all(&[0x05, 0x00]).await?;
+
+    let mut req = [0u8; 4];
+    tcp.read_exact(&mut req).await?;
+    if req[0] != 0x05 || req[1] != 0x01 {
+        let _ = tcp
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        bail!("unsupported SOCKS5 command {}", req[1]);
+    }
+    let host = match req[3] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            tcp.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            tcp.read_exact(&mut len).await?;
+            let mut name = vec![0u8; usize::from(len[0])];
+            tcp.read_exact(&mut name).await?;
+            String::from_utf8(name)?
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            tcp.read_exact(&mut ip).await?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
+        _ => {
+            let _ = tcp
+                .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            bail!("unsupported SOCKS5 address type {}", req[3]);
+        }
+    };
+    let mut port_be = [0u8; 2];
+    tcp.read_exact(&mut port_be).await?;
+    let port = u16::from_be_bytes(port_be);
+
+    match handle
+        .channel_open_direct_tcpip(
+            host,
+            u32::from(port),
+            peer.ip().to_string(),
+            u32::from(peer.port()),
+        )
+        .await
+    {
+        Ok(ch) => {
+            tcp.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
+            let mut ssh_stream = ch.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh_stream).await;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = tcp
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            Err(e.into())
+        }
     }
 }
 
 /// Run a fresh interactive resumable session (with seamless classic fallback on
 /// older targets or non-resumable grants on the exact same authenticated connection!).
 pub async fn run_open(params: OpenParams) -> Result<i32> {
+    run_open_with_forwards(params, Vec::new(), None, None, None).await
+}
+
+/// Run a fresh interactive resumable session alongside optional `-L`/`-R`/`-D`/`-A`
+/// forwarding tunnels on the shared `russh` session handle.
+pub async fn run_open_with_forwards(
+    params: OpenParams,
+    forwards: Vec<ResumeForwardSpec>,
+    tenant_id: Option<String>,
+    user_id: Option<String>,
+    agent_id: Option<String>,
+) -> Result<i32> {
     let expected_host_key = PublicKey::from_openssh(params.host_pubkey.trim())
         .context("parsing target SSH host public key")?;
     let host_key_fp = expected_host_key
@@ -340,18 +827,70 @@ pub async fn run_open(params: OpenParams) -> Result<i32> {
         .fingerprint(ssh_key::HashAlg::Sha256)
         .to_string();
 
-    let handle = connect_and_auth(
-        &params.address,
-        params.port,
-        params.socks_port,
-        &expected_host_key,
-        &params.session_key,
-        Duration::from_secs(15),
+    let remote_forwards = Arc::new(std::sync::RwLock::new(Vec::new()));
+    let allow_agent_forward = forwards
+        .iter()
+        .any(|f| matches!(f, ResumeForwardSpec::AgentForward));
+    let handle = Arc::new(
+        connect_and_auth(
+            &params.address,
+            params.port,
+            params.socks_port,
+            &expected_host_key,
+            &params.session_key,
+            allow_agent_forward,
+            remote_forwards.clone(),
+            Duration::from_secs(15),
+        )
+        .await
+        .map_err(ConnectError::into_anyhow)?,
+    );
+
+    let forward_control = ActiveForwardControl::new(handle.clone(), remote_forwards);
+    let forward_tasks =
+        start_local_forward_listeners(forward_control.clone(), &forwards).await?;
+    let established_remote = match setup_remote_forwards(
+        &handle,
+        &forwards,
+        &forward_control.remote_forwards,
     )
     .await
-    .map_err(ConnectError::into_anyhow)?;
+    {
+        Ok(list) => list,
+        Err(e) => {
+            forward_control.pause().await;
+            for t in forward_tasks {
+                t.abort();
+            }
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await;
+            return Err(e);
+        }
+    };
+    for rf in &established_remote {
+        if forwards.iter().any(|spec| {
+            matches!(
+                spec,
+                ResumeForwardSpec::Remote {
+                    bind_port: 0,
+                    target_host,
+                    target_port,
+                    ..
+                } if target_host == &rf.target_host && *target_port == rf.target_port
+            )
+        }) {
+            let _ = std::io::stderr().write_all(
+                format!(
+                    "\x1b[2mAllocated port {} on {} for remote forward to {}:{}\x1b[0m\r\n",
+                    rf.assigned_port, rf.canonical_bind_addr, rf.target_host, rf.target_port
+                )
+                .as_bytes(),
+            );
+        }
+    }
 
-    let (cols, rows) = current_tty_size();
+    let (cols, rows, xpixel, ypixel) = current_tty_size_with_pixels();
     let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
     let env_vars = collect_local_env();
 
@@ -359,14 +898,35 @@ pub async fn run_open(params: OpenParams) -> Result<i32> {
     // service port, offline P2P grant, or policy disabled), skip subsystem
     // negotiation and open a classic interactive shell directly on this handle.
     if !params.resume_allowed {
-        return run_classic_fallback(handle, &params.device, &term, cols, rows, params.command)
-            .await;
+        let rc = run_classic_fallback(
+            handle,
+            &params.device,
+            &term,
+            cols,
+            rows,
+            xpixel,
+            ypixel,
+            params.command,
+            &forwards,
+        )
+        .await;
+        forward_control.pause().await;
+        for t in forward_tasks {
+            t.abort();
+        }
+        return rc;
     }
 
     let mut channel = handle
         .channel_open_session()
         .await
         .context("opening SSH session channel")?;
+    if forwards
+        .iter()
+        .any(|f| matches!(f, ResumeForwardSpec::AgentForward))
+    {
+        let _ = channel.agent_forward(false).await;
+    }
 
     // Attempt FR-141 `meshharbor-pty@v1` subsystem first.
     let subsystem_ok = match channel.request_subsystem(true, SUBSYSTEM_NAME).await {
@@ -384,20 +944,38 @@ pub async fn run_open(params: OpenParams) -> Result<i32> {
             "meshharbor: target did not accept resumable SSH; falling back to classic interactive shell.\r\n"
         };
         let _ = std::io::stderr().write_all(format!("\x1b[2m{notice}\x1b[0m").as_bytes());
-        return run_classic_fallback(handle, &params.device, &term, cols, rows, params.command)
-            .await;
+        let rc = run_classic_fallback(
+            handle,
+            &params.device,
+            &term,
+            cols,
+            rows,
+            xpixel,
+            ypixel,
+            params.command,
+            &forwards,
+        )
+        .await;
+        forward_control.pause().await;
+        for t in forward_tasks {
+            t.abort();
+        }
+        return rc;
     }
 
     // Read server `Hello`.
     let mut decoder = FrameDecoder::new();
-    let _hello =
+    let hello =
         match read_wire_from_channel(&mut channel, &mut decoder, Duration::from_secs(10)).await? {
             Some(WireFrame::Hello(h)) => h,
             other => bail!("unexpected initial frame from target: {other:?}"),
         };
+    let server_supports_resize_px = hello.caps.iter().any(|c| c == "resize_px");
 
-    // Send `Open`.
-    send_wire_to_channel(
+    // Send idempotent `Open` with fresh `open_request_id` so retries or drops
+    // never execute `<cmd>` twice.
+    let open_request_id = SessionId::generate();
+    if let Err(e) = send_wire_to_channel(
         &channel,
         &WireFrame::Open(OpenFrame {
             mode: SessionMode::Pty,
@@ -406,39 +984,95 @@ pub async fn run_open(params: OpenParams) -> Result<i32> {
             rows,
             command: params.command.clone(),
             env: env_vars,
+            open_request_id: Some(open_request_id),
+            xpixel,
+            ypixel,
         }),
     )
-    .await?;
+    .await
+    {
+        forward_control.pause().await;
+        for t in forward_tasks {
+            t.abort();
+        }
+        bail!("failed sending Open request (open outcome unknown — refusing duplicate classic fallback): {e}");
+    }
 
     // Wait for `Opened` (allows up to 35 s if target prompts operator consent).
     let opened = match read_wire_from_channel(&mut channel, &mut decoder, Duration::from_secs(35))
-        .await?
+        .await
     {
-        Some(WireFrame::Opened(o)) => o,
-        Some(WireFrame::Refused(reason)) if open_refusal_allows_classic_fallback(&reason) => {
-            let zh = prefers_zh();
-            let why = format_refuse(&reason, zh);
-            let msg = if zh {
-                format!(
-                    "\x1b[2mmeshharbor: 无法启动断线恢复会话（{why}），已回退为经典交互会话。\x1b[0m\r\n"
+        Ok(Some(WireFrame::Opened(o))) => o,
+        Ok(Some(WireFrame::Refused(reason))) => {
+            let outcome = classify_open_refusal(&reason);
+            if open_outcome_allows_classic_fallback(&outcome) {
+                let zh = prefers_zh();
+                let why = format_refuse(&reason, zh);
+                let msg = if zh {
+                    format!(
+                        "\x1b[2mmeshharbor: 无法启动断线恢复会话（{why}），已回退为经典交互会话。\x1b[0m\r\n"
+                    )
+                } else {
+                    format!(
+                        "\x1b[2mmeshharbor: resumable session unavailable ({why}); falling back to classic shell.\x1b[0m\r\n"
+                    )
+                };
+                let _ = std::io::stderr().write_all(msg.as_bytes());
+                let _ = channel.close().await;
+                let rc = run_classic_fallback(
+                    handle,
+                    &params.device,
+                    &term,
+                    cols,
+                    rows,
+                    xpixel,
+                    ypixel,
+                    params.command,
+                    &forwards,
                 )
-            } else {
-                format!(
-                    "\x1b[2mmeshharbor: resumable session unavailable ({why}); falling back to classic shell.\x1b[0m\r\n"
-                )
-            };
-            let _ = std::io::stderr().write_all(msg.as_bytes());
-            let _ = channel.close().await;
-            return run_classic_fallback(handle, &params.device, &term, cols, rows, params.command)
                 .await;
+                forward_control.pause().await;
+                for t in forward_tasks {
+                    t.abort();
+                }
+                return rc;
+            }
+            forward_control.pause().await;
+            for t in forward_tasks {
+                t.abort();
+            }
+            match outcome {
+                OpenOutcome::OutcomeUnknown(detail) => {
+                    bail!(
+                        "target returned non-deterministic Open failure ({detail}); refusing classic SSH fallback to prevent duplicate command execution"
+                    );
+                }
+                _ => {
+                    bail!(
+                        "target refused resumable session: {}",
+                        format_refuse(&reason, prefers_zh())
+                    );
+                }
+            }
         }
-        Some(WireFrame::Refused(reason)) => {
+        Ok(other) => {
+            forward_control.pause().await;
+            for t in forward_tasks {
+                t.abort();
+            }
             bail!(
-                "target refused resumable session: {}",
-                format_refuse(&reason, prefers_zh())
+                "connection closed or unexpected reply after Open ({other:?}); outcome unknown — refusing classic SSH fallback to prevent duplicate command execution"
             );
         }
-        other => bail!("unexpected reply to Open: {other:?}"),
+        Err(e) => {
+            forward_control.pause().await;
+            for t in forward_tasks {
+                t.abort();
+            }
+            bail!(
+                "Open outcome unknown after transport drop ({e}); refusing classic SSH fallback to prevent duplicate command execution"
+            );
+        }
     };
 
     if !opened.persist.survives_restart {
@@ -475,12 +1109,15 @@ pub async fn run_open(params: OpenParams) -> Result<i32> {
         deadline_ms: opened.deadline_ms,
         last_rx: 0,
         c2s_next: 0,
+        tenant_id,
+        user_id,
+        agent_id,
     };
     if !params.ephemeral {
         let _ = store::save(&stored);
     }
 
-    run_interactive_loop(
+    let rc = run_interactive_loop(
         stored,
         expected_host_key,
         host_key_fp,
@@ -488,9 +1125,17 @@ pub async fn run_open(params: OpenParams) -> Result<i32> {
         params.session_key,
         opened.resume_secret,
         params.ephemeral,
+        server_supports_resize_px,
+        forwards,
+        Some(forward_control.clone()),
         Some((handle, channel, decoder)),
     )
-    .await
+    .await;
+    forward_control.pause().await;
+    for t in forward_tasks {
+        t.abort();
+    }
+    rc
 }
 
 /// Resume a previously detached / crashed-client session from the local store.
@@ -517,6 +1162,9 @@ pub async fn run_resume(device: &str, prefix: Option<&str>) -> Result<i32> {
         session_key,
         resume_secret,
         false,
+        false,
+        Vec::new(),
+        None,
         None,
     )
     .await
@@ -546,13 +1194,16 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
         &resume_secret,
         &host_key_fp,
         &client_key_fp,
+        &[],
         80,
         24,
+        0,
+        0,
         Some(stored.last_rx),
     )
     .await
     {
-        Ok((handle, mut channel, mut dec, _attached)) => {
+        Ok((handle, mut channel, mut dec, _attached, _resize_px)) => {
             send_wire_to_channel(&channel, &WireFrame::Terminate)
                 .await
                 .context("sending Terminate to remote session")?;
@@ -640,8 +1291,11 @@ async fn dial_and_attach(
     resume_secret: &[u8; 32],
     host_key_fp: &str,
     client_key_fp: &str,
+    forwards: &[ResumeForwardSpec],
     cols: u16,
     rows: u16,
+    xpixel: u16,
+    ypixel: u16,
     last_rx_override: Option<u64>,
 ) -> AttachResult {
     match tokio::time::timeout(
@@ -653,8 +1307,11 @@ async fn dial_and_attach(
             resume_secret,
             host_key_fp,
             client_key_fp,
+            forwards,
             cols,
             rows,
+            xpixel,
+            ypixel,
             last_rx_override,
         ),
     )
@@ -673,8 +1330,11 @@ async fn dial_and_attach_inner(
     resume_secret: &[u8; 32],
     host_key_fp: &str,
     client_key_fp: &str,
+    forwards: &[ResumeForwardSpec],
     cols: u16,
     rows: u16,
+    xpixel: u16,
+    ypixel: u16,
     last_rx_override: Option<u64>,
 ) -> AttachResult {
     // Re-discover the local daemon's current SOCKS5 port on each reconnect so
@@ -684,25 +1344,30 @@ async fn dial_and_attach_inner(
         .ok()
         .flatten()
         .or(stored.socks_port);
-    let handle = connect_and_auth(
-        &stored.address,
-        stored.port,
-        live_socks_port,
-        expected_host_key,
-        session_key,
-        Duration::from_secs(5),
-    )
-    .await
-    .map_err(|e| match e {
-        ConnectError::HostKeyMismatch(m) => AttachError::HostKeyMismatch(m),
-        ConnectError::AuthRejected(m) => AttachError::AuthRejected(m),
-        ConnectError::Transient(m) => AttachError::Transient(m),
-    })?;
+    let handle = Arc::new(
+        connect_and_auth(
+            &stored.address,
+            stored.port,
+            live_socks_port,
+            expected_host_key,
+            session_key,
+            false,
+            Arc::new(std::sync::RwLock::new(Vec::new())),
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|e| match e {
+            ConnectError::HostKeyMismatch(m) => AttachError::HostKeyMismatch(m),
+            ConnectError::AuthRejected(m) => AttachError::AuthRejected(m),
+            ConnectError::Transient(m) => AttachError::Transient(m),
+        })?,
+    );
 
     let mut channel = handle
         .channel_open_session()
         .await
         .map_err(|e| AttachError::Transient(e.to_string()))?;
+    let _ = forwards;
 
     channel
         .request_subsystem(true, SUBSYSTEM_NAME)
@@ -726,6 +1391,7 @@ async fn dial_and_attach_inner(
             )));
         }
     };
+    let supports_resize_px = hello.caps.iter().any(|c| c == "resize_px");
 
     let mut client_nonce = [0u8; 32];
     rand::rng().fill_bytes(&mut client_nonce);
@@ -750,6 +1416,8 @@ async fn dial_and_attach_inner(
             c2s_next: stored.c2s_next,
             cols,
             rows,
+            xpixel,
+            ypixel,
         }),
     )
     .await
@@ -771,7 +1439,7 @@ async fn dial_and_attach_inner(
                     "target failed mutual resume proof verification".into(),
                 ));
             }
-            Ok((handle, channel, decoder, a))
+            Ok((handle, channel, decoder, a, supports_resize_px))
         }
         Some(WireFrame::Refused(reason)) if reason.is_terminal() => {
             Err(AttachError::TerminalRefused(reason))
@@ -791,8 +1459,11 @@ fn spawn_dial_task(
     resume_secret: [u8; 32],
     host_key_fp: &str,
     client_key_fp: &str,
+    forwards: &[ResumeForwardSpec],
     cols: u16,
     rows: u16,
+    xpixel: u16,
+    ypixel: u16,
     last_rx_override: Option<u64>,
 ) -> JoinHandle<AttachResult> {
     let stored = stored.clone();
@@ -800,6 +1471,7 @@ fn spawn_dial_task(
     let session_key = session_key.clone();
     let host_key_fp = host_key_fp.to_string();
     let client_key_fp = client_key_fp.to_string();
+    let forwards = forwards.to_vec();
     tokio::spawn(async move {
         dial_and_attach(
             &stored,
@@ -808,8 +1480,11 @@ fn spawn_dial_task(
             &resume_secret,
             &host_key_fp,
             &client_key_fp,
+            &forwards,
             cols,
             rows,
+            xpixel,
+            ypixel,
             last_rx_override,
         )
         .await
@@ -832,7 +1507,7 @@ async fn poll_opt_join(opt: &mut Option<JoinHandle<AttachResult>>) -> AttachResu
 
 enum ConnState {
     Attached {
-        handle: russh::client::Handle<PinnedHostKey>,
+        handle: Arc<russh::client::Handle<PinnedHostKey>>,
         channel: russh::Channel<russh::client::Msg>,
         decoder: FrameDecoder,
         last_rx_at: Instant,
@@ -852,15 +1527,334 @@ enum ConnState {
 fn clear_overlay_if_visible(
     overlay_visible: &mut bool,
     shadow_vt: &mut VtScreenTracker,
-    device: &str,
-) {
+    tracked_title: &Arc<std::sync::Mutex<Option<String>>>,
+    title_pushed: &Arc<AtomicBool>,
+) -> Result<()> {
     if *overlay_visible {
         if let Some(restore) = shadow_vt.render_top_row_restore() {
-            write_stdout_all(&restore);
+            write_stdout_all(&restore)?;
         }
-        write_stdout_all(&restore_title_ansi(device));
+        let tracked = tracked_title.lock().ok().and_then(|g| g.clone());
+        let pushed = title_pushed.swap(false, Ordering::SeqCst);
+        let title_seq = restore_title_ansi_preserving(tracked.as_deref(), pushed);
+        if !title_seq.is_empty() {
+            write_stdout_all(&title_seq)?;
+        }
         *overlay_visible = false;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_overlay_banner(
+    overlay_visible: &mut bool,
+    shadow_vt: &VtScreenTracker,
+    title_pushed: &Arc<AtomicBool>,
+    device: &str,
+    reason: &OverlayReason,
+    disconnected_secs: u64,
+    queued_bytes: usize,
+    ctrl_c_armed: bool,
+    input_full: bool,
+    cols: u16,
+    zh: bool,
+) -> Result<()> {
+    let push_first = !title_pushed.swap(true, Ordering::SeqCst);
+    let cursor_restore = shadow_vt.cursor_restore_seq();
+    let bar = render_banner_ansi_with_state(
+        device,
+        reason,
+        disconnected_secs,
+        queued_bytes,
+        ctrl_c_armed,
+        input_full,
+        cols,
+        zh,
+        cursor_restore.as_deref(),
+        push_first,
+    );
+    write_stdout_all(&bar)?;
+    *overlay_visible = true;
+    Ok(())
+}
+
+/// Apply `(AttachedFrame)` reconciliation onto `stored` and `c2s_queue`
+/// identically for BOTH `suspect_dial` and `Reconnecting`, returning any
+/// optional offline ring-wrap notice to emit.
+fn reconcile_attached_offsets(
+    stored: &mut StoredSession,
+    c2s_queue: &mut C2sClientQueue,
+    cold_resume: &mut bool,
+    last_acked_rx: &mut u64,
+    attached_info: &AttachedFrame,
+    zh: bool,
+) -> Option<String> {
+    let mut wrap_notice = None;
+    if *cold_resume {
+        *cold_resume = false;
+        stored.last_rx = if attached_info.replay == ReplayKind::Bytes {
+            attached_info.gap_bytes
+        } else {
+            0
+        };
+        *last_acked_rx = stored.last_rx;
+        c2s_queue.rebase(attached_info.c2s_acked);
+    } else {
+        c2s_queue.ack(attached_info.c2s_acked);
+        if attached_info.replay == ReplayKind::Bytes && attached_info.gap_bytes > 0 {
+            stored.last_rx = stored.last_rx.saturating_add(attached_info.gap_bytes);
+            *last_acked_rx = stored.last_rx;
+            wrap_notice = Some(if zh {
+                format!(
+                    "\r\n\x1b[2m[meshharbor: 断线期间输出缓冲已回绕，跳过 {} 字节历史输出]\x1b[0m\r\n",
+                    attached_info.gap_bytes
+                )
+            } else {
+                format!(
+                    "\r\n\x1b[2m[meshharbor: output ring wrapped while offline, skipped {} bytes]\x1b[0m\r\n",
+                    attached_info.gap_bytes
+                )
+            });
+        }
+    }
+    stored.c2s_next = c2s_queue.next_seq();
+    wrap_notice
+}
+
+async fn flush_pending_tail_to_queue(
+    pending_stdin_tail: &mut Vec<u8>,
+    c2s_queue: &mut C2sClientQueue,
+    stored: &mut StoredSession,
+    channel: Option<&russh::Channel<russh::client::Msg>>,
+) {
+    while !pending_stdin_tail.is_empty() && !c2s_queue.is_full() {
+        let (chunk_opt, tail) = c2s_queue.push_preserving_tail(pending_stdin_tail);
+        let consumed = pending_stdin_tail.len().saturating_sub(tail.len());
+        if consumed == 0 {
+            break;
+        }
+        pending_stdin_tail.drain(..consumed);
+        stored.c2s_next = c2s_queue.next_seq();
+        if let (Some((seq, chunk)), Some(ch)) = (chunk_opt, channel) {
+            let _ = send_wire_to_channel(
+                ch,
+                &WireFrame::Data {
+                    stream: STREAM_STDIN,
+                    seq,
+                    bytes: chunk,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn send_resize_wire(
+    channel: &russh::Channel<russh::client::Msg>,
+    supports_resize_px: bool,
+    cols: u16,
+    rows: u16,
+    xpixel: u16,
+    ypixel: u16,
+) {
+    let frame = if supports_resize_px && (xpixel > 0 || ypixel > 0) {
+        WireFrame::ResizePx {
+            cols,
+            rows,
+            xpixel,
+            ypixel,
+        }
+    } else {
+        WireFrame::Resize { cols, rows }
+    };
+    let _ = send_wire_to_channel(channel, &frame).await;
+}
+
+fn forwarding_paused_notice(zh: bool) -> &'static str {
+    if zh {
+        "meshharbor: 恢复连接处于仅恢复模式，端口转发已暂停（forwarding paused/unavailable on resume-only reconnect）；请重新打开会话以恢复 -L/-R/-D。"
+    } else {
+        "meshharbor: forwarding paused/unavailable on resume-only reconnect; re-open session for -L/-R/-D."
+    }
+}
+
+fn show_forwarding_paused_banner(
+    overlay_visible: &mut bool,
+    shadow_vt: &VtScreenTracker,
+    title_pushed: &Arc<AtomicBool>,
+    device: &str,
+    cols: u16,
+    zh: bool,
+) -> Result<()> {
+    let text = if zh {
+        format!(
+            " ! MeshHarbor SSH ({device}): 恢复连接已暂停端口转发 (-L/-R/-D)，请重开会话以恢复转发"
+        )
+    } else {
+        format!(
+            " ! MeshHarbor SSH ({device}): forwarding paused/unavailable on resume-only reconnect — re-open session for -L/-R/-D"
+        )
+    };
+    let max_cols = usize::from(cols.max(20));
+    let mut fitted = String::with_capacity(text.len());
+    let mut width = 0usize;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + w > max_cols {
+            break;
+        }
+        fitted.push(ch);
+        width += w;
+    }
+    while width < max_cols {
+        fitted.push(' ');
+        width += 1;
+    }
+    let push_first = !title_pushed.swap(true, Ordering::SeqCst);
+    let cursor_restore = shadow_vt.cursor_restore_seq();
+    let mut out = Vec::with_capacity(fitted.len() + 64);
+    if push_first {
+        out.extend_from_slice(b"\x1b[22;2t");
+    }
+    out.extend_from_slice(b"\x1b[?25l\x1b[1;1H\x1b[0;1;30;43m");
+    out.extend_from_slice(fitted.as_bytes());
+    out.extend_from_slice(b"\x1b[0m");
+    if let Some(restore) = cursor_restore.as_deref() {
+        out.extend_from_slice(restore);
+    }
+    write_stdout_all(&out)?;
+    *overlay_visible = true;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pause_forwards_on_resume_only(
+    ctrl: &ActiveForwardControl,
+    device: &str,
+    forwarding_paused_until: &mut Option<Instant>,
+    overlay_visible: &mut bool,
+    shadow_vt: &VtScreenTracker,
+    title_pushed: &Arc<AtomicBool>,
+    cols: u16,
+    zh: bool,
+) -> Option<&'static str> {
+    ctrl.pause().await;
+    if !ctrl.paused_notified.swap(true, Ordering::SeqCst) {
+        let notice = forwarding_paused_notice(zh);
+        tracing::warn!(%device, "{notice}");
+        let _ = std::io::stderr()
+            .write_all(format!("\r\n\x1b[33m{notice}\x1b[0m\r\n").as_bytes());
+        let _ = std::io::stderr().flush();
+        *forwarding_paused_until = Some(Instant::now() + Duration::from_secs(6));
+        let _ = show_forwarding_paused_banner(
+            overlay_visible,
+            shadow_vt,
+            title_pushed,
+            device,
+            cols,
+            zh,
+        );
+        return Some(notice);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_attached(
+    new_h: Arc<russh::client::Handle<PinnedHostKey>>,
+    new_ch: russh::Channel<russh::client::Msg>,
+    new_dec: FrameDecoder,
+    attached_info: AttachedFrame,
+    supports_resize_px: bool,
+    old_handle_to_disconnect: Option<Arc<russh::client::Handle<PinnedHostKey>>>,
+    stored: &mut StoredSession,
+    c2s_queue: &mut C2sClientQueue,
+    pending_stdin_tail: &mut Vec<u8>,
+    cold_resume: &mut bool,
+    consecutive_auth_rejects: &mut u32,
+    last_acked_rx: &mut u64,
+    last_stdout_ack_at: &mut Instant,
+    server_supports_resize_px: &mut bool,
+    input_full_banner_shown: &mut bool,
+    forwarding_paused_until: &mut Option<Instant>,
+    filter: &mut InputFilter,
+    overlay_visible: &mut bool,
+    shadow_vt: &mut VtScreenTracker,
+    tracked_title: &Arc<std::sync::Mutex<Option<String>>>,
+    title_pushed: &Arc<AtomicBool>,
+    forwards: &[ResumeForwardSpec],
+    forward_control: Option<&Arc<ActiveForwardControl>>,
+    cols: u16,
+    rows: u16,
+    xpixel: u16,
+    ypixel: u16,
+    zh: bool,
+) -> Result<ConnState> {
+    *consecutive_auth_rejects = 0;
+    *server_supports_resize_px = supports_resize_px;
+    filter.clear_ctrl_c_arm();
+
+    if let Some(notice) = reconcile_attached_offsets(
+        stored,
+        c2s_queue,
+        cold_resume,
+        last_acked_rx,
+        &attached_info,
+        zh,
+    ) {
+        write_stdout_all(notice.as_bytes())?;
+    }
+
+    flush_pending_tail_to_queue(pending_stdin_tail, c2s_queue, stored, None).await;
+    for (seq, chunk) in c2s_queue.unacked_chunks(MAX_DATA_CHUNK) {
+        let _ = send_wire_to_channel(
+            &new_ch,
+            &WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq,
+                bytes: chunk,
+            },
+        )
+        .await;
+    }
+
+    send_resize_wire(&new_ch, *server_supports_resize_px, cols, rows, xpixel, ypixel).await;
+
+    clear_overlay_if_visible(overlay_visible, shadow_vt, tracked_title, title_pushed)?;
+    *input_full_banner_shown = false;
+    *last_stdout_ack_at = Instant::now();
+
+    if !forwards.is_empty()
+        && let Some(ctrl) = forward_control
+    {
+        pause_forwards_on_resume_only(
+            ctrl,
+            &stored.device,
+            forwarding_paused_until,
+            overlay_visible,
+            shadow_vt,
+            title_pushed,
+            cols,
+            zh,
+        )
+        .await;
+    }
+
+    if let Some(old_h) = old_handle_to_disconnect {
+        let _ = old_h
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
+    }
+
+    let now = Instant::now();
+    Ok(ConnState::Attached {
+        handle: new_h,
+        channel: new_ch,
+        decoder: new_dec,
+        last_rx_at: now,
+        last_ping_at: now,
+        suspect_dial: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -872,18 +1866,26 @@ async fn run_interactive_loop(
     session_key: PrivateKey,
     resume_secret: [u8; 32],
     ephemeral: bool,
+    initial_supports_resize_px: bool,
+    forwards: Vec<ResumeForwardSpec>,
+    forward_control: Option<Arc<ActiveForwardControl>>,
     initial: Option<(
-        russh::client::Handle<PinnedHostKey>,
+        Arc<russh::client::Handle<PinnedHostKey>>,
         russh::Channel<russh::client::Msg>,
         FrameDecoder,
     )>,
 ) -> Result<i32> {
     let zh = prefers_zh();
-    let (mut cols, mut rows) = current_tty_size();
+    let (mut cols, mut rows, mut xpixel, mut ypixel) = current_tty_size_with_pixels();
     let mut shadow_vt = VtScreenTracker::new(cols, rows, 0);
+    let mut title_tracker = OscTitleTracker::new();
+    let tracked_title: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let title_pushed = Arc::new(AtomicBool::new(false));
     let mut c2s_queue = C2sClientQueue::new(MAX_C2S_QUEUE_BYTES);
+    let mut pending_stdin_tail: Vec<u8> = Vec::new();
     let mut filter = InputFilter::new();
-    let mut raw_guard = RawModeGuard::enter(&stored.device);
+    let mut raw_guard = RawModeGuard::enter(tracked_title.clone(), title_pushed.clone());
 
     // Cold `--resume` starts in a fresh CLI process whose terminal screen is
     // blank and whose local `c2s_queue` starts at seq 0: on the very first
@@ -892,16 +1894,24 @@ async fn run_interactive_loop(
     // ever dropped by host deduplication!
     let mut cold_resume = initial.is_none();
     let mut consecutive_auth_rejects: u32 = 0;
+    let mut server_supports_resize_px = initial_supports_resize_px;
 
-    // Spawn local stdin reader thread so reads never stall async timers/reconnect.
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
+    // Bounded channel size 4 ensures pausing `stdin_rx.recv()` quickly triggers
+    // real OS pipe backpressure when the 64 KiB c2s queue fills.
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(4);
     spawn_stdin_reader(stdin_tx);
 
     // Resize watcher (SIGWINCH on Unix; 250 ms console-size poll on Windows).
-    let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(16);
-    spawn_resize_watcher(resize_tx, cols, rows);
+    let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16, u16, u16)>(16);
+    spawn_resize_watcher(resize_tx, cols, rows, xpixel, ypixel);
 
     let now = Instant::now();
+    let mut last_acked_rx = stored.last_rx;
+    let mut last_stdout_ack_at = now;
+    let mut input_full_banner_shown = false;
+    let mut deadline_soon_until: Option<(Instant, u64)> = None;
+    let mut forwarding_paused_until: Option<Instant> = None;
+
     let mut state = match initial {
         Some((handle, channel, decoder)) => ConnState::Attached {
             handle,
@@ -941,6 +1951,7 @@ async fn run_interactive_loop(
                 // Drain any already-buffered frames in `decoder` first.
                 let mut drop_to_reconnect: Option<OverlayReason> = None;
                 let mut exit_now: Option<i32> = None;
+                let mut stdout_io_err: Option<anyhow::Error> = None;
 
                 while let Ok(Some(frame)) = decoder.next_wire() {
                     *last_rx_at = Instant::now();
@@ -955,35 +1966,72 @@ async fn run_interactive_loop(
                             if seq.saturating_add(bytes.len() as u64) > stored.last_rx {
                                 let skip = stored.last_rx.saturating_sub(seq) as usize;
                                 if skip < bytes.len() {
-                                    clear_overlay_if_visible(
+                                    if let Err(e) = clear_overlay_if_visible(
                                         &mut overlay_visible,
                                         &mut shadow_vt,
-                                        &stored.device,
-                                    );
+                                        &tracked_title,
+                                        &title_pushed,
+                                    ) {
+                                        stdout_io_err = Some(e);
+                                        break;
+                                    }
+                                    deadline_soon_until = None;
+                                    forwarding_paused_until = None;
                                     let fresh = &bytes[skip..];
                                     shadow_vt.process(fresh);
-                                    write_stdout_all(fresh);
+                                    title_tracker.process(fresh);
+                                    if let Some(t) = title_tracker.latest_title()
+                                        && let Ok(mut g) = tracked_title.lock()
+                                    {
+                                        *g = Some(t.to_string());
+                                    }
+                                    if let Err(e) = write_stdout_all(fresh) {
+                                        stdout_io_err = Some(e);
+                                        break;
+                                    }
                                     stored.last_rx = seq.saturating_add(bytes.len() as u64);
-                                    let _ = send_wire_to_channel(
-                                        channel,
-                                        &WireFrame::Ack {
-                                            stream: STREAM_STDOUT,
-                                            upto: stored.last_rx,
-                                        },
-                                    )
-                                    .await;
+                                    if stored.last_rx.saturating_sub(last_acked_rx)
+                                        >= STDOUT_ACK_BATCH_BYTES
+                                        || last_stdout_ack_at.elapsed() >= STDOUT_ACK_BATCH_INTERVAL
+                                    {
+                                        last_acked_rx = stored.last_rx;
+                                        last_stdout_ack_at = Instant::now();
+                                        let _ = send_wire_to_channel(
+                                            channel,
+                                            &WireFrame::Ack {
+                                                stream: STREAM_STDOUT,
+                                                upto: stored.last_rx,
+                                            },
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                         }
                         WireFrame::Snapshot { at_seq, bytes, .. } => {
-                            clear_overlay_if_visible(
+                            if let Err(e) = clear_overlay_if_visible(
                                 &mut overlay_visible,
                                 &mut shadow_vt,
-                                &stored.device,
-                            );
+                                &tracked_title,
+                                &title_pushed,
+                            ) {
+                                stdout_io_err = Some(e);
+                                break;
+                            }
                             shadow_vt.process(&bytes);
-                            write_stdout_all(&bytes);
+                            title_tracker.process(&bytes);
+                            if let Some(t) = title_tracker.latest_title()
+                                && let Ok(mut g) = tracked_title.lock()
+                            {
+                                *g = Some(t.to_string());
+                            }
+                            if let Err(e) = write_stdout_all(&bytes) {
+                                stdout_io_err = Some(e);
+                                break;
+                            }
                             stored.last_rx = at_seq;
+                            last_acked_rx = at_seq;
+                            last_stdout_ack_at = Instant::now();
                             let _ = send_wire_to_channel(
                                 channel,
                                 &WireFrame::Ack {
@@ -995,17 +2043,42 @@ async fn run_interactive_loop(
                         }
                         WireFrame::Ack { stream, upto } if stream == STREAM_STDIN => {
                             c2s_queue.ack(upto);
+                            flush_pending_tail_to_queue(
+                                &mut pending_stdin_tail,
+                                &mut c2s_queue,
+                                &mut stored,
+                                Some(channel),
+                            )
+                            .await;
                             stored.c2s_next = c2s_queue.next_seq();
+                            if !c2s_queue.is_full()
+                                && pending_stdin_tail.is_empty()
+                                && input_full_banner_shown
+                            {
+                                input_full_banner_shown = false;
+                                let _ = clear_overlay_if_visible(
+                                    &mut overlay_visible,
+                                    &mut shadow_vt,
+                                    &tracked_title,
+                                    &title_pushed,
+                                );
+                            }
                         }
                         WireFrame::Ping { t_ms } => {
                             let _ = send_wire_to_channel(channel, &WireFrame::Pong { t_ms }).await;
                         }
                         WireFrame::Pong { .. } => {
-                            clear_overlay_if_visible(
-                                &mut overlay_visible,
-                                &mut shadow_vt,
-                                &stored.device,
-                            );
+                            if deadline_soon_until.is_none()
+                                && forwarding_paused_until.is_none()
+                                && !input_full_banner_shown
+                            {
+                                let _ = clear_overlay_if_visible(
+                                    &mut overlay_visible,
+                                    &mut shadow_vt,
+                                    &tracked_title,
+                                    &title_pushed,
+                                );
+                            }
                         }
                         WireFrame::Notice(NoticeKind::TargetRestarting {
                             reason,
@@ -1035,16 +2108,43 @@ async fn run_interactive_loop(
                             exit_now = Some(0);
                             break;
                         }
-                        WireFrame::Notice(NoticeKind::DeadlineSoon { .. }) => {}
-                        WireFrame::Exited(status) => {
-                            let _ = send_wire_to_channel(
-                                channel,
-                                &WireFrame::Ack {
-                                    stream: STREAM_STDOUT,
-                                    upto: stored.last_rx,
+                        WireFrame::Notice(NoticeKind::DeadlineSoon { in_ms }) => {
+                            let rem_secs = (in_ms / 1000).max(1);
+                            deadline_soon_until =
+                                Some((Instant::now() + Duration::from_secs(6), rem_secs));
+                            let _ = show_overlay_banner(
+                                &mut overlay_visible,
+                                &shadow_vt,
+                                &title_pushed,
+                                &stored.device,
+                                &OverlayReason::DeadlineSoon {
+                                    remaining_secs: rem_secs,
                                 },
-                            )
-                            .await;
+                                0,
+                                c2s_queue.buffered_len(),
+                                false,
+                                input_full_banner_shown,
+                                cols,
+                                zh,
+                            );
+                        }
+                        WireFrame::Exited(status) => {
+                            if let Err(e) = write_stdout_all(&[]) {
+                                stdout_io_err = Some(e);
+                                break;
+                            }
+                            if stored.last_rx > last_acked_rx {
+                                last_acked_rx = stored.last_rx;
+                                let _ = send_wire_to_channel(
+                                    channel,
+                                    &WireFrame::Ack {
+                                        stream: STREAM_STDOUT,
+                                        upto: stored.last_rx,
+                                    },
+                                )
+                                .await;
+                            }
+                            let _ = send_wire_to_channel(channel, &WireFrame::ExitAck).await;
                             if !ephemeral {
                                 store::delete(&stored.sid);
                             }
@@ -1065,6 +2165,20 @@ async fn run_interactive_loop(
                         }
                         _ => {}
                     }
+                }
+
+                if let Some(err) = stdout_io_err {
+                    if let Some(jh) = suspect_dial.take() {
+                        jh.abort();
+                    }
+                    if !ephemeral {
+                        let _ = store::save(&stored);
+                    }
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "")
+                        .await;
+                    raw_guard.restore_now();
+                    return Err(err);
                 }
 
                 if let Some(code) = exit_now {
@@ -1104,32 +2218,44 @@ async fn run_interactive_loop(
                 }
 
                 let has_suspect_dial = suspect_dial.is_some();
-                let queue_has_room = !c2s_queue.is_full();
+                let stdin_accepts_input = !c2s_queue.is_full() && pending_stdin_tail.is_empty();
 
                 tokio::select! {
                     res = poll_opt_join(suspect_dial), if has_suspect_dial => {
                         match res {
-                            Ok((new_h, new_ch, new_dec, attached_info)) => {
-                                consecutive_auth_rejects = 0;
-                                c2s_queue.ack(attached_info.c2s_acked);
-                                stored.c2s_next = c2s_queue.next_seq();
-                                for (seq, chunk) in c2s_queue.unacked_chunks(MAX_DATA_CHUNK) {
-                                    let _ = send_wire_to_channel(
-                                        &new_ch,
-                                        &WireFrame::Data { stream: STREAM_STDIN, seq, bytes: chunk },
-                                    ).await;
-                                }
-                                let _ = send_wire_to_channel(&new_ch, &WireFrame::Resize { cols, rows }).await;
-                                clear_overlay_if_visible(&mut overlay_visible, &mut shadow_vt, &stored.device);
-                                let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
-                                state = ConnState::Attached {
-                                    handle: new_h,
-                                    channel: new_ch,
-                                    decoder: new_dec,
-                                    last_rx_at: Instant::now(),
-                                    last_ping_at: Instant::now(),
-                                    suspect_dial: None,
-                                };
+                            Ok((new_h, new_ch, new_dec, attached_info, resize_px)) => {
+                                let old_h = handle.clone();
+                                state = apply_attached(
+                                    new_h,
+                                    new_ch,
+                                    new_dec,
+                                    attached_info,
+                                    resize_px,
+                                    Some(old_h),
+                                    &mut stored,
+                                    &mut c2s_queue,
+                                    &mut pending_stdin_tail,
+                                    &mut cold_resume,
+                                    &mut consecutive_auth_rejects,
+                                    &mut last_acked_rx,
+                                    &mut last_stdout_ack_at,
+                                    &mut server_supports_resize_px,
+                                    &mut input_full_banner_shown,
+                                    &mut forwarding_paused_until,
+                                    &mut filter,
+                                    &mut overlay_visible,
+                                    &mut shadow_vt,
+                                    &tracked_title,
+                                    &title_pushed,
+                                    &forwards,
+                                    forward_control.as_ref(),
+                                    cols,
+                                    rows,
+                                    xpixel,
+                                    ypixel,
+                                    zh,
+                                )
+                                .await?;
                             }
                             Err(AttachError::HostKeyMismatch(msg)) => {
                                 post_exit_msg = Some(format!("meshharbor: {msg}"));
@@ -1180,14 +2306,18 @@ async fn run_interactive_loop(
                             _ => {}
                         }
                     }
-                    Some(raw) = stdin_rx.recv(), if queue_has_room => {
+                    Some(raw) = stdin_rx.recv(), if stdin_accepts_input => {
                         let actions = filter.feed(&raw, true, Instant::now());
                         let mut should_break = false;
                         for act in actions {
                             match act {
                                 FilterAction::Forward(bytes) => {
-                                    if let Some((seq, chunk)) = c2s_queue.push(&bytes) {
-                                        stored.c2s_next = c2s_queue.next_seq();
+                                    let (chunk_opt, tail) = c2s_queue.push_preserving_tail(&bytes);
+                                    if !tail.is_empty() {
+                                        pending_stdin_tail.extend_from_slice(tail);
+                                    }
+                                    stored.c2s_next = c2s_queue.next_seq();
+                                    if let Some((seq, chunk)) = chunk_opt {
                                         let _ = send_wire_to_channel(
                                             channel,
                                             &WireFrame::Data {
@@ -1198,8 +2328,38 @@ async fn run_interactive_loop(
                                         )
                                         .await;
                                     }
+                                    if (c2s_queue.is_full() || !pending_stdin_tail.is_empty())
+                                        && !input_full_banner_shown
+                                    {
+                                        input_full_banner_shown = true;
+                                        let _ = write_stdout_all(b"\x07");
+                                        let _ = show_overlay_banner(
+                                            &mut overlay_visible,
+                                            &shadow_vt,
+                                            &title_pushed,
+                                            &stored.device,
+                                            &OverlayReason::InputQueueFull,
+                                            0,
+                                            c2s_queue.buffered_len(),
+                                            false,
+                                            true,
+                                            cols,
+                                            zh,
+                                        );
+                                    }
                                 }
                                 FilterAction::Detach => {
+                                    if stored.last_rx > last_acked_rx {
+                                        last_acked_rx = stored.last_rx;
+                                        let _ = send_wire_to_channel(
+                                            channel,
+                                            &WireFrame::Ack {
+                                                stream: STREAM_STDOUT,
+                                                upto: stored.last_rx,
+                                            },
+                                        )
+                                        .await;
+                                    }
                                     if ephemeral {
                                         // Ephemeral sessions have no saved resume record:
                                         // terminate cleanly instead of orphaning on target.
@@ -1232,6 +2392,7 @@ async fn run_interactive_loop(
                                         let rem = dl.saturating_duration_since(tokio::time::Instant::now());
                                         match read_wire_from_channel(channel, decoder, rem).await {
                                             Ok(Some(WireFrame::Exited(_))) => {
+                                                let _ = send_wire_to_channel(channel, &WireFrame::ExitAck).await;
                                                 confirmed = true;
                                                 break;
                                             }
@@ -1271,7 +2432,7 @@ async fn run_interactive_loop(
                                     } else {
                                         "\r\n\x1b[2mMeshHarbor SSH escapes (after newline): ~d detach · ~. terminate remote · ~~ literal ~ · ~? help\x1b[0m\r\n"
                                     };
-                                    write_stdout_all(help.as_bytes());
+                                    let _ = write_stdout_all(help.as_bytes());
                                 }
                                 _ => {}
                             }
@@ -1286,14 +2447,64 @@ async fn run_interactive_loop(
                             break;
                         }
                     }
-                    Some((new_c, new_r)) = resize_rx.recv() => {
+                    Some((new_c, new_r, new_xp, new_yp)) = resize_rx.recv() => {
                         cols = new_c;
                         rows = new_r;
+                        xpixel = new_xp;
+                        ypixel = new_yp;
                         shadow_vt.resize(cols, rows);
-                        let _ = send_wire_to_channel(channel, &WireFrame::Resize { cols, rows }).await;
+                        send_resize_wire(
+                            channel,
+                            server_supports_resize_px,
+                            cols,
+                            rows,
+                            xpixel,
+                            ypixel,
+                        )
+                        .await;
                     }
                     _ = tick.tick() => {
                         let now = Instant::now();
+                        if stored.last_rx > last_acked_rx
+                            && last_stdout_ack_at.elapsed() >= STDOUT_ACK_BATCH_INTERVAL
+                        {
+                            last_acked_rx = stored.last_rx;
+                            last_stdout_ack_at = now;
+                            let _ = send_wire_to_channel(
+                                channel,
+                                &WireFrame::Ack {
+                                    stream: STREAM_STDOUT,
+                                    upto: stored.last_rx,
+                                },
+                            )
+                            .await;
+                        }
+                        if let Some((exp, _)) = deadline_soon_until
+                            && now >= exp
+                        {
+                            deadline_soon_until = None;
+                            if forwarding_paused_until.is_none() && !input_full_banner_shown {
+                                let _ = clear_overlay_if_visible(
+                                    &mut overlay_visible,
+                                    &mut shadow_vt,
+                                    &tracked_title,
+                                    &title_pushed,
+                                );
+                            }
+                        }
+                        if let Some(exp) = forwarding_paused_until
+                            && now >= exp
+                        {
+                            forwarding_paused_until = None;
+                            if deadline_soon_until.is_none() && !input_full_banner_shown {
+                                let _ = clear_overlay_if_visible(
+                                    &mut overlay_visible,
+                                    &mut shadow_vt,
+                                    &tracked_title,
+                                    &title_pushed,
+                                );
+                            }
+                        }
                         let silent = now.saturating_duration_since(*last_rx_at);
                         if silent >= HARD_DROP_AFTER {
                             if let Some(jh) = suspect_dial.take() {
@@ -1316,17 +2527,19 @@ async fn run_interactive_loop(
                             continue;
                         }
                         if silent >= SUSPECT_AFTER {
-                            let bar = render_banner_ansi(
+                            let _ = show_overlay_banner(
+                                &mut overlay_visible,
+                                &shadow_vt,
+                                &title_pushed,
                                 &stored.device,
                                 &OverlayReason::LinkSuspect,
                                 silent.as_secs(),
                                 c2s_queue.buffered_len(),
                                 false,
+                                input_full_banner_shown,
                                 cols,
                                 zh,
                             );
-                            write_stdout_all(&bar);
-                            overlay_visible = true;
 
                             // Non-blocking make-before-break redial task!
                             if suspect_dial.is_none() {
@@ -1337,8 +2550,11 @@ async fn run_interactive_loop(
                                     resume_secret,
                                     &host_key_fp,
                                     &client_key_fp,
+                                    &forwards,
                                     cols,
                                     rows,
+                                    xpixel,
+                                    ypixel,
                                     None,
                                 ));
                             }
@@ -1380,29 +2596,34 @@ async fn run_interactive_loop(
 
                 let now = Instant::now();
                 let elapsed = now.saturating_duration_since(*disconnected_at);
+                let input_full = c2s_queue.is_full() || !pending_stdin_tail.is_empty();
                 let show_now = elapsed >= OVERLAY_SHOW_DELAY
                     || matches!(
                         reason,
                         OverlayReason::TargetUpdating { .. } | OverlayReason::TargetRestarting
                     )
-                    || filter.is_ctrl_c_armed(now);
+                    || filter.is_ctrl_c_armed(now)
+                    || input_full;
 
                 if show_now {
-                    let bar = render_banner_ansi(
+                    let _ = show_overlay_banner(
+                        &mut overlay_visible,
+                        &shadow_vt,
+                        &title_pushed,
                         &stored.device,
                         reason,
                         elapsed.as_secs(),
                         c2s_queue.buffered_len(),
                         filter.is_ctrl_c_armed(now),
+                        input_full,
                         cols,
                         zh,
                     );
-                    write_stdout_all(&bar);
-                    overlay_visible = true;
                 }
 
                 let wait_until = tokio::time::Instant::from_std(*next_try_at);
                 let dialing = in_flight.is_some();
+                let stdin_accepts_input = !c2s_queue.is_full() && pending_stdin_tail.is_empty();
 
                 tokio::select! {
                     _ = tokio::time::sleep_until(wait_until), if !dialing => {
@@ -1414,81 +2635,48 @@ async fn run_interactive_loop(
                             resume_secret,
                             &host_key_fp,
                             &client_key_fp,
+                            &forwards,
                             cols,
                             rows,
+                            xpixel,
+                            ypixel,
                             rx_override,
                         ));
                     }
                     res = poll_opt_join(in_flight), if dialing => {
                         match res {
-                            Ok((new_h, new_ch, new_dec, attached_info)) => {
-                                consecutive_auth_rejects = 0;
-                                filter.clear_ctrl_c_arm();
-                                if cold_resume {
-                                    cold_resume = false;
-                                    // Reset local rx cursor to 0 (plus any host-declared ring gap)
-                                    // so replayed bytes / snapshot paint onto the fresh terminal.
-                                    stored.last_rx = if attached_info.replay
-                                        == meshharbor_node_core::pty_resume::ReplayKind::Bytes
-                                    {
-                                        attached_info.gap_bytes
-                                    } else {
-                                        0
-                                    };
-                                    // Rebase c2s seq to host's `c2s_acked` so new
-                                    // input is NEVER dropped by host dedup!
-                                    c2s_queue.rebase(attached_info.c2s_acked);
-                                } else {
-                                    c2s_queue.ack(attached_info.c2s_acked);
-                                    if attached_info.replay
-                                        == meshharbor_node_core::pty_resume::ReplayKind::Bytes
-                                        && attached_info.gap_bytes > 0
-                                    {
-                                        // Host ring wrapped without snapshot: honor the declared
-                                        // gap so the first replayed Data frame does not trip an
-                                        // endless `seq > stored.last_rx` reconnect loop.
-                                        stored.last_rx =
-                                            stored.last_rx.saturating_add(attached_info.gap_bytes);
-                                        let notice = if zh {
-                                            format!(
-                                                "\r\n\x1b[2m[meshharbor: 断线期间输出缓冲已回绕，跳过 {} 字节历史输出]\x1b[0m\r\n",
-                                                attached_info.gap_bytes
-                                            )
-                                        } else {
-                                            format!(
-                                                "\r\n\x1b[2m[meshharbor: output ring wrapped while offline, skipped {} bytes]\x1b[0m\r\n",
-                                                attached_info.gap_bytes
-                                            )
-                                        };
-                                        write_stdout_all(notice.as_bytes());
-                                    }
-                                }
-                                stored.c2s_next = c2s_queue.next_seq();
-                                for (seq, chunk) in c2s_queue.unacked_chunks(MAX_DATA_CHUNK) {
-                                    let _ = send_wire_to_channel(
-                                        &new_ch,
-                                        &WireFrame::Data {
-                                            stream: STREAM_STDIN,
-                                            seq,
-                                            bytes: chunk,
-                                        },
-                                    )
-                                    .await;
-                                }
-                                let _ = send_wire_to_channel(
-                                    &new_ch,
-                                    &WireFrame::Resize { cols, rows },
+                            Ok((new_h, new_ch, new_dec, attached_info, resize_px)) => {
+                                state = apply_attached(
+                                    new_h,
+                                    new_ch,
+                                    new_dec,
+                                    attached_info,
+                                    resize_px,
+                                    None,
+                                    &mut stored,
+                                    &mut c2s_queue,
+                                    &mut pending_stdin_tail,
+                                    &mut cold_resume,
+                                    &mut consecutive_auth_rejects,
+                                    &mut last_acked_rx,
+                                    &mut last_stdout_ack_at,
+                                    &mut server_supports_resize_px,
+                                    &mut input_full_banner_shown,
+                                    &mut forwarding_paused_until,
+                                    &mut filter,
+                                    &mut overlay_visible,
+                                    &mut shadow_vt,
+                                    &tracked_title,
+                                    &title_pushed,
+                                    &forwards,
+                                    forward_control.as_ref(),
+                                    cols,
+                                    rows,
+                                    xpixel,
+                                    ypixel,
+                                    zh,
                                 )
-                                .await;
-                                clear_overlay_if_visible(&mut overlay_visible, &mut shadow_vt, &stored.device);
-                                state = ConnState::Attached {
-                                    handle: new_h,
-                                    channel: new_ch,
-                                    decoder: new_dec,
-                                    last_rx_at: Instant::now(),
-                                    last_ping_at: Instant::now(),
-                                    suspect_dial: None,
-                                };
+                                .await?;
                             }
                             Err(AttachError::HostKeyMismatch(msg)) => {
                                 post_exit_msg = Some(format!("meshharbor: {msg}"));
@@ -1540,34 +2728,55 @@ async fn run_interactive_loop(
                             }
                         }
                     }
-                    Some(raw) = stdin_rx.recv() => {
+                    Some(raw) = stdin_rx.recv(), if stdin_accepts_input => {
                         let actions = filter.feed(&raw, false, Instant::now());
                         let mut should_break = false;
                         for act in actions {
                             match act {
                                 FilterAction::Forward(bytes) => {
-                                    if c2s_queue.push(&bytes).is_some() {
-                                        stored.c2s_next = c2s_queue.next_seq();
-                                    } else {
-                                        // 64 KiB offline input queue full: audible bell.
-                                        write_stdout_all(b"\x07");
+                                    let (_, tail) = c2s_queue.push_preserving_tail(&bytes);
+                                    if !tail.is_empty() {
+                                        pending_stdin_tail.extend_from_slice(tail);
+                                    }
+                                    stored.c2s_next = c2s_queue.next_seq();
+                                    if (c2s_queue.is_full() || !pending_stdin_tail.is_empty())
+                                        && !input_full_banner_shown
+                                    {
+                                        input_full_banner_shown = true;
+                                        let _ = write_stdout_all(b"\x07");
+                                        let _ = show_overlay_banner(
+                                            &mut overlay_visible,
+                                            &shadow_vt,
+                                            &title_pushed,
+                                            &stored.device,
+                                            reason,
+                                            elapsed.as_secs(),
+                                            c2s_queue.buffered_len(),
+                                            filter.is_ctrl_c_armed(Instant::now()),
+                                            true,
+                                            cols,
+                                            zh,
+                                        );
                                     }
                                 }
                                 FilterAction::CtrlCFirstQueued => {
-                                    let bar = render_banner_ansi(
+                                    let _ = show_overlay_banner(
+                                        &mut overlay_visible,
+                                        &shadow_vt,
+                                        &title_pushed,
                                         &stored.device,
                                         reason,
                                         elapsed.as_secs(),
                                         c2s_queue.buffered_len(),
                                         true,
+                                        input_full_banner_shown,
                                         cols,
                                         zh,
                                     );
-                                    write_stdout_all(&bar);
-                                    overlay_visible = true;
                                 }
                                 FilterAction::CtrlCDoubleDetach => {
                                     c2s_queue.drop_trailing_ctrl_c();
+                                    pending_stdin_tail.clear();
                                     if !ephemeral {
                                         let _ = store::save(&stored);
                                         post_exit_msg = Some(format_detach_hint(&stored, zh));
@@ -1632,9 +2841,11 @@ async fn run_interactive_loop(
                             break;
                         }
                     }
-                    Some((new_c, new_r)) = resize_rx.recv() => {
+                    Some((new_c, new_r, new_xp, new_yp)) = resize_rx.recv() => {
                         cols = new_c;
                         rows = new_r;
+                        xpixel = new_xp;
+                        ypixel = new_yp;
                         shadow_vt.resize(cols, rows);
                     }
                     _ = tick.tick() => {}
@@ -1643,9 +2854,12 @@ async fn run_interactive_loop(
         }
     }
 
-    if overlay_visible && let Some(restore) = shadow_vt.render_top_row_restore() {
-        write_stdout_all(&restore);
-    }
+    let _ = clear_overlay_if_visible(
+        &mut overlay_visible,
+        &mut shadow_vt,
+        &tracked_title,
+        &title_pushed,
+    );
     raw_guard.restore_now();
     if let Some(msg) = post_exit_msg {
         eprintln!("\n{msg}");
@@ -1655,20 +2869,38 @@ async fn run_interactive_loop(
 
 /// Classic `pty-req + shell` fallback on an ALREADY-authenticated `russh` handle
 /// (used when a target daemon < 0.4.219 or policy refuses `meshharbor-pty@v1`).
+#[allow(clippy::too_many_arguments)]
 async fn run_classic_fallback(
-    handle: russh::client::Handle<PinnedHostKey>,
-    device: &str,
+    handle: Arc<russh::client::Handle<PinnedHostKey>>,
+    _device: &str,
     term: &str,
     cols: u16,
     rows: u16,
+    xpixel: u16,
+    ypixel: u16,
     command: Option<String>,
+    forwards: &[ResumeForwardSpec],
 ) -> Result<i32> {
     let mut channel = handle
         .channel_open_session()
         .await
         .context("opening fallback classic SSH channel")?;
+    if forwards
+        .iter()
+        .any(|f| matches!(f, ResumeForwardSpec::AgentForward))
+    {
+        let _ = channel.agent_forward(false).await;
+    }
     channel
-        .request_pty(true, term, u32::from(cols), u32::from(rows), 0, 0, &[])
+        .request_pty(
+            true,
+            term,
+            u32::from(cols),
+            u32::from(rows),
+            u32::from(xpixel),
+            u32::from(ypixel),
+            &[],
+        )
         .await
         .context("requesting classic PTY")?;
     match command {
@@ -1682,25 +2914,29 @@ async fn run_classic_fallback(
             .context("starting classic shell")?,
     }
 
-    let handle = Arc::new(handle);
     let (keepalive_task, mut keepalive_dead_rx) = spawn_classic_keepalive(
         handle.clone(),
         CLASSIC_KEEPALIVE_INTERVAL,
         CLASSIC_KEEPALIVE_TIMEOUT,
     );
 
-    let mut raw_guard = RawModeGuard::enter(device);
+    let tracked_title: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let title_pushed = Arc::new(AtomicBool::new(false));
+    let mut raw_guard = RawModeGuard::enter(tracked_title, title_pushed);
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
     spawn_stdin_reader(stdin_tx);
-    let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(16);
-    spawn_resize_watcher(resize_tx, cols, rows);
+    let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16, u16, u16)>(16);
+    spawn_resize_watcher(resize_tx, cols, rows, xpixel, ypixel);
 
     let mut exit_code: Option<i32> = None;
     loop {
         tokio::select! {
             msg = channel.wait() => {
                 match msg {
-                    Some(russh::ChannelMsg::Data { data }) => write_stdout_all(&data),
+                    Some(russh::ChannelMsg::Data { data }) => {
+                        write_stdout_all(&data)?;
+                    }
                     Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
                         let _ = std::io::stderr().write_all(&data);
                         let _ = std::io::stderr().flush();
@@ -1720,8 +2956,10 @@ async fn run_classic_fallback(
                     break;
                 }
             }
-            Some((c, r)) = resize_rx.recv() => {
-                let _ = channel.window_change(u32::from(c), u32::from(r), 0, 0).await;
+            Some((c, r, xp, yp)) = resize_rx.recv() => {
+                let _ = channel
+                    .window_change(u32::from(c), u32::from(r), u32::from(xp), u32::from(yp))
+                    .await;
             }
             _ = &mut keepalive_dead_rx => {
                 break;
@@ -1810,8 +3048,12 @@ async fn read_wire_from_channel(
     .context("timed out waiting for wire frame")?
 }
 
-fn current_tty_size() -> (u16, u16) {
-    terminal::size().unwrap_or((80, 24))
+fn current_tty_size_with_pixels() -> (u16, u16, u16, u16) {
+    if let Ok(ws) = terminal::window_size() {
+        return (ws.columns.max(1), ws.rows.max(1), ws.width, ws.height);
+    }
+    let (cols, rows) = terminal::size().unwrap_or((80, 24));
+    (cols, rows, 0, 0)
 }
 
 fn collect_local_env() -> Vec<(String, String)> {
@@ -1824,10 +3066,13 @@ fn collect_local_env() -> Vec<(String, String)> {
     meshharbor_node_core::pty_resume::filter_open_env(&out)
 }
 
-fn write_stdout_all(bytes: &[u8]) {
+fn write_stdout_all(bytes: &[u8]) -> Result<()> {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(bytes);
-    let _ = out.flush();
+    if !bytes.is_empty() {
+        out.write_all(bytes).context("writing terminal stdout")?;
+    }
+    out.flush().context("flushing terminal stdout")?;
+    Ok(())
 }
 
 fn spawn_stdin_reader(tx: mpsc::Sender<Vec<u8>>) {
@@ -1848,16 +3093,22 @@ fn spawn_stdin_reader(tx: mpsc::Sender<Vec<u8>>) {
     });
 }
 
-fn spawn_resize_watcher(tx: mpsc::Sender<(u16, u16)>, initial_cols: u16, initial_rows: u16) {
+fn spawn_resize_watcher(
+    tx: mpsc::Sender<(u16, u16, u16, u16)>,
+    initial_cols: u16,
+    initial_rows: u16,
+    initial_xpixel: u16,
+    initial_ypixel: u16,
+) {
     tokio::spawn(async move {
-        let mut last = (initial_cols, initial_rows);
+        let mut last = (initial_cols, initial_rows, initial_xpixel, initial_ypixel);
         #[cfg(unix)]
         {
             if let Ok(mut sig) =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
             {
                 while sig.recv().await.is_some() {
-                    let cur = current_tty_size();
+                    let cur = current_tty_size_with_pixels();
                     if cur != last {
                         last = cur;
                         if tx.send(cur).await.is_err() {
@@ -1872,7 +3123,7 @@ fn spawn_resize_watcher(tx: mpsc::Sender<(u16, u16)>, initial_cols: u16, initial
         let mut iv = tokio::time::interval(Duration::from_millis(250));
         loop {
             iv.tick().await;
-            let cur = current_tty_size();
+            let cur = current_tty_size_with_pixels();
             if cur != last {
                 last = cur;
                 if tx.send(cur).await.is_err() {
@@ -2181,5 +3432,394 @@ mod tests {
             );
             ka_task.abort();
         }
+    }
+
+    #[test]
+    fn fr141_open_outcome_never_falls_back_after_unknown_or_denied() {
+        let unsupported = OpenOutcome::Unsupported;
+        assert!(open_outcome_allows_classic_fallback(&unsupported));
+
+        let proto = classify_open_refusal(&RefuseReason::UnsupportedProto { server_max: 0 });
+        assert_eq!(proto, OpenOutcome::Unsupported);
+        assert!(open_outcome_allows_classic_fallback(&proto));
+
+        let disabled = classify_open_refusal(&RefuseReason::Policy {
+            detail: "resumable SSH is disabled by policy on this device".into(),
+        });
+        assert!(matches!(disabled, OpenOutcome::RejectedBeforeSpawn(_)));
+        assert!(open_outcome_allows_classic_fallback(&disabled));
+
+        // Internal (e.g. spawn may have happened before failure) MUST NEVER fall back!
+        let internal = classify_open_refusal(&RefuseReason::Internal {
+            detail: "spawn host failed after fork".into(),
+        });
+        assert!(matches!(internal, OpenOutcome::OutcomeUnknown(_)));
+        assert!(!open_outcome_allows_classic_fallback(&internal));
+
+        // Consent denied / Revoked MUST NEVER fall back!
+        let consent = classify_open_refusal(&RefuseReason::Policy {
+            detail: "operator consent denied".into(),
+        });
+        assert!(matches!(consent, OpenOutcome::DeniedOrRevoked(_)));
+        assert!(!open_outcome_allows_classic_fallback(&consent));
+
+        let revoked = classify_open_refusal(&RefuseReason::Revoked {
+            detail: "session revoked by administrator".into(),
+        });
+        assert!(matches!(revoked, OpenOutcome::DeniedOrRevoked(_)));
+        assert!(!open_outcome_allows_classic_fallback(&revoked));
+    }
+
+    #[test]
+    fn fr141_reconcile_attached_advances_gap_bytes_for_suspect_dial_and_reconnect() {
+        let sid = SessionId::generate();
+        let mut stored = StoredSession {
+            sid,
+            device: "dev-a".into(),
+            address: "100.64.0.1".into(),
+            port: 2222,
+            socks_port: None,
+            host_pubkey: "k".into(),
+            session_privkey_openssh: "s".into(),
+            resume_secret_hex: "00".repeat(32),
+            created_ms: 1,
+            deadline_ms: 100_000,
+            last_rx: 1000,
+            c2s_next: 50,
+            tenant_id: None,
+            user_id: None,
+            agent_id: None,
+        };
+        let mut c2s = C2sClientQueue::new(65536);
+        assert!(c2s.push(b"abc").is_some());
+        let mut cold_resume = false;
+        let mut last_acked_rx = 1000u64;
+        let attached = AttachedFrame {
+            server_proof: [0u8; 32],
+            replay: ReplayKind::Bytes,
+            gap_bytes: 500,
+            c2s_acked: 3,
+        };
+        let notice = reconcile_attached_offsets(
+            &mut stored,
+            &mut c2s,
+            &mut cold_resume,
+            &mut last_acked_rx,
+            &attached,
+            false,
+        );
+        assert!(notice.is_some());
+        // Must advance BOTH stored.last_rx and last_acked_rx past gap_bytes so the
+        // first replayed Data chunk never loops back to Reconnecting!
+        assert_eq!(stored.last_rx, 1500);
+        assert_eq!(last_acked_rx, 1500);
+        assert_eq!(c2s.buffered_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn fr141_reverse_forward_routes_distinct_dynamic_ports_to_exact_targets() {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_tagged_target(tag: &'static [u8]) -> (u16, JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let _ = s.write_all(tag).await;
+                    let _ = s.shutdown().await;
+                }
+            });
+            (port, task)
+        }
+
+        struct ReverseMockServer {
+            next_port: Arc<AtomicU32>,
+            deny_forwards: bool,
+            handle_tx: tokio::sync::mpsc::UnboundedSender<russh::server::Handle>,
+        }
+        impl russh::server::Handler for ReverseMockServer {
+            type Error = russh::Error;
+
+            async fn auth_none(
+                &mut self,
+                _user: &str,
+            ) -> std::result::Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn tcpip_forward(
+                &mut self,
+                _address: &str,
+                port: &mut u32,
+                session: &mut russh::server::Session,
+            ) -> std::result::Result<bool, Self::Error> {
+                if self.deny_forwards {
+                    return Ok(false);
+                }
+                if *port == 0 {
+                    *port = self.next_port.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                let _ = self.handle_tx.send(session.handle());
+                Ok(true)
+            }
+        }
+
+        let (target1_port, t1_task) = spawn_tagged_target(b"TARGET_ONE").await;
+        let (target2_port, t2_task) = spawn_tagged_target(b"TARGET_TWO").await;
+
+        let host_key = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[11u8; 32]));
+        let server_cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (handle_tx, mut handle_rx) = tokio::sync::mpsc::unbounded_channel();
+        let srv = tokio::spawn(russh::server::run_stream(
+            server_cfg.clone(),
+            server_io,
+            ReverseMockServer {
+                next_port: Arc::new(AtomicU32::new(41001)),
+                deny_forwards: false,
+                handle_tx,
+            },
+        ));
+
+        let remote_forwards = Arc::new(std::sync::RwLock::new(Vec::new()));
+        let client_cfg = Arc::new(ssh_client_config());
+        let mut handle = russh::client::connect_stream(
+            client_cfg,
+            client_io,
+            PinnedHostKey {
+                expected: PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[11u8; 32]))
+                    .public_key()
+                    .clone(),
+                mismatch: Arc::new(AtomicBool::new(false)),
+                allow_agent_forward: false,
+                remote_forwards: remote_forwards.clone(),
+            },
+        )
+        .await
+        .expect("connect");
+        assert!(handle.authenticate_none(SSH_USER).await.unwrap().success());
+
+        let specs = vec![
+            ResumeForwardSpec::Remote {
+                bind_addr: "127.0.0.1".into(),
+                bind_port: 0,
+                target_host: "127.0.0.1".into(),
+                target_port: target1_port,
+            },
+            ResumeForwardSpec::Remote {
+                bind_addr: "127.0.0.1".into(),
+                bind_port: 0,
+                target_host: "127.0.0.1".into(),
+                target_port: target2_port,
+            },
+        ];
+        let active = setup_remote_forwards(&handle, &specs, &remote_forwards)
+            .await
+            .expect("setup two -R 0 forwards");
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].assigned_port, 41001);
+        assert_eq!(active[1].assigned_port, 41002);
+
+        let srv_handle = handle_rx.recv().await.expect("server handle");
+
+        // Port 41001 -> strictly target 1
+        let ch1 = srv_handle
+            .channel_open_forwarded_tcpip("127.0.0.1", 41001, "127.0.0.1", 55001)
+            .await
+            .expect("open forwarded_tcpip for 41001");
+        let mut buf1 = Vec::new();
+        ch1.into_stream().read_to_end(&mut buf1).await.unwrap();
+        assert_eq!(buf1, b"TARGET_ONE");
+
+        // Port 41002 -> strictly target 2
+        let ch2 = srv_handle
+            .channel_open_forwarded_tcpip("127.0.0.1", 41002, "127.0.0.1", 55002)
+            .await
+            .expect("open forwarded_tcpip for 41002");
+        let mut buf2 = Vec::new();
+        ch2.into_stream().read_to_end(&mut buf2).await.unwrap();
+        assert_eq!(buf2, b"TARGET_TWO");
+
+        // Unassigned port or mismatched bind address must be rejected!
+        assert!(
+            srv_handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 49999, "127.0.0.1", 55003)
+                .await
+                .is_err(),
+            "unknown port must be rejected even when requested_port was 0"
+        );
+        assert!(
+            srv_handle
+                .channel_open_forwarded_tcpip("10.0.0.99", 41001, "127.0.0.1", 55004)
+                .await
+                .is_err(),
+            "mismatched bind address must be rejected"
+        );
+
+        // Verify wildcard / localhost matching logic explicitly.
+        let wildcard_forwards = vec![ActiveRemoteForward {
+            raw_bind_addr: "0.0.0.0".into(),
+            canonical_bind_addr: canonicalize_forward_bind_addr(""),
+            assigned_port: 42000,
+            target_host: "127.0.0.1".into(),
+            target_port: 9001,
+        }];
+        assert_eq!(
+            match_remote_forward_target(&wildcard_forwards, "", 42000),
+            Some(("127.0.0.1".into(), 9001))
+        );
+        assert_eq!(
+            match_remote_forward_target(&wildcard_forwards, "0.0.0.0", 42000),
+            Some(("127.0.0.1".into(), 9001))
+        );
+        assert_eq!(
+            match_remote_forward_target(&wildcard_forwards, "localhost", 42000),
+            Some(("127.0.0.1".into(), 9001))
+        );
+
+        // Verify setup_remote_forwards propagates server refusal errors instead of discarding them.
+        let (c_io2, s_io2) = tokio::io::duplex(64 * 1024);
+        let (htx2, _) = tokio::sync::mpsc::unbounded_channel();
+        let srv2 = tokio::spawn(russh::server::run_stream(
+            server_cfg,
+            s_io2,
+            ReverseMockServer {
+                next_port: Arc::new(AtomicU32::new(41001)),
+                deny_forwards: true,
+                handle_tx: htx2,
+            },
+        ));
+        let rf2 = Arc::new(std::sync::RwLock::new(Vec::new()));
+        let mut h2 = russh::client::connect_stream(
+            Arc::new(ssh_client_config()),
+            c_io2,
+            PinnedHostKey {
+                expected: PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[11u8; 32]))
+                    .public_key()
+                    .clone(),
+                mismatch: Arc::new(AtomicBool::new(false)),
+                allow_agent_forward: false,
+                remote_forwards: rf2.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(h2.authenticate_none(SSH_USER).await.unwrap().success());
+        assert!(
+            setup_remote_forwards(&h2, &specs, &rf2).await.is_err(),
+            "denied tcpip_forward must propagate setup error"
+        );
+
+        let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
+        let _ = h2.disconnect(russh::Disconnect::ByApplication, "", "").await;
+        srv.abort();
+        srv2.abort();
+        t1_task.abort();
+        t2_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fr141_resume_only_reconnect_closes_local_listeners_and_surfaces_warning() {
+        struct NoopServer;
+        impl russh::server::Handler for NoopServer {
+            type Error = russh::Error;
+            async fn auth_none(
+                &mut self,
+                _user: &str,
+            ) -> std::result::Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+        }
+        let host_key = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[13u8; 32]));
+        let server_cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(russh::server::run_stream(server_cfg, s_io, NoopServer));
+        let rf = Arc::new(std::sync::RwLock::new(vec![ActiveRemoteForward {
+            raw_bind_addr: "127.0.0.1".into(),
+            canonical_bind_addr: "127.0.0.1".into(),
+            assigned_port: 41005,
+            target_host: "127.0.0.1".into(),
+            target_port: 8005,
+        }]));
+        let mut h = russh::client::connect_stream(
+            Arc::new(ssh_client_config()),
+            c_io,
+            PinnedHostKey {
+                expected: PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[13u8; 32]))
+                    .public_key()
+                    .clone(),
+                mismatch: Arc::new(AtomicBool::new(false)),
+                allow_agent_forward: false,
+                remote_forwards: rf.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(h.authenticate_none(SSH_USER).await.unwrap().success());
+        let h = Arc::new(h);
+
+        // Pick an ephemeral free port, drop listener, then bind via start_local_forward_listeners.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let ctrl = ActiveForwardControl::new(h.clone(), rf.clone());
+        let tasks = start_local_forward_listeners(
+            ctrl.clone(),
+            &[ResumeForwardSpec::Local {
+                bind_addr: "127.0.0.1".into(),
+                bind_port: port,
+                target_host: "127.0.0.1".into(),
+                target_port: 9999,
+            }],
+        )
+        .await
+        .expect("bind local forward");
+        assert_eq!(tasks.len(), 1);
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+
+        let mut overlay_visible = false;
+        let mut forwarding_paused_until = None;
+        let shadow_vt = VtScreenTracker::new(80, 24, 0);
+        let title_pushed = Arc::new(AtomicBool::new(false));
+        let notice = pause_forwards_on_resume_only(
+            &ctrl,
+            "dev-a",
+            &mut forwarding_paused_until,
+            &mut overlay_visible,
+            &shadow_vt,
+            &title_pushed,
+            80,
+            false,
+        )
+        .await
+        .expect("must emit visible forwarding-paused warning on first resume-only reconnect");
+        assert!(notice.contains("forwarding paused/unavailable on resume-only reconnect"));
+        assert!(forwarding_paused_until.is_some());
+        assert!(ctrl.handle.read().await.is_none());
+        assert!(rf.read().unwrap().is_empty());
+
+        // Listener task exits immediately and closes the listening socket.
+        tokio::time::timeout(Duration::from_secs(2), &mut tasks.into_iter().next().unwrap())
+            .await
+            .expect("local listener task must stop cleanly")
+            .unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "paused local forward port must be closed rather than accepting and hanging"
+        );
+
+        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "").await;
+        srv.abort();
     }
 }

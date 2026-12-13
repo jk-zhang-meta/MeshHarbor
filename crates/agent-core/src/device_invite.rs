@@ -201,10 +201,9 @@ pub fn parse_features(raw: &str) -> Result<DeviceAccessFeatures> {
             "files" => f.files = true,
             "ssh" => f.ssh = true,
             "exec" => f.exec = true,
-            "rdp" => f.rdp = true,
             "network" => f.network = true,
             _ => bail!(
-                "unknown invitation feature {name:?}; use all, none, or comma-separated desktop_view,desktop_control,clipboard,files,ssh,exec,rdp,network"
+                "unknown invitation feature {name:?}; use all, none, or comma-separated desktop_view,desktop_control,clipboard,files,ssh,exec,network"
             ),
         }
     }
@@ -222,7 +221,6 @@ pub fn feature_names(f: &DeviceAccessFeatures) -> String {
         (f.files, "files"),
         (f.ssh, "ssh"),
         (f.exec, "exec"),
-        (f.rdp, "rdp"),
         (f.network, "network"),
     ]
     .into_iter()
@@ -240,7 +238,6 @@ pub fn feature_names(f: &DeviceAccessFeatures) -> String {
 pub fn apply_fresh_features(cfg: &mut crate::config::AgentConfig, f: &DeviceAccessFeatures) {
     cfg.ssh_enabled = f.ssh;
     cfg.exec_enabled = f.exec;
-    cfg.rdp_over_mesh = f.rdp;
     cfg.enable_remote_browse = f.files;
 }
 
@@ -1552,7 +1549,7 @@ mod tests {
         let mut cfg = crate::config::test_fixture();
         apply_fresh_features(&mut cfg, &parse_features("ssh,files").unwrap());
         assert!(cfg.ssh_enabled && cfg.enable_remote_browse);
-        assert!(!cfg.exec_enabled && !cfg.rdp_over_mesh && !cfg.remote_config_enabled);
+        assert!(!cfg.exec_enabled && !cfg.remote_config_enabled);
     }
 
     #[test]

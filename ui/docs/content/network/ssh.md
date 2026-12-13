@@ -10,7 +10,9 @@ needs no firewall rule** — including Windows, where an SSH server is usually a
 separate project.
 
 ```bash
-ssh dev-box
+mh ssh dev-box
+mh ssh alice@dev-box
+mh ssh-config enable && ssh dev-box.mh
 ```
 
 ## Why there is no listening port
@@ -35,10 +37,10 @@ everything else.
 ## What works
 
 :::cards
-- **Interactive shells** icon:terminal — A real terminal, with resize handling, on Linux, macOS and Windows.
-- **Commands** icon:check — `ssh dev-box uptime` and friends.
-- **File transfer** icon:copy — `scp` and `sftp`.
-- **Port forwarding** icon:network — `-L` local forwards, `-J` jump hosts and `-D` dynamic SOCKS.
+- **Interactive shells** icon:terminal — A real terminal with resize handling and reconnect resume on Linux, macOS and Windows (`mh ssh [user@]<device>`).
+- **Commands** icon:check — `mh ssh dev-box -- uptime` and `mh ssh alice@dev-box`.
+- **File transfer & sync** icon:copy — Unified `mh cp` (`-r`, `--sync`, remote-to-remote, `--ls`, `--stat`, `--tree`, `--hash`, `--mkdir`, `--mv`, `--rm`) replacing legacy `mh scp` and `mh sftp`.
+- **Port forwarding & multiplexing** icon:network — `-L` local forwards, `-J` jump hosts, `-D` dynamic SOCKS, `-W` stdio forwarding, and Unix `ControlMaster` multiplexing, plus `mh ssh-config enable` for stock `ssh`/`git`/`rsync`/IDE tools.
 :::
 
 :::warning `-R` remote forwarding is deliberately not implemented
@@ -88,7 +90,7 @@ not reach their screen.
 
 A person's session, `named` or `console_user`, starts in their home folder (on
 Windows, their profile), as an ordinary SSH server starts it. That holds for the
-shell, a command and file transfers, so `scp file node:` lands in the home. If
+shell, a command and file transfers, so `mh cp file node:` lands in the home. If
 the home is missing or cannot be entered, the session starts in `/` instead of
 failing.
 

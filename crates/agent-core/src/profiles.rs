@@ -1095,7 +1095,6 @@ fn copy_machine_local_preferences(dst: &mut AgentConfig, src: &AgentConfig) {
     dst.protected = src.protected;
     dst.remote_config_enabled = src.remote_config_enabled;
     dst.local_restart_enabled = src.local_restart_enabled;
-    dst.rdp_over_mesh = src.rdp_over_mesh;
     dst.external_access_enabled = src.external_access_enabled;
     dst.external_access_setup = src.external_access_setup.clone();
     dst.external_access_verifier = src.external_access_verifier.clone();

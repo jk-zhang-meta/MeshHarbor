@@ -868,7 +868,6 @@ impl DaemonState {
                     .is_some_and(|ip| ip.to_ascii_lowercase().contains(n))
         });
         let items = if matches && !self_id.is_empty() {
-            let rdp = crate::rdp_caps::current();
             vec![DeviceRowLite {
                 kind: "agent".into(),
                 id: self_id,
@@ -891,10 +890,6 @@ impl DaemonState {
                 reachable: true,
                 ephemeral: self.ephemeral,
                 is_self: true,
-                rdp_available: Some(rdp.available),
-                rdp_port: rdp.port,
-                rdp_cert_sha256: rdp.cert_sha256,
-                rdp_mesh_reachable: Some(rdp.available),
                 ..Default::default()
             }]
         } else {
@@ -1014,7 +1009,6 @@ impl DaemonState {
             (sec_id, sec_name)
         };
         if matches_query(&self_name, &self_id, view.self_ip.as_deref()) {
-            let rdp = crate::rdp_caps::current();
             rows.push(DeviceRowLite {
                 kind: "agent".into(),
                 id: self_id,
@@ -1033,10 +1027,6 @@ impl DaemonState {
                 reachable: true,
                 ephemeral: self.ephemeral,
                 is_self: true,
-                rdp_available: Some(rdp.available),
-                rdp_port: rdp.port,
-                rdp_cert_sha256: rdp.cert_sha256,
-                rdp_mesh_reachable: Some(rdp.available),
                 ..Default::default()
             });
         }
@@ -1106,10 +1096,6 @@ impl DaemonState {
                 reachable: true,
                 ephemeral: false,
                 is_self: false,
-                rdp_available: info.and_then(|i| i.rdp_available),
-                rdp_port: info.and_then(|i| i.rdp_port),
-                rdp_cert_sha256: info.and_then(|i| i.rdp_cert_sha256.clone()),
-                rdp_mesh_reachable: info.and_then(|i| i.rdp_available),
                 ..Default::default()
             });
         }
@@ -1509,7 +1495,7 @@ impl DaemonState {
     ///
     /// Invariant (P1 #8): Whenever an overlay runtime is active/configured for
     /// this enrollment OR the edit changes any non-SSH/exec capability (such as
-    /// `network`, `rdp`, `desktop_view`, `desktop_control`, `clipboard`, or
+    /// `network`, `desktop_view`, `desktop_control`, `clipboard`, or
     /// `files`, or legacy `None` features), the OLD daemon MUST NOT send
     /// `acknowledge_features` before the replacement daemon confirms
     /// `AccessReady`. Only when NO overlay runtime is active for the target
@@ -1564,7 +1550,6 @@ impl DaemonState {
             || cur.desktop_control != selected.desktop_control
             || cur.clipboard != selected.clipboard
             || cur.files != selected.files
-            || cur.rdp != selected.rdp
             || cur.network != selected.network
     }
 
@@ -5327,7 +5312,6 @@ pub fn features_widen(
         || (!cur.files && requested.files)
         || (!cur.ssh && requested.ssh)
         || (!cur.exec && requested.exec)
-        || (!cur.rdp && requested.rdp)
         || (!cur.network && requested.network)
 }
 

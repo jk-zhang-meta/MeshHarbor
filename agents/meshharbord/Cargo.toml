@@ -197,6 +197,10 @@ russh = { version = "0.62", default-features = false, features = ["ring"], optio
 # line: its floors sit inside this workspace's lock, where 3.x would move
 # `bytes`, `serde`, `thiserror` and `tokio-util` under every crate in the tree.
 russh-sftp = { version = "=2.1.1", optional = true }
+# Raw deflate encode/decode for `mh cp -z` (`write-deflate@meshharbor.net` /
+# `read-deflate@meshharbor.net` in `sftp_builtin`). Pure Rust (`miniz_oxide`),
+# already in the workspace `Cargo.lock` via `meshharbor-cli`.
+flate2 = { version = "1", optional = true }
 
 # FR-52 gate 4 (`external-access` feature) — the OPAQUE aPAKE that lets a
 # device verify a password held ONLY here, against a proof relayed by a server
@@ -830,7 +834,7 @@ overlay-netstack = ["meshharbor-tunnel-core/overlay-netstack", "meshharbor-node-
 # p256 0.14 vs 0.13, sha2 0.11 vs 0.10), so the binary really does carry a
 # second, parallel primitive stack and ~99 extra crates. That is the honest
 # price of the feature and the reason it is opt-in per build.
-ssh-server = ["dep:russh", "dep:russh-sftp", "dep:zeroize", "overlay-netstack"]
+ssh-server = ["dep:russh", "dep:russh-sftp", "dep:flate2", "dep:zeroize", "overlay-netstack"]
 
 # Home routers (OpenWrt-class firmware: musl, no systemd, a few MiB of flash).
 # The mesh, SSH and Fleet RPC, with no desktop, media or input code, as ONE

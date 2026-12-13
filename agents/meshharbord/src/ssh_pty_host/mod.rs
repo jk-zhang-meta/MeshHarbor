@@ -10,8 +10,9 @@
 //! - Dispatched BEFORE clap, logging, config, or instance lock (`exit_if_requested`).
 //! - Immediately closes every inherited fd >= 3 and redirects stdio to `/dev/null`
 //!   so it NEVER holds the daemon's TUN fd, socket, or instance lock.
-//! - Holds ZERO secrets — only the serialized `SessionDescriptor` and its HMAC
-//!   `seal`. The daemon verifies seals and client resume proofs statelessly.
+//! - Holds ZERO long-lived secrets — only the serialized `SessionDescriptor`,
+//!   its HMAC `seal`, and the per-session 32-byte `resume_secret` held in
+//!   `zeroize::Zeroizing` strictly to verify mutual `server_proof` on IPC attach.
 //! - Frozen `0x00 Terminate` IPC frame works across all future/past daemon versions.
 //! - Independently enforces wall+monotonic deadline, detach TTL, and 10 min
 //!   orphan TTL (fails closed if the daemon disappears or is downgraded).
@@ -19,21 +20,24 @@
 #[cfg(feature = "ssh-server")]
 use std::ffi::OsStr;
 #[cfg(feature = "ssh-server")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(all(unix, feature = "ssh-server"))]
+use std::path::Path;
 #[cfg(feature = "ssh-server")]
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "ssh-server")]
 use meshharbor_node_core::pty_resume::{
     DEFAULT_RING_BYTES, ExitStatusInfo, IPC_VERSION, MAX_DATA_CHUNK, NoticeKind, PersistStatus,
-    ReplayKind, RunAsDescriptor, STREAM_STDIN, STREAM_STDOUT, SessionDescriptor, TerminateReason,
-    clamp_dims,
+    RefuseReason, ReplayKind, RunAsDescriptor, STREAM_STDIN, STREAM_STDOUT, SessionDescriptor,
+    SignalKind, TerminateReason, clamp_dims,
     frame::WireFrame,
     ipc::{
         AttachStartFrame, HostHelloFrame, HostState, IpcFrame, SpawnErrorFrame, SpawnSpec,
         SpawnedFrame,
     },
     now_unix_ms,
+    proof::{verify_server_proof, write_private_file},
     seq::{ByteRing, C2sHostDedup, VtScreenTracker},
 };
 #[cfg(feature = "ssh-server")]
@@ -42,12 +46,20 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(feature = "ssh-server")]
 use tokio::sync::mpsc;
+#[cfg(feature = "ssh-server")]
+use zeroize::{Zeroize, Zeroizing};
 
 /// Hidden subcommand name (`meshharbord ssh-pty-host --meta-file <path>`).
 pub const SUBCOMMAND: &str = "ssh-pty-host";
 
-/// Bootstrap metadata written by `ssh_persist` to a `0600` temp file and
-/// unlinked immediately by the host on startup (zero secrets inside).
+/// IPC capability ceiling advertised by this host in `HostHelloFrame::ipc_max`:
+/// - `1`: legacy FR-141 host (no `0x16 ResizePx` handler).
+/// - `2`: supports `0x16 ResizePx`.
+#[cfg(feature = "ssh-server")]
+pub(crate) const HOST_IPC_MAX_RESIZE_PX: u16 = 2;
+
+/// Bootstrap metadata written by `ssh_persist` to an owner-only temp file and
+/// unlinked immediately by the host on startup.
 #[cfg(feature = "ssh-server")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostBootstrapMeta {
@@ -61,6 +73,17 @@ pub struct HostBootstrapMeta {
     /// Expected daemon uid allowed to connect via `SO_PEERCRED`/`getpeereid`.
     #[serde(default)]
     pub allowed_uid: Option<u32>,
+    /// Expected Windows user/service SID string allowed to connect to the named pipe.
+    #[serde(default)]
+    pub allowed_sid: Option<String>,
+    /// 32-byte per-session resume secret used by `HostCore::handle_attach` to
+    /// cryptographically verify `AttachStartFrame::server_proof` BEFORE
+    /// preemption, replay, or stdin injection.
+    #[serde(default)]
+    pub resume_secret: Option<[u8; 32]>,
+    /// Optional sessions directory override for `.pipe` marker cleanup on Windows.
+    #[serde(default)]
+    pub sessions_dir: Option<PathBuf>,
 }
 
 /// Returns `true` when invoked as `<exe> ssh-pty-host ...`.
@@ -86,7 +109,7 @@ pub fn exit_if_requested() {
     };
 
     // 2. Read & immediately remove bootstrap metadata file.
-    let meta_bytes = match std::fs::read(&meta_path) {
+    let mut meta_bytes = match std::fs::read(&meta_path) {
         Ok(b) => {
             let _ = std::fs::remove_file(&meta_path);
             b
@@ -94,8 +117,14 @@ pub fn exit_if_requested() {
         Err(_) => std::process::exit(3),
     };
     let meta: HostBootstrapMeta = match serde_json::from_slice(&meta_bytes) {
-        Ok(m) => m,
-        Err(_) => std::process::exit(4),
+        Ok(m) => {
+            meta_bytes.zeroize();
+            m
+        }
+        Err(_) => {
+            meta_bytes.zeroize();
+            std::process::exit(4);
+        }
     };
 
     // 3. Close every inherited fd >= 3, detach stdio to /dev/null, harden dumpable.
@@ -239,10 +268,47 @@ fn measure_persist_status(scope_unit: Option<&str>) -> PersistStatus {
 }
 
 #[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminationPhase {
+    Running,
+    ExitedPendingAck {
+        final_offset: u64,
+        status: ExitStatusInfo,
+    },
+    Closed,
+}
+
+#[cfg(feature = "ssh-server")]
+enum StdinOp {
+    Data {
+        conn_id: u64,
+        upto: u64,
+        bytes: Vec<u8>,
+    },
+    Eof,
+}
+
+#[cfg(feature = "ssh-server")]
+#[derive(Default, Clone, Copy)]
+struct ConnAuthState {
+    server_nonce: Option<[u8; 32]>,
+    client_nonce: Option<[u8; 32]>,
+    xpixel: u16,
+    ypixel: u16,
+}
+
+#[cfg(feature = "ssh-server")]
+struct ConnHandle {
+    tx: mpsc::Sender<OutboundIpc>,
+    reader_cancel: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(feature = "ssh-server")]
 enum InternalEvent {
     PtyOutput(Vec<u8>),
     PtyExited(ExitStatusInfo),
     StdinAck { conn_id: u64, upto: u64 },
+    StdinWriterClosed,
     ConnDropped(u64),
     ClientFrame { conn_id: u64, frame: IpcFrame },
 }
@@ -258,21 +324,33 @@ struct HostCore {
     descriptor_json: Vec<u8>,
     descriptor: SessionDescriptor,
     seal: [u8; 32],
+    resume_secret: Option<Zeroizing<[u8; 32]>>,
     persist: PersistStatus,
     scope_unit: Option<String>,
     job_name: Option<String>,
     state: HostState,
+    termination_phase: TerminationPhase,
     ring: ByteRing,
     vt: VtScreenTracker,
     dedup: C2sHostDedup,
+    /// Highest contiguous c2s byte offset accepted into host dedup / queued toward PTY.
+    received_offset: u64,
+    /// Highest c2s byte offset handed to the PTY writer task.
+    queued_offset: u64,
+    /// Highest c2s byte offset actually written & flushed to the PTY slave fd.
+    written_offset: u64,
+    /// Highest s2c stdout offset acknowledged by the active viewer.
+    s2c_acked: u64,
+    stdin_eof: bool,
     pty_handle: Option<crate::pty::PtyHandle>,
     /// Bounded non-blocking channel to dedicated PTY stdin writer task so full
     /// PTY stdin buffers NEVER stall `Terminate` or deadline ticks!
-    stdin_tx: Option<mpsc::Sender<(u64, u64, Vec<u8>)>>,
+    stdin_tx: Option<mpsc::Sender<StdinOp>>,
     /// Spillover queue when `stdin_tx` is momentarily full: prevents silently
     /// dropping an in-order input chunk (which would leave a permanent hole in
     /// `C2sHostDedup` and freeze all subsequent typing).
     pending_stdin: std::collections::VecDeque<(u64, u64, Vec<u8>)>,
+    sig_tx: Option<mpsc::Sender<SignalKind>>,
     pty_kill_tx: Option<tokio::sync::oneshot::Sender<u32>>,
     pty_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
     child_pid: Option<u32>,
@@ -283,7 +361,9 @@ struct HostCore {
     /// Active attached daemon IPC connection (at most ONE client attached).
     active_attach: Option<(u64, mpsc::Sender<OutboundIpc>)>,
     /// All currently open daemon IPC control/attach connections.
-    conns: std::collections::HashMap<u64, mpsc::Sender<OutboundIpc>>,
+    conns: std::collections::HashMap<u64, ConnHandle>,
+    /// Per-connection attach nonces & pixel geometry received before `AttachStart`.
+    conn_auth: std::collections::HashMap<u64, ConnAuthState>,
     /// When the last client detached (for snapshot offline duration + detach TTL).
     detached_since: Option<Instant>,
     /// When the last daemon connection dropped (for fail-closed 10 min orphan TTL).
@@ -302,9 +382,11 @@ struct HostCore {
 
 #[cfg(feature = "ssh-server")]
 impl HostCore {
-    fn new(meta: HostBootstrapMeta) -> Result<Self, String> {
+    fn new(mut meta: HostBootstrapMeta) -> Result<Self, String> {
         let descriptor: SessionDescriptor = serde_json::from_slice(&meta.descriptor_json)
             .map_err(|e| format!("invalid descriptor json: {e}"))?;
+        let resume_secret = meta.resume_secret.take().map(Zeroizing::new);
+        meta.resume_secret.zeroize();
         let now_ms = now_unix_ms();
         let rem_deadline_ms = descriptor.deadline_ms.saturating_sub(now_ms);
         let max_ms = meshharbor_remote_control::models::ssh_limits::MAX_SESSION_SECS * 1000;
@@ -326,16 +408,24 @@ impl HostCore {
             descriptor_json: meta.descriptor_json,
             descriptor,
             seal: meta.seal,
+            resume_secret,
             persist,
             scope_unit: effective_scope_unit,
             job_name: meta.job_name,
             state: HostState::AwaitingSpawn,
+            termination_phase: TerminationPhase::Running,
             ring: ByteRing::new(DEFAULT_RING_BYTES),
             vt: VtScreenTracker::new(80, 24, 1000),
             dedup: C2sHostDedup::new(),
+            received_offset: 0,
+            queued_offset: 0,
+            written_offset: 0,
+            s2c_acked: 0,
+            stdin_eof: false,
             pty_handle: None,
             stdin_tx: None,
             pending_stdin: std::collections::VecDeque::new(),
+            sig_tx: None,
             pty_kill_tx: None,
             pty_task: None,
             child_pid: None,
@@ -343,6 +433,7 @@ impl HostCore {
             exit_status: None,
             active_attach: None,
             conns: std::collections::HashMap::new(),
+            conn_auth: std::collections::HashMap::new(),
             detached_since: Some(Instant::now()),
             orphan_since: Some(Instant::now()),
             exited_since: None,
@@ -358,13 +449,13 @@ impl HostCore {
     fn make_hello(&self) -> IpcFrame {
         IpcFrame::HostHello(HostHelloFrame {
             ipc_min: IPC_VERSION,
-            ipc_max: IPC_VERSION,
+            ipc_max: HOST_IPC_MAX_RESIZE_PX,
             build: env!("CARGO_PKG_VERSION").to_string(),
             descriptor_json: self.descriptor_json.clone(),
             seal: self.seal,
             state: self.state,
             s2c_head: self.ring.head_offset(),
-            c2s_next: self.dedup.next_expected(),
+            c2s_next: self.written_offset,
             attached: self.active_attach.is_some(),
             child_pid: self.child_pid,
             exit_status: self.exit_status.clone(),
@@ -383,14 +474,24 @@ impl HostCore {
     }
 
     fn send_to_conn(&self, conn_id: u64, frame: IpcFrame) {
-        if let Some(tx) = self.conns.get(&conn_id) {
-            let _ = tx.try_send(OutboundIpc::Frame(frame));
+        if let Some(ch) = self.conns.get(&conn_id) {
+            let _ = ch.tx.try_send(OutboundIpc::Frame(frame));
+        }
+    }
+
+    fn disconnect_conn(&mut self, conn_id: u64) {
+        self.conn_auth.remove(&conn_id);
+        if let Some(ch) = self.conns.remove(&conn_id) {
+            ch.reader_cancel.cancel();
+        }
+        if self.conns.is_empty() {
+            self.orphan_since = Some(Instant::now());
         }
     }
 
     /// Send to the active viewer; if its channel is saturated or closed, drop
-    /// that lagging attachment cleanly (never silently skip stdout or Exited
-    /// frames!) so the viewer reconnects and replays losslessly from `last_rx`.
+    /// that lagging attachment cleanly and cancel its IPC reader half so it
+    /// reconnects and replays losslessly from `last_rx`.
     fn send_to_active(&mut self, frame: IpcFrame) {
         if let Some((conn_id, tx)) = &self.active_attach
             && tx.try_send(OutboundIpc::Frame(frame)).is_err()
@@ -398,7 +499,7 @@ impl HostCore {
             let cid = *conn_id;
             self.active_attach = None;
             self.detached_since = Some(Instant::now());
-            self.conns.remove(&cid);
+            self.disconnect_conn(cid);
         }
     }
 
@@ -407,7 +508,7 @@ impl HostCore {
     }
 
     fn conn_tx(&self, conn_id: u64) -> Option<mpsc::Sender<OutboundIpc>> {
-        self.conns.get(&conn_id).cloned()
+        self.conns.get(&conn_id).map(|ch| ch.tx.clone())
     }
 
     fn is_active_conn(&self, conn_id: u64) -> bool {
@@ -431,12 +532,31 @@ impl HostCore {
         self.vt.resize(cols, rows);
         let run_as = Self::run_as_from_spec(&spec.run_as);
         let size = crate::pty::WinSize { cols, rows };
+        #[cfg(unix)]
         let mut pty = match crate::pty::PtyProcess::spawn_with_env(
             spec.command.as_deref(),
             &spec.term,
             size,
             &run_as,
             &spec.env,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.send_to_conn(
+                    conn_id,
+                    IpcFrame::SpawnError(SpawnErrorFrame { message: e }),
+                );
+                return;
+            }
+        };
+        #[cfg(windows)]
+        let mut pty = match crate::pty::PtyProcess::spawn_with_env_and_job(
+            spec.command.as_deref(),
+            &spec.term,
+            size,
+            &run_as,
+            &spec.env,
+            self.job_name.as_deref(),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -458,22 +578,34 @@ impl HostCore {
         let write_handle = pty_handle.clone();
         self.pty_handle = Some(pty_handle);
         self.state = HostState::Running;
+        self.termination_phase = TerminationPhase::Running;
 
         // Dedicated non-blocking stdin writer task: writes to PTY slave without
         // ever stalling `HostCore` control/terminate/deadline processing!
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<(u64, u64, Vec<u8>)>(256);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinOp>(256);
         self.stdin_tx = Some(stdin_tx);
         let ack_tx = ev_tx.clone();
         tokio::spawn(async move {
-            while let Some((cid, upto, bytes)) = stdin_rx.recv().await {
-                if !bytes.is_empty() && write_handle.write_all(&bytes).await.is_err() {
-                    break;
+            while let Some(op) = stdin_rx.recv().await {
+                match op {
+                    StdinOp::Data { conn_id: cid, upto, bytes } => {
+                        if !bytes.is_empty() && write_handle.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        let _ = ack_tx
+                            .send(InternalEvent::StdinAck { conn_id: cid, upto })
+                            .await;
+                    }
+                    StdinOp::Eof => {
+                        break;
+                    }
                 }
-                let _ = ack_tx
-                    .send(InternalEvent::StdinAck { conn_id: cid, upto })
-                    .await;
             }
+            let _ = ack_tx.send(InternalEvent::StdinWriterClosed).await;
         });
+
+        let (sig_tx, mut sig_rx) = mpsc::channel::<SignalKind>(16);
+        self.sig_tx = Some(sig_tx);
 
         // Spawn reader + waiter task owning `pty` so kill signal works cleanly.
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<u32>();
@@ -509,6 +641,32 @@ impl HostCore {
                                 .terminate_and_wait()
                                 .await
                                 .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?;
+                        }
+                    }
+                    Some(sig) = sig_rx.recv() => {
+                        #[cfg(unix)]
+                        {
+                            let c_sig = match sig {
+                                SignalKind::Int => libc::SIGINT,
+                                SignalKind::Term => libc::SIGTERM,
+                                SignalKind::Hup => libc::SIGHUP,
+                                SignalKind::Kill => libc::SIGKILL,
+                            };
+                            let _ = pty.signal_group(c_sig);
+                        }
+                        #[cfg(windows)]
+                        {
+                            match sig {
+                                SignalKind::Int => {
+                                    let _ = pty.handle().send_ctrl_c();
+                                }
+                                SignalKind::Term | SignalKind::Hup | SignalKind::Kill => {
+                                    break pty
+                                        .terminate_and_wait()
+                                        .await
+                                        .map_err(|e| format!("child PTY terminate_and_wait failed: {e}"))?;
+                                }
+                            }
                         }
                     }
                     res = pty.read(&mut buf) => {
@@ -603,9 +761,34 @@ impl HostCore {
     }
 
     fn handle_attach(&mut self, conn_id: u64, req: AttachStartFrame) {
-        let Some(tx) = self.conns.get(&conn_id).cloned() else {
+        let Some(tx) = self.conn_tx(conn_id) else {
             return;
         };
+        let auth = self.conn_auth.remove(&conn_id).unwrap_or_default();
+
+        // Cryptographically verify mutual `server_proof` BEFORE preemption,
+        // replay, descriptor state mutation, or stdin injection!
+        let proof_ok = match (
+            self.resume_secret.as_deref(),
+            auth.server_nonce,
+            auth.client_nonce,
+        ) {
+            (Some(secret), Some(server_nonce), Some(client_nonce)) => verify_server_proof(
+                secret,
+                &self.descriptor.sid,
+                &client_nonce,
+                &server_nonce,
+                &req.server_proof,
+            ),
+            _ => false,
+        };
+        if !proof_ok {
+            let _ = tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Refused(
+                RefuseReason::BadProof,
+            ))));
+            self.disconnect_conn(conn_id);
+            return;
+        }
 
         // Preempt any prior active attachment cleanly (make-before-break!).
         if let Some((old_id, old_tx)) = self.active_attach.take()
@@ -643,10 +826,10 @@ impl HostCore {
                 server_proof: req.server_proof,
                 replay: replay_kind,
                 gap_bytes,
-                c2s_acked: self.dedup.next_expected(),
+                c2s_acked: self.written_offset,
             });
         if tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(attached))).is_err() {
-            self.conns.remove(&conn_id);
+            self.disconnect_conn(conn_id);
             self.detached_since = Some(Instant::now());
             return;
         }
@@ -665,7 +848,7 @@ impl HostCore {
                     })))
                     .is_err()
                 {
-                    self.conns.remove(&conn_id);
+                    self.disconnect_conn(conn_id);
                     self.detached_since = Some(Instant::now());
                     return;
                 }
@@ -688,7 +871,7 @@ impl HostCore {
                             })))
                             .is_err()
                         {
-                            self.conns.remove(&conn_id);
+                            self.disconnect_conn(conn_id);
                             self.detached_since = Some(Instant::now());
                             return;
                         }
@@ -698,10 +881,14 @@ impl HostCore {
             }
         }
 
-        // Apply client's current geometry.
+        // Apply client's current geometry (including pixel dimensions when available).
         self.vt.resize(cols, rows);
         if let Some(handle) = &self.pty_handle {
-            let _ = handle.resize(crate::pty::WinSize { cols, rows });
+            let _ = handle.resize_with_pixels(
+                crate::pty::WinSize { cols, rows },
+                auth.xpixel,
+                auth.ypixel,
+            );
         }
 
         if let Some(status) = &self.exit_status
@@ -711,7 +898,7 @@ impl HostCore {
                 ))))
                 .is_err()
         {
-            self.conns.remove(&conn_id);
+            self.disconnect_conn(conn_id);
             self.detached_since = Some(Instant::now());
             return;
         }
@@ -722,8 +909,25 @@ impl HostCore {
     fn handle_wire(&mut self, conn_id: u64, wf: WireFrame) -> bool {
         let is_active = self.is_active_conn(conn_id);
         match wf {
+            WireFrame::Hello(h) => {
+                self.conn_auth.entry(conn_id).or_default().server_nonce = Some(h.server_nonce);
+            }
+            WireFrame::Attach(a) => {
+                let st = self.conn_auth.entry(conn_id).or_default();
+                st.client_nonce = Some(a.client_nonce);
+                st.xpixel = a.xpixel;
+                st.ypixel = a.ypixel;
+            }
             WireFrame::Data { stream, seq, bytes } if stream == STREAM_STDIN && is_active => {
-                if self.stdin_tx.is_some() {
+                if self.stdin_eof {
+                    self.send_to_conn(
+                        conn_id,
+                        IpcFrame::Wire(WireFrame::Ack {
+                            stream: STREAM_STDIN,
+                            upto: self.written_offset,
+                        }),
+                    );
+                } else if self.stdin_tx.is_some() {
                     self.drain_pending_stdin();
                     if self.pending_stdin.is_empty()
                         && let Some(tx) = &self.stdin_tx
@@ -731,30 +935,39 @@ impl HostCore {
                     {
                         let fresh = self.dedup.accept(seq, &bytes).to_vec();
                         let upto = self.dedup.next_expected();
+                        self.queued_offset = upto;
+                        self.received_offset = self.received_offset.max(upto);
                         if fresh.is_empty() {
                             drop(permit);
                             self.send_to_conn(
                                 conn_id,
                                 IpcFrame::Wire(WireFrame::Ack {
                                     stream: STREAM_STDIN,
-                                    upto,
+                                    upto: self.written_offset,
                                 }),
                             );
                         } else {
-                            permit.send((conn_id, upto, fresh));
+                            permit.send(StdinOp::Data {
+                                conn_id,
+                                upto,
+                                bytes: fresh,
+                            });
                         }
                     } else if self.pending_stdin.len() < 256 {
+                        if seq <= self.received_offset {
+                            self.received_offset =
+                                self.received_offset.max(seq.saturating_add(bytes.len() as u64));
+                        }
                         self.pending_stdin.push_back((conn_id, seq, bytes));
                         self.drain_pending_stdin();
                     } else {
                         // Overflow past bounded spillover: do NOT advance dedup
-                        // past the rejected chunk — echo current watermark so
-                        // the client knows what has not been accepted yet.
+                        // or written_offset past the rejected chunk.
                         self.send_to_conn(
                             conn_id,
                             IpcFrame::Wire(WireFrame::Ack {
                                 stream: STREAM_STDIN,
-                                upto: self.dedup.next_expected(),
+                                upto: self.written_offset,
                             }),
                         );
                     }
@@ -763,20 +976,22 @@ impl HostCore {
                         conn_id,
                         IpcFrame::Wire(WireFrame::Ack {
                             stream: STREAM_STDIN,
-                            upto: self.dedup.next_expected(),
+                            upto: self.written_offset,
                         }),
                     );
                 }
             }
-            WireFrame::Ack { stream, upto }
-                if stream == STREAM_STDOUT
-                    && is_active
-                    && self.state == HostState::Exited
-                    && upto >= self.ring.head_offset() =>
-            {
-                // Once the client has acknowledged everything up through child
-                // exit, the host can exit cleanly without lingering.
-                return true;
+            WireFrame::Ack { stream, upto } if stream == STREAM_STDOUT && is_active => {
+                self.s2c_acked = self.s2c_acked.max(upto);
+            }
+            WireFrame::ExitAck if is_active => {
+                if matches!(
+                    self.termination_phase,
+                    TerminationPhase::ExitedPendingAck { .. }
+                ) {
+                    self.termination_phase = TerminationPhase::Closed;
+                    return true;
+                }
             }
             WireFrame::Resize { cols, rows } if is_active => {
                 let (cols, rows) = clamp_dims(cols, rows);
@@ -784,6 +999,31 @@ impl HostCore {
                 if let Some(handle) = &self.pty_handle {
                     let _ = handle.resize(crate::pty::WinSize { cols, rows });
                 }
+            }
+            WireFrame::ResizePx {
+                cols,
+                rows,
+                xpixel,
+                ypixel,
+            } if is_active => {
+                let (cols, rows) = clamp_dims(cols, rows);
+                self.vt.resize(cols, rows);
+                if let Some(handle) = &self.pty_handle {
+                    let _ = handle.resize_with_pixels(
+                        crate::pty::WinSize { cols, rows },
+                        xpixel,
+                        ypixel,
+                    );
+                }
+            }
+            WireFrame::Signal { signal } if is_active => {
+                if let Some(tx) = &self.sig_tx {
+                    let _ = tx.try_send(signal);
+                }
+            }
+            WireFrame::Eof { stream } if stream == STREAM_STDIN && is_active => {
+                self.stdin_eof = true;
+                self.drain_pending_stdin();
             }
             WireFrame::Ping { t_ms } => {
                 self.send_to_conn(conn_id, IpcFrame::Wire(WireFrame::Pong { t_ms }));
@@ -794,6 +1034,7 @@ impl HostCore {
             }
             WireFrame::Terminate if is_active => {
                 if let Some(status) = self.exit_status.clone() {
+                    self.termination_phase = TerminationPhase::Closed;
                     self.send_to_active(IpcFrame::Wire(WireFrame::Exited(status)));
                     return true;
                 }
@@ -817,6 +1058,8 @@ impl HostCore {
             };
             let fresh = self.dedup.accept(*seq, bytes).to_vec();
             let upto = self.dedup.next_expected();
+            self.queued_offset = upto;
+            self.received_offset = self.received_offset.max(upto);
             let cid = *conn_id;
             self.pending_stdin.pop_front();
             if fresh.is_empty() {
@@ -825,11 +1068,32 @@ impl HostCore {
                     cid,
                     IpcFrame::Wire(WireFrame::Ack {
                         stream: STREAM_STDIN,
-                        upto,
+                        upto: self.written_offset,
                     }),
                 );
             } else {
-                permit.send((cid, upto, fresh));
+                permit.send(StdinOp::Data {
+                    conn_id: cid,
+                    upto,
+                    bytes: fresh,
+                });
+            }
+        }
+        self.try_close_stdin_on_eof();
+    }
+
+    fn try_close_stdin_on_eof(&mut self) {
+        if self.stdin_eof && self.pending_stdin.is_empty() {
+            let sent = if let Some(tx) = &self.stdin_tx
+                && let Ok(permit) = tx.try_reserve()
+            {
+                permit.send(StdinOp::Eof);
+                true
+            } else {
+                false
+            };
+            if sent {
+                self.stdin_tx = None;
             }
         }
     }
@@ -837,6 +1101,7 @@ impl HostCore {
     fn terminate_child(&mut self, grace_ms: u32) {
         self.stdin_tx = None;
         self.pending_stdin.clear();
+        self.sig_tx = None;
         if let Some(kill_tx) = self.pty_kill_tx.take() {
             let _ = kill_tx.send(grace_ms);
         }
@@ -901,10 +1166,17 @@ impl HostCore {
 async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
     let endpoint = meta.endpoint.clone();
     let allowed_uid = meta.allowed_uid;
+    #[cfg(windows)]
+    let allowed_sid = meta.allowed_sid.clone();
+    #[cfg(windows)]
+    let sessions_dir_override = meta.sessions_dir.clone();
     let mut core = HostCore::new(meta)?;
+    #[cfg(windows)]
+    let sid_for_cleanup = core.descriptor.sid;
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<InternalEvent>(256);
-    let (new_conn_tx, mut new_conn_rx) = mpsc::channel::<(u64, mpsc::Sender<OutboundIpc>)>(16);
+    let (new_conn_tx, mut new_conn_rx) =
+        mpsc::channel::<(u64, mpsc::Sender<OutboundIpc>, tokio_util::sync::CancellationToken)>(16);
     let conn_shutdown = tokio_util::sync::CancellationToken::new();
 
     #[cfg(unix)]
@@ -925,12 +1197,24 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                         let conn_id = next_id;
                         next_id += 1;
                         let (out_tx, out_rx) = mpsc::channel::<OutboundIpc>(512);
-                        if new_conn_tx.send((conn_id, out_tx)).await.is_err() {
+                        let reader_cancel = conn_shutdown.child_token();
+                        if new_conn_tx
+                            .send((conn_id, out_tx, reader_cancel.clone()))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         let ev_tx = ev_tx.clone();
                         let shutdown = conn_shutdown.clone();
-                        tokio::spawn(pump_ipc_conn(conn_id, stream, out_rx, ev_tx, shutdown));
+                        tokio::spawn(pump_ipc_conn(
+                            conn_id,
+                            stream,
+                            out_rx,
+                            ev_tx,
+                            shutdown,
+                            reader_cancel,
+                        ));
                     }
                     Err(e) => {
                         if conn_shutdown.is_cancelled() {
@@ -951,31 +1235,50 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
         let new_conn_tx = new_conn_tx.clone();
         let conn_shutdown = conn_shutdown.clone();
         let _ = allowed_uid;
+        let (pipe_sddl, allowed_sids) = build_pipe_security_sddl(allowed_sid.as_deref())?;
         tokio::spawn(async move {
-            use tokio::net::windows::named_pipe::ServerOptions;
             let mut next_id: u64 = 1;
             let mut first = true;
             loop {
-                let mut opts = ServerOptions::new();
-                if first {
-                    opts.first_pipe_instance(true);
-                    first = false;
-                }
-                let Ok(server) = opts.create(&ep) else {
-                    break;
+                let server = match create_hardened_named_pipe(&ep, &pipe_sddl, first) {
+                    Ok(s) => {
+                        first = false;
+                        s
+                    }
+                    Err(e) => {
+                        tracing::error!(%e, "ssh-pty-host: failed to create hardened named pipe");
+                        break;
+                    }
                 };
                 if server.connect().await.is_err() {
+                    continue;
+                }
+                if !verify_windows_pipe_peer(&server, &allowed_sids) {
+                    tracing::warn!("ssh-pty-host: rejected unauthorized named-pipe client");
+                    drop(server);
                     continue;
                 }
                 let conn_id = next_id;
                 next_id += 1;
                 let (out_tx, out_rx) = mpsc::channel::<OutboundIpc>(512);
-                if new_conn_tx.send((conn_id, out_tx)).await.is_err() {
+                let reader_cancel = conn_shutdown.child_token();
+                if new_conn_tx
+                    .send((conn_id, out_tx, reader_cancel.clone()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 let ev_tx = ev_tx.clone();
                 let shutdown = conn_shutdown.clone();
-                tokio::spawn(pump_ipc_conn(conn_id, server, out_rx, ev_tx, shutdown));
+                tokio::spawn(pump_ipc_conn(
+                    conn_id,
+                    server,
+                    out_rx,
+                    ev_tx,
+                    shutdown,
+                    reader_cancel,
+                ));
             }
         })
     };
@@ -988,11 +1291,11 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
 
     loop {
         tokio::select! {
-            Some((conn_id, out_tx)) = new_conn_rx.recv() => {
+            Some((conn_id, out_tx, reader_cancel)) = new_conn_rx.recv() => {
                 core.orphan_since = None;
                 let hello = core.make_hello();
                 let _ = out_tx.try_send(OutboundIpc::Frame(hello));
-                core.conns.insert(conn_id, out_tx);
+                core.conns.insert(conn_id, ConnHandle { tx: out_tx, reader_cancel });
             }
             Some(ev) = ev_rx.recv() => {
                 match ev {
@@ -1018,6 +1321,16 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                         core.exited_since = Some(Instant::now());
                         core.pty_handle = None;
                         core.stdin_tx = None;
+                        core.sig_tx = None;
+                        let final_offset = core.ring.head_offset();
+                        core.termination_phase = if core.terminating_for_client {
+                            TerminationPhase::Closed
+                        } else {
+                            TerminationPhase::ExitedPendingAck {
+                                final_offset,
+                                status: status.clone(),
+                            }
+                        };
                         core.send_to_active(IpcFrame::Wire(WireFrame::Exited(status)));
                         if core.terminating_for_client {
                             flush_terminal_frame = true;
@@ -1025,16 +1338,28 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                         }
                     }
                     InternalEvent::StdinAck { conn_id, upto } => {
-                        core.send_to_conn(
-                            conn_id,
-                            IpcFrame::Wire(WireFrame::Ack {
-                                stream: STREAM_STDIN,
-                                upto,
-                            }),
-                        );
+                        core.written_offset = core.written_offset.max(upto);
+                        core.send_to_active(IpcFrame::Wire(WireFrame::Ack {
+                            stream: STREAM_STDIN,
+                            upto: core.written_offset,
+                        }));
+                        if !core.is_active_conn(conn_id) {
+                            core.send_to_conn(
+                                conn_id,
+                                IpcFrame::Wire(WireFrame::Ack {
+                                    stream: STREAM_STDIN,
+                                    upto: core.written_offset,
+                                }),
+                            );
+                        }
                         core.drain_pending_stdin();
                     }
+                    InternalEvent::StdinWriterClosed => {
+                        core.stdin_tx = None;
+                        core.pending_stdin.clear();
+                    }
                     InternalEvent::ConnDropped(conn_id) => {
+                        core.conn_auth.remove(&conn_id);
                         core.conns.remove(&conn_id);
                         if core.active_attach.as_ref().is_some_and(|(id, _)| *id == conn_id) {
                             core.active_attach = None;
@@ -1152,11 +1477,11 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
     // confirm zero child exists and reclaim the admission slot without leaking!
     if reaped_child {
         let reaped_marker = crate::ssh_persist::reaped_marker_path(&endpoint, &core.descriptor.sid);
-        let _ = std::fs::write(&reaped_marker, core.descriptor.sid.to_hex().as_bytes());
+        let _ = write_private_file(&reaped_marker, core.descriptor.sid.to_hex().as_bytes());
     } else if !core.child_ever_spawned {
         let nochild_marker =
             crate::ssh_persist::nochild_marker_path(&endpoint, &core.descriptor.sid);
-        let _ = std::fs::write(&nochild_marker, core.descriptor.sid.to_hex().as_bytes());
+        let _ = write_private_file(&nochild_marker, core.descriptor.sid.to_hex().as_bytes());
     }
 
     let final_status = core.exit_status.clone().unwrap_or(ExitStatusInfo {
@@ -1217,6 +1542,14 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
     {
         let _ = std::fs::remove_file(&endpoint);
     }
+    #[cfg(windows)]
+    {
+        let sdir = sessions_dir_override.unwrap_or_else(|| {
+            crate::ssh_persist::sessions_dir_for(&crate::ssh_persist::state_dir())
+        });
+        let marker = sdir.join(format!("{}.pipe", sid_for_cleanup.to_hex()));
+        let _ = std::fs::remove_file(marker);
+    }
     conn_shutdown.cancel();
     if let Some(err) = delivery_err {
         return Err(err);
@@ -1236,6 +1569,7 @@ async fn pump_ipc_conn<S>(
     mut out_rx: mpsc::Receiver<OutboundIpc>,
     ev_tx: mpsc::Sender<InternalEvent>,
     shutdown: tokio_util::sync::CancellationToken,
+    reader_cancel: tokio_util::sync::CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1270,6 +1604,7 @@ async fn pump_ipc_conn<S>(
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
+            _ = reader_cancel.cancelled() => break,
             res = IpcFrame::read_from(&mut rd) => {
                 match res {
                     Ok(Some(frame)) => {
@@ -1329,4 +1664,521 @@ fn verify_unix_peer(stream: &tokio::net::UnixStream, allowed_uid: Option<u32>) -
     let peer_uid = cred.uid();
     let my_uid = unsafe { libc::geteuid() };
     peer_uid == 0 || peer_uid == my_uid || allowed_uid.is_some_and(|u| peer_uid == u)
+}
+
+#[cfg(all(windows, feature = "ssh-server"))]
+fn canonicalize_windows_sid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("S-1-")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::PSID;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSidToSidW,
+    };
+
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(Some(0)).collect();
+    let mut psid: PSID = std::ptr::null_mut();
+    // SAFETY: NUL-terminated UTF-16 SID string; out pointer initialized above.
+    if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) } == 0 || psid.is_null() {
+        return None;
+    }
+    let mut out_wide: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `psid` is a valid SID allocated by ConvertStringSidToSidW.
+    let ok = unsafe { ConvertSidToStringSidW(psid, &mut out_wide) } != 0 && !out_wide.is_null();
+    let result = if ok {
+        let mut len = 0usize;
+        // SAFETY: `out_wide` is NUL-terminated on success.
+        while unsafe { *out_wide.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: slice length computed up to NUL terminator.
+        let slice = unsafe { std::slice::from_raw_parts(out_wide, len) };
+        let s = String::from_utf16(slice).ok();
+        // SAFETY: `out_wide` allocated by ConvertSidToStringSidW.
+        unsafe { LocalFree(out_wide as *mut _) };
+        s
+    } else {
+        None
+    };
+    // SAFETY: `psid` allocated by ConvertStringSidToSidW.
+    unsafe { LocalFree(psid as *mut _) };
+    result
+}
+
+#[cfg(all(windows, feature = "ssh-server"))]
+fn build_pipe_security_sddl(allowed_sid: Option<&str>) -> Result<(String, Vec<String>), String> {
+    let host_sid = meshharbor_node_core::pty_resume::proof::current_process_user_sid_string()
+        .map_err(|e| format!("resolve host process SID: {e}"))?;
+    let mut allowed = vec![host_sid.clone()];
+
+    if let Some(raw_allowed) = allowed_sid {
+        let canonical = canonicalize_windows_sid(raw_allowed)
+            .ok_or_else(|| "invalid allowed_sid for named pipe ACL".to_string())?;
+        if !allowed.iter().any(|s| s == &canonical) {
+            allowed.push(canonical);
+        }
+    }
+
+    if (crate::win_identity::process_is_local_system() || allowed_sid == Some("S-1-5-18"))
+        && !allowed.iter().any(|s| s == "S-1-5-18")
+    {
+        allowed.push("S-1-5-18".to_string());
+    }
+
+    // Protected DACL (`D:P`) blocks inherited ACEs (Everyone / Users) and
+    // grants GENERIC_ALL strictly to the explicit allowed SIDs.
+    let mut sddl = format!("O:{host_sid}D:P");
+    for sid in &allowed {
+        sddl.push_str(&format!("(A;;GA;;;{sid})"));
+    }
+    Ok((sddl, allowed))
+}
+
+#[cfg(all(windows, feature = "ssh-server"))]
+fn create_hardened_named_pipe(
+    ep: &str,
+    sddl: &str,
+    first: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: NUL-terminated UTF-16 SDDL; `sd` receives a LocalAlloc'd SD on success.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+
+    let mut opts = ServerOptions::new();
+    opts.reject_remote_clients(true);
+    if first {
+        opts.first_pipe_instance(true);
+    }
+
+    // SAFETY: `sa` and `sd` remain valid and aligned for the synchronous `CreateNamedPipeW` call.
+    let res = unsafe {
+        opts.create_with_security_attributes_raw(ep, &mut sa as *mut _ as *mut core::ffi::c_void)
+    };
+    // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    unsafe { LocalFree(sd as *mut _) };
+    res
+}
+
+#[cfg(all(windows, feature = "ssh-server"))]
+fn verify_windows_pipe_peer(
+    pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
+    allowed_sids: &[String],
+) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut client_pid: u32 = 0;
+    // SAFETY: `pipe` holds a valid connected named pipe handle.
+    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut client_pid) } == 0
+        || client_pid == 0
+    {
+        return false;
+    }
+
+    // SAFETY: opening peer PID strictly for token SID inspection.
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid) };
+    if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `proc_handle` is a valid process handle.
+    let tok_ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) } != 0
+        && !token.is_null();
+    // SAFETY: done with `proc_handle`.
+    unsafe { CloseHandle(proc_handle) };
+    if !tok_ok {
+        return false;
+    }
+
+    let mut needed: u32 = 0;
+    // SAFETY: size query on valid token handle.
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 || needed > 4096 {
+        unsafe { CloseHandle(token) };
+        return false;
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            needed,
+            &mut needed,
+        )
+    } != 0;
+    // SAFETY: done with token handle.
+    unsafe { CloseHandle(token) };
+    if !ok || buf.len() < std::mem::size_of::<TOKEN_USER>() {
+        return false;
+    }
+
+    // SAFETY: `buf` is at least `TOKEN_USER` bytes and populated by `GetTokenInformation(TokenUser)`.
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_wide: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `user.User.Sid` points inside `buf`.
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_wide) } == 0 || sid_wide.is_null() {
+        return false;
+    }
+    let mut len = 0usize;
+    // SAFETY: `sid_wide` is NUL-terminated.
+    while unsafe { *sid_wide.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(sid_wide, len) };
+    let peer_sid = String::from_utf16(slice).ok();
+    // SAFETY: `sid_wide` allocated by `ConvertSidToStringSidW`.
+    unsafe { LocalFree(sid_wide as *mut _) };
+
+    peer_sid.is_some_and(|sid| allowed_sids.iter().any(|allowed| allowed == &sid))
+}
+
+#[cfg(all(test, feature = "ssh-server"))]
+mod tests {
+    use super::*;
+    use meshharbor_node_core::pty_resume::{
+        PROTO_VERSION, SessionId, SessionMode,
+        frame::{AttachFrame, HelloFrame},
+        proof::compute_server_proof,
+    };
+
+    fn test_descriptor(sid: SessionId) -> SessionDescriptor {
+        let now = now_unix_ms();
+        SessionDescriptor {
+            sid,
+            org_id: "org-1".into(),
+            agent_id: "agent-1".into(),
+            principal: "user-1".into(),
+            grant_id: None,
+            client_key_fp: "SHA256:client".into(),
+            host_key_fp: "SHA256:host".into(),
+            run_as: RunAsDescriptor::Daemon,
+            mode: SessionMode::Pty,
+            cmd_digest: None,
+            created_ms: now,
+            deadline_ms: now + 60_000,
+            detach_ttl_ms: 60_000,
+            orphan_ttl_ms: 60_000,
+            two_factor_at_ms: Some(now),
+            offline_iat_ms: None,
+            offline_exp_ms: None,
+            via_service: false,
+            key_list_auth: false,
+            policy_digest: "deadbeef".into(),
+            epoch: 1,
+        }
+    }
+
+    fn make_test_core(secret: [u8; 32]) -> HostCore {
+        let sid = SessionId::generate();
+        let desc = test_descriptor(sid);
+        let desc_json = serde_json::to_vec(&desc).unwrap();
+        let meta = HostBootstrapMeta {
+            endpoint: "/tmp/unused.sock".into(),
+            descriptor_json: desc_json,
+            seal: [7u8; 32],
+            scope_unit: None,
+            job_name: None,
+            allowed_uid: None,
+            allowed_sid: None,
+            resume_secret: Some(secret),
+            sessions_dir: None,
+        };
+        let mut core = HostCore::new(meta).unwrap();
+        core.state = HostState::Running;
+        core
+    }
+
+    fn insert_conn(core: &mut HostCore, conn_id: u64) -> (mpsc::Receiver<OutboundIpc>, tokio_util::sync::CancellationToken) {
+        let (tx, rx) = mpsc::channel(32);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        core.conns.insert(
+            conn_id,
+            ConnHandle {
+                tx,
+                reader_cancel: cancel.clone(),
+            },
+        );
+        (rx, cancel)
+    }
+
+    #[test]
+    fn host_rejects_bad_server_proof_before_preemption_or_replay() {
+        let secret = [0x42u8; 32];
+        let mut core = make_test_core(secret);
+        let s_nonce = [0x11u8; 32];
+        let c_nonce = [0x22u8; 32];
+
+        // Legitimate viewer attached on conn 1.
+        let (mut rx1, cancel1) = insert_conn(&mut core, 1);
+        core.handle_wire(
+            1,
+            WireFrame::Hello(HelloFrame {
+                proto_max: PROTO_VERSION,
+                server_nonce: s_nonce,
+                caps: vec![],
+            }),
+        );
+        core.handle_wire(
+            1,
+            WireFrame::Attach(AttachFrame {
+                session_id: core.descriptor.sid,
+                client_nonce: c_nonce,
+                proof: [0u8; 32],
+                last_rx: 0,
+                last_rx_stderr: 0,
+                c2s_next: 0,
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            }),
+        );
+        let valid_proof = compute_server_proof(&secret, &core.descriptor.sid, &c_nonce, &s_nonce);
+        core.ring.push(b"secret-output");
+        core.handle_attach(
+            1,
+            AttachStartFrame {
+                last_rx: 0,
+                c2s_next_client: 0,
+                cols: 80,
+                rows: 24,
+                snapshot_allowed: false,
+                server_proof: valid_proof,
+            },
+        );
+        assert!(core.is_active_conn(1));
+        assert!(!cancel1.is_cancelled());
+        // Drain conn 1's initial Attached + Data frames.
+        while rx1.try_recv().is_ok() {}
+
+        // Rogue conn 2 attempts attach with wrong proof.
+        let (mut rx2, cancel2) = insert_conn(&mut core, 2);
+        core.handle_wire(
+            2,
+            WireFrame::Hello(HelloFrame {
+                proto_max: PROTO_VERSION,
+                server_nonce: [0x33u8; 32],
+                caps: vec![],
+            }),
+        );
+        core.handle_wire(
+            2,
+            WireFrame::Attach(AttachFrame {
+                session_id: core.descriptor.sid,
+                client_nonce: [0x44u8; 32],
+                proof: [0u8; 32],
+                last_rx: 0,
+                last_rx_stderr: 0,
+                c2s_next: 0,
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            }),
+        );
+        core.handle_attach(
+            2,
+            AttachStartFrame {
+                last_rx: 0,
+                c2s_next_client: 0,
+                cols: 80,
+                rows: 24,
+                snapshot_allowed: false,
+                server_proof: [0x99u8; 32],
+            },
+        );
+
+        // Must NOT preempt conn 1 or emit Superseded!
+        assert!(core.is_active_conn(1));
+        assert!(!core.is_active_conn(2));
+        assert!(rx1.try_recv().is_err());
+        assert!(cancel2.is_cancelled());
+
+        // Conn 2 receives only Refused(BadProof), never Attached or Data!
+        match rx2.try_recv().unwrap() {
+            OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Refused(RefuseReason::BadProof))) => {}
+            _ => panic!("expected Refused(BadProof)"),
+        }
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn written_offset_ack_and_exited_pending_ack_state_machine() {
+        let secret = [0x55u8; 32];
+        let mut core = make_test_core(secret);
+        let (mut rx1, _c1) = insert_conn(&mut core, 1);
+        let s_nonce = [0x11u8; 32];
+        let c_nonce = [0x22u8; 32];
+        core.handle_wire(
+            1,
+            WireFrame::Hello(HelloFrame {
+                proto_max: PROTO_VERSION,
+                server_nonce: s_nonce,
+                caps: vec![],
+            }),
+        );
+        core.handle_wire(
+            1,
+            WireFrame::Attach(AttachFrame {
+                session_id: core.descriptor.sid,
+                client_nonce: c_nonce,
+                proof: [0u8; 32],
+                last_rx: 0,
+                last_rx_stderr: 0,
+                c2s_next: 0,
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            }),
+        );
+        let proof = compute_server_proof(&secret, &core.descriptor.sid, &c_nonce, &s_nonce);
+        core.handle_attach(
+            1,
+            AttachStartFrame {
+                last_rx: 0,
+                c2s_next_client: 0,
+                cols: 80,
+                rows: 24,
+                snapshot_allowed: false,
+                server_proof: proof,
+            },
+        );
+        while rx1.try_recv().is_ok() {}
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(8);
+        core.stdin_tx = Some(stdin_tx);
+
+        // Queue stdin bytes: queued_offset advances, written_offset stays 0!
+        assert!(!core.handle_wire(
+            1,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: 0,
+                bytes: b"echo hi\n".to_vec(),
+            },
+        ));
+        assert_eq!(core.queued_offset, 8);
+        assert_eq!(core.written_offset, 0);
+        assert!(stdin_rx.try_recv().is_ok());
+
+        // Reattaching BEFORE StdinAck must report c2s_acked == 0, NOT 8!
+        let s2 = [0x77u8; 32];
+        let c2 = [0x88u8; 32];
+        core.handle_wire(
+            1,
+            WireFrame::Hello(HelloFrame {
+                proto_max: PROTO_VERSION,
+                server_nonce: s2,
+                caps: vec![],
+            }),
+        );
+        core.handle_wire(
+            1,
+            WireFrame::Attach(AttachFrame {
+                session_id: core.descriptor.sid,
+                client_nonce: c2,
+                proof: [0u8; 32],
+                last_rx: 0,
+                last_rx_stderr: 0,
+                c2s_next: 0,
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            }),
+        );
+        let proof2 = compute_server_proof(&secret, &core.descriptor.sid, &c2, &s2);
+        core.handle_attach(
+            1,
+            AttachStartFrame {
+                last_rx: 0,
+                c2s_next_client: 0,
+                cols: 80,
+                rows: 24,
+                snapshot_allowed: false,
+                server_proof: proof2,
+            },
+        );
+        match rx1.try_recv().unwrap() {
+            OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Attached(a))) => {
+                assert_eq!(a.c2s_acked, 0);
+            }
+            _ => panic!("expected Attached"),
+        }
+
+        // Now test ExitedPendingAck -> ExitAck -> Closed!
+        core.state = HostState::Exited;
+        let final_off = core.ring.push(b"done\n");
+        let st = ExitStatusInfo::from_code(0);
+        core.termination_phase = TerminationPhase::ExitedPendingAck {
+            final_offset: final_off + 5,
+            status: st.clone(),
+        };
+        // Normal Ack must NOT close the host before ExitAck arrives.
+        assert!(!core.handle_wire(
+            1,
+            WireFrame::Ack {
+                stream: STREAM_STDOUT,
+                upto: final_off + 5,
+            },
+        ));
+        assert!(matches!(
+            core.termination_phase,
+            TerminationPhase::ExitedPendingAck { .. }
+        ));
+        // ExitAck transitions cleanly to Closed and tells run_host to exit.
+        assert!(core.handle_wire(1, WireFrame::ExitAck));
+        assert_eq!(core.termination_phase, TerminationPhase::Closed);
+    }
+
+    #[test]
+    fn host_hello_advertises_resize_px_ipc_capability() {
+        let core = make_test_core([0x11u8; 32]);
+        let IpcFrame::HostHello(hello) = core.make_hello() else {
+            panic!("expected HostHello");
+        };
+        assert_eq!(hello.ipc_min, IPC_VERSION);
+        assert!(hello.ipc_max >= HOST_IPC_MAX_RESIZE_PX);
+    }
 }

@@ -59,45 +59,6 @@ impl CliTransport {
     }
 }
 
-/// Parse a `mh rdp …` command line into [`crate::rdpcmd::RdpCliOptions`] without
-/// executing it (used by behavioral/integration tests).
-pub fn parse_rdp_from<I, T>(args: I) -> Result<crate::rdpcmd::RdpCliOptions>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString> + Clone,
-{
-    let cli = Cli::try_parse_from(args)?;
-    match cli.command {
-        Command::Rdp {
-            device,
-            user,
-            domain,
-            port,
-            cert_sha256,
-            check,
-            save_credentials,
-            use_saved_credentials,
-            clear_credentials,
-            no_saved_credentials,
-            args,
-        } => Ok(crate::rdpcmd::RdpCliOptions {
-            target: device,
-            user,
-            domain,
-            port: port.unwrap_or(3389),
-            explicit_port: port,
-            cert_sha256,
-            check,
-            save_credentials,
-            use_saved_credentials,
-            clear_credentials,
-            no_saved_credentials,
-            extra_args: args,
-        }),
-        other => anyhow::bail!("expected `mh rdp`, got {other:?}"),
-    }
-}
-
 #[derive(Debug, Parser)]
 #[command(name = "mh", version, about, long_about = None)]
 struct Cli {
@@ -518,10 +479,10 @@ enum Command {
     ///
     /// A dashboard display name works too: `mh ssh "Office PC"`.
     Ssh {
-        /// Target device — a device name (e.g. `build-box`), a dashboard
-        /// display name, an overlay IP, or a hex agent id. A display
-        /// name counts only when no device NAME matches it, and one that two
-        /// devices share is refused rather than guessed.
+        /// Target device (`<device>` or `<user>@<device>`) — a device name
+        /// (e.g. `build-box`), a dashboard display name, an overlay IP, or a
+        /// hex agent id. A display name counts only when no device NAME matches
+        /// it, and one that two devices share is refused rather than guessed.
         device: String,
         /// Session lifetime in seconds. 0 = the server's ceiling.
         #[arg(long, default_value_t = 0)]
@@ -546,167 +507,50 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Copy a file to or from another device in this org with automatic
-    /// disconnect recovery, offset resume, and atomic commit (`mh cp`).
+    /// Unified file transfer, directory sync (`--sync`), remote-to-remote copy,
+    /// and remote filesystem operations (`--ls`, `--stat`, `--tree`, `--hash`,
+    /// `--mkdir`, `--mv`, `--rm`) over MeshHarbor SSH grants (`mh cp`).
     ///
-    /// Unlike `mh scp` (which hands off to system `scp` and aborts on any
-    /// link flap), `mh cp` runs an embedded SFTP client over MeshHarbor SSH
-    /// grants: it writes into a sibling `.meshharbor-cp-*.part` file,
-    /// automatically re-grants and resumes from the exact acknowledged byte
-    /// offset across Wi-Fi drops, DERP failovers, or daemon restarts, verifies
-    /// size & overlap integrity, and commits atomically on completion.
+    /// Replaces legacy `mh scp` and `mh sftp` with pipelined SFTP, disconnect
+    /// resume, SHA-256 verification, and atomic commit:
     ///
     ///   mh cp model.bin gpu-box:/data/
-    ///   mh cp gpu-box:/data/model.bin ./
-    Cp {
-        /// Source path (local path or `<device>:<remote_path>`).
-        src: String,
-        /// Destination path (`<device>:<remote_path>` or local path).
-        dst: String,
-        /// Per-attempt SSH grant lifetime in seconds. 0 = the server's ceiling.
-        #[arg(long, default_value_t = 0)]
-        session_secs: u64,
-        /// Maximum automatic reconnect attempts after transport failures.
-        #[arg(long, default_value_t = 20)]
-        max_retries: usize,
-        /// Suppress progress output on stderr.
-        #[arg(short = 'q', long)]
-        quiet: bool,
+    ///   mh cp -r --sync ./site build-box:www
+    ///   mh cp --ls build-box:/var/log
+    Cp(crate::cpcmd::CpCliArgs),
+    /// Manage auto-synced `~/.ssh/config` (`~/.ssh/meshharbor/config` +
+    /// `known_hosts`) so stock `ssh`, `git`, `rsync`, VS Code Remote-SSH, and
+    /// JetBrains can connect to `<device>` and `<device>.mh` cleanly.
+    SshConfig {
+        #[command(subcommand)]
+        action: SshConfigAction,
     },
-    /// Copy files to or from another device in this org with your system
-    /// `scp`, over the overlay. No password and no key to set up.
+    /// stdio↔TCP pipe for OpenSSH's `ProxyCommand`, so stock `ssh`, `rsync`,
+    /// `git`, VS Code Remote-SSH, and JetBrains can reach mesh devices BY NAME.
     ///
-    /// Exactly like `mh ssh`: meshharbor mints a single-use identity for this
-    /// one connection, asks the server for a grant, and verifies the device's
-    /// host key — then your `scp` does the copy. Write the device's side as
-    /// `<device>:<path>`; a path without a leading `/` (or `~/`) is in the
-    /// account's home there.
-    ///
-    ///   mh scp report.pdf build-box:/tmp/
-    ///   mh scp build-box:~/logs/today.txt .
-    ///   mh scp -r ./site build-box:www
-    ///
-    /// One device per copy. `-F`, `-i`, `-P` and `-o` are set by meshharbor;
-    /// `-r`, `-p`, `-q`, `-v`, `-C`, `-l <kbit/s>` and the rest pass through.
-    Scp {
-        /// Session lifetime in seconds. 0 = the server's ceiling.
-        #[arg(long, default_value_t = 0)]
-        session_secs: u64,
-        /// `scp` options, then the source(s) and the target.
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            required = true,
-            value_name = "ARGS"
-        )]
-        args: Vec<String>,
-    },
-    /// An interactive `sftp` session on another device in this org, over the
-    /// overlay. No password and no key to set up (see `mh scp`).
-    ///
-    ///   mh sftp build-box
-    ///   mh sftp build-box -- -b batch.txt
-    Sftp {
-        /// Target device, as for `mh ssh`.
-        device: String,
-        /// Session lifetime in seconds. 0 = the server's ceiling.
-        #[arg(long, default_value_t = 0)]
-        session_secs: u64,
-        /// `sftp` options after `--`: `-b <batchfile>`, `-r`, `-l <kbit/s>`…
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Open an RDP session to another device in this org over an authorized
-    /// local loopback tunnel (`127.0.0.1:<ephemeral>`).
-    ///
-    /// Nothing is stored until you save a logon for a device with
-    /// `--save-credentials` (the secret is read once from stdin/TTY), or in
-    /// the desktop app's one-time dialog. Once saved it is used by every later
-    /// `mh rdp <device>` without a flag, and the RDP client does not ask. The
-    /// RDP credential is stored and retrieved
-    /// ONLY in THIS client machine's OS secure store (Windows Credential
-    /// Manager `CredWriteW`/`CredReadW`, Linux `secret-tool` via stdin, macOS
-    /// Keychain `security -i` via stdin). The MeshHarbor server never receives
-    /// or decrypts RDP credentials, and secrets never enter `argv`, `env`,
-    /// temp files, `.rdp` files, logs, or URLs.
-    Rdp {
-        /// Target device (`<device>` or `<user>@<device>`): a device name,
-        /// dashboard display name, overlay IP, or hex agent id.
-        device: String,
-        /// Remote RDP user (overrides `<user>@` prefix if both are given).
-        #[arg(short = 'u', long)]
-        user: Option<String>,
-        /// Remote RDP domain.
-        #[arg(short = 'd', long)]
-        domain: Option<String>,
-        /// Target RDP TCP port on the remote device (defaults to the target
-        /// agent's reported `rdp_port`, or `3389` when unreported).
-        #[arg(long)]
-        port: Option<u16>,
-        /// Pinned SHA-256 fingerprint of the target's RDP TLS certificate
-        /// (64 hex chars or colon-separated `AA:BB:...`). Verified via the
-        /// pre-client X.224 + TLS 1.2/1.3 handshake on all platforms (including
-        /// Windows prior to launching `mstsc.exe`) and additionally passed to
-        /// FreeRDP on Linux/macOS.
-        #[arg(long)]
-        cert_sha256: Option<String>,
-        /// Diagnostic pre-check only: resolve the target, open the per-session
-        /// loopback tunnel, verify X.224 + TLS certificate over the mesh within
-        /// 5 seconds, confirm the same loopback listener serves a second
-        /// connection (as the RDP client's would), print the result, and exit
-        /// without touching credentials or launching an RDP client.
-        #[arg(long)]
-        check: bool,
-        /// Save the RDP password (read from stdin or interactive prompt, never
-        /// CLI flags) into this client machine's OS secure store (opt-in; default OFF).
-        #[arg(long)]
-        save_credentials: bool,
-        /// Require the saved RDP credential for this device: fail instead of
-        /// letting the RDP client ask when none is saved. A saved credential
-        /// is used without this flag too.
-        #[arg(long)]
-        use_saved_credentials: bool,
-        /// Delete any saved RDP credential for this device from this client
-        /// machine's OS secure store and exit without connecting.
-        #[arg(long)]
-        clear_credentials: bool,
-        /// Kill switch: forbid reading or writing saved RDP credentials for
-        /// this invocation (also controlled by `MESHHARBOR_RDP_PASSWORDLESS_DISABLED=1`).
-        #[arg(long)]
-        no_saved_credentials: bool,
-        /// Extra arguments passed to the native RDP client (`mstsc.exe` /
-        /// `xfreerdp`). Any flag carrying plaintext passwords (`/p:`, `--password`,
-        /// `cmdkey /pass:`) or disabling certificate checks (`/cert:ignore`) is refused.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// stdio↔TCP pipe for OpenSSH's `ProxyCommand`, so stock `ssh`, `scp`,
-    /// `rsync` and `git` can reach mesh devices BY NAME.
-    ///
-    ///   # ~/.ssh/config
-    ///   Host *.meshharbor
+    ///   # ~/.ssh/config (or generated via `mh ssh-config enable`)
+    ///   Host *.mh *.meshharbor
     ///     ProxyCommand mh proxy %h %p
     ///     Port 2222
     ///
-    ///   scp report.pdf corplap-3.meshharbor:/tmp/
+    /// A device is matched by bare name, `<name>.mh`, `<name>.meshharbor`,
+    /// MagicDNS name, or overlay IP across both TUN and netstack SOCKS5.
+    /// `2222` is MeshHarbor SSH's default port; pass `22` (or drop `Port 2222`)
+    /// to reach a device's own `sshd`. Pass `--grant` to authorize an SSH
+    /// session grant and pin its verified host key before connecting.
     ///
-    /// A device is matched by its bare name, as <name>.meshharbor, or by its
-    /// MagicDNS name. 2222 is meshharbor SSH's default port; drop the `Port`
-    /// line to reach a device's own sshd on 22 instead.
-    ///
-    /// ⚠️ OpenSSH applies a `HostName` line BEFORE substituting %h, so a host
-    /// that also has a `HostName` entry hands this its public address, not
-    /// its name — a connect error naming no device (`scp -v` shows it).
-    ///
-    /// Transport and name resolution only: `ProxyCommand` cannot supply an
-    /// identity or a host key, so this uses keys YOU manage. For a
-    /// grant-issued session with the account resolved by policy and the host
-    /// key verified for you, use `mh ssh` instead.
+    /// ⚠️ OpenSSH applies a `HostName` line BEFORE substituting `%h`. Using
+    /// `mh ssh-config enable` avoids this trap automatically.
     Proxy {
-        /// Device name (bare, <name>.meshharbor, or MagicDNS) or overlay address
-        /// (OpenSSH passes `%h`).
+        /// Authorize a MeshHarbor SSH grant and record the device's verified
+        /// host key before connecting.
+        #[arg(long)]
+        grant: bool,
+        /// Device name (bare, `<name>.mh`, `<name>.meshharbor`, or MagicDNS) or
+        /// overlay address (OpenSSH passes `%h`).
         host: String,
-        /// Port (OpenSSH passes `%p`).
+        /// Port (OpenSSH passes `%p`, defaults to 2222).
+        #[arg(default_value_t = 2222)]
         port: u16,
     },
     /// Collect a standard diagnostic bundle from one or two devices and
@@ -740,6 +584,19 @@ enum DiagAction {
         #[command(flatten)]
         fmt: OutputFmt,
     },
+}
+
+/// `mh ssh-config …` — zero-config `~/.ssh/meshharbor/` auto-sync.
+#[derive(Debug, Subcommand)]
+enum SshConfigAction {
+    /// Add the managed Include block to `~/.ssh/config` and sync devices.
+    Enable,
+    /// Remove the managed Include block from `~/.ssh/config` and delete `~/.ssh/meshharbor/`.
+    Disable,
+    /// Sync mesh devices and verified host keys into `~/.ssh/meshharbor/`.
+    Sync,
+    /// Show enabled state, managed host count, and file paths.
+    Status,
 }
 
 /// Shared output flag for the read-only LocalAPI verbs (`status`/`peers`/
@@ -1377,13 +1234,14 @@ where
             kill,
             args,
         } => {
+            let parsed = crate::sshcmd::parse_ssh_target(&device)?;
             let code = if sessions {
-                crate::ssh_resume::print_sessions(&device)?
+                crate::ssh_resume::print_sessions(parsed.device)?
             } else if let Some(prefix) = kill {
-                crate::ssh_resume::client::run_kill(&device, &prefix).await?
+                crate::ssh_resume::client::run_kill(parsed.device, &prefix).await?
             } else if let Some(prefix) = resume {
                 let id_opt = (!prefix.trim().is_empty()).then_some(prefix.as_str());
-                crate::ssh_resume::client::run_resume(&device, id_opt).await?
+                crate::ssh_resume::client::run_resume(parsed.device, id_opt).await?
             } else {
                 crate::sshcmd::run_with_options(&device, session_secs, &args, no_resume, ephemeral)
                     .await?
@@ -1393,73 +1251,19 @@ where
                 code => std::process::exit(code),
             }
         }
-        Command::Cp {
-            src,
-            dst,
-            session_secs,
-            max_retries,
-            quiet,
-        } => {
-            match crate::cpcmd::run(crate::cpcmd::CpOptions {
-                src,
-                dst,
-                session_secs,
-                max_retries,
-                quiet,
-            })
-            .await?
-            {
-                0 => Ok(()),
-                code => std::process::exit(code),
-            }
-        }
-        Command::Scp { session_secs, args } => {
-            match crate::sshcmd::run_scp(session_secs, &args).await? {
-                0 => Ok(()),
-                code => std::process::exit(code),
-            }
-        }
-        Command::Sftp {
-            device,
-            session_secs,
-            args,
-        } => match crate::sshcmd::run_sftp(&device, session_secs, &args).await? {
+        Command::Cp(args) => match crate::cpcmd::run_args(args).await? {
             0 => Ok(()),
             code => std::process::exit(code),
         },
-        Command::Rdp {
-            device,
-            user,
-            domain,
-            port,
-            cert_sha256,
-            check,
-            save_credentials,
-            use_saved_credentials,
-            clear_credentials,
-            no_saved_credentials,
-            args,
-        } => {
-            let opts = crate::rdpcmd::RdpCliOptions {
-                target: device,
-                user,
-                domain,
-                port: port.unwrap_or(3389),
-                explicit_port: port,
-                cert_sha256,
-                check,
-                save_credentials,
-                use_saved_credentials,
-                clear_credentials,
-                no_saved_credentials,
-                extra_args: args,
-            };
-            match crate::rdpcmd::run(opts).await? {
-                0 => Ok(()),
-                code => std::process::exit(code),
-            }
+        Command::SshConfig { action } => match action {
+            SshConfigAction::Enable => crate::ssh_config::enable().await,
+            SshConfigAction::Disable => crate::ssh_config::disable(),
+            SshConfigAction::Sync => crate::ssh_config::sync().await,
+            SshConfigAction::Status => crate::ssh_config::status(),
+        },
+        Command::Proxy { grant, host, port } => {
+            crate::sshcmd::proxy_with_grant(&host, port, grant).await
         }
-        Command::Proxy { host, port } => crate::sshcmd::proxy(&host, port).await,
         Command::Diag { action } => match action {
             DiagAction::Host { device, fmt } => localclient::diag_bundle(&[device], fmt.json).await,
             DiagAction::Pair { a, b, fmt } => localclient::diag_bundle(&[a, b], fmt.json).await,
@@ -2094,36 +1898,74 @@ mod tests {
         assert!(Cli::try_parse_from(base.into_iter().chain(["--browser-approve"])).is_ok());
     }
 
-    /// MeshHarbor — scp's own flags reach `mh scp` untouched: clap must not
-    /// read `-r` or `-l` as meshharbor options, and `--session-secs` is ours.
     #[test]
-    fn scp_and_sftp_take_their_tools_flags_verbatim() {
-        let cli = Cli::try_parse_from([
-            "mh",
-            "scp",
-            "--session-secs",
-            "60",
-            "-r",
-            "-l",
-            "800",
-            "./site",
-            "box:www",
-        ])
-        .unwrap();
+    fn ssh_cp_ssh_config_and_proxy_parse_and_retired_commands_fail() {
+        let cli = Cli::try_parse_from(["mh", "ssh", "alice@devbox", "--", "-v", "uptime"]).unwrap();
         match cli.command {
-            Command::Scp { session_secs, args } => {
-                assert_eq!(session_secs, 60);
-                assert_eq!(args, ["-r", "-l", "800", "./site", "box:www"]);
+            Command::Ssh { device, args, .. } => {
+                assert_eq!(device, "alice@devbox");
+                assert_eq!(args, ["-v", "uptime"]);
             }
-            other => panic!("{other:?}"),
+            other => panic!("expected Command::Ssh, got {other:?}"),
         }
-        let cli = Cli::try_parse_from(["mh", "sftp", "box", "--", "-b", "batch.txt"]).unwrap();
+
+        let cli = Cli::try_parse_from(["mh", "cp", "-r", "--sync", "./src", "box:dst"]).unwrap();
         match cli.command {
-            Command::Sftp { device, args, .. } => {
-                assert_eq!(device, "box");
-                assert_eq!(args, ["-b", "batch.txt"]);
+            Command::Cp(args) => {
+                assert!(args.recursive);
+                assert!(args.sync);
+                assert_eq!(args.paths, ["./src", "box:dst"]);
             }
-            other => panic!("{other:?}"),
+            other => panic!("expected Command::Cp, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["mh", "cp", "--ls", "box:/var/log"]).unwrap();
+        match cli.command {
+            Command::Cp(args) => {
+                assert!(args.ls);
+                assert_eq!(args.paths, ["box:/var/log"]);
+            }
+            other => panic!("expected Command::Cp, got {other:?}"),
+        }
+
+        for (verb, expected) in [
+            ("enable", "Enable"),
+            ("disable", "Disable"),
+            ("sync", "Sync"),
+            ("status", "Status"),
+        ] {
+            let cli = Cli::try_parse_from(["mh", "ssh-config", verb]).unwrap();
+            match cli.command {
+                Command::SshConfig { action } => {
+                    assert!(format!("{action:?}").starts_with(expected));
+                }
+                other => panic!("expected Command::SshConfig, got {other:?}"),
+            }
+        }
+
+        let cli = Cli::try_parse_from(["mh", "proxy", "devbox.mh"]).unwrap();
+        match cli.command {
+            Command::Proxy { grant, host, port } => {
+                assert!(!grant);
+                assert_eq!(host, "devbox.mh");
+                assert_eq!(port, 2222);
+            }
+            other => panic!("expected Command::Proxy, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["mh", "proxy", "--grant", "devbox.mh", "22"]).unwrap();
+        match cli.command {
+            Command::Proxy { grant, host, port } => {
+                assert!(grant);
+                assert_eq!(host, "devbox.mh");
+                assert_eq!(port, 22);
+            }
+            other => panic!("expected Command::Proxy, got {other:?}"),
+        }
+
+        for retired in ["scp", "sftp", "rdp"] {
+            assert!(
+                Cli::try_parse_from(["mh", retired, "devbox"]).is_err(),
+                "`mh {retired}` should be rejected"
+            );
         }
     }
 

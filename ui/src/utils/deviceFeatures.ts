@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The host's accepted choices, not an administrator's requested permissions. */
 export const deviceFeatureKeys = [
-  'desktop_view', 'desktop_control', 'clipboard', 'files', 'ssh', 'exec', 'rdp', 'network',
+  'desktop_view', 'desktop_control', 'clipboard', 'files', 'ssh', 'exec', 'network',
 ] as const
 export type DeviceFeature = typeof deviceFeatureKeys[number]
 export type DeviceAccessFeatures = Record<DeviceFeature, boolean>

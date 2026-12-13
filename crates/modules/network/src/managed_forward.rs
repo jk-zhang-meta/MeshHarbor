@@ -466,10 +466,96 @@ pub async fn plan(
     let mode = business_isolation::mode(state);
     let topo = business_isolation::lines(state, mode, tenant_id).await;
 
+    let ingress_overlay_node = match ingress.filter(|_| ingress_agent.is_some()) {
+        Some(id) => match state.overlay_nodes.find_live_by_agent(tenant_id, id).await {
+            Ok(n) => Some(n),
+            Err(e) => {
+                check(
+                    &mut checks,
+                    "temporary",
+                    Verdict::Unknown,
+                    format!("ingress overlay state unreadable: {e}"),
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let dest_agent_overlay_node = match spec.dest_agent_id.as_deref().and_then(oid) {
+        Some(dest_aid) => match state
+            .overlay_nodes
+            .find_live_by_agent(tenant_id, dest_aid)
+            .await
+        {
+            Ok(n) => Some(n),
+            Err(e) => {
+                check(
+                    &mut checks,
+                    "temporary",
+                    Verdict::Unknown,
+                    format!("destination overlay state unreadable: {e}"),
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(msg) = temporary_endpoint_violation(
+        ingress_overlay_node.as_ref().and_then(|o| o.as_ref()),
+        dest_agent_overlay_node.as_ref().and_then(|o| o.as_ref()),
+    ) {
+        check(&mut checks, "temporary", Verdict::Fail, msg);
+    }
+
     let path = match (ingress, ingress_agent.as_ref()) {
         (Some(id), Some(_)) => overlay_path(state, tenant_id, id, spec, &topo, &mut checks).await,
         _ => None,
     };
+    if path.is_none()
+        && let Some(Some(ingress_node)) = &ingress_overlay_node
+    {
+        let bind_ip: Option<IpAddr> = spec.bind_addr.trim().parse().ok();
+        let ingress_ip: Option<IpAddr> = ingress_node.overlay_ip.parse().ok();
+        let exposed_to_overlay = bind_ip
+            .is_some_and(|b| b.is_unspecified() || ingress_ip.is_some_and(|i| b == i));
+        if exposed_to_overlay {
+            match state
+                .overlay_nodes
+                .list_active_in_network(tenant_id, ingress_node.network_id)
+                .await
+            {
+                Ok(nodes) => {
+                    let parsed_sources: Vec<(IpAddr, u8)> =
+                        spec.sources.iter().filter_map(|s| parse_cidr(s)).collect();
+                    let guests = temporary_admitted_sources(
+                        &nodes,
+                        Some(ingress_node),
+                        dest_agent_overlay_node.as_ref().and_then(|o| o.as_ref()),
+                        &parsed_sources,
+                    );
+                    if !guests.is_empty() {
+                        check(
+                            &mut checks,
+                            "source principals",
+                            Verdict::Fail,
+                            format!(
+                                "{} may not traverse managed forwards (invited/guest device)",
+                                guests.join(", ")
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    check(
+                        &mut checks,
+                        "source principals",
+                        Verdict::Unknown,
+                        format!("overlay nodes unreadable for temporary-source check: {e}"),
+                    );
+                }
+            }
+        }
+    }
 
     // Loops.
     let same_node = spec
@@ -596,6 +682,85 @@ pub fn rules_allow(
     })
 }
 
+/// Explicit guest/temporary isolation checks for managed forward endpoints.
+/// Temporary (`temporary.is_some()`) devices may NEVER act as ingress or
+/// destination regardless of `OverlayAclMode` (`Off`, `Warn`, or `Enforce`).
+fn temporary_endpoint_violation(
+    ingress: Option<&meshharbor_remote_control::models::OverlayNode>,
+    dest_node: Option<&meshharbor_remote_control::models::OverlayNode>,
+) -> Option<&'static str> {
+    if ingress.is_some_and(|n| n.temporary.is_some()) {
+        return Some(
+            "invited/guest (temporary) devices may not act as ingress for managed forwards",
+        );
+    }
+    if dest_node.is_some_and(|n| n.temporary.is_some()) {
+        return Some(
+            "invited/guest (temporary) devices may not be destinations of managed forwards",
+        );
+    }
+    None
+}
+
+/// Find every active `temporary` overlay node (excluding `ingress` and `dest_node`)
+/// whose `overlay_ip` falls inside any of `sources`.
+fn temporary_admitted_sources(
+    nodes: &[meshharbor_remote_control::models::OverlayNode],
+    ingress: Option<&meshharbor_remote_control::models::OverlayNode>,
+    dest_node: Option<&meshharbor_remote_control::models::OverlayNode>,
+    sources: &[(IpAddr, u8)],
+) -> Vec<String> {
+    let mut guests = Vec::new();
+    for n in nodes {
+        if n.temporary.is_none() {
+            continue;
+        }
+        if ingress.is_some_and(|i| i.id == n.id) || dest_node.is_some_and(|d| d.id == n.id) {
+            continue;
+        }
+        let Ok(ip) = n.overlay_ip.parse::<IpAddr>() else {
+            continue;
+        };
+        if sources.iter().any(|c| in_net(ip, *c)) {
+            guests.push(format!("{} ({})", n.name, n.overlay_ip));
+            if guests.len() >= 5 {
+                break;
+            }
+        }
+    }
+    guests
+}
+
+/// Evaluate guest/temporary exclusion across overlay ingress, destination, and
+/// admitted source CIDRs — enforced BEFORE `OverlayAclMode::Off` checks.
+fn check_overlay_temporary_isolation(
+    nodes: &[meshharbor_remote_control::models::OverlayNode],
+    ingress: &meshharbor_remote_control::models::OverlayNode,
+    dest_node: &meshharbor_remote_control::models::OverlayNode,
+    sources: &[(IpAddr, u8)],
+    checks: &mut Vec<Check>,
+) -> bool {
+    let mut violated = false;
+    if let Some(msg) = temporary_endpoint_violation(Some(ingress), Some(dest_node)) {
+        check(checks, "temporary", Verdict::Fail, msg);
+        violated = true;
+    }
+    let guest_sources = temporary_admitted_sources(nodes, Some(ingress), Some(dest_node), sources);
+    if !guest_sources.is_empty() {
+        check(
+            checks,
+            "source principals",
+            Verdict::Fail,
+            format!(
+                "{} may not traverse managed forwards (invited/guest device)",
+                guest_sources.join(", ")
+            ),
+        );
+        violated = true;
+    }
+    violated
+}
+
 /// FWD-02: is the destination behind the overlay, and may the forward reach
 /// it there? The destination node is the one whose overlay address it is,
 /// or the one routing an approved subnet that holds it (an exit node's `/0`
@@ -704,6 +869,17 @@ async fn overlay_path(
     )
     .await;
 
+    let parsed_sources: Vec<(IpAddr, u8)> = spec.sources.iter().filter_map(|s| parse_cidr(s)).collect();
+    let temp_violated =
+        check_overlay_temporary_isolation(&nodes, &ingress, &dest_node, &parsed_sources, checks);
+    let temp_guest_sources_failed = !temporary_admitted_sources(
+        &nodes,
+        Some(&ingress),
+        Some(&dest_node),
+        &parsed_sources,
+    )
+    .is_empty();
+
     let acl =
         match crate::overlay::try_load_acl(state, tenant_id, crate::overlay::PolicyLoad::Always)
             .await
@@ -720,12 +896,21 @@ async fn overlay_path(
             }
         };
     if acl.mode == OverlayAclMode::Off {
-        check(
-            checks,
-            "overlay acl",
-            Verdict::Pass,
-            "the overlay ACL is off: every node already reaches it",
-        );
+        if temp_violated {
+            check(
+                checks,
+                "overlay acl",
+                Verdict::Fail,
+                "invited/guest (temporary) devices are excluded from managed forwards even when the overlay ACL is off",
+            );
+        } else {
+            check(
+                checks,
+                "overlay acl",
+                Verdict::Pass,
+                "the overlay ACL is off: every node already reaches it",
+            );
+        }
         return Some(dest_node);
     }
     let soft = |ok: bool| match (ok, acl.mode) {
@@ -777,50 +962,51 @@ async fn overlay_path(
     }
     // The forward's own clients: every overlay node its sources admit must
     // be allowed the destination itself.
-    let sources: Vec<(IpAddr, u8)> = spec.sources.iter().filter_map(|s| parse_cidr(s)).collect();
-    let mut denied = Vec::new();
-    let mut unreadable = false;
-    for n in nodes
-        .iter()
-        .filter(|n| n.id != ingress.id && n.id != dest_node.id)
-    {
-        let Ok(ip) = n.overlay_ip.parse::<IpAddr>() else {
-            continue;
-        };
-        if !sources.iter().any(|c| in_net(ip, *c)) {
-            continue;
+    if !temp_guest_sources_failed {
+        let mut denied = Vec::new();
+        let mut unreadable = false;
+        for n in nodes
+            .iter()
+            .filter(|n| n.id != ingress.id && n.id != dest_node.id)
+        {
+            let Ok(ip) = n.overlay_ip.parse::<IpAddr>() else {
+                continue;
+            };
+            if !parsed_sources.iter().any(|c| in_net(ip, *c)) {
+                continue;
+            }
+            match crate::overlay::try_overlay_source_of(state, n).await {
+                Ok(src) if allows(&src) => {}
+                Ok(_) => denied.push(format!("{} ({})", n.name, n.overlay_ip)),
+                Err(_) => unreadable = true,
+            }
         }
-        match crate::overlay::try_overlay_source_of(state, n).await {
-            Ok(src) if allows(&src) => {}
-            Ok(_) => denied.push(format!("{} ({})", n.name, n.overlay_ip)),
-            Err(_) => unreadable = true,
+        if !denied.is_empty() {
+            denied.truncate(5);
+            check(
+                checks,
+                "source principals",
+                soft(false),
+                format!(
+                    "{} may not reach the destination themselves; the forward would carry them past the overlay ACL",
+                    denied.join(", ")
+                ),
+            );
+        } else if unreadable {
+            check(
+                checks,
+                "source principals",
+                Verdict::Unknown,
+                "an admitted node's identity is unreadable",
+            );
+        } else {
+            check(
+                checks,
+                "source principals",
+                Verdict::Pass,
+                "every overlay node the sources admit may reach the destination",
+            );
         }
-    }
-    if !denied.is_empty() {
-        denied.truncate(5);
-        check(
-            checks,
-            "source principals",
-            soft(false),
-            format!(
-                "{} may not reach the destination themselves; the forward would carry them past the overlay ACL",
-                denied.join(", ")
-            ),
-        );
-    } else if unreadable {
-        check(
-            checks,
-            "source principals",
-            Verdict::Unknown,
-            "an admitted node's identity is unreadable",
-        );
-    } else {
-        check(
-            checks,
-            "source principals",
-            Verdict::Pass,
-            "every overlay node the sources admit may reach the destination",
-        );
     }
     Some(dest_node)
 }
@@ -1358,7 +1544,7 @@ async fn push_to_checked(state: &NetworkState, tenant_id: ObjectId, agent_id: Ob
         if let Some(c) = p.checks.iter().find(|c| {
             matches!(
                 c.name,
-                "region" | "overlay acl" | "source principals" | "source region"
+                "region" | "overlay acl" | "source principals" | "source region" | "temporary"
             ) && c.verdict == Verdict::Unknown
         }) {
             tracing::warn!(
@@ -1369,12 +1555,17 @@ async fn push_to_checked(state: &NetworkState, tenant_id: ObjectId, agent_id: Ob
             return false;
         }
         // The gates a later change can close: zones, the native backend's
-        // capability, and the overlay ACL (a policy edit withdraws a forward
-        // that would now carry someone past it).
+        // capability, temporary guest exclusion, and the overlay ACL (a policy
+        // edit withdraws a forward that would now carry someone past it).
         if let Some(c) = p.checks.iter().find(|c| {
             matches!(
                 c.name,
-                "region" | "native backend" | "overlay acl" | "source principals" | "source region"
+                "region"
+                    | "native backend"
+                    | "overlay acl"
+                    | "source principals"
+                    | "source region"
+                    | "temporary"
             ) && c.verdict == Verdict::Fail
         }) {
             tracing::warn!(forward = %f.id, check = c.name, "managed forward: gate failed at push; withheld");
@@ -1673,5 +1864,131 @@ mod tests {
             evaluate_region_verdict(Mode::Warn, true, false, false, ro_denied, None).0,
             Verdict::Fail
         );
+    }
+
+    #[test]
+    fn phase0_temporary_nodes_excluded_as_ingress_dest_and_sources() {
+        use meshharbor_remote_control::models::{
+            AgentStatus, NodeRef, OverlayNode, TemporaryMark,
+        };
+        let now = DateTime::now();
+        let tid = ObjectId::new();
+        let net_id = ObjectId::new();
+        let mark = TemporaryMark {
+            feature_grants: vec![],
+            ssh_port: Some(2222),
+            invite_id: ObjectId::new(),
+            inviter_user_id: ObjectId::new(),
+            allow_role_ids: vec![],
+            also_user_ids: vec![],
+        };
+        let mk_node = |name: &str, ip: &str, temporary: Option<TemporaryMark>| OverlayNode {
+            supports_invite_deadlines: true,
+            personal_access_owner_id: None,
+            temporary,
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_ref: NodeRef::Agent {
+                agent_id: ObjectId::new(),
+            },
+            network_id: net_id,
+            machine_id: name.into(),
+            name: name.into(),
+            overlay_ip: ip.into(),
+            wg_public_key: "key".into(),
+            key_epoch: 0,
+            retired_wg_keys: vec![],
+            key_issued_at: Some(now),
+            key_ttl_secs: None,
+            key_expires_at: None,
+            key_revoked_at: None,
+            reauth_required: false,
+            endpoints: vec![],
+            lan_endpoints: vec![],
+            srflx_endpoints: vec![],
+            srflx_nat: None,
+            caps: None,
+            caps_measured_at: None,
+            udp_dialer_ok: None,
+            relay_home: None,
+            warm_relay_endpoint: None,
+            supports_quic: false,
+            supports_relay_single: false,
+            supports_derp: true,
+            supports_forced_derp: false,
+            supports_server_relay_strategy: false,
+            supports_derp_floor: false,
+            supports_overlay_echo: false,
+            supports_p2pctl: false,
+            supports_org_relay: false,
+            advertised_routes: vec![],
+            approved_routes: vec![],
+            is_exit_node: false,
+            routes_zone: None,
+            route_offer_withheld: None,
+            status: AgentStatus::Online,
+            last_seen_at: now,
+            applied_auth_revision: 0,
+            applied_netmap_epoch: 0,
+            applied_auth_at: None,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+
+        let perm_in = mk_node("perm-in", "100.64.0.1", None);
+        let perm_dst = mk_node("perm-dst", "100.64.0.2", None);
+        let guest = mk_node("guest", "100.64.0.99", Some(mark));
+        let nodes = vec![perm_in.clone(), perm_dst.clone(), guest.clone()];
+
+        // 1. Guest ingress rejected.
+        let mut checks = Vec::new();
+        assert!(check_overlay_temporary_isolation(
+            &nodes,
+            &guest,
+            &perm_dst,
+            &[parse_cidr("100.64.0.0/24").unwrap()],
+            &mut checks,
+        ));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "temporary" && c.verdict == Verdict::Fail));
+
+        // 2. Guest destination rejected.
+        let mut checks = Vec::new();
+        assert!(check_overlay_temporary_isolation(
+            &nodes,
+            &perm_in,
+            &guest,
+            &[parse_cidr("100.64.0.1/32").unwrap()],
+            &mut checks,
+        ));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "temporary" && c.verdict == Verdict::Fail));
+
+        // 3. Guest admitted by broad source CIDR (e.g. 100.64.0.0/10 or 0.0.0.0/0) rejected.
+        let mut checks = Vec::new();
+        assert!(check_overlay_temporary_isolation(
+            &nodes,
+            &perm_in,
+            &perm_dst,
+            &[parse_cidr("100.64.0.0/10").unwrap()],
+            &mut checks,
+        ));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "source principals" && c.verdict == Verdict::Fail));
+
+        // 4. Permanent pair with source CIDR excluding guest passes temporary checks cleanly.
+        let mut checks = Vec::new();
+        assert!(!check_overlay_temporary_isolation(
+            &nodes,
+            &perm_in,
+            &perm_dst,
+            &[parse_cidr("100.64.0.50/32").unwrap()],
+            &mut checks,
+        ));
+        assert!(checks.is_empty());
     }
 }

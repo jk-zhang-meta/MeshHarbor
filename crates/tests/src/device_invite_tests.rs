@@ -876,7 +876,7 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
     let s = app.seed_tenant_users("tinv-features").await;
     let (_, inv) = create(&app, &s, &s.admin.access_token, 3600).await;
     let selected = json!({ "desktop_view": true, "desktop_control": false, "clipboard": false,
-        "files": true, "ssh": true, "exec": false, "rdp": false, "network": false });
+        "files": true, "ssh": true, "exec": false, "network": false });
     let response = app.client.post(app.url("/api/native/device-invite/redeem"))
         .json(&json!({ "code": inv["code"], "device_name": "select-host", "device_os": "linux", "features": selected }))
         .send().await.unwrap();
@@ -937,7 +937,7 @@ async fn host_selected_features_are_saved_and_only_host_can_change_them() {
         .unwrap();
     let path = format!("/api/agent/self/temporary/{id}/features");
     let none = json!({ "desktop_view": false, "desktop_control": false, "clipboard": false,
-        "files": false, "ssh": false, "exec": false, "rdp": false, "network": false });
+        "files": false, "ssh": false, "exec": false, "network": false });
     let denied = app
         .auth_post(&path, &s.admin.access_token)
         .json(&json!({"features": none, "expected_revision":0}))
@@ -3031,7 +3031,7 @@ async fn list_enriches_connection_phase_single_id_filter_and_can_make_permanent(
     // 2. Redeem with host-selected features and enroll -> registered_never_connected, can_make_permanent == false
     let selected = json!({
         "desktop_view": true, "desktop_control": false, "clipboard": false,
-        "files": false, "ssh": false, "exec": false, "rdp": false, "network": false
+        "files": false, "ssh": false, "exec": false, "network": false
     });
     let red: Value = app
         .client

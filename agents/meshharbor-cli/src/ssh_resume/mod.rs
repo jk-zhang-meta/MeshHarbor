@@ -22,7 +22,79 @@ pub enum RouteDecision {
     OpenSsh,
 }
 
-/// Decide whether built-in resumable mode applies for `args`.
+/// Forwarding specifications supported natively on the shared `russh` session
+/// handle alongside `meshharbor-pty@v1` (re-establishing `-L`/`-R` listeners cleanly
+/// across reconnects).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeForwardSpec {
+    Local {
+        bind_addr: String,
+        bind_port: u16,
+        target_host: String,
+        target_port: u16,
+    },
+    Remote {
+        bind_addr: String,
+        bind_port: u16,
+        target_host: String,
+        target_port: u16,
+    },
+    Dynamic {
+        bind_addr: String,
+        bind_port: u16,
+    },
+    AgentForward,
+}
+
+/// Parsed built-in PTY + port-forwarding execution plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinPtyPlan {
+    pub command: Option<String>,
+    pub forwards: Vec<ResumeForwardSpec>,
+}
+
+/// Parameters for launching built-in resumable PTY with optional forwarding specs.
+pub struct BuiltinPtyOptions {
+    pub device: String,
+    pub address: String,
+    pub port: u16,
+    pub socks_port: Option<u16>,
+    pub host_pubkey: String,
+    pub session_key: russh::keys::ssh_key::PrivateKey,
+    pub command: Option<String>,
+    pub ephemeral: bool,
+    pub resume_allowed: bool,
+    pub forwards: Vec<ResumeForwardSpec>,
+    pub tenant_id: Option<String>,
+    pub user_id: Option<String>,
+    pub agent_id: Option<String>,
+}
+
+/// Launch built-in resumable SSH PTY alongside any requested `-L`/`-R`/`-D`/`-A`
+/// forwarding tunnels on the shared `russh` session handle.
+pub async fn run_builtin_pty(opts: BuiltinPtyOptions) -> Result<i32> {
+    client::run_open_with_forwards(
+        client::OpenParams {
+            device: opts.device,
+            address: opts.address,
+            port: opts.port,
+            socks_port: opts.socks_port,
+            host_pubkey: opts.host_pubkey,
+            session_key: opts.session_key,
+            command: opts.command,
+            ephemeral: opts.ephemeral,
+            resume_allowed: opts.resume_allowed,
+        },
+        opts.forwards,
+        opts.tenant_id,
+        opts.user_id,
+        opts.agent_id,
+    )
+    .await
+}
+
+/// Decide whether built-in resumable mode applies for `args` while preserving
+/// existing callers that delegate forwarding/exec invocations to system OpenSSH.
 pub fn decide_route(args: &[String], no_resume: bool, stdin_is_tty: bool) -> RouteDecision {
     if no_resume || env_disabled() || !stdin_is_tty {
         return RouteDecision::OpenSsh;
@@ -38,6 +110,165 @@ pub fn decide_route(args: &[String], no_resume: bool, stdin_is_tty: bool) -> Rou
     // Any other OpenSSH flag (`-L -R -D -W -J -N -A -X -o ...`) or plain
     // non-interactive remote command keeps system OpenSSH unchanged.
     RouteDecision::OpenSsh
+}
+
+/// Parse built-in resumable SSH arguments including `-t <cmd>`, `-L`, `-R`, `-D`,
+/// and `-A` forwarding flags. Returns `None` when built-in resumable mode does not
+/// apply (`no_resume`, non-TTY, or unsupported OpenSSH flags like `-N`/`-W`/`-J`).
+pub fn parse_builtin_route(
+    args: &[String],
+    no_resume: bool,
+    stdin_is_tty: bool,
+) -> Option<BuiltinPtyPlan> {
+    if no_resume || env_disabled() || !stdin_is_tty {
+        return None;
+    }
+    let mut forwards = Vec::new();
+    let mut force_tty = false;
+    let mut cmd_parts = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !cmd_parts.is_empty() {
+            cmd_parts.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "-t" => force_tty = true,
+            "-A" => forwards.push(ResumeForwardSpec::AgentForward),
+            "-L" => {
+                let spec = args.get(i + 1)?;
+                forwards.push(parse_port_forward(spec, false)?);
+                i += 1;
+            }
+            "-R" => {
+                let spec = args.get(i + 1)?;
+                forwards.push(parse_port_forward(spec, true)?);
+                i += 1;
+            }
+            "-D" => {
+                let spec = args.get(i + 1)?;
+                forwards.push(parse_dynamic_forward(spec)?);
+                i += 1;
+            }
+            s if s.starts_with('-') => return None,
+            s => {
+                if !force_tty {
+                    return None;
+                }
+                cmd_parts.push(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    let command = if cmd_parts.is_empty() {
+        None
+    } else {
+        Some(cmd_parts.join(" "))
+    };
+    if command.is_some() && !force_tty {
+        return None;
+    }
+    Some(BuiltinPtyPlan { command, forwards })
+}
+
+fn strip_ipv6_brackets(s: &str) -> String {
+    s.strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(s)
+        .to_string()
+}
+
+fn split_host_tokens(raw: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut bracket_depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '[' => {
+                bracket_depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.checked_sub(1)?;
+                cur.push(ch);
+            }
+            ':' if bracket_depth == 0 => {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if bracket_depth != 0 {
+        return None;
+    }
+    tokens.push(cur);
+    Some(tokens)
+}
+
+fn parse_port_forward(spec: &str, remote: bool) -> Option<ResumeForwardSpec> {
+    let parts = split_host_tokens(spec)?;
+    let (bind_addr, bind_port, target_host, target_port) = match parts.as_slice() {
+        [bp, th, tp] => (
+            "127.0.0.1".to_string(),
+            bp.parse::<u16>().ok()?,
+            strip_ipv6_brackets(th),
+            tp.parse::<u16>().ok()?,
+        ),
+        [ba, bp, th, tp] => (
+            if ba.is_empty() || ba == "*" {
+                "0.0.0.0".to_string()
+            } else {
+                strip_ipv6_brackets(ba)
+            },
+            bp.parse::<u16>().ok()?,
+            strip_ipv6_brackets(th),
+            tp.parse::<u16>().ok()?,
+        ),
+        _ => return None,
+    };
+    if target_host.is_empty() || target_port == 0 {
+        return None;
+    }
+    if remote {
+        Some(ResumeForwardSpec::Remote {
+            bind_addr,
+            bind_port,
+            target_host,
+            target_port,
+        })
+    } else {
+        Some(ResumeForwardSpec::Local {
+            bind_addr,
+            bind_port,
+            target_host,
+            target_port,
+        })
+    }
+}
+
+fn parse_dynamic_forward(spec: &str) -> Option<ResumeForwardSpec> {
+    let parts = split_host_tokens(spec)?;
+    let (bind_addr, bind_port) = match parts.as_slice() {
+        [bp] => ("127.0.0.1".to_string(), bp.parse::<u16>().ok()?),
+        [ba, bp] => (
+            if ba.is_empty() || ba == "*" {
+                "0.0.0.0".to_string()
+            } else {
+                strip_ipv6_brackets(ba)
+            },
+            bp.parse::<u16>().ok()?,
+        ),
+        _ => return None,
+    };
+    if bind_port == 0 {
+        return None;
+    }
+    Some(ResumeForwardSpec::Dynamic {
+        bind_addr,
+        bind_port,
+    })
 }
 
 pub fn stdin_is_tty() -> bool {
@@ -141,5 +372,50 @@ mod tests {
             decide_route(&["uptime".into()], false, true),
             RouteDecision::OpenSsh
         );
+    }
+
+    #[test]
+    fn fr141_parse_builtin_route_handles_forwards_and_t() {
+        let plan = parse_builtin_route(
+            &[
+                "-A".into(),
+                "-L".into(),
+                "8080:127.0.0.1:80".into(),
+                "-R".into(),
+                "[::1]:9000:localhost:3000".into(),
+                "-D".into(),
+                "1080".into(),
+                "-t".into(),
+                "htop".into(),
+            ],
+            false,
+            true,
+        )
+        .expect("should parse combined -A -L -R -D -t");
+        assert_eq!(plan.command.as_deref(), Some("htop"));
+        assert_eq!(
+            plan.forwards,
+            vec![
+                ResumeForwardSpec::AgentForward,
+                ResumeForwardSpec::Local {
+                    bind_addr: "127.0.0.1".into(),
+                    bind_port: 8080,
+                    target_host: "127.0.0.1".into(),
+                    target_port: 80,
+                },
+                ResumeForwardSpec::Remote {
+                    bind_addr: "::1".into(),
+                    bind_port: 9000,
+                    target_host: "localhost".into(),
+                    target_port: 3000,
+                },
+                ResumeForwardSpec::Dynamic {
+                    bind_addr: "127.0.0.1".into(),
+                    bind_port: 1080,
+                },
+            ]
+        );
+        assert!(parse_builtin_route(&["-N".into()], false, true).is_none());
+        assert!(parse_builtin_route(&["uptime".into()], false, true).is_none());
     }
 }

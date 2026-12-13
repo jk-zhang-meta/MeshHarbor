@@ -198,7 +198,6 @@ pub struct Renewal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemporaryGrant {
     pub ssh_port: Option<u16>,
-    pub rdp_port: Option<u16>,
     pub feature_grants: Vec<meshharbor_remote_control::models::DeviceFeatureGrant>,
     /// The oldest live invitation (or, while the device's end is being
     /// settled, the one that ended last).
@@ -229,7 +228,6 @@ impl TemporaryGrant {
         let first = rows.first()?;
         let mut g = TemporaryGrant {
             ssh_port: None,
-            rdp_port: None,
             feature_grants: Vec::new(),
             invite_id: first.id,
             inviter_user_id: first.inviter_user_id,
@@ -1520,14 +1518,9 @@ pub async fn grant_for_agent(
 ) -> Result<Option<TemporaryGrant>, ApiError> {
     let rows = live_for_agent(state, agent_id).await?;
     if let Some(mut g) = TemporaryGrant::of(&rows) {
-        let agent = state.agents.base.find_by_id(agent_id).await?;
+        let _agent = state.agents.base.find_by_id(agent_id).await?;
         // The grant API routes the embedded worker to 2222 (service uses its reserved port).
         g.ssh_port = Some(2222);
-        g.rdp_port = if agent.capabilities.rdp_available == Some(true) {
-            agent.capabilities.rdp_port.filter(|port| *port != 0)
-        } else {
-            None
-        };
         return Ok(Some(g));
     }
     let pending = storage(
@@ -1537,7 +1530,6 @@ pub async fn grant_for_agent(
     )?;
     Ok(pending.map(|r| TemporaryGrant {
         ssh_port: None,
-        rdp_port: None,
         feature_grants: Vec::new(),
         invite_id: r.id,
         inviter_user_id: NOBODY,
@@ -1803,7 +1795,6 @@ fn selected_for_caller(
         selected.files |= f.files;
         selected.ssh |= f.ssh;
         selected.exec |= f.exec;
-        selected.rdp |= f.rdp;
         selected.network |= f.network;
     }
     selected
@@ -2590,16 +2581,11 @@ pub async fn create_bound(
 /// committing it to `enrolled` so the overlay node can be marked FIRST.
 pub fn grant_for_staged_conversion(
     row: &DeviceInviteRow,
-    agent: &meshharbor_remote_control::models::Agent,
+    _agent: &meshharbor_remote_control::models::Agent,
 ) -> TemporaryGrant {
     let mut g = TemporaryGrant::of(std::slice::from_ref(row))
         .expect("single staged conversion row produces a TemporaryGrant");
     g.ssh_port = Some(2222);
-    g.rdp_port = if agent.capabilities.rdp_available == Some(true) {
-        agent.capabilities.rdp_port.filter(|port| *port != 0)
-    } else {
-        None
-    };
     g
 }
 
@@ -3250,7 +3236,6 @@ mod tests {
         let role = ObjectId::new();
         let g = TemporaryGrant {
             ssh_port: None,
-            rdp_port: None,
             feature_grants: Vec::new(),
             invite_id: ObjectId::new(),
             inviter_user_id: inviter,
@@ -3353,7 +3338,6 @@ mod tests {
     fn a_settling_device_admits_nobody() {
         let g = TemporaryGrant {
             ssh_port: None,
-            rdp_port: None,
             feature_grants: Vec::new(),
             invite_id: ObjectId::new(),
             inviter_user_id: NOBODY,

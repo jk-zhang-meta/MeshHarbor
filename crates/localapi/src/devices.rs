@@ -143,14 +143,6 @@ pub struct DeviceRowLite {
     #[serde(default, deserialize_with = "null_as_default")]
     pub is_self: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_available: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_cert_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_mesh_reachable: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_public_ip: Option<String>,
@@ -469,10 +461,6 @@ mod tests {
             ephemeral: false,
             invite: None,
             is_self: false,
-            rdp_available: None,
-            rdp_port: None,
-            rdp_cert_sha256: None,
-            rdp_mesh_reachable: None,
             public_ip: None,
             physical_public_ip: None,
             physical_seen_at: None,

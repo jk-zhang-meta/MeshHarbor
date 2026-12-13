@@ -130,9 +130,8 @@
     {
       key: 'network',
       titleKey: 'ob.feat.groupNetwork',
-      fallbackTitle: 'Network & RDP',
+      fallbackTitle: 'Network',
       items: [
-        { name: 'rdp', labelKey: 'ob.feat.rdp', fallback: 'Remote Desktop (RDP)' },
         { name: 'network', labelKey: 'ob.feat.network', fallback: 'Network services', riskKey: 'ob.feat.riskNetwork', riskFallback: 'Includes system ports' },
       ],
     },
@@ -307,7 +306,7 @@
     warning.textContent = t(
       'ob.feat.warning',
       null,
-      'SSH and commands may run with system privileges; Network access can reach system SSH/RDP ports. Local OFF switches, admin policies and OS permissions still apply. You can narrow or leave at any time.',
+      'SSH and commands may run with system privileges; Network access can reach system ports. Local OFF switches, admin policies and OS permissions still apply. You can narrow or leave at any time.',
     );
     wrap.appendChild(warning);
     parent.appendChild(wrap);

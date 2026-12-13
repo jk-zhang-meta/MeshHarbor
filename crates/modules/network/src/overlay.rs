@@ -3959,7 +3959,6 @@ pub fn temporary_mark_of(
     meshharbor_remote_control::models::TemporaryMark {
         feature_grants: g.feature_grants.clone(),
         ssh_port: g.ssh_port,
-        rdp_port: g.rdp_port,
         invite_id: g.invite_id,
         inviter_user_id: g.inviter_user_id,
         allow_role_ids: g.allow_role_ids.clone(),
@@ -7198,7 +7197,6 @@ fn shape_temporary_pair(
                         } else {
                             None
                         },
-                        if f.rdp { mark.rdp_port } else { None },
                     ]
                     .into_iter()
                     .flatten()
@@ -9443,7 +9441,6 @@ mod tests {
         n.temporary = Some(meshharbor_remote_control::models::TemporaryMark {
             feature_grants: Vec::new(),
             ssh_port: None,
-            rdp_port: None,
             invite_id: ObjectId::new(),
             inviter_user_id: inviter,
             allow_role_ids: roles,
@@ -9499,7 +9496,6 @@ mod tests {
         let mark = target.temporary.as_mut().unwrap();
         mark.also_user_ids.push(bob);
         mark.ssh_port = Some(2222);
-        mark.rdp_port = Some(3389);
         mark.feature_grants = vec![
             DeviceFeatureGrant {
                 access_until_ms: Some(u64::MAX),
@@ -9514,37 +9510,46 @@ mod tests {
                 access_until_ms: Some(u64::MAX),
                 inviter_user_id: bob,
                 allow_role_ids: vec![],
-                features: Some(F {
-                    rdp: true,
-                    ..F::none()
-                }),
+                features: Some(F::none()),
             },
         ];
         let peer = node("caller", "100.64.0.8");
         for acl in acl_modes() {
-            for (user, port) in [(alice, 2222), (bob, 3389)] {
-                let src = temp_src(Some(user), vec![]);
-                let row = shape_peer(
-                    &acl,
-                    &target,
-                    &temp_src(Some(alice), vec![]),
-                    &peer,
-                    Some(&src),
-                    true,
-                    Zones::OFF,
-                )
-                .unwrap();
-                let rules = row.ingress_rules.unwrap();
-                assert_eq!(rules.len(), if user == alice { 2 } else { 1 });
-                assert_eq!(rules[0].port_range.low, port);
-                assert_eq!(rules[0].port_range.high, port);
-                assert_eq!(
-                    rules[0].proto,
-                    meshharbor_remote_control::models::ProtocolKind::Tcp
-                );
-                assert_eq!(rules[0].cidr, format!("{}/32", target.overlay_ip));
-                assert!(row.routes.is_empty());
-            }
+            let src_alice = temp_src(Some(alice), vec![]);
+            let row_alice = shape_peer(
+                &acl,
+                &target,
+                &temp_src(Some(alice), vec![]),
+                &peer,
+                Some(&src_alice),
+                true,
+                Zones::OFF,
+            )
+            .unwrap();
+            let rules_alice = row_alice.ingress_rules.unwrap();
+            assert_eq!(rules_alice.len(), 2);
+            assert_eq!(rules_alice[0].port_range.low, 2222);
+            assert_eq!(rules_alice[0].port_range.high, 2222);
+            assert_eq!(
+                rules_alice[0].proto,
+                meshharbor_remote_control::models::ProtocolKind::Tcp
+            );
+            assert_eq!(rules_alice[0].cidr, format!("{}/32", target.overlay_ip));
+            assert!(row_alice.routes.is_empty());
+
+            let src_bob = temp_src(Some(bob), vec![]);
+            let row_bob = shape_peer(
+                &acl,
+                &target,
+                &temp_src(Some(alice), vec![]),
+                &peer,
+                Some(&src_bob),
+                true,
+                Zones::OFF,
+            )
+            .unwrap();
+            assert!(row_bob.ingress_rules.unwrap().is_empty());
+            assert!(row_bob.routes.is_empty());
         }
     }
 

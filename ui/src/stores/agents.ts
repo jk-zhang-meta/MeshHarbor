@@ -258,22 +258,6 @@ export interface AgentCapabilities {
    *  "unavailable". Read it through `utils/hostUnavailable`, never directly.
    *  Mirrors `AgentCaps.unavailable`. */
   unavailable?: Record<string, { code: string; reason: string }>
-  /** RC/RDP Phase B — whether a local RDP server is listening on the host's
-   *  configured RDP TCP port (`false` on Windows Home SKUs or when nothing
-   *  listens). Absent on older agents. Mirrors `AgentCaps.rdp_available`. */
-  rdp_available?: boolean
-  /** RC/RDP Phase C — local RDP TCP listener port read from `RDP-Tcp\PortNumber`
-   *  (or `3389` fallback) when `rdp_available` is `true`. Mirrors
-   *  `AgentCaps.rdp_port`. */
-  rdp_port?: number
-  /** RC/RDP Phase B — lowercase colon-separated SHA-256 fingerprint of the
-   *  local RDP server's TLS certificate (`aa:bb:…`), when readable. Mirrors
-   *  `AgentCaps.rdp_cert_sha256`. */
-  rdp_cert_sha256?: string
-  /** RDP over the mesh — whether that RDP server is reachable through the
-   *  overlay (OS-TUN mode, or the owner's `rdp_over_mesh` opt-in on a netstack
-   *  node). Absent on older agents. Mirrors `AgentCaps.rdp_mesh_reachable`. */
-  rdp_mesh_reachable?: boolean
   /** FR-129 — two-factor is ON: every session a person opens into this device
    *  must carry a code from its authenticator app, which the device checks
    *  itself. The device's own report (the server holds no secret). Absent =

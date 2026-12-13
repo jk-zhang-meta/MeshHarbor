@@ -10,7 +10,7 @@ import DeviceLoginView from '@/views/account/DeviceLoginView.vue'
 import { deviceFeatureKeys, enabledDeviceFeatures, type DeviceAccessFeatures } from '@/utils/deviceFeatures'
 
 vi.mock('@/api/client', () => ({ api: { post: vi.fn() }, ApiError: class extends Error { status = 500 } }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: { code: 'BCDFG-HJKLM' } }) }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: { code: 'BCDFG-HJKLM' } }), useRouter: () => ({ replace: vi.fn(), push: vi.fn() }) }))
 vi.mock('@/stores/tenant', () => ({ useTenantStore: () => ({ tenants: [{ id: 'org1', name: 'My devices' }], current: { id: 'org1' }, fetchTenants: vi.fn() }) }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 'u1', email: 'test@example.com', email_verified: true } }) }))
 
@@ -31,6 +31,12 @@ describe('host-selected feature presentation', () => {
     expect(enabledDeviceFeatures(off)).toEqual([])
     wrapper = mount(DeviceFeatureSummary, { props: { features: off } })
     expect(wrapper.text()).toContain('No features allowed')
+  })
+  it('excludes standalone rdp from deviceFeatureKeys and ignores legacy rdp on older rows', () => {
+    expect(deviceFeatureKeys).toEqual([
+      'desktop_view', 'desktop_control', 'clipboard', 'files', 'ssh', 'exec', 'network',
+    ])
+    expect(enabledDeviceFeatures({ ...off, rdp: true })).toEqual([])
   })
   it('shows the exact subset without turning SSH into a desktop grant', () => {
     const selection = { ...off, ssh: true }

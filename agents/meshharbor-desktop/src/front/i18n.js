@@ -432,15 +432,6 @@
       'dv.kind.device': 'device',
       'dv.action.connect': 'Connect',
       'dv.action.connectTip': 'Remote control (does not lock the remote screen)',
-      'dv.action.moreTip': 'More ways to connect (RDP)',
-      'dv.action.connectRdp': 'Connect with RDP',
-      'dv.action.connectRdpTip':
-        'Open the system RDP client (an RDP session locks the remote computer’s local screen)',
-      'dv.action.rdpMeshHint': 'Turn on RDP over the mesh on the target device (rdp_over_mesh = true).',
-      'dv.action.rdpConfirmAria': 'Confirm RDP connection',
-      'dv.action.rdpConfirmText': 'An RDP session locks the remote computer’s local screen.',
-      'dv.action.rdpUnpinnedNote':
-        'This device reported no certificate fingerprint; the RDP client will check the certificate itself.',
       'dv.viewerNoteBrowserTab':
         'The remote screen opened in a tab of your default browser. Install Chrome, Edge, Chromium or Brave and it opens in a window of its own.',
       'dv.dot.selfConnected': 'connected to the server',
@@ -932,7 +923,7 @@
       'ob.feat.groupScreen': 'Screen & control',
       'ob.feat.groupFiles': 'Files',
       'ob.feat.groupShell': 'Terminal & commands',
-      'ob.feat.groupNetwork': 'Network & RDP',
+      'ob.feat.groupNetwork': 'Network',
       'ob.feat.riskSystem': 'System rights',
       'ob.feat.riskNetwork': 'Includes system ports',
       'ob.feat.desktop_view': 'View screen',
@@ -941,7 +932,6 @@
       'ob.feat.files': 'Read and write files',
       'ob.feat.ssh': 'SSH shell',
       'ob.feat.exec': 'Run commands',
-      'ob.feat.rdp': 'Remote Desktop (RDP)',
       'ob.feat.network': 'Network services',
       'ob.feat.warning':
         'SSH and commands may grant full system rights (root / SYSTEM); network access can reach OS services even when dedicated features are off. This controls authorization only and does not install missing capture/input/SSH build components. Local kill switches, admin policies, and OS permissions still apply.',
@@ -1719,13 +1709,6 @@
       'dv.kind.device': '设备',
       'dv.action.connect': '连接',
       'dv.action.connectTip': '远程控制（不会锁定对方本地屏幕）',
-      'dv.action.moreTip': '更多连接方式（RDP）',
-      'dv.action.connectRdp': '用 RDP 连接',
-      'dv.action.connectRdpTip': '打开系统 RDP 客户端（RDP 会话会锁定远端电脑的本地屏幕）',
-      'dv.action.rdpMeshHint': '请在目标设备上开启 RDP over mesh（rdp_over_mesh = true）。',
-      'dv.action.rdpConfirmAria': '确认 RDP 连接',
-      'dv.action.rdpConfirmText': 'RDP 会话会锁定远端电脑的本地屏幕。',
-      'dv.action.rdpUnpinnedNote': '目标设备未上报证书指纹，将由系统 RDP 客户端自行校验证书。',
       'dv.viewerNoteBrowserTab':
         '远程画面已在默认浏览器的新标签页中打开。安装 Chrome、Edge、Chromium 或 Brave 后可以独立窗口打开。',
       'dv.dot.selfConnected': '已连接到服务器',
@@ -2205,7 +2188,7 @@
       'ob.feat.groupScreen': '屏幕与键鼠',
       'ob.feat.groupFiles': '文件传输',
       'ob.feat.groupShell': '终端与命令',
-      'ob.feat.groupNetwork': '网络与远程桌面',
+      'ob.feat.groupNetwork': '网络',
       'ob.feat.riskSystem': '系统级权限',
       'ob.feat.riskNetwork': '含系统端口',
       'ob.feat.desktop_view': '查看屏幕',
@@ -2214,7 +2197,6 @@
       'ob.feat.files': '读写文件',
       'ob.feat.ssh': 'SSH 终端',
       'ob.feat.exec': '执行命令',
-      'ob.feat.rdp': '远程桌面（RDP）',
       'ob.feat.network': '网络服务',
       'ob.feat.warning':
         'SSH 和命令执行可能授予完整系统权限（root / SYSTEM）；网络访问即使在对应专用功能关闭时也可能触达其他系统服务。此处仅控制授权范围，不会安装缺失的采集/输入/SSH 构建组件；本地开关、管理员策略和操作系统权限依然生效。',

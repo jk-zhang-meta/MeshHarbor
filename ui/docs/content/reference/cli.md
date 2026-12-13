@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: Every meshharbor command — status, peers, why, netcheck, forwards, routes, exec, ssh and diagnostics — with the flags that actually exist.
+description: Every meshharbor command — status, peers, why, netcheck, forwards, routes, exec, ssh, cp, ssh-config and diagnostics — with the flags that actually exist.
 tags: [reference, cli, commands, tunnels, diagnostics]
 order: 1
 ---
@@ -76,11 +76,22 @@ mh route rm <id>
 ## Remote access
 
 ```bash
-mh exec <device> -- <command>     # <device>: device name, display name or hex id
-mh ssh <device>
+mh exec <device> -- <command>              # <device>: device name, display name or hex id
+mh ssh [user@]<device> [-- <ssh-args>...] # interactive PTY / remote command / -L -D -J -W forwarding
+mh cp [-r] [--sync] <src>... <dst>        # unified transfer, tree sync & remote-to-remote copy
+mh cp --ls <device>:<path>                # remote ops: --ls, --stat, --tree, --hash, --mkdir, --mv, --rm
+mh ssh-config <enable|sync|status|disable> # manage ~/.ssh/meshharbor/config & known_hosts
+mh proxy [--grant] <host> [port]          # OpenSSH ProxyCommand over TUN or netstack (default port 2222)
 mh ping <device>
-mh proxy <host> <port>            # for OpenSSH ProxyCommand
 ```
+
+:::note Unified `mh cp` & retired commands
+`mh scp`, `mh sftp`, and `mh rdp` have been removed from the CLI. Use `mh cp`
+for all file transfers, incremental directory sync (`--sync`, `-c`, `--delete`),
+remote-to-remote copies, and remote SFTP operations (`--ls`, `--stat`, `--tree`,
+`--hash`, `--mkdir`, `--mv`, `--rm`), and use Desktop/Web remote control for
+graphical desktop sessions.
+:::
 
 :::tip How a device selector is read
 A hex id or an address is used as is. A device **name** — the one the machine
@@ -88,7 +99,8 @@ reported, or the admin-set name — is resolved by the server, as it always was.
 A dashboard **display name** is resolved by the CLI from your org's device list,
 only when no device name matches it (exactly first, then ignoring case), and
 when two devices share one the command refuses and lists both rather than
-guessing. `mh proxy` resolves device names and MagicDNS names only.
+guessing. `mh proxy` resolves device names, `<name>.mh`, `<name>.meshharbor`,
+MagicDNS names, and overlay IPs across both TUN and netstack SOCKS5.
 :::
 
 :::danger On Windows, quote-containing arguments to `exec` can be lost
@@ -97,10 +109,14 @@ line or a zero-byte file rather than an error. Prefer `mh ssh` when the
 command has arguments that need quoting.
 :::
 
-`mh proxy` is for OpenSSH's `ProxyCommand` — transport and name resolution
-only. It cannot supply an identity or a host key, so it uses keys **you**
-manage. For a session where the account is resolved by policy and the host key
-is verified for you, use `mh ssh`.
+`mh ssh-config enable` prepends a managed `Include ~/.ssh/meshharbor/config` block
+to `~/.ssh/config` and generates per-device `Host <device> <device>.mh` entries
+using `ProxyCommand mh proxy %h %p` and verified `known_hosts` so stock `ssh`,
+`git`, `rsync`, VS Code Remote-SSH, and JetBrains work out of the box. Passing
+`--grant` to `mh proxy` authorizes an SSH grant and caches the verified host
+key before opening the TCP tunnel. For grant-managed interactive shells (with
+`<user>@<device>`, session resume, and Unix `ControlMaster` multiplexing), use
+`mh ssh`.
 
 ## Diagnostics
 

@@ -518,7 +518,6 @@
     files: ['ob.feat.files', 'Read and write files'],
     ssh: ['ob.feat.ssh', 'SSH shell'],
     exec: ['ob.feat.exec', 'Run commands'],
-    rdp: ['ob.feat.rdp', 'Remote Desktop (RDP)'],
     network: ['ob.feat.network', 'Network services'],
   };
 

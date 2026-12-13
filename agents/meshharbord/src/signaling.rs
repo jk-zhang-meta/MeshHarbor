@@ -2683,13 +2683,6 @@ async fn connect_once(
     let mut last_announced_privacy = privacy_words_in(&hello_caps.rpc);
     // FR-101 P2b — and the owner's session-policy floor it carried, likewise.
     let mut last_announced_session_policy = hello_caps.session_policy;
-    // RC/RDP Phase B/C — and the read-only local RDP probe snapshot it carried.
-    let mut last_announced_rdp = (
-        hello_caps.rdp_available,
-        hello_caps.rdp_port,
-        hello_caps.rdp_cert_sha256.clone(),
-        hello_caps.rdp_mesh_reachable,
-    );
     let mut last_announced_relay_server = hello_caps.rpc.iter().any(|word| word == "relay-server");
     // FR-142 — the bridge arms a moment after the listener (it needs the
     // primary org's `/derp` mux), so the hello often says no; the beat must
@@ -3556,11 +3549,6 @@ async fn connect_once(
                 // FR-101 P2b — the owner's floor is live too: a new `off` must
                 // reach the hub's strip (and its reason) within a beat.
                 let session_policy_now = crate::session_policy::caps_policy();
-                let rdp_now = {
-                    let r = crate::rdp_caps::current();
-                    let reachable = crate::rdp_mesh::mesh_reachable(r.available);
-                    (Some(r.available), r.port, r.cert_sha256, Some(reachable))
-                };
                 let relay_server_now = relay_server_ready();
                 let relay_derp_now = relay_derp_bridge_ready();
                 let mgmt_entry_port_now = if ctx.is_primary {
@@ -3584,7 +3572,6 @@ async fn connect_once(
                     && ssh_system_now == last_announced_ssh_system
                     && privacy_now == last_announced_privacy
                     && session_policy_now == last_announced_session_policy
-                    && rdp_now == last_announced_rdp
                 {
                     None
                 } else {
@@ -3601,7 +3588,6 @@ async fn connect_once(
                     last_announced_ssh_system = ssh_system_now;
                     last_announced_privacy = privacy_now;
                     last_announced_session_policy = session_policy_now;
-                    last_announced_rdp = rdp_now;
                     last_announced_sw = sw_now;
                     // Our own caps AS THE HELLO BUILT THEM — the server replaces
                     // its stored blob with this, so anything the hello carried
@@ -8849,15 +8835,6 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, entry_eligible: bool) -> Age
     if crate::lock_on_end::can_honour_ask() {
         caps.rpc.push(RpcCap::LockOnEnd.wire().to_string());
     }
-    // RC/RDP Phase B/C — read-only local RDP port listener + certificate SHA-256
-    // probe (`Some(false)` on Windows Home SKUs or when nothing listens on the RDP port).
-    let rdp = crate::rdp_caps::current();
-    caps.rdp_available = Some(rdp.available);
-    caps.rdp_port = rdp.port;
-    caps.rdp_cert_sha256 = rdp.cert_sha256;
-    // RDP over the mesh — whether that server is reachable through the overlay
-    // (OS-TUN mode, or the owner's `rdp_over_mesh` on a netstack node).
-    caps.rdp_mesh_reachable = Some(crate::rdp_mesh::mesh_reachable(rdp.available));
     // A session's verdict on the software VP9 4:4:4 cell (a host whose CPU
     // cannot encode its screen): the viewer's automatic pick then leaves the
     // cell. Live: the heartbeat re-announces when a session records one.

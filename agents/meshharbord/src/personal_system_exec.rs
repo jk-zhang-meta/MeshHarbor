@@ -1972,7 +1972,6 @@ mod tests {
         user_cfg.overlay_enabled = true;
         user_cfg.ssh_enabled = true;
         user_cfg.exec_enabled = true;
-        user_cfg.rdp_over_mesh = true;
         let fresh = mk_cfg("https://mh.example", "t1", "aid-own", "my-box");
         assert!(!fresh.overlay_enabled && !fresh.ssh_enabled && !fresh.exec_enabled);
 
@@ -1990,7 +1989,7 @@ mod tests {
         assert_eq!(outcome, crate::enrollment::EnrollOutcome::RefreshedPrimary);
         assert_eq!(merged.agent_id, "aid-own");
         assert!(merged.overlay_enabled, "the mesh must stay on");
-        assert!(merged.ssh_enabled && merged.exec_enabled && merged.rdp_over_mesh);
+        assert!(merged.ssh_enabled && merged.exec_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

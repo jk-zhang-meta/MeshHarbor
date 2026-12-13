@@ -24,17 +24,24 @@
 //! form OpenSSH for Windows uses, and what `realpath` answers), `C:/dir/file`
 //! or relative to the home directory; `/` lists the drives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
+use bytes::Bytes;
+use russh_sftp::extensions::{self, LimitsExtension, Statvfs};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The hidden subcommand: `meshharbord sftp-server`, with nothing after it.
+/// The hidden subcommand: `meshharbord sftp-server` (optionally `--read-only`).
 pub const SUBCOMMAND: &str = "sftp-server";
+const READ_ONLY_FLAG: &str = "--read-only";
 
 /// OpenSSH's extension for `~` paths. Modern `scp` needs it for `host:~/x`.
 const EXPAND_PATH: &str = "expand-path@openssh.com";
@@ -51,10 +58,22 @@ const HASH_HANDLE_EXT: &str = "hash-handle@meshharbor.net";
 /// so `mh cp` commits an open verified staging handle directly into place without
 /// closing first or exposing a stage-directory replacement window.
 const COMMIT_HANDLE_EXT: &str = "commit-handle@meshharbor.net";
+/// MeshHarbor's compressed write extension (`string handle || u64 offset || u32 raw_len || u32 comp_len || bytes`).
+const WRITE_DEFLATE_EXT: &str = "write-deflate@meshharbor.net";
+/// MeshHarbor's compressed read extension (`string handle || u64 offset || u32 len`).
+const READ_DEFLATE_EXT: &str = "read-deflate@meshharbor.net";
+/// Maximum uncompressed chunk size accepted by `write-deflate@meshharbor.net`
+/// (matches `MAX_WRITE` advertised in `limits@openssh.com`) to prevent zip-bomb OOM.
+const MAX_DEFLATE_RAW_LEN: u32 = MAX_WRITE;
 
-/// The most one READ answers. OpenSSH asks for 32 KiB; a client that asks
-/// for more gets a short read, which SFTP allows.
+/// Maximum SFTP packet payload advertised via `limits@openssh.com`.
+const MAX_PACKET_LEN: u64 = 512 * 1024;
+/// Hard ceiling on a single incoming SFTP frame length to bound per-packet allocation.
+const MAX_WIRE_PACKET_LEN: usize = 1024 * 1024;
+/// The most one READ answers (256 KiB).
 const MAX_READ: u32 = 256 * 1024;
+/// The most one WRITE accepts (256 KiB advertised in `limits@openssh.com`).
+const MAX_WRITE: u32 = 256 * 1024;
 
 /// Open handles one session may hold: a misbehaving client cannot make this
 /// process hold every file descriptor it can get.
@@ -63,26 +82,57 @@ const MAX_HANDLES: usize = 1024;
 /// Entries per READDIR answer.
 const READDIR_BATCH: usize = 128;
 
-/// `true` when argv is exactly `<exe> sftp-server`. Read off argv, not through
-/// clap: none of the daemon's startup belongs to this process.
+/// Maximum concurrent in-flight SFTP requests dispatched per session (pipelining depth).
+const MAX_INFLIGHT: usize = 32;
+
+/// Options controlling `meshharbord sftp-server` execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServeOptions {
+    pub read_only: bool,
+}
+
+/// Parse `<exe> sftp-server [--read-only]` from argv. Returns `None` for any
+/// other invocation so malformed or unrelated flags never enter SFTP mode.
+pub fn parse_args<I, S>(args: I) -> Option<ServeOptions>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut it = args.into_iter().skip(1);
+    if it.next()?.as_ref() != OsStr::new(SUBCOMMAND) {
+        return None;
+    }
+    let mut read_only = false;
+    for arg in it {
+        if arg.as_ref() == OsStr::new(READ_ONLY_FLAG) && !read_only {
+            read_only = true;
+        } else {
+            return None;
+        }
+    }
+    Some(ServeOptions { read_only })
+}
+
+/// `true` when argv asks for `meshharbord sftp-server [--read-only]`. Read off
+/// argv, not through clap: none of the daemon's startup belongs to this process.
 pub fn requested() -> bool {
-    let mut args = std::env::args_os().skip(1);
-    args.next().as_deref() == Some(OsStr::new(SUBCOMMAND)) && args.next().is_none()
+    parse_args(std::env::args_os()).is_some()
 }
 
 /// Serve SFTP on stdin/stdout and exit, when [`requested`]. Nothing is
 /// written anywhere else: stdout is the protocol, and no logger is installed,
 /// so no line can corrupt it.
 pub fn exit_if_requested() {
-    if !requested() {
+    let Some(opts) = parse_args(std::env::args_os()) else {
         return;
-    }
-    let code = match tokio::runtime::Builder::new_current_thread()
+    };
+    let code = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()
     {
         Ok(rt) => {
-            rt.block_on(serve(tokio::io::stdin(), tokio::io::stdout()));
+            rt.block_on(serve_with_options(tokio::io::stdin(), tokio::io::stdout(), opts));
             0
         }
         Err(e) => {
@@ -101,63 +151,170 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let stream = Stdio {
-        input,
-        output,
-        done: Some(done_tx),
-    };
-    // `run` spawns the session and returns; the stream is dropped when the
-    // session ends (the client closed its side), which is what `done` reports.
-    russh_sftp::server::run(stream, Fs::new()).await;
-    let _ = done_rx.await;
+    serve_with_options(input, output, ServeOptions::default()).await;
 }
 
-/// stdin + stdout as one stream, reporting its own drop.
-struct Stdio<R, W> {
-    input: R,
-    output: W,
-    done: Option<tokio::sync::oneshot::Sender<()>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpKind {
+    Read { start: u64, end: u64 },
+    Write { start: u64, end: u64 },
+    Barrier,
 }
 
-impl<R, W> Drop for Stdio<R, W> {
-    fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            let _ = done.send(());
+impl OpKind {
+    fn conflicts_with(self, earlier: OpKind) -> bool {
+        match (self, earlier) {
+            (OpKind::Barrier, _) | (_, OpKind::Barrier) => true,
+            (OpKind::Read { .. }, OpKind::Read { .. }) => false,
+            (OpKind::Read { start: a0, end: a1 }, OpKind::Write { start: b0, end: b1 })
+            | (OpKind::Write { start: a0, end: a1 }, OpKind::Read { start: b0, end: b1 })
+            | (OpKind::Write { start: a0, end: a1 }, OpKind::Write { start: b0, end: b1 }) => {
+                a0 < b1 && b0 < a1
+            }
         }
     }
 }
 
-impl<R: tokio::io::AsyncRead + Unpin, W: Unpin> tokio::io::AsyncRead for Stdio<R, W> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.input).poll_read(cx, buf)
+/// Per-handle operation scheduler that permits concurrent disjoint `pread`/`pwrite`
+/// execution while enforcing wire arrival order on overlapping ranges and
+/// handle-level barriers (`fstat`, `fsetstat`, `fsync`, `hash-handle`, `close`, `commit-handle`).
+struct HandleIoSync {
+    active: std::sync::Mutex<Vec<(u64, OpKind)>>,
+    next_seq: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl HandleIoSync {
+    fn new() -> Self {
+        Self {
+            active: std::sync::Mutex::new(Vec::new()),
+            next_seq: AtomicU64::new(1),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn reserve(self: &Arc<Self>, kind: OpKind) -> OpGuard {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((seq, kind));
+        OpGuard {
+            sync: self.clone(),
+            seq,
+            kind,
+        }
     }
 }
 
-impl<R: Unpin, W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Stdio<R, W> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.output).poll_write(cx, buf)
+struct OpGuard {
+    sync: Arc<HandleIoSync>,
+    seq: u64,
+    kind: OpKind,
+}
+
+impl OpGuard {
+    async fn wait_turn(&self) {
+        loop {
+            let notified = self.sync.notify.notified();
+            let blocked = {
+                let guard = self.sync.active.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .iter()
+                    .any(|&(other_seq, other_kind)| {
+                        other_seq < self.seq && self.kind.conflicts_with(other_kind)
+                    })
+            };
+            if !blocked {
+                return;
+            }
+            notified.await;
+        }
     }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.output).poll_flush(cx)
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.sync.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|&(seq, _)| seq != self.seq);
+        }
+        self.sync.notify.notify_waiters();
     }
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.output).poll_shutdown(cx)
+}
+
+/// Strict FIFO ticket gate for metadata / namespace / directory operations so
+/// pipelined control requests (e.g., `MKDIR` then `OPEN`) never reorder while
+/// independent data-plane `pread`/`pwrite` operations run freely in parallel.
+struct MetaGate {
+    next_ticket: AtomicU64,
+    queue: std::sync::Mutex<VecDeque<u64>>,
+    notify: tokio::sync::Notify,
+}
+
+impl MetaGate {
+    fn new() -> Self {
+        Self {
+            next_ticket: AtomicU64::new(0),
+            queue: std::sync::Mutex::new(VecDeque::new()),
+            notify: tokio::sync::Notify::new(),
+        }
     }
+
+    fn reserve(self: &Arc<Self>) -> MetaGuard {
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(ticket);
+        MetaGuard {
+            gate: self.clone(),
+            ticket,
+        }
+    }
+}
+
+struct MetaGuard {
+    gate: Arc<MetaGate>,
+    ticket: u64,
+}
+
+impl MetaGuard {
+    async fn wait_turn(&self) {
+        loop {
+            let notified = self.gate.notify.notified();
+            {
+                let queue = self.gate.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if queue.front() == Some(&self.ticket) {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for MetaGuard {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.gate.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.front() == Some(&self.ticket) {
+                queue.pop_front();
+            } else {
+                queue.retain(|&t| t != self.ticket);
+            }
+        }
+        self.gate.notify.notify_waiters();
+    }
+}
+
+struct OpenFile {
+    std_file: Arc<std::fs::File>,
+    append_only: bool,
+    path: PathBuf,
+    io_sync: Arc<HandleIoSync>,
+    #[cfg(windows)]
+    win_io_lock: tokio::sync::Mutex<()>,
 }
 
 enum DirStream {
@@ -169,24 +326,19 @@ enum DirStream {
     },
 }
 
+#[derive(Clone)]
 enum Entry {
-    File {
-        file: tokio::fs::File,
-        append_only: bool,
-        /// Absolute path resolved when the handle was opened, used together with
-        /// open-handle identity checks during `commit-handle@meshharbor.net`.
-        path: PathBuf,
-    },
+    File(Arc<OpenFile>),
     /// A directory stream served lazily in bounded `READDIR_BATCH` chunks.
-    Dir(DirStream),
+    Dir(Arc<tokio::sync::Mutex<DirStream>>),
 }
 
-struct Fs {
+struct HandleTable {
     handles: HashMap<String, Entry>,
     next: u64,
 }
 
-impl Fs {
+impl HandleTable {
     fn new() -> Self {
         Self {
             handles: HashMap::new(),
@@ -204,21 +356,1508 @@ impl Fs {
         Ok(handle)
     }
 
-    fn file(&mut self, handle: &str) -> Result<&mut tokio::fs::File, StatusCode> {
-        match self.handles.get_mut(handle) {
-            Some(Entry::File { file, .. }) => Ok(file),
+    fn get_file(&self, handle: &str) -> Result<Arc<OpenFile>, StatusCode> {
+        match self.handles.get(handle) {
+            Some(Entry::File(f)) => Ok(f.clone()),
             _ => Err(StatusCode::Failure),
         }
     }
 
-    fn file_with_flags(&mut self, handle: &str) -> Result<(&mut tokio::fs::File, bool), StatusCode> {
-        match self.handles.get_mut(handle) {
-            Some(Entry::File {
-                file, append_only, ..
-            }) => Ok((file, *append_only)),
+    fn get_dir(&self, handle: &str) -> Result<Arc<tokio::sync::Mutex<DirStream>>, StatusCode> {
+        match self.handles.get(handle) {
+            Some(Entry::Dir(d)) => Ok(d.clone()),
             _ => Err(StatusCode::Failure),
         }
     }
+}
+
+/// Serve one SFTP session with explicit [`ServeOptions`] and concurrent
+/// pipelined request dispatch (up to [`MAX_INFLIGHT`] concurrent workers).
+pub async fn serve_with_options<R, W>(mut input: R, mut output: W, opts: ServeOptions)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let table = Arc::new(tokio::sync::Mutex::new(HandleTable::new()));
+    let meta_gate = Arc::new(MetaGate::new());
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT));
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Bytes>(MAX_INFLIGHT * 2);
+
+    let writer = tokio::spawn(async move {
+        while let Some(first) = reply_rx.recv().await {
+            if output.write_all(&first).await.is_err() {
+                break;
+            }
+            while let Ok(more) = reply_rx.try_recv() {
+                if output.write_all(&more).await.is_err() {
+                    return;
+                }
+            }
+            if output.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut tasks = tokio::task::JoinSet::new();
+
+    loop {
+        let raw = match read_sftp_packet(&mut input).await {
+            Ok(bytes) => bytes,
+            Err(ReadFrameError::Eof) => break,
+            Err(ReadFrameError::TooLarge) => {
+                let _ = send_packet(&reply_tx, Packet::error(0, StatusCode::BadMessage)).await;
+                break;
+            }
+        };
+
+        let mut buf = raw;
+        let packet = match Packet::try_from(&mut buf) {
+            Ok(p) => p,
+            Err(_) => {
+                if send_packet(&reply_tx, Packet::error(0, StatusCode::BadMessage))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if matches!(packet, Packet::Init(_)) {
+            let reply = Packet::Version(build_version(opts.read_only));
+            if send_packet(&reply_tx, reply).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        while tasks.try_join_next().is_some() {}
+
+        let table_c = table.clone();
+        let meta_c = meta_gate.clone();
+        let tx = reply_tx.clone();
+
+        // Reserve handle I/O ordering & FIFO metadata tickets synchronously on
+        // arrival order BEFORE spawning worker tasks so pipelined sequences
+        // can never overtake conflicting operations.
+        let id = packet.get_request_id();
+        match packet {
+            Packet::Read(req) => {
+                let end = req
+                    .offset
+                    .saturating_add(u64::from(req.len.min(MAX_READ)));
+                let entry_res = {
+                    let guard = table_c.lock().await;
+                    guard.get_file(&req.handle)
+                };
+                match entry_res {
+                    Ok(file_entry) => {
+                        let op_guard = file_entry.io_sync.reserve(OpKind::Read {
+                            start: req.offset,
+                            end,
+                        });
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            op_guard.wait_turn().await;
+                            let resp = match pread_file(&file_entry, req.id, req.offset, req.len).await {
+                                Ok(data) => data.into(),
+                                Err(code) => Packet::error(req.id, code),
+                            };
+                            let _ = send_packet(&tx, resp).await;
+                        });
+                    }
+                    Err(code) => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Packet::Write(req) => {
+                if opts.read_only {
+                    drop(permit);
+                    if send_packet(&tx, Packet::error(id, StatusCode::PermissionDenied))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                let entry_res = {
+                    let guard = table_c.lock().await;
+                    guard.get_file(&req.handle)
+                };
+                match entry_res {
+                    Ok(file_entry) => {
+                        let kind = if file_entry.append_only {
+                            OpKind::Barrier
+                        } else {
+                            OpKind::Write {
+                                start: req.offset,
+                                end: req.offset.saturating_add(req.data.len() as u64),
+                            }
+                        };
+                        let op_guard = file_entry.io_sync.reserve(kind);
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            op_guard.wait_turn().await;
+                            let resp = match pwrite_file(&file_entry, req.id, req.offset, req.data).await {
+                                Ok(st) => st.into(),
+                                Err(code) => Packet::error(req.id, code),
+                            };
+                            let _ = send_packet(&tx, resp).await;
+                        });
+                    }
+                    Err(code) => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Packet::Fstat(req) => {
+                let entry_res = {
+                    let guard = table_c.lock().await;
+                    guard.get_file(&req.handle)
+                };
+                match entry_res {
+                    Ok(file_entry) => {
+                        let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            op_guard.wait_turn().await;
+                            let resp = match attrs_of_open_file(&file_entry).await {
+                                Ok(attrs) => Attrs { id: req.id, attrs }.into(),
+                                Err(code) => Packet::error(req.id, code),
+                            };
+                            let _ = send_packet(&tx, resp).await;
+                        });
+                    }
+                    Err(code) => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Packet::FSetStat(req) => {
+                if opts.read_only {
+                    drop(permit);
+                    if send_packet(&tx, Packet::error(id, StatusCode::PermissionDenied))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                let entry_res = {
+                    let guard = table_c.lock().await;
+                    guard.get_file(&req.handle)
+                };
+                match entry_res {
+                    Ok(file_entry) => {
+                        let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            op_guard.wait_turn().await;
+                            let resp = match fsetstat_file(&file_entry, req.attrs).await {
+                                Ok(()) => ok(req.id).into(),
+                                Err(code) => Packet::error(req.id, code),
+                            };
+                            let _ = send_packet(&tx, resp).await;
+                        });
+                    }
+                    Err(code) => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Packet::Close(req) => {
+                let removed_file = {
+                    let mut guard = table_c.lock().await;
+                    if matches!(guard.handles.get(&req.handle), Some(Entry::File(_))) {
+                        match guard.handles.remove(&req.handle) {
+                            Some(Entry::File(f)) => Some(f),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(file_entry) = removed_file {
+                    let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
+                    let meta_guard = meta_c.reserve();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        meta_guard.wait_turn().await;
+                        op_guard.wait_turn().await;
+                        drop(file_entry);
+                        let _ = send_packet(&tx, ok(req.id).into()).await;
+                    });
+                } else {
+                    // Directory handles (and handles whose OPEN/OPENDIR is still
+                    // queued in MetaGate) must pass through MetaGate FIFO order
+                    // before removing from `table_c`, so pipelined `OPENDIR` +
+                    // `READDIR` + `CLOSE` never races or drops the handle early.
+                    let meta_guard = meta_c.reserve();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        meta_guard.wait_turn().await;
+                        let removed = {
+                            let mut guard = table_c.lock().await;
+                            guard.handles.remove(&req.handle)
+                        };
+                        let resp = match removed {
+                            Some(Entry::Dir(dir)) => {
+                                drop(dir);
+                                ok(req.id).into()
+                            }
+                            Some(Entry::File(file_entry)) => {
+                                let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
+                                op_guard.wait_turn().await;
+                                drop(file_entry);
+                                ok(req.id).into()
+                            }
+                            None => Packet::error(req.id, StatusCode::Failure),
+                        };
+                        let _ = send_packet(&tx, resp).await;
+                    });
+                }
+            }
+            Packet::Extended(ref ext) if ext.request == extensions::LIMITS => {
+                drop(permit);
+                let resp = match limits_reply(id) {
+                    Ok(pkt) => pkt,
+                    Err(code) => Packet::error(id, code),
+                };
+                if send_packet(&tx, resp).await.is_err() {
+                    break;
+                }
+            }
+            Packet::Extended(ref ext) if ext.request == extensions::FSYNC => {
+                match first_string(&ext.data) {
+                    Some(handle) => {
+                        let entry_res = {
+                            let guard = table_c.lock().await;
+                            guard.get_file(&handle)
+                        };
+                        match entry_res {
+                            Ok(file_entry) => {
+                                let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    op_guard.wait_turn().await;
+                                    let resp = match fsync_file(&file_entry).await {
+                                        Ok(()) => ok(id).into(),
+                                        Err(code) => Packet::error(id, code),
+                                    };
+                                    let _ = send_packet(&tx, resp).await;
+                                });
+                            }
+                            Err(code) => {
+                                drop(permit);
+                                if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, StatusCode::BadMessage))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            Packet::Extended(ref ext) if ext.request == HASH_HANDLE_EXT => {
+                match decode_hash_file_req(&ext.data) {
+                    Some((handle, offset, length)) => {
+                        let entry_res = {
+                            let guard = table_c.lock().await;
+                            guard.get_file(&handle)
+                        };
+                        match entry_res {
+                            Ok(file_entry) => {
+                                let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    op_guard.wait_turn().await;
+                                    let resp = match hash_open_file(&file_entry, offset, length).await {
+                                        Ok(digest) => Packet::ExtendedReply(
+                                            russh_sftp::protocol::ExtendedReply { id, data: digest },
+                                        ),
+                                        Err(code) => Packet::error(id, code),
+                                    };
+                                    let _ = send_packet(&tx, resp).await;
+                                });
+                            }
+                            Err(code) => {
+                                drop(permit);
+                                if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, StatusCode::BadMessage))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            Packet::Extended(ref ext) if ext.request == COMMIT_HANDLE_EXT => {
+                if opts.read_only {
+                    drop(permit);
+                    if send_packet(&tx, Packet::error(id, StatusCode::PermissionDenied))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                match two_strings(&ext.data) {
+                    Some((handle, dest_path)) => {
+                        let entry_res = {
+                            let guard = table_c.lock().await;
+                            guard.get_file(&handle)
+                        };
+                        match entry_res {
+                            Ok(file_entry) => {
+                                let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
+                                let meta_guard = meta_c.reserve();
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    meta_guard.wait_turn().await;
+                                    op_guard.wait_turn().await;
+                                    let res = commit_open_entry(&file_entry, &dest_path).await;
+                                    let resp = match res {
+                                        Ok(()) => {
+                                            let mut guard = table_c.lock().await;
+                                            guard.handles.remove(&handle);
+                                            ok(id).into()
+                                        }
+                                        Err(code) => Packet::error(id, code),
+                                    };
+                                    let _ = send_packet(&tx, resp).await;
+                                });
+                            }
+                            Err(code) => {
+                                drop(permit);
+                                if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, StatusCode::BadMessage))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            Packet::Extended(ref ext) if ext.request == WRITE_DEFLATE_EXT => {
+                if opts.read_only {
+                    drop(permit);
+                    if send_packet(&tx, Packet::error(id, StatusCode::PermissionDenied))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                match decode_write_deflate_req(&ext.data) {
+                    Some((handle, offset, raw_len, compressed))
+                        if raw_len <= MAX_DEFLATE_RAW_LEN =>
+                    {
+                        let entry_res = {
+                            let guard = table_c.lock().await;
+                            guard.get_file(&handle)
+                        };
+                        match entry_res {
+                            Ok(file_entry) => {
+                                if !file_entry.append_only
+                                    && offset.checked_add(u64::from(raw_len)).is_none()
+                                {
+                                    drop(permit);
+                                    if send_packet(&tx, Packet::error(id, StatusCode::BadMessage))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let kind = if file_entry.append_only {
+                                    OpKind::Barrier
+                                } else {
+                                    OpKind::Write {
+                                        start: offset,
+                                        end: offset.saturating_add(u64::from(raw_len)),
+                                    }
+                                };
+                                let op_guard = file_entry.io_sync.reserve(kind);
+                                let compressed = compressed.to_vec();
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    let raw = match tokio::task::spawn_blocking(move || {
+                                        inflate_deflate_bounded(&compressed, raw_len as usize)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(data)) => data,
+                                        Ok(Err(code)) => {
+                                            drop(op_guard);
+                                            let _ = send_packet(&tx, Packet::error(id, code)).await;
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            drop(op_guard);
+                                            let _ = send_packet(
+                                                &tx,
+                                                Packet::error(id, StatusCode::Failure),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    };
+                                    op_guard.wait_turn().await;
+                                    let resp =
+                                        match pwrite_file(&file_entry, id, offset, raw).await {
+                                            Ok(st) => st.into(),
+                                            Err(code) => Packet::error(id, code),
+                                        };
+                                    let _ = send_packet(&tx, resp).await;
+                                });
+                            }
+                            Err(code) => {
+                                drop(permit);
+                                if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, StatusCode::BadMessage))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            Packet::Extended(ref ext) if ext.request == READ_DEFLATE_EXT => {
+                match decode_read_deflate_req(&ext.data) {
+                    Some((handle, offset, len)) => {
+                        let entry_res = {
+                            let guard = table_c.lock().await;
+                            guard.get_file(&handle)
+                        };
+                        match entry_res {
+                            Ok(file_entry) => {
+                                let end =
+                                    offset.saturating_add(u64::from(len.min(MAX_READ)));
+                                let op_guard = file_entry
+                                    .io_sync
+                                    .reserve(OpKind::Read { start: offset, end });
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    op_guard.wait_turn().await;
+                                    let read_res = pread_file(&file_entry, id, offset, len).await;
+                                    drop(op_guard);
+                                    let resp = match read_res {
+                                        Ok(data) => match tokio::task::spawn_blocking(move || {
+                                            encode_read_deflate_reply(&data.data)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(reply)) => Packet::ExtendedReply(
+                                                russh_sftp::protocol::ExtendedReply {
+                                                    id,
+                                                    data: reply,
+                                                },
+                                            ),
+                                            Ok(Err(code)) => Packet::error(id, code),
+                                            Err(_) => Packet::error(id, StatusCode::Failure),
+                                        },
+                                        Err(code) => Packet::error(id, code),
+                                    };
+                                    let _ = send_packet(&tx, resp).await;
+                                });
+                            }
+                            Err(code) => {
+                                drop(permit);
+                                if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, StatusCode::BadMessage))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            other => {
+                let meta_guard = meta_c.reserve();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    meta_guard.wait_turn().await;
+                    let resp = process_meta_packet(&table_c, opts.read_only, other).await;
+                    let _ = send_packet(&tx, resp).await;
+                });
+            }
+        }
+    }
+
+    while tasks.join_next().await.is_some() {}
+    drop(reply_tx);
+    let _ = writer.await;
+}
+
+enum ReadFrameError {
+    Eof,
+    TooLarge,
+}
+
+async fn read_sftp_packet<R: tokio::io::AsyncRead + Unpin>(
+    input: &mut R,
+) -> Result<Bytes, ReadFrameError> {
+    let length = match input.read_u32().await {
+        Ok(n) => n as usize,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(ReadFrameError::Eof),
+        Err(_) => return Err(ReadFrameError::Eof),
+    };
+    if length == 0 || length > MAX_WIRE_PACKET_LEN {
+        return Err(ReadFrameError::TooLarge);
+    }
+    let mut buf = vec![0u8; length];
+    if input.read_exact(&mut buf).await.is_err() {
+        return Err(ReadFrameError::Eof);
+    }
+    Ok(Bytes::from(buf))
+}
+
+async fn send_packet(
+    tx: &tokio::sync::mpsc::Sender<Bytes>,
+    packet: Packet,
+) -> Result<(), ()> {
+    let bytes = Bytes::try_from(packet).map_err(|_| ())?;
+    tx.send(bytes).await.map_err(|_| ())
+}
+
+fn build_version(read_only: bool) -> Version {
+    let mut v = Version::new();
+    v.extensions
+        .insert(EXPAND_PATH.to_string(), "1".to_string());
+    if !read_only {
+        v.extensions
+            .insert(POSIX_RENAME.to_string(), "1".to_string());
+        v.extensions
+            .insert(COMMIT_HANDLE_EXT.to_string(), "1".to_string());
+        v.extensions
+            .insert(WRITE_DEFLATE_EXT.to_string(), "1".to_string());
+    }
+    v.extensions
+        .insert(HASH_FILE_EXT.to_string(), "1".to_string());
+    v.extensions
+        .insert(HASH_HANDLE_EXT.to_string(), "1".to_string());
+    v.extensions
+        .insert(READ_DEFLATE_EXT.to_string(), "1".to_string());
+    v.extensions
+        .insert(extensions::LIMITS.to_string(), "1".to_string());
+    v.extensions
+        .insert(extensions::FSYNC.to_string(), "1".to_string());
+    v.extensions
+        .insert(extensions::STATVFS.to_string(), "2".to_string());
+    v
+}
+
+fn limits_reply(id: u32) -> Result<Packet, StatusCode> {
+    let payload = russh_sftp::ser::to_bytes(&LimitsExtension {
+        max_packet_len: MAX_PACKET_LEN,
+        max_read_len: u64::from(MAX_READ),
+        max_write_len: u64::from(MAX_WRITE),
+        max_open_handles: MAX_HANDLES as u64,
+    })
+    .map_err(|_| StatusCode::Failure)?
+    .to_vec();
+    Ok(Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+        id,
+        data: payload,
+    }))
+}
+
+#[cfg(unix)]
+async fn statvfs_of(path: &Path) -> Result<Statvfs, StatusCode> {
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<Statvfs, StatusCode> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(p.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
+        let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) };
+        if rc != 0 {
+            return Err(status_of(std::io::Error::last_os_error()));
+        }
+        let mut flags = 0u64;
+        if (vfs.f_flag as u64 & libc::ST_RDONLY as u64) != 0 {
+            flags |= 1;
+        }
+        if (vfs.f_flag as u64 & libc::ST_NOSUID as u64) != 0 {
+            flags |= 2;
+        }
+        Ok(Statvfs {
+            block_size: vfs.f_bsize as u64,
+            fragment_size: vfs.f_frsize as u64,
+            blocks: vfs.f_blocks as u64,
+            blocks_free: vfs.f_bfree as u64,
+            blocks_avail: vfs.f_bavail as u64,
+            inodes: vfs.f_files as u64,
+            inodes_free: vfs.f_ffree as u64,
+            inodes_avail: vfs.f_favail as u64,
+            fs_id: vfs.f_fsid as u64,
+            flags,
+            name_max: vfs.f_namemax as u64,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
+}
+
+#[cfg(windows)]
+async fn statvfs_of(path: &Path) -> Result<Statvfs, StatusCode> {
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<Statvfs, StatusCode> {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_avail = 0u64;
+        let mut total_bytes = 0u64;
+        let mut total_free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok == 0 {
+            return Err(status_of(std::io::Error::last_os_error()));
+        }
+        const BLOCK_SIZE: u64 = 4096;
+        Ok(Statvfs {
+            block_size: BLOCK_SIZE,
+            fragment_size: BLOCK_SIZE,
+            blocks: total_bytes / BLOCK_SIZE,
+            blocks_free: total_free / BLOCK_SIZE,
+            blocks_avail: free_avail / BLOCK_SIZE,
+            inodes: 0,
+            inodes_free: 0,
+            inodes_avail: 0,
+            fs_id: 0,
+            flags: 0,
+            name_max: 255,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn statvfs_of(_path: &Path) -> Result<Statvfs, StatusCode> {
+    Err(StatusCode::OpUnsupported)
+}
+
+fn is_mutating_open_flags(pflags: OpenFlags) -> bool {
+    pflags.intersects(
+        OpenFlags::WRITE
+            | OpenFlags::APPEND
+            | OpenFlags::CREATE
+            | OpenFlags::TRUNCATE
+            | OpenFlags::EXCLUDE,
+    )
+}
+
+async fn open_file_entry(
+    filename: String,
+    pflags: OpenFlags,
+    attrs: FileAttributes,
+    read_only: bool,
+) -> Result<Arc<OpenFile>, StatusCode> {
+    if read_only && is_mutating_open_flags(pflags) {
+        return Err(StatusCode::PermissionDenied);
+    }
+    let path = path_of(&filename)?;
+    let abs_path = if path.is_absolute() {
+        path.clone()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(&path))
+            .unwrap_or_else(|_| path.clone())
+    };
+    let append_only = pflags.contains(OpenFlags::APPEND);
+    tokio::task::spawn_blocking(move || -> Result<Arc<OpenFile>, StatusCode> {
+        #[allow(unused_mut)]
+        let mut opts: std::fs::OpenOptions = pflags.into();
+        #[cfg(unix)]
+        if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode & 0o7777);
+        }
+        #[cfg(windows)]
+        let std_file = if pflags.contains(OpenFlags::CREATE)
+            && attrs.permissions.is_some_and(|m| (m & 0o077) == 0)
+        {
+            open_windows_private_dacl_file(&path, pflags).map_err(status_of)?
+        } else if pflags.contains(OpenFlags::WRITE)
+            || pflags.contains(OpenFlags::APPEND)
+            || pflags.contains(OpenFlags::TRUNCATE)
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const FILE_APPEND_DATA: u32 = 0x0000_0004;
+            const FILE_WRITE_EA: u32 = 0x0000_0010;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+            const DELETE: u32 = 0x0001_0000;
+            const READ_CONTROL: u32 = 0x0002_0000;
+            const WRITE_DAC: u32 = 0x0004_0000;
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+            let mut mode = if append_only && !pflags.contains(OpenFlags::TRUNCATE) {
+                FILE_APPEND_DATA
+                    | FILE_WRITE_EA
+                    | FILE_WRITE_ATTRIBUTES
+                    | READ_CONTROL
+                    | SYNCHRONIZE
+                    | WRITE_DAC
+            } else {
+                GENERIC_WRITE | READ_CONTROL | WRITE_DAC | DELETE
+            };
+            if pflags.contains(OpenFlags::READ) {
+                mode |= GENERIC_READ;
+            }
+            let mut dac_opts: std::fs::OpenOptions = pflags.into();
+            dac_opts.access_mode(mode);
+            match dac_opts.open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    opts.open(&path).map_err(status_of)?
+                }
+                Err(e) => return Err(status_of(e)),
+            }
+        } else {
+            opts.open(&path).map_err(status_of)?
+        };
+        #[cfg(not(windows))]
+        let std_file = {
+            #[cfg(not(unix))]
+            let _ = &attrs;
+            opts.open(&path).map_err(status_of)?
+        };
+        Ok(Arc::new(OpenFile {
+            std_file: Arc::new(std_file),
+            append_only,
+            path: abs_path,
+            io_sync: Arc::new(HandleIoSync::new()),
+            #[cfg(windows)]
+            win_io_lock: tokio::sync::Mutex::new(()),
+        }))
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
+}
+
+async fn pread_file(
+    entry: &OpenFile,
+    id: u32,
+    offset: u64,
+    len: u32,
+) -> Result<Data, StatusCode> {
+    let want = len.min(MAX_READ) as usize;
+    #[cfg(unix)]
+    {
+        let std_file = entry.std_file.clone();
+        tokio::task::spawn_blocking(move || -> Result<Data, StatusCode> {
+            use std::os::unix::fs::FileExt;
+            let mut data = vec![0u8; want];
+            let mut filled = 0usize;
+            while filled < want {
+                let pos = offset
+                    .checked_add(filled as u64)
+                    .ok_or(StatusCode::BadMessage)?;
+                match std_file.read_at(&mut data[filled..], pos) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(status_of(e)),
+                }
+            }
+            if filled == 0 && !data.is_empty() {
+                return Err(StatusCode::Eof);
+            }
+            data.truncate(filled);
+            Ok(Data { id, data })
+        })
+        .await
+        .map_err(|_| StatusCode::Failure)?
+    }
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let _io = entry.win_io_lock.lock().await;
+        let std_file = entry.std_file.clone();
+        tokio::task::spawn_blocking(move || -> Result<Data, StatusCode> {
+            let mut f = &*std_file;
+            f.seek(SeekFrom::Start(offset)).map_err(status_of)?;
+            let mut data = vec![0u8; want];
+            let mut filled = 0usize;
+            while filled < want {
+                match f.read(&mut data[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(status_of(e)),
+                }
+            }
+            if filled == 0 && !data.is_empty() {
+                return Err(StatusCode::Eof);
+            }
+            data.truncate(filled);
+            Ok(Data { id, data })
+        })
+        .await
+        .map_err(|_| StatusCode::Failure)?
+    }
+}
+
+async fn pwrite_file(
+    entry: &OpenFile,
+    id: u32,
+    offset: u64,
+    data: Vec<u8>,
+) -> Result<Status, StatusCode> {
+    if entry.append_only {
+        #[cfg(windows)]
+        let _io = entry.win_io_lock.lock().await;
+        let std_file = entry.std_file.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = &*std_file;
+            f.seek(SeekFrom::End(0)).map_err(status_of)?;
+            f.write_all(&data).map_err(status_of)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| StatusCode::Failure)??;
+        return Ok(ok(id));
+    }
+    #[cfg(unix)]
+    {
+        let std_file = entry.std_file.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
+            use std::os::unix::fs::FileExt;
+            offset
+                .checked_add(data.len() as u64)
+                .ok_or(StatusCode::BadMessage)?;
+            std_file.write_all_at(&data, offset).map_err(status_of)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| StatusCode::Failure)??;
+        Ok(ok(id))
+    }
+    #[cfg(windows)]
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let _io = entry.win_io_lock.lock().await;
+        let std_file = entry.std_file.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
+            let mut f = &*std_file;
+            f.seek(SeekFrom::Start(offset)).map_err(status_of)?;
+            f.write_all(&data).map_err(status_of)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| StatusCode::Failure)??;
+        Ok(ok(id))
+    }
+}
+
+async fn fsync_file(entry: &OpenFile) -> Result<(), StatusCode> {
+    let std_file = entry.std_file.clone();
+    tokio::task::spawn_blocking(move || std_file.sync_all().map_err(status_of))
+        .await
+        .map_err(|_| StatusCode::Failure)?
+}
+
+async fn attrs_of_open_file(entry: &OpenFile) -> Result<FileAttributes, StatusCode> {
+    let std_file = entry.std_file.clone();
+    tokio::task::spawn_blocking(move || -> Result<FileAttributes, StatusCode> {
+        let meta = std_file.metadata().map_err(status_of)?;
+        #[allow(unused_mut)]
+        let mut attrs = attrs_of(&meta);
+        #[cfg(windows)]
+        if windows_handle_has_owner_only_protected_dacl(&std_file)
+            && let Some(ref mut perms) = attrs.permissions
+        {
+            *perms &= !0o077;
+        }
+        Ok(attrs)
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
+}
+
+async fn fsetstat_file(entry: &OpenFile, attrs: FileAttributes) -> Result<(), StatusCode> {
+    let std_file = entry.std_file.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
+        if let Some(size) = attrs.size {
+            std_file.set_len(size).map_err(status_of)?;
+        }
+        if let Some(mode) = attrs.permissions {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std_file
+                    .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
+                    .map_err(status_of)?;
+            }
+            #[cfg(windows)]
+            {
+                if (mode & 0o077) == 0 {
+                    restrict_windows_sftp_handle_private_dacl(&std_file).map_err(status_of)?;
+                }
+                let mut perms = std_file.metadata().map_err(status_of)?.permissions();
+                perms.set_readonly(mode & 0o200 == 0);
+                std_file.set_permissions(perms).map_err(status_of)?;
+            }
+        }
+        if attrs.atime.is_some() || attrs.mtime.is_some() {
+            let at = |s: u32| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.into());
+            let mut times = std::fs::FileTimes::new();
+            if let Some(a) = attrs.atime {
+                times = times.set_accessed(at(a));
+            }
+            if let Some(m) = attrs.mtime {
+                times = times.set_modified(at(m));
+            }
+            std_file.set_times(times).map_err(status_of)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
+}
+
+async fn hash_open_file(
+    entry: &OpenFile,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, StatusCode> {
+    #[cfg(windows)]
+    let _io = entry.win_io_lock.lock().await;
+    let std_file = entry.std_file.clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
+        let meta = std_file.metadata().map_err(status_of)?;
+        if !meta.is_file() {
+            return Err(StatusCode::Failure);
+        }
+        let end = offset.checked_add(length).ok_or(StatusCode::BadMessage)?;
+        if end > meta.len() {
+            return Err(StatusCode::Eof);
+        }
+        #[cfg(not(unix))]
+        let mut f = {
+            use std::io::Seek;
+            let mut f = &*std_file;
+            f.seek(std::io::SeekFrom::Start(offset)).map_err(status_of)?;
+            f
+        };
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut rem = length;
+        let mut cur = offset;
+        while rem > 0 {
+            let want = rem.min(buf.len() as u64) as usize;
+            #[cfg(unix)]
+            let n = {
+                use std::os::unix::fs::FileExt;
+                std_file.read_at(&mut buf[..want], cur).map_err(status_of)?
+            };
+            #[cfg(not(unix))]
+            let n = {
+                use std::io::Read;
+                f.read(&mut buf[..want]).map_err(status_of)?
+            };
+            if n == 0 {
+                return Err(StatusCode::Eof);
+            }
+            ctx.update(&buf[..n]);
+            rem -= n as u64;
+            cur += n as u64;
+        }
+        Ok(ctx.finish().as_ref().to_vec())
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
+}
+
+async fn commit_open_entry(entry: &OpenFile, dest_path: &str) -> Result<(), StatusCode> {
+    let dst = path_of(dest_path)?;
+    let cloned = entry.std_file.try_clone().map_err(status_of)?;
+    let src_path = entry.path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
+        cloned.sync_all().map_err(status_of)?;
+        commit_open_handle_atomic(cloned, &src_path, &dst)
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
+}
+
+async fn process_meta_packet(
+    table: &Arc<tokio::sync::Mutex<HandleTable>>,
+    read_only: bool,
+    packet: Packet,
+) -> Packet {
+    let id = packet.get_request_id();
+    let res: Result<Packet, StatusCode> = async {
+        match packet {
+            Packet::Open(req) => {
+                {
+                    let guard = table.lock().await;
+                    if guard.handles.len() >= MAX_HANDLES {
+                        return Err(StatusCode::Failure);
+                    }
+                }
+                let entry = open_file_entry(req.filename, req.pflags, req.attrs, read_only).await?;
+                let handle = table.lock().await.insert(Entry::File(entry))?;
+                Ok(Handle { id: req.id, handle }.into())
+            }
+            Packet::Lstat(req) => {
+                let attrs = stat_target(&req.path, false).await?;
+                Ok(Attrs { id: req.id, attrs }.into())
+            }
+            Packet::Stat(req) => {
+                let attrs = stat_target(&req.path, true).await?;
+                Ok(Attrs { id: req.id, attrs }.into())
+            }
+            Packet::SetStat(req) => {
+                if read_only {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                let p = path_of(&req.path)?;
+                set_attrs(&p, &req.attrs).await?;
+                Ok(ok(req.id).into())
+            }
+            Packet::OpenDir(req) => {
+                {
+                    let guard = table.lock().await;
+                    if guard.handles.len() >= MAX_HANDLES {
+                        return Err(StatusCode::Failure);
+                    }
+                }
+                let stream = open_dir_stream(&req.path).await?;
+                let handle = table
+                    .lock()
+                    .await
+                    .insert(Entry::Dir(Arc::new(tokio::sync::Mutex::new(stream))))?;
+                Ok(Handle { id: req.id, handle }.into())
+            }
+            Packet::ReadDir(req) => {
+                let dir = table.lock().await.get_dir(&req.handle)?;
+                let mut stream = dir.lock().await;
+                let files = read_dir_batch(&mut stream).await?;
+                Ok(Name { id: req.id, files }.into())
+            }
+            Packet::Remove(req) => {
+                if read_only {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                tokio::fs::remove_file(path_of(&req.filename)?)
+                    .await
+                    .map_err(status_of)?;
+                Ok(ok(req.id).into())
+            }
+            Packet::MkDir(req) => {
+                if read_only {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                mkdir_impl(&req.path, &req.attrs).await?;
+                Ok(ok(req.id).into())
+            }
+            Packet::RmDir(req) => {
+                if read_only {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                tokio::fs::remove_dir(path_of(&req.path)?)
+                    .await
+                    .map_err(status_of)?;
+                Ok(ok(req.id).into())
+            }
+            Packet::RealPath(req) => {
+                let resolved = match target(&req.path) {
+                    Target::Drives => "/".to_string(),
+                    Target::Path(p) => client_path(&resolve(&p).map_err(status_of)?),
+                };
+                Ok(name_of(req.id, resolved).into())
+            }
+            Packet::Rename(req) => {
+                if read_only {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                rename_noreplace_impl(&req.oldpath, &req.newpath).await?;
+                Ok(ok(req.id).into())
+            }
+            Packet::ReadLink(req) => {
+                let tgt = tokio::fs::read_link(path_of(&req.path)?)
+                    .await
+                    .map_err(status_of)?;
+                Ok(name_of(req.id, client_path(&tgt)).into())
+            }
+            Packet::Symlink(req) => {
+                if read_only {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                symlink_impl(&req.linkpath, &req.targetpath).await?;
+                Ok(ok(req.id).into())
+            }
+            Packet::Extended(req) => match req.request.as_str() {
+                EXPAND_PATH => {
+                    let path = first_string(&req.data).ok_or(StatusCode::BadMessage)?;
+                    let expanded = expand(&path)?;
+                    let resolved = resolve(&expanded).map_err(status_of)?;
+                    Ok(Packet::Name(name_of(req.id, client_path(&resolved))))
+                }
+                POSIX_RENAME => {
+                    if read_only {
+                        return Err(StatusCode::PermissionDenied);
+                    }
+                    let (oldpath, newpath) =
+                        two_strings(&req.data).ok_or(StatusCode::BadMessage)?;
+                    posix_rename_impl(&oldpath, &newpath).await?;
+                    Ok(Packet::Status(ok(req.id)))
+                }
+                HASH_FILE_EXT => {
+                    let (raw_path, offset, length) =
+                        decode_hash_file_req(&req.data).ok_or(StatusCode::BadMessage)?;
+                    let digest = hash_file_path(&raw_path, offset, length).await?;
+                    Ok(Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                        id: req.id,
+                        data: digest,
+                    }))
+                }
+                extensions::STATVFS => {
+                    let raw_path = first_string(&req.data).ok_or(StatusCode::BadMessage)?;
+                    let path = path_of(&raw_path)?;
+                    let stat = statvfs_of(&path).await?;
+                    let bytes = russh_sftp::ser::to_bytes(&stat)
+                        .map_err(|_| StatusCode::Failure)?
+                        .to_vec();
+                    Ok(Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                        id: req.id,
+                        data: bytes,
+                    }))
+                }
+                _ => Err(StatusCode::OpUnsupported),
+            },
+            _ => Err(StatusCode::BadMessage),
+        }
+    }
+    .await;
+    match res {
+        Ok(pkt) => pkt,
+        Err(code) => Packet::error(id, code),
+    }
+}
+
+async fn stat_target(path: &str, follow_symlinks: bool) -> Result<FileAttributes, StatusCode> {
+    match target(path) {
+        #[cfg(windows)]
+        Target::Drives => Ok(root_attrs()),
+        #[cfg(not(windows))]
+        Target::Drives => Err(StatusCode::NoSuchFile),
+        Target::Path(p) => attrs_of_path(&p, follow_symlinks).await,
+    }
+}
+
+async fn open_dir_stream(path: &str) -> Result<DirStream, StatusCode> {
+    match target(path) {
+        #[cfg(windows)]
+        Target::Drives => {
+            let mut files = drive_list();
+            files.reverse();
+            Ok(DirStream::Drives(files))
+        }
+        #[cfg(not(windows))]
+        Target::Drives => Err(StatusCode::NoSuchFile),
+        Target::Path(dir) => {
+            let rd = tokio::fs::read_dir(&dir).await.map_err(status_of)?;
+            let mut prefix = Vec::new();
+            for dot in ["..", "."] {
+                if let Ok(meta) = tokio::fs::metadata(dir.join(dot)).await {
+                    prefix.push(File::new(dot, attrs_of(&meta)));
+                }
+            }
+            Ok(DirStream::ReadDir { prefix, rd })
+        }
+    }
+}
+
+async fn read_dir_batch(stream: &mut DirStream) -> Result<Vec<File>, StatusCode> {
+    let mut files = Vec::with_capacity(READDIR_BATCH);
+    match stream {
+        #[cfg(windows)]
+        DirStream::Drives(rest) => {
+            let take = rest.len().min(READDIR_BATCH);
+            for _ in 0..take {
+                if let Some(f) = rest.pop() {
+                    files.push(f);
+                }
+            }
+        }
+        DirStream::ReadDir { prefix, rd } => {
+            while files.len() < READDIR_BATCH {
+                if let Some(dot) = prefix.pop() {
+                    files.push(dot);
+                    continue;
+                }
+                match rd.next_entry().await.map_err(status_of)? {
+                    Some(entry) => {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        match tokio::fs::symlink_metadata(entry.path()).await {
+                            Ok(meta) => files.push(File::new(name, attrs_of(&meta))),
+                            Err(_) => files.push(File::new(name, FileAttributes::empty())),
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err(StatusCode::Eof);
+    }
+    Ok(files)
+}
+
+async fn mkdir_impl(path: &str, attrs: &FileAttributes) -> Result<(), StatusCode> {
+    let path = path_of(path)?;
+    #[cfg(windows)]
+    if attrs.permissions.is_some_and(|m| (m & 0o077) == 0) {
+        tokio::task::spawn_blocking(move || create_windows_private_dacl_dir(&path))
+            .await
+            .map_err(|_| StatusCode::Failure)?
+            .map_err(status_of)?;
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(attrs.permissions.map_or(0o777, |m| m & 0o7777));
+    }
+    #[cfg(not(unix))]
+    let _ = attrs;
+    builder.create(&path).map_err(status_of)?;
+    Ok(())
+}
+
+async fn rename_noreplace_impl(oldpath: &str, newpath: &str) -> Result<(), StatusCode> {
+    let (from, to) = (path_of(oldpath)?, path_of(newpath)?);
+    tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let c_from =
+                CString::new(from.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
+            let c_to =
+                CString::new(to.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
+            // RENAME_NOREPLACE = 1 on Linux
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    c_from.as_ptr(),
+                    libc::AT_FDCWD,
+                    c_to.as_ptr(),
+                    1u32,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOSYS) || err.raw_os_error() == Some(libc::EINVAL)
+            {
+                return Err(StatusCode::OpUnsupported);
+            }
+            Err(status_of(err))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            unsafe extern "C" {
+                fn renamex_np(
+                    from: *const libc::c_char,
+                    to: *const libc::c_char,
+                    flags: libc::c_uint,
+                ) -> libc::c_int;
+            }
+            const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+            let c_from =
+                CString::new(from.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
+            let c_to =
+                CString::new(to.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
+            let rc = unsafe { renamex_np(c_from.as_ptr(), c_to.as_ptr(), RENAME_EXCL) };
+            if rc == 0 {
+                return Ok(());
+            }
+            Err(status_of(std::io::Error::last_os_error()))
+        }
+        #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+        {
+            let _ = (&from, &to);
+            Err(StatusCode::OpUnsupported)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            unsafe extern "system" {
+                fn MoveFileExW(
+                    lpExistingFileName: *const u16,
+                    lpNewFileName: *const u16,
+                    dwFlags: u32,
+                ) -> i32;
+            }
+            let src_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+            let dst_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+            let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(status_of(std::io::Error::last_os_error()))
+            }
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
+}
+
+async fn posix_rename_impl(oldpath: &str, newpath: &str) -> Result<(), StatusCode> {
+    let (from, to) = (path_of(oldpath)?, path_of(newpath)?);
+    #[cfg(windows)]
+    if let (Ok(sm), Ok(dm)) = (
+        tokio::fs::symlink_metadata(&from).await,
+        tokio::fs::symlink_metadata(&to).await,
+    ) && !sm.is_dir()
+        && dm.is_dir()
+    {
+        return Err(StatusCode::Failure);
+    }
+    tokio::fs::rename(&from, &to).await.map_err(status_of)
+}
+
+async fn symlink_impl(linkpath: &str, targetpath: &str) -> Result<(), StatusCode> {
+    #[cfg(unix)]
+    {
+        tokio::fs::symlink(path_of(linkpath)?, path_of(targetpath)?)
+            .await
+            .map_err(status_of)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (linkpath, targetpath);
+        Err(StatusCode::OpUnsupported)
+    }
+}
+
+async fn hash_file_path(raw_path: &str, offset: u64, length: u64) -> Result<Vec<u8>, StatusCode> {
+    let path = path_of(raw_path)?;
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut f = opts.open(&path).map_err(status_of)?;
+        let meta = f.metadata().map_err(status_of)?;
+        if !meta.is_file() {
+            return Err(StatusCode::Failure);
+        }
+        let end = offset.checked_add(length).ok_or(StatusCode::BadMessage)?;
+        if end > meta.len() {
+            return Err(StatusCode::Eof);
+        }
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset)).map_err(status_of)?;
+        }
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut rem = length;
+        while rem > 0 {
+            let want = rem.min(buf.len() as u64) as usize;
+            let n = f.read(&mut buf[..want]).map_err(status_of)?;
+            if n == 0 {
+                return Err(StatusCode::Eof);
+            }
+            ctx.update(&buf[..n]);
+            rem -= n as u64;
+        }
+        Ok(ctx.finish().as_ref().to_vec())
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
 }
 
 fn ok(id: u32) -> Status {
@@ -450,6 +2089,90 @@ fn decode_hash_file_req(data: &[u8]) -> Option<(String, u64, u64)> {
     Some((path, offset, length))
 }
 
+/// Decode `write-deflate@meshharbor.net` request:
+/// `string handle || u64 offset || u32 raw_len || u32 comp_len || compressed_bytes`.
+fn decode_write_deflate_req(data: &[u8]) -> Option<(String, u64, u32, &[u8])> {
+    let h_len = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let h_end = 4usize.checked_add(h_len)?;
+    let handle = std::str::from_utf8(data.get(4..h_end)?).ok()?.to_string();
+    let rem = data.get(h_end..)?;
+    if rem.len() < 16 {
+        return None;
+    }
+    let offset = u64::from_be_bytes(rem[..8].try_into().ok()?);
+    let raw_len = u32::from_be_bytes(rem[8..12].try_into().ok()?);
+    let c_len = u32::from_be_bytes(rem[12..16].try_into().ok()?) as usize;
+    let compressed = rem.get(16..)?;
+    if compressed.len() != c_len {
+        return None;
+    }
+    Some((handle, offset, raw_len, compressed))
+}
+
+/// Decode `read-deflate@meshharbor.net` request:
+/// `string handle || u64 offset || u32 len`.
+fn decode_read_deflate_req(data: &[u8]) -> Option<(String, u64, u32)> {
+    let h_len = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let h_end = 4usize.checked_add(h_len)?;
+    let handle = std::str::from_utf8(data.get(4..h_end)?).ok()?.to_string();
+    let rem = data.get(h_end..)?;
+    if rem.len() != 12 {
+        return None;
+    }
+    let offset = u64::from_be_bytes(rem[..8].try_into().ok()?);
+    let len = u32::from_be_bytes(rem[8..12].try_into().ok()?);
+    Some((handle, offset, len))
+}
+
+/// Inflate raw-deflate bytes with a strict ceiling of `expected_len` bytes to
+/// prevent zip-bomb OOM (`expected_len` must already be bounded by `MAX_DEFLATE_RAW_LEN`).
+fn inflate_deflate_bounded(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, StatusCode> {
+    use std::io::Read as _;
+    if expected_len > MAX_DEFLATE_RAW_LEN as usize {
+        return Err(StatusCode::BadMessage);
+    }
+    let dec = flate2::read::DeflateDecoder::new(compressed);
+    let mut out = Vec::with_capacity(expected_len);
+    dec.take((expected_len as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| StatusCode::BadMessage)?;
+    if out.len() != expected_len {
+        return Err(StatusCode::BadMessage);
+    }
+    Ok(out)
+}
+
+/// Encode `read-deflate@meshharbor.net` reply payload:
+/// `u32 raw_len || u8 compressed_flag (0|1) || body`.
+fn encode_read_deflate_reply(raw: &[u8]) -> Result<Vec<u8>, StatusCode> {
+    use std::io::Write as _;
+    let raw_len = u32::try_from(raw.len()).map_err(|_| StatusCode::Failure)?;
+    let comp = if raw.len() >= 128 {
+        let mut enc = flate2::write::DeflateEncoder::new(
+            Vec::with_capacity(raw.len()),
+            flate2::Compression::fast(),
+        );
+        enc.write_all(raw).map_err(|_| StatusCode::Failure)?;
+        let c = enc.finish().map_err(|_| StatusCode::Failure)?;
+        (c.len() < raw.len()).then_some(c)
+    } else {
+        None
+    };
+    let mut reply = Vec::with_capacity(5 + comp.as_ref().map_or(raw.len(), Vec::len));
+    reply.extend_from_slice(&raw_len.to_be_bytes());
+    match comp {
+        Some(c) => {
+            reply.push(1);
+            reply.extend_from_slice(&c);
+        }
+        None => {
+            reply.push(0);
+            reply.extend_from_slice(raw);
+        }
+    }
+    Ok(reply)
+}
+
 #[cfg(windows)]
 fn drive_list() -> Vec<File> {
     (b'A'..=b'Z')
@@ -507,674 +2230,6 @@ async fn set_attrs(path: &Path, attrs: &FileAttributes) -> Result<(), StatusCode
     Ok(())
 }
 
-impl russh_sftp::server::Handler for Fs {
-    type Error = StatusCode;
-
-    fn unimplemented(&self) -> Self::Error {
-        StatusCode::OpUnsupported
-    }
-
-    async fn init(
-        &mut self,
-        _version: u32,
-        _extensions: HashMap<String, String>,
-    ) -> Result<Version, Self::Error> {
-        let mut v = Version::new();
-        v.extensions
-            .insert(EXPAND_PATH.to_string(), "1".to_string());
-        v.extensions
-            .insert(POSIX_RENAME.to_string(), "1".to_string());
-        v.extensions
-            .insert(HASH_FILE_EXT.to_string(), "1".to_string());
-        v.extensions
-            .insert(HASH_HANDLE_EXT.to_string(), "1".to_string());
-        v.extensions
-            .insert(COMMIT_HANDLE_EXT.to_string(), "1".to_string());
-        Ok(v)
-    }
-
-    async fn open(
-        &mut self,
-        id: u32,
-        filename: String,
-        pflags: OpenFlags,
-        attrs: FileAttributes,
-    ) -> Result<Handle, Self::Error> {
-        // Reserve/check handle capacity BEFORE opening or truncating on disk so
-        // an over-limit OPEN can never create or truncate a file while returning Failure.
-        if self.handles.len() >= MAX_HANDLES {
-            return Err(StatusCode::Failure);
-        }
-        let path = path_of(&filename)?;
-        let abs_path = if path.is_absolute() {
-            path.clone()
-        } else {
-            std::env::current_dir()
-                .map(|d| d.join(&path))
-                .unwrap_or_else(|_| path.clone())
-        };
-        let append_only = pflags.contains(OpenFlags::APPEND);
-        #[allow(unused_mut)]
-        let mut opts: std::fs::OpenOptions = pflags.into();
-        #[cfg(unix)]
-        if let Some(mode) = attrs.permissions {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode & 0o7777);
-        }
-        #[cfg(windows)]
-        let file = if pflags.contains(OpenFlags::CREATE)
-            && attrs.permissions.is_some_and(|m| (m & 0o077) == 0)
-        {
-            let p_clone = path.clone();
-            let std_file = tokio::task::spawn_blocking(move || {
-                open_windows_private_dacl_file(&p_clone, pflags)
-            })
-            .await
-            .map_err(|_| StatusCode::Failure)?
-            .map_err(status_of)?;
-            tokio::fs::File::from_std(std_file)
-        } else if pflags.contains(OpenFlags::WRITE)
-            || pflags.contains(OpenFlags::APPEND)
-            || pflags.contains(OpenFlags::TRUNCATE)
-        {
-            // Request WRITE_DAC + DELETE opportunistically for existing writable
-            // files so handle-bound `fsetstat` private DACL updates and
-            // `commit-handle@meshharbor.net` succeed on owner-owned files; fall
-            // back to standard access if the caller does not own the file.
-            // CRITICAL: when APPEND is set (without TRUNCATE), request ONLY
-            // append rights (NEVER GENERIC_WRITE / FILE_WRITE_DATA) so an
-            // append-only handle can never overwrite existing bytes!
-            use std::os::windows::fs::OpenOptionsExt;
-            const GENERIC_READ: u32 = 0x8000_0000;
-            const GENERIC_WRITE: u32 = 0x4000_0000;
-            const FILE_APPEND_DATA: u32 = 0x0000_0004;
-            const FILE_WRITE_EA: u32 = 0x0000_0010;
-            const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
-            const DELETE: u32 = 0x0001_0000;
-            const READ_CONTROL: u32 = 0x0002_0000;
-            const WRITE_DAC: u32 = 0x0004_0000;
-            const SYNCHRONIZE: u32 = 0x0010_0000;
-            let mut mode = if append_only && !pflags.contains(OpenFlags::TRUNCATE) {
-                FILE_APPEND_DATA
-                    | FILE_WRITE_EA
-                    | FILE_WRITE_ATTRIBUTES
-                    | READ_CONTROL
-                    | SYNCHRONIZE
-                    | WRITE_DAC
-            } else {
-                GENERIC_WRITE | READ_CONTROL | WRITE_DAC | DELETE
-            };
-            if pflags.contains(OpenFlags::READ) {
-                mode |= GENERIC_READ;
-            }
-            let mut dac_opts: std::fs::OpenOptions = pflags.into();
-            dac_opts.access_mode(mode);
-            match tokio::fs::OpenOptions::from(dac_opts).open(&path).await {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    tokio::fs::OpenOptions::from(opts)
-                        .open(&path)
-                        .await
-                        .map_err(status_of)?
-                }
-                Err(e) => return Err(status_of(e)),
-            }
-        } else {
-            tokio::fs::OpenOptions::from(opts)
-                .open(&path)
-                .await
-                .map_err(status_of)?
-        };
-        #[cfg(not(windows))]
-        let file = {
-            #[cfg(not(unix))]
-            let _ = &attrs;
-            tokio::fs::OpenOptions::from(opts)
-                .open(&path)
-                .await
-                .map_err(status_of)?
-        };
-        let handle = self.insert(Entry::File {
-            file,
-            append_only,
-            path: abs_path,
-        })?;
-        Ok(Handle { id, handle })
-    }
-
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        match self.handles.remove(&handle) {
-            Some(Entry::File { mut file, .. }) => {
-                file.flush().await.map_err(status_of)?;
-                Ok(ok(id))
-            }
-            Some(Entry::Dir(_)) => Ok(ok(id)),
-            None => Err(StatusCode::Failure),
-        }
-    }
-
-    async fn read(
-        &mut self,
-        id: u32,
-        handle: String,
-        offset: u64,
-        len: u32,
-    ) -> Result<Data, Self::Error> {
-        let f = self.file(&handle)?;
-        f.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(status_of)?;
-        let mut data = vec![0u8; len.min(MAX_READ) as usize];
-        let mut filled = 0;
-        while filled < data.len() {
-            let n = f.read(&mut data[filled..]).await.map_err(status_of)?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        if filled == 0 && !data.is_empty() {
-            return Err(StatusCode::Eof);
-        }
-        data.truncate(filled);
-        Ok(Data { id, data })
-    }
-
-    async fn write(
-        &mut self,
-        id: u32,
-        handle: String,
-        offset: u64,
-        data: Vec<u8>,
-    ) -> Result<Status, Self::Error> {
-        let (f, append_only) = self.file_with_flags(&handle)?;
-        if append_only {
-            f.seek(std::io::SeekFrom::End(0))
-                .await
-                .map_err(status_of)?;
-        } else {
-            f.seek(std::io::SeekFrom::Start(offset))
-                .await
-                .map_err(status_of)?;
-        }
-        f.write_all(&data).await.map_err(status_of)?;
-        Ok(ok(id))
-    }
-
-    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let attrs = match target(&path) {
-            #[cfg(windows)]
-            Target::Drives => root_attrs(),
-            #[cfg(not(windows))]
-            Target::Drives => return Err(StatusCode::NoSuchFile),
-            Target::Path(p) => attrs_of_path(&p, false).await?,
-        };
-        Ok(Attrs { id, attrs })
-    }
-
-    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let attrs = match target(&path) {
-            #[cfg(windows)]
-            Target::Drives => root_attrs(),
-            #[cfg(not(windows))]
-            Target::Drives => return Err(StatusCode::NoSuchFile),
-            Target::Path(p) => attrs_of_path(&p, true).await?,
-        };
-        Ok(Attrs { id, attrs })
-    }
-
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-        let f = self.file(&handle)?;
-        let attrs = attrs_of_file(f).await?;
-        Ok(Attrs { id, attrs })
-    }
-
-    async fn setstat(
-        &mut self,
-        id: u32,
-        path: String,
-        attrs: FileAttributes,
-    ) -> Result<Status, Self::Error> {
-        set_attrs(&path_of(&path)?, &attrs).await?;
-        Ok(ok(id))
-    }
-
-    async fn fsetstat(
-        &mut self,
-        id: u32,
-        handle: String,
-        attrs: FileAttributes,
-    ) -> Result<Status, Self::Error> {
-        let f = self.file(&handle)?;
-        if let Some(size) = attrs.size {
-            f.set_len(size).await.map_err(status_of)?;
-        }
-        f.flush().await.map_err(status_of)?;
-        let std_file = f.try_clone().await.map_err(status_of)?.into_std().await;
-        let rest = FileAttributes {
-            size: None,
-            ..attrs
-        };
-        tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
-            if let Some(mode) = rest.permissions {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std_file
-                        .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
-                        .map_err(status_of)?;
-                }
-                #[cfg(windows)]
-                {
-                    if (mode & 0o077) == 0 {
-                        restrict_windows_sftp_handle_private_dacl(&std_file).map_err(status_of)?;
-                    }
-                    let mut perms = std_file.metadata().map_err(status_of)?.permissions();
-                    perms.set_readonly(mode & 0o200 == 0);
-                    std_file.set_permissions(perms).map_err(status_of)?;
-                }
-            }
-            if rest.atime.is_some() || rest.mtime.is_some() {
-                let at = |s: u32| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.into());
-                let mut times = std::fs::FileTimes::new();
-                if let Some(a) = rest.atime {
-                    times = times.set_accessed(at(a));
-                }
-                if let Some(m) = rest.mtime {
-                    times = times.set_modified(at(m));
-                }
-                std_file.set_times(times).map_err(status_of)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| StatusCode::Failure)??;
-        Ok(ok(id))
-    }
-
-    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-        if self.handles.len() >= MAX_HANDLES {
-            return Err(StatusCode::Failure);
-        }
-        let stream = match target(&path) {
-            #[cfg(windows)]
-            Target::Drives => {
-                let mut files = drive_list();
-                files.reverse();
-                DirStream::Drives(files)
-            }
-            #[cfg(not(windows))]
-            Target::Drives => return Err(StatusCode::NoSuchFile),
-            Target::Path(dir) => {
-                let rd = tokio::fs::read_dir(&dir).await.map_err(status_of)?;
-                let mut prefix = Vec::new();
-                for dot in ["..", "."] {
-                    if let Ok(meta) = tokio::fs::metadata(dir.join(dot)).await {
-                        prefix.push(File::new(dot, attrs_of(&meta)));
-                    }
-                }
-                DirStream::ReadDir { prefix, rd }
-            }
-        };
-        let handle = self.insert(Entry::Dir(stream))?;
-        Ok(Handle { id, handle })
-    }
-
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
-        match self.handles.get_mut(&handle) {
-            Some(Entry::Dir(stream)) => {
-                let mut files = Vec::with_capacity(READDIR_BATCH);
-                match stream {
-                    #[cfg(windows)]
-                    DirStream::Drives(rest) => {
-                        let take = rest.len().min(READDIR_BATCH);
-                        for _ in 0..take {
-                            if let Some(f) = rest.pop() {
-                                files.push(f);
-                            }
-                        }
-                    }
-                    DirStream::ReadDir { prefix, rd } => {
-                        while files.len() < READDIR_BATCH {
-                            if let Some(dot) = prefix.pop() {
-                                files.push(dot);
-                                continue;
-                            }
-                            match rd.next_entry().await.map_err(status_of)? {
-                                Some(entry) => {
-                                    let name = entry.file_name().to_string_lossy().into_owned();
-                                    match tokio::fs::symlink_metadata(entry.path()).await {
-                                        Ok(meta) => files.push(File::new(name, attrs_of(&meta))),
-                                        Err(_) => {
-                                            files.push(File::new(name, FileAttributes::empty()))
-                                        }
-                                    }
-                                }
-                                None => break,
-                            }
-                        }
-                    }
-                }
-                if files.is_empty() {
-                    return Err(StatusCode::Eof);
-                }
-                Ok(Name { id, files })
-            }
-            _ => Err(StatusCode::Failure),
-        }
-    }
-
-    async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
-        tokio::fs::remove_file(path_of(&filename)?)
-            .await
-            .map_err(status_of)?;
-        Ok(ok(id))
-    }
-
-    async fn mkdir(
-        &mut self,
-        id: u32,
-        path: String,
-        attrs: FileAttributes,
-    ) -> Result<Status, Self::Error> {
-        let path = path_of(&path)?;
-        #[cfg(windows)]
-        if attrs.permissions.is_some_and(|m| (m & 0o077) == 0) {
-            tokio::task::spawn_blocking(move || create_windows_private_dacl_dir(&path))
-                .await
-                .map_err(|_| StatusCode::Failure)?
-                .map_err(status_of)?;
-            return Ok(ok(id));
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(attrs.permissions.map_or(0o777, |m| m & 0o7777));
-        }
-        #[cfg(not(unix))]
-        let _ = &attrs;
-        builder.create(&path).map_err(status_of)?;
-        Ok(ok(id))
-    }
-
-    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        tokio::fs::remove_dir(path_of(&path)?)
-            .await
-            .map_err(status_of)?;
-        Ok(ok(id))
-    }
-
-    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let resolved = match target(&path) {
-            Target::Drives => "/".to_string(),
-            Target::Path(p) => client_path(&resolve(&p).map_err(status_of)?),
-        };
-        Ok(name_of(id, resolved))
-    }
-
-    async fn rename(
-        &mut self,
-        id: u32,
-        oldpath: String,
-        newpath: String,
-    ) -> Result<Status, Self::Error> {
-        let (from, to) = (path_of(&oldpath)?, path_of(&newpath)?);
-        // SFTP v3's rename MUST NOT overwrite an existing target (atomic
-        // no-replace — never check-then-rename TOCTOU).
-        tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
-            #[cfg(target_os = "linux")]
-            {
-                use std::ffi::CString;
-                use std::os::unix::ffi::OsStrExt;
-                let c_from = CString::new(from.as_os_str().as_bytes())
-                    .map_err(|_| StatusCode::BadMessage)?;
-                let c_to =
-                    CString::new(to.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
-                // RENAME_NOREPLACE = 1 on Linux
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_renameat2,
-                        libc::AT_FDCWD,
-                        c_from.as_ptr(),
-                        libc::AT_FDCWD,
-                        c_to.as_ptr(),
-                        1u32,
-                    )
-                };
-                if rc == 0 {
-                    return Ok(());
-                }
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOSYS)
-                    || err.raw_os_error() == Some(libc::EINVAL)
-                {
-                    // Never fall back to non-atomic hard_link + unlink by name
-                    // (which can delete a concurrently replaced source); fail closed.
-                    return Err(StatusCode::OpUnsupported);
-                }
-                return Err(status_of(err));
-            }
-            #[cfg(target_os = "macos")]
-            {
-                use std::ffi::CString;
-                use std::os::unix::ffi::OsStrExt;
-                unsafe extern "C" {
-                    fn renamex_np(
-                        from: *const libc::c_char,
-                        to: *const libc::c_char,
-                        flags: libc::c_uint,
-                    ) -> libc::c_int;
-                }
-                const RENAME_EXCL: libc::c_uint = 0x0000_0004;
-                let c_from = CString::new(from.as_os_str().as_bytes())
-                    .map_err(|_| StatusCode::BadMessage)?;
-                let c_to =
-                    CString::new(to.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
-                let rc = unsafe { renamex_np(c_from.as_ptr(), c_to.as_ptr(), RENAME_EXCL) };
-                if rc == 0 {
-                    return Ok(());
-                }
-                return Err(status_of(std::io::Error::last_os_error()));
-            }
-            #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
-            {
-                let _ = (&from, &to);
-                Err(StatusCode::OpUnsupported)
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::ffi::OsStrExt;
-                unsafe extern "system" {
-                    fn MoveFileExW(
-                        lpExistingFileName: *const u16,
-                        lpNewFileName: *const u16,
-                        dwFlags: u32,
-                    ) -> i32;
-                }
-                let src_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-                let dst_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-                let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
-                if ok != 0 {
-                    Ok(())
-                } else {
-                    Err(status_of(std::io::Error::last_os_error()))
-                }
-            }
-        })
-        .await
-        .map_err(|_| StatusCode::Failure)??;
-        Ok(ok(id))
-    }
-
-    async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let target = tokio::fs::read_link(path_of(&path)?)
-            .await
-            .map_err(status_of)?;
-        Ok(name_of(id, client_path(&target)))
-    }
-
-    async fn symlink(
-        &mut self,
-        id: u32,
-        linkpath: String,
-        targetpath: String,
-    ) -> Result<Status, Self::Error> {
-        // OpenSSH's client sends the TARGET first and the new link second (the
-        // reverse of the draft, which every server since has followed), so the
-        // crate's `linkpath` is the target here.
-        #[cfg(unix)]
-        {
-            tokio::fs::symlink(path_of(&linkpath)?, path_of(&targetpath)?)
-                .await
-                .map_err(status_of)?;
-            Ok(ok(id))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (id, linkpath, targetpath);
-            Err(StatusCode::OpUnsupported)
-        }
-    }
-
-    async fn extended(
-        &mut self,
-        id: u32,
-        request: String,
-        data: Vec<u8>,
-    ) -> Result<Packet, Self::Error> {
-        if request == EXPAND_PATH {
-            let path = first_string(&data).ok_or(StatusCode::BadMessage)?;
-            let expanded = expand(&path)?;
-            let resolved = resolve(&expanded).map_err(status_of)?;
-            return Ok(Packet::Name(name_of(id, client_path(&resolved))));
-        }
-        if request == POSIX_RENAME {
-            let (oldpath, newpath) = two_strings(&data).ok_or(StatusCode::BadMessage)?;
-            let (from, to) = (path_of(&oldpath)?, path_of(&newpath)?);
-            // Let native POSIX rename enforce compatible source/destination types
-            // (regular->regular atomic replace, dir->empty_dir atomic replace,
-            // file->dir returns EISDIR/Failure). On Windows, explicitly prevent
-            // replacing a directory with a non-directory.
-            #[cfg(windows)]
-            if let (Ok(sm), Ok(dm)) = (
-                tokio::fs::symlink_metadata(&from).await,
-                tokio::fs::symlink_metadata(&to).await,
-            ) && !sm.is_dir()
-                && dm.is_dir()
-            {
-                return Err(StatusCode::Failure);
-            }
-            tokio::fs::rename(&from, &to).await.map_err(status_of)?;
-            return Ok(Packet::Status(ok(id)));
-        }
-        if request == HASH_FILE_EXT {
-            let (raw_path, offset, length) =
-                decode_hash_file_req(&data).ok_or(StatusCode::BadMessage)?;
-            let path = path_of(&raw_path)?;
-            let digest = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
-                use std::io::{Read, Seek, SeekFrom};
-                let mut opts = std::fs::OpenOptions::new();
-                opts.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.custom_flags(libc::O_NONBLOCK);
-                }
-                let mut f = opts.open(&path).map_err(status_of)?;
-                let meta = f.metadata().map_err(status_of)?;
-                if !meta.is_file() {
-                    return Err(StatusCode::Failure);
-                }
-                let end = offset.checked_add(length).ok_or(StatusCode::BadMessage)?;
-                if end > meta.len() {
-                    return Err(StatusCode::Eof);
-                }
-                if offset > 0 {
-                    f.seek(SeekFrom::Start(offset)).map_err(status_of)?;
-                }
-                let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut rem = length;
-                while rem > 0 {
-                    let want = rem.min(buf.len() as u64) as usize;
-                    let n = f.read(&mut buf[..want]).map_err(status_of)?;
-                    if n == 0 {
-                        return Err(StatusCode::Eof);
-                    }
-                    ctx.update(&buf[..n]);
-                    rem -= n as u64;
-                }
-                Ok(ctx.finish().as_ref().to_vec())
-            })
-            .await
-            .map_err(|_| StatusCode::Failure)??;
-            return Ok(Packet::ExtendedReply(
-                russh_sftp::protocol::ExtendedReply { id, data: digest },
-            ));
-        }
-        if request == HASH_HANDLE_EXT {
-            let (handle, offset, length) =
-                decode_hash_file_req(&data).ok_or(StatusCode::BadMessage)?;
-            let f = self.file(&handle)?;
-            f.flush().await.map_err(status_of)?;
-            let mut std_file = f.try_clone().await.map_err(status_of)?.into_std().await;
-            let digest = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
-                use std::io::{Read, Seek, SeekFrom};
-                let meta = std_file.metadata().map_err(status_of)?;
-                if !meta.is_file() {
-                    return Err(StatusCode::Failure);
-                }
-                let end = offset.checked_add(length).ok_or(StatusCode::BadMessage)?;
-                if end > meta.len() {
-                    return Err(StatusCode::Eof);
-                }
-                std_file
-                    .seek(SeekFrom::Start(offset))
-                    .map_err(status_of)?;
-                let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut rem = length;
-                while rem > 0 {
-                    let want = rem.min(buf.len() as u64) as usize;
-                    let n = std_file.read(&mut buf[..want]).map_err(status_of)?;
-                    if n == 0 {
-                        return Err(StatusCode::Eof);
-                    }
-                    ctx.update(&buf[..n]);
-                    rem -= n as u64;
-                }
-                Ok(ctx.finish().as_ref().to_vec())
-            })
-            .await
-            .map_err(|_| StatusCode::Failure)??;
-            return Ok(Packet::ExtendedReply(
-                russh_sftp::protocol::ExtendedReply { id, data: digest },
-            ));
-        }
-        if request == COMMIT_HANDLE_EXT {
-            let (handle, dest_path) = two_strings(&data).ok_or(StatusCode::BadMessage)?;
-            let dst = path_of(&dest_path)?;
-            let (src_path, std_file) = match self.handles.get_mut(&handle) {
-                Some(Entry::File { file, path, .. }) => {
-                    file.flush().await.map_err(status_of)?;
-                    file.sync_all().await.map_err(status_of)?;
-                    let cloned = file.try_clone().await.map_err(status_of)?.into_std().await;
-                    (path.clone(), cloned)
-                }
-                _ => return Err(StatusCode::Failure),
-            };
-            tokio::task::spawn_blocking(move || commit_open_handle_atomic(std_file, &src_path, &dst))
-                .await
-                .map_err(|_| StatusCode::Failure)??;
-            // Consume the committed handle on success (already flushed, synced, and renamed).
-            let _ = self.handles.remove(&handle);
-            return Ok(Packet::Status(ok(id)));
-        }
-        Err(StatusCode::OpUnsupported)
-    }
-}
-
 /// Read `FileAttributes` for `path`, reflecting real NTFS protected owner-only
 /// DACLs as `0700`/`0600`-masked mode bits on Windows instead of `russh_sftp`'s
 /// synthetic `0777`/`0555`.
@@ -1209,30 +2264,6 @@ async fn attrs_of_path(path: &Path, follow_symlinks: bool) -> Result<FileAttribu
             tokio::fs::symlink_metadata(path).await
         }
         .map_err(status_of)?;
-        Ok(attrs_of(&meta))
-    }
-}
-
-async fn attrs_of_file(file: &tokio::fs::File) -> Result<FileAttributes, StatusCode> {
-    #[cfg(windows)]
-    {
-        let std_file = file.try_clone().await.map_err(status_of)?.into_std().await;
-        tokio::task::spawn_blocking(move || -> Result<FileAttributes, StatusCode> {
-            let meta = std_file.metadata().map_err(status_of)?;
-            let mut attrs = attrs_of(&meta);
-            if windows_handle_has_owner_only_protected_dacl(&std_file)
-                && let Some(ref mut perms) = attrs.permissions
-            {
-                *perms &= !0o077;
-            }
-            Ok(attrs)
-        })
-        .await
-        .map_err(|_| StatusCode::Failure)?
-    }
-    #[cfg(not(windows))]
-    {
-        let meta = file.metadata().await.map_err(status_of)?;
         Ok(attrs_of(&meta))
     }
 }
@@ -2469,9 +3500,8 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
 
         let (client, server) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(async move {
-            russh_sftp::server::run(server, Fs::new()).await;
-        });
+        let (r, w) = tokio::io::split(server);
+        tokio::spawn(serve(r, w));
         let raw = russh_sftp::client::RawSftpSession::new(client);
         raw.init().await.unwrap();
 
@@ -2587,9 +3617,8 @@ mod tests {
         std::fs::write(&seed, b"x").unwrap();
 
         let (client, server) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(async move {
-            russh_sftp::server::run(server, Fs::new()).await;
-        });
+        let (r, w) = tokio::io::split(server);
+        tokio::spawn(serve(r, w));
         let raw = russh_sftp::client::RawSftpSession::new(client);
         raw.init().await.unwrap();
         let mut held = Vec::with_capacity(MAX_HANDLES);
@@ -2748,6 +3777,681 @@ mod tests {
             raw.close(&lh).await.unwrap();
         }
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_args_recognizes_read_only_and_rejects_unknown_flags() {
+        assert_eq!(
+            parse_args(["meshharbord", "sftp-server"]),
+            Some(ServeOptions { read_only: false })
+        );
+        assert_eq!(
+            parse_args(["meshharbord", "sftp-server", "--read-only"]),
+            Some(ServeOptions { read_only: true })
+        );
+        assert_eq!(
+            parse_args(["meshharbord", "sftp-server", "--read-only", "--read-only"]),
+            None
+        );
+        assert_eq!(parse_args(["meshharbord", "sftp-server", "--bogus"]), None);
+        assert_eq!(parse_args(["meshharbord", "run"]), None);
+    }
+
+    #[tokio::test]
+    async fn openssh_limits_fsync_statvfs_extensions_work() {
+        let dir = tmp("openssh-exts");
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve(r, w));
+
+        let session = russh_sftp::client::SftpSession::new(a).await.unwrap();
+        let dir_s = p(&dir);
+
+        // fsync@openssh.com syncs an open writable file to disk.
+        let target_file = dir.join("synced.bin");
+        let mut f = session
+            .create(p(&target_file))
+            .await
+            .unwrap();
+        use tokio::io::AsyncWriteExt;
+        f.write_all(b"synced-payload").await.unwrap();
+        f.sync_all().await.unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"synced-payload");
+
+        // limits@openssh.com and statvfs@openssh.com v2 work cleanly.
+        let (a2, b2) = tokio::io::duplex(64 * 1024);
+        let (r2, w2) = tokio::io::split(b2);
+        tokio::spawn(serve(r2, w2));
+        let raw = russh_sftp::client::RawSftpSession::new(a2);
+        let ver = raw.init().await.unwrap();
+        assert_eq!(ver.extensions.get(extensions::LIMITS).map(String::as_str), Some("1"));
+        assert_eq!(ver.extensions.get(extensions::FSYNC).map(String::as_str), Some("1"));
+        assert_eq!(ver.extensions.get(extensions::STATVFS).map(String::as_str), Some("2"));
+        let lim = raw.limits().await.unwrap();
+        assert_eq!(lim.max_packet_len, MAX_PACKET_LEN);
+        assert_eq!(lim.max_read_len, u64::from(MAX_READ));
+        assert_eq!(lim.max_write_len, u64::from(MAX_WRITE));
+        assert_eq!(lim.max_open_handles, MAX_HANDLES as u64);
+        let vfs = raw.statvfs(&dir_s).await.unwrap();
+        assert!(vfs.block_size > 0);
+        assert!(vfs.fragment_size > 0);
+        assert!(vfs.blocks > 0);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_permits_reads_and_blocks_all_mutations() {
+        let dir = tmp("read-only");
+        let existing = dir.join("existing.txt");
+        std::fs::write(&existing, b"immutable-content").unwrap();
+        let existing_dir = dir.join("subdir");
+        std::fs::create_dir(&existing_dir).unwrap();
+
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve_with_options(r, w, ServeOptions { read_only: true }));
+
+        let raw = russh_sftp::client::RawSftpSession::new(a);
+        let ver = raw.init().await.unwrap();
+        assert!(!ver.extensions.contains_key(POSIX_RENAME));
+        assert!(!ver.extensions.contains_key(COMMIT_HANDLE_EXT));
+
+        // Reads and stat queries succeed.
+        let rh = raw
+            .open(p(&existing), OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap()
+            .handle;
+        let data = raw.read(&rh, 0, 64).await.unwrap().data;
+        assert_eq!(data, b"immutable-content");
+
+        // All mutating opens and ops fail with PermissionDenied.
+        fn is_denied<T: std::fmt::Debug>(res: Result<T, russh_sftp::client::error::Error>) {
+            let msg = format!("{res:?}");
+            assert!(msg.contains("PermissionDenied"), "expected PermissionDenied, got {msg}");
+        }
+        is_denied(raw.write(&rh, 0, b"nope".to_vec()).await);
+        is_denied(raw.fsetstat(&rh, FileAttributes::empty()).await);
+        is_denied(raw.open(p(&dir.join("new.txt")), OpenFlags::CREATE | OpenFlags::WRITE, FileAttributes::empty()).await);
+        is_denied(raw.open(p(&existing), OpenFlags::WRITE | OpenFlags::TRUNCATE, FileAttributes::empty()).await);
+        is_denied(raw.open(p(&existing), OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::READ, FileAttributes::empty()).await);
+        is_denied(raw.remove(p(&existing)).await);
+        is_denied(raw.rename(p(&existing), p(&dir.join("moved.txt"))).await);
+        is_denied(raw.mkdir(p(&dir.join("newdir")), FileAttributes::empty()).await);
+        is_denied(raw.rmdir(p(&existing_dir)).await);
+        is_denied(raw.setstat(p(&existing), FileAttributes::empty()).await);
+        #[cfg(unix)]
+        is_denied(raw.symlink(p(&existing), p(&dir.join("sym"))).await);
+
+        let posix_pkt = raw
+            .extended(POSIX_RENAME, {
+                let (a, b) = (p(&existing), p(&dir.join("moved2.txt")));
+                let mut v = Vec::new();
+                v.extend_from_slice(&(a.len() as u32).to_be_bytes());
+                v.extend_from_slice(a.as_bytes());
+                v.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                v.extend_from_slice(b.as_bytes());
+                v
+            })
+            .await
+            .unwrap();
+        assert!(matches!(posix_pkt, Packet::Status(ref st) if st.status_code == StatusCode::PermissionDenied));
+
+        let commit_pkt = raw
+            .extended(COMMIT_HANDLE_EXT, {
+                let dst = p(&dir.join("committed.txt"));
+                let mut v = Vec::new();
+                v.extend_from_slice(&(rh.len() as u32).to_be_bytes());
+                v.extend_from_slice(rh.as_bytes());
+                v.extend_from_slice(&(dst.len() as u32).to_be_bytes());
+                v.extend_from_slice(dst.as_bytes());
+                v
+            })
+            .await
+            .unwrap();
+        assert!(matches!(commit_pkt, Packet::Status(ref st) if st.status_code == StatusCode::PermissionDenied));
+
+        raw.close(&rh).await.unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"immutable-content");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pipelined_concurrent_writes_reads_and_close_order_succeed() {
+        let dir = tmp("pipelined-io");
+        let file = dir.join("big.bin");
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve(r, w));
+
+        let raw = Arc::new(russh_sftp::client::RawSftpSession::new(a));
+        raw.init().await.unwrap();
+
+        let wh = raw
+            .open(
+                p(&file),
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+
+        // Dispatch 24 concurrent 64 KiB disjoint writes simultaneously.
+        let chunk_size = 64 * 1024usize;
+        let chunks = 24usize;
+        let mut write_futs = Vec::with_capacity(chunks);
+        for idx in 0..chunks {
+            let r_c = raw.clone();
+            let h_c = wh.clone();
+            let payload = vec![(idx as u8).wrapping_add(1); chunk_size];
+            write_futs.push(tokio::spawn(async move {
+                r_c.write(&h_c, (idx * chunk_size) as u64, payload)
+                    .await
+                    .unwrap();
+            }));
+        }
+        for f in write_futs {
+            f.await.unwrap();
+        }
+        raw.fsync(&wh).await.unwrap();
+
+        // Dispatch 24 concurrent reads in parallel.
+        let mut read_futs = Vec::with_capacity(chunks);
+        for idx in 0..chunks {
+            let r_c = raw.clone();
+            let h_c = wh.clone();
+            read_futs.push(tokio::spawn(async move {
+                let d = r_c
+                    .read(&h_c, (idx * chunk_size) as u64, chunk_size as u32)
+                    .await
+                    .unwrap()
+                    .data;
+                (idx, d)
+            }));
+        }
+        for f in read_futs {
+            let (idx, d) = f.await.unwrap();
+            assert_eq!(d.len(), chunk_size);
+            assert!(d.iter().all(|&b| b == (idx as u8).wrapping_add(1)));
+        }
+
+        raw.close(&wh).await.unwrap();
+        let disk = std::fs::read(&file).unwrap();
+        assert_eq!(disk.len(), chunks * chunk_size);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn encode_write_deflate(handle: &str, offset: u64, raw_len: u32, comp: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(20 + handle.len() + comp.len());
+        buf.extend_from_slice(&(handle.len() as u32).to_be_bytes());
+        buf.extend_from_slice(handle.as_bytes());
+        buf.extend_from_slice(&offset.to_be_bytes());
+        buf.extend_from_slice(&raw_len.to_be_bytes());
+        buf.extend_from_slice(&(comp.len() as u32).to_be_bytes());
+        buf.extend_from_slice(comp);
+        buf
+    }
+
+    fn encode_read_deflate(handle: &str, offset: u64, len: u32) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16 + handle.len());
+        buf.extend_from_slice(&(handle.len() as u32).to_be_bytes());
+        buf.extend_from_slice(handle.as_bytes());
+        buf.extend_from_slice(&offset.to_be_bytes());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf
+    }
+
+    #[tokio::test]
+    async fn pipelined_opendir_readdir_and_immediate_close_succeeds_deterministically() {
+        use russh_sftp::protocol::{Close, Init, OpenDir, ReadDir};
+
+        let dir = tmp("pipelined-dir");
+        std::fs::write(dir.join("alpha.txt"), b"1").unwrap();
+        std::fs::write(dir.join("beta.txt"), b"2").unwrap();
+
+        // 1. Repeatedly pipeline READDIR + immediate CLOSE (via tokio::join!)
+        // and verify use-after-close still fails afterwards.
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve(r, w));
+        let raw = russh_sftp::client::RawSftpSession::new(a);
+        raw.init().await.unwrap();
+
+        for iter in 0..40 {
+            let dh = raw.opendir(p(&dir)).await.unwrap().handle;
+            let (rd_res, close_res) = tokio::join!(raw.readdir(&dh), raw.close(&dh));
+            let name = rd_res.unwrap_or_else(|e| {
+                panic!("pipelined READDIR before CLOSE failed on iter {iter}: {e:?}")
+            });
+            let names: Vec<String> = name.files.into_iter().map(|f| f.filename).collect();
+            assert!(names.contains(&"alpha.txt".to_string()), "{names:?}");
+            assert!(names.contains(&"beta.txt".to_string()), "{names:?}");
+            close_res.expect("CLOSE after READDIR must succeed");
+            let post_close = raw.readdir(&dh).await;
+            assert!(
+                post_close.is_err(),
+                "READDIR after CLOSE must fail on iter {iter}"
+            );
+        }
+
+        // 2. Single-write blind wire pipeline: [OPENDIR, READDIR("1"), CLOSE("1")]
+        // sent back-to-back before awaiting any reply.
+        let (mut client_rw, server_rw) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_rw);
+        tokio::spawn(serve(sr, sw));
+
+        let init_bytes = Bytes::try_from(Packet::Init(Init {
+            version: 3,
+            extensions: HashMap::new(),
+        }))
+        .unwrap();
+        client_rw.write_all(&init_bytes).await.unwrap();
+        client_rw.flush().await.unwrap();
+        let ver_raw = read_sftp_packet(&mut client_rw).await.ok().unwrap();
+        assert!(matches!(
+            Packet::try_from(&mut ver_raw.clone()).unwrap(),
+            Packet::Version(_)
+        ));
+
+        let mut batch = Vec::new();
+        for pkt in [
+            Packet::OpenDir(OpenDir {
+                id: 10,
+                path: p(&dir),
+            }),
+            Packet::ReadDir(ReadDir {
+                id: 11,
+                handle: "1".to_string(),
+            }),
+            Packet::Close(Close {
+                id: 12,
+                handle: "1".to_string(),
+            }),
+        ] {
+            batch.extend_from_slice(&Bytes::try_from(pkt).unwrap());
+        }
+        client_rw.write_all(&batch).await.unwrap();
+        client_rw.flush().await.unwrap();
+
+        let mut replies = HashMap::new();
+        for _ in 0..3 {
+            let raw_pkt = read_sftp_packet(&mut client_rw).await.ok().unwrap();
+            let mut cursor = raw_pkt;
+            let pkt = Packet::try_from(&mut cursor).unwrap();
+            let rid = match &pkt {
+                Packet::Handle(h) => h.id,
+                Packet::Name(n) => n.id,
+                Packet::Status(s) => s.id,
+                other => panic!("unexpected reply packet: {other:?}"),
+            };
+            replies.insert(rid, pkt);
+        }
+        assert!(matches!(
+            replies.get(&10),
+            Some(Packet::Handle(h)) if h.handle == "1"
+        ));
+        match replies.get(&11) {
+            Some(Packet::Name(n)) => {
+                let names: Vec<&str> = n.files.iter().map(|f| f.filename.as_str()).collect();
+                assert!(names.contains(&"alpha.txt"), "{names:?}");
+                assert!(names.contains(&"beta.txt"), "{names:?}");
+            }
+            other => panic!("expected Name for pipelined READDIR, got {other:?}"),
+        }
+        assert!(matches!(
+            replies.get(&12),
+            Some(Packet::Status(st)) if st.status_code == StatusCode::Ok
+        ));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_deflate_and_read_deflate_roundtrip_and_incompressible_fallback() {
+        use std::io::Write as _;
+
+        let dir = tmp("deflate-roundtrip");
+        let file_comp = dir.join("comp.bin");
+        let file_incomp = dir.join("incomp.bin");
+
+        let (a, b) = tokio::io::duplex(512 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve(r, w));
+
+        let raw = russh_sftp::client::RawSftpSession::new(a);
+        let ver = raw.init().await.unwrap();
+        assert_eq!(
+            ver.extensions.get(WRITE_DEFLATE_EXT).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            ver.extensions.get(READ_DEFLATE_EXT).map(String::as_str),
+            Some("1")
+        );
+
+        // 1. Compressible 128 KiB payload via write-deflate + read-deflate (compressed_flag == 1).
+        let payload: Vec<u8> = (0..(128 * 1024usize))
+            .map(|i| b"MESHHARBOR-DEFLATE-BLOCK-0123456789\n"[i % 36])
+            .collect();
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&payload).unwrap();
+        let comp = enc.finish().unwrap();
+        assert!(comp.len() < payload.len() / 4);
+
+        let wh = raw
+            .open(
+                p(&file_comp),
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        let w_rep = raw
+            .extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&wh, 0, payload.len() as u32, &comp),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            w_rep,
+            Packet::Status(ref st) if st.status_code == StatusCode::Ok
+        ));
+        raw.fsync(&wh).await.unwrap();
+        assert_eq!(std::fs::read(&file_comp).unwrap(), payload);
+
+        let r_rep = raw
+            .extended(
+                READ_DEFLATE_EXT,
+                encode_read_deflate(&wh, 0, payload.len() as u32),
+            )
+            .await
+            .unwrap();
+        match r_rep {
+            Packet::ExtendedReply(er) => {
+                assert!(er.data.len() > 5);
+                let raw_len = u32::from_be_bytes(er.data[..4].try_into().unwrap()) as usize;
+                assert_eq!(raw_len, payload.len());
+                assert_eq!(er.data[4], 1, "compressible payload must set compressed flag");
+                let restored = inflate_deflate_bounded(&er.data[5..], raw_len).unwrap();
+                assert_eq!(restored, payload);
+            }
+            other => panic!("expected ExtendedReply, got {other:?}"),
+        }
+
+        // Reading at EOF returns StatusCode::Eof.
+        let eof_rep = raw
+            .extended(
+                READ_DEFLATE_EXT,
+                encode_read_deflate(&wh, payload.len() as u64, 1024),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            eof_rep,
+            Packet::Status(ref st) if st.status_code == StatusCode::Eof
+        ));
+        raw.close(&wh).await.unwrap();
+
+        // 2. High-entropy incompressible payload uses raw fallback (compressed_flag == 0).
+        let mut x = 0x1357_9BDFu32;
+        let incomp: Vec<u8> = (0..(16 * 1024usize))
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
+        std::fs::write(&file_incomp, &incomp).unwrap();
+        let rh = raw
+            .open(p(&file_incomp), OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap()
+            .handle;
+        let r2 = raw
+            .extended(
+                READ_DEFLATE_EXT,
+                encode_read_deflate(&rh, 0, incomp.len() as u32),
+            )
+            .await
+            .unwrap();
+        match r2 {
+            Packet::ExtendedReply(er) => {
+                let raw_len = u32::from_be_bytes(er.data[..4].try_into().unwrap()) as usize;
+                assert_eq!(raw_len, incomp.len());
+                assert_eq!(er.data[4], 0, "incompressible payload must bypass deflate");
+                assert_eq!(&er.data[5..], incomp.as_slice());
+            }
+            other => panic!("expected ExtendedReply, got {other:?}"),
+        }
+        raw.close(&rh).await.unwrap();
+
+        // 3. Pipelined overlapping write-deflate -> write-deflate -> read-deflate -> close
+        // respects HandleIoSync wire arrival order.
+        let file_sync = dir.join("sync.bin");
+        let sh = raw
+            .open(
+                p(&file_sync),
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        let first_buf = vec![b'A'; 32 * 1024];
+        let second_buf = vec![b'B'; 32 * 1024];
+        let mut e1 = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        e1.write_all(&first_buf).unwrap();
+        let c1 = e1.finish().unwrap();
+        let mut e2 = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        e2.write_all(&second_buf).unwrap();
+        let c2 = e2.finish().unwrap();
+
+        let (w1, w2, r3, c4) = tokio::join!(
+            raw.extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&sh, 0, first_buf.len() as u32, &c1),
+            ),
+            raw.extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&sh, 0, second_buf.len() as u32, &c2),
+            ),
+            raw.extended(
+                READ_DEFLATE_EXT,
+                encode_read_deflate(&sh, 0, second_buf.len() as u32),
+            ),
+            raw.close(&sh),
+        );
+        assert!(matches!(
+            w1.unwrap(),
+            Packet::Status(ref st) if st.status_code == StatusCode::Ok
+        ));
+        assert!(matches!(
+            w2.unwrap(),
+            Packet::Status(ref st) if st.status_code == StatusCode::Ok
+        ));
+        match r3.unwrap() {
+            Packet::ExtendedReply(er) => {
+                let raw_len = u32::from_be_bytes(er.data[..4].try_into().unwrap()) as usize;
+                assert_eq!(raw_len, second_buf.len());
+                assert_eq!(er.data[4], 1);
+                assert_eq!(
+                    inflate_deflate_bounded(&er.data[5..], raw_len).unwrap(),
+                    second_buf
+                );
+            }
+            other => panic!("expected ExtendedReply from pipelined read-deflate, got {other:?}"),
+        }
+        c4.unwrap();
+        assert_eq!(std::fs::read(&file_sync).unwrap(), second_buf);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_deflate_rejects_zip_bombs_and_corrupt_payloads() {
+        use std::io::Write as _;
+
+        let dir = tmp("deflate-zipbomb");
+        let file = dir.join("target.bin");
+        std::fs::write(&file, b"untouched").unwrap();
+
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve(r, w));
+
+        let raw = russh_sftp::client::RawSftpSession::new(a);
+        raw.init().await.unwrap();
+        let h = raw
+            .open(
+                p(&file),
+                OpenFlags::READ | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+
+        // 1. Declared raw_len exceeding MAX_DEFLATE_RAW_LEN is rejected before allocation.
+        let mut small_enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        small_enc.write_all(b"hi").unwrap();
+        let small_comp = small_enc.finish().unwrap();
+        let over_cap = raw
+            .extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&h, 0, MAX_DEFLATE_RAW_LEN + 1, &small_comp),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            over_cap,
+            Packet::Status(ref st) if st.status_code == StatusCode::BadMessage
+        ));
+
+        // 2. Zip bomb: compressed stream expands to 512 KiB, but claims raw_len == 64.
+        let bomb_plain = vec![0u8; 512 * 1024];
+        let mut bomb_enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        bomb_enc.write_all(&bomb_plain).unwrap();
+        let bomb_comp = bomb_enc.finish().unwrap();
+        let bomb_rep = raw
+            .extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&h, 0, 64, &bomb_comp),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            bomb_rep,
+            Packet::Status(ref st) if st.status_code == StatusCode::BadMessage
+        ));
+
+        // 3. Under-sized stream: claims raw_len == 1000, expands only to 2 bytes.
+        let under_rep = raw
+            .extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&h, 0, 1000, &small_comp),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            under_rep,
+            Packet::Status(ref st) if st.status_code == StatusCode::BadMessage
+        ));
+
+        // 4. Corrupt deflate bytes.
+        let bad_rep = raw
+            .extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&h, 0, 16, &[0xff, 0x00, 0xaa, 0x55]),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            bad_rep,
+            Packet::Status(ref st) if st.status_code == StatusCode::BadMessage
+        ));
+
+        raw.close(&h).await.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"untouched");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_allows_read_deflate_and_rejects_write_deflate() {
+        use std::io::Write as _;
+
+        let dir = tmp("deflate-readonly");
+        let file = dir.join("ro.txt");
+        let content = vec![b'Z'; 4096];
+        std::fs::write(&file, &content).unwrap();
+
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve_with_options(r, w, ServeOptions { read_only: true }));
+
+        let raw = russh_sftp::client::RawSftpSession::new(a);
+        let ver = raw.init().await.unwrap();
+        assert!(
+            !ver.extensions.contains_key(WRITE_DEFLATE_EXT),
+            "read-only mode must not advertise write-deflate"
+        );
+        assert_eq!(
+            ver.extensions.get(READ_DEFLATE_EXT).map(String::as_str),
+            Some("1"),
+            "read-only mode must still advertise read-deflate"
+        );
+
+        let rh = raw
+            .open(p(&file), OpenFlags::READ, FileAttributes::empty())
+            .await
+            .unwrap()
+            .handle;
+
+        // read-deflate succeeds in read-only mode.
+        let r_rep = raw
+            .extended(
+                READ_DEFLATE_EXT,
+                encode_read_deflate(&rh, 0, content.len() as u32),
+            )
+            .await
+            .unwrap();
+        match r_rep {
+            Packet::ExtendedReply(er) => {
+                let raw_len = u32::from_be_bytes(er.data[..4].try_into().unwrap()) as usize;
+                assert_eq!(raw_len, content.len());
+                assert_eq!(er.data[4], 1);
+                assert_eq!(
+                    inflate_deflate_bounded(&er.data[5..], raw_len).unwrap(),
+                    content
+                );
+            }
+            other => panic!("expected ExtendedReply from read-deflate, got {other:?}"),
+        }
+
+        // write-deflate MUST be rejected with PermissionDenied in read-only mode.
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(b"overwrite!").unwrap();
+        let comp = enc.finish().unwrap();
+        let w_rep = raw
+            .extended(
+                WRITE_DEFLATE_EXT,
+                encode_write_deflate(&rh, 0, 10, &comp),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            w_rep,
+            Packet::Status(ref st) if st.status_code == StatusCode::PermissionDenied
+        ));
+
+        raw.close(&rh).await.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), content);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

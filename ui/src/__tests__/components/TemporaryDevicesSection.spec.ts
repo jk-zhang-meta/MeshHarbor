@@ -63,7 +63,7 @@ function baseRow(overrides: Record<string, unknown> = {}) {
     ended_by: null,
     converted: false,
     renewals: [],
-    features: { desktop_view: true, desktop_control: false, clipboard: false, files: false, ssh: false, exec: false, rdp: false, network: false },
+    features: { desktop_view: true, desktop_control: false, clipboard: false, files: false, ssh: false, exec: false, network: false },
     features_revision: 1,
     revocation_pending: false,
     gpu_server: false,

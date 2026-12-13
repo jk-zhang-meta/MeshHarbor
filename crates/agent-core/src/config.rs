@@ -307,24 +307,6 @@ pub struct AgentConfig {
     #[serde(default)]
     pub external_access_enabled: bool,
 
-    /// RDP over the mesh on a node without OS TUN — let a controller in this
-    /// organization reach this device's RDP server through the overlay.
-    ///
-    /// Default **`false`**. A netstack node (a per-user Windows install, a
-    /// user-level macOS daemon) answers overlay TCP only on ports it listens
-    /// on, so RDP to it is refused. With this on it listens on the RDP port the
-    /// device reports (`rdp_caps`) and forwards each connection to
-    /// `127.0.0.1:<that port>` and nowhere else, after the overlay ingress check
-    /// (ACL + business-zone shaping) has admitted the packet. An OS-TUN node
-    /// needs no opt-in: its OS stack answers.
-    ///
-    /// ⚠️ **Not server-settable, structurally.** Like `remote_config_enabled`,
-    /// absent from `DesiredConfig`; a test asserts a push carrying it is
-    /// ignored. LIVE: the forward re-reads the file for every connection and
-    /// refuses when it cannot.
-    #[serde(default)]
-    pub rdp_over_mesh: bool,
-
     /// FR-52 gate 4 — the OPAQUE **server setup**, base64.
     ///
     /// Long-lived, per-device, and minted once on the first
@@ -2799,10 +2781,6 @@ impl AgentConfig {
     pub fn remote_browse_allowed(&self) -> bool {
         self.enable_remote_browse && !self.protected
     }
-    /// RDP is reachable over the mesh.
-    pub fn rdp_over_mesh_allowed(&self) -> bool {
-        self.rdp_over_mesh && !self.protected
-    }
     /// Users of other orgs may reach this device (external access).
     pub fn external_access_allowed(&self) -> bool {
         self.external_access_enabled && !self.protected
@@ -3162,7 +3140,6 @@ pub fn test_fixture() -> AgentConfig {
         management_entries: Vec::new(),
         local_restart_enabled: true,
         external_access_enabled: false,
-        rdp_over_mesh: false,
         external_access_setup: None,
         external_access_verifier: None,
         external_consent_mode: None,
@@ -4408,7 +4385,6 @@ mod tests {
         cfg.remote_config_enabled = true;
         cfg.auto_grant_session = true;
         cfg.enable_remote_browse = true;
-        cfg.rdp_over_mesh = true;
         cfg.external_access_enabled = true;
         cfg.hive_enabled = true;
         cfg.vault_enabled = true;
@@ -4419,7 +4395,7 @@ mod tests {
 
         // Unprotected: the stored keys decide.
         assert!(cfg.exec_allowed() && cfg.remote_config_allowed() && cfg.auto_grant_allowed());
-        assert!(cfg.remote_browse_allowed() && cfg.rdp_over_mesh_allowed());
+        assert!(cfg.remote_browse_allowed());
         assert!(cfg.external_access_allowed() && cfg.hive_allowed() && cfg.vault_allowed());
         assert_eq!(cfg.relay_server_allowed(), Some(true));
         assert!(cfg.exit_node_allowed() && cfg.subnet_routes_allowed());
@@ -4436,7 +4412,7 @@ mod tests {
 
         cfg.protected = true;
         assert!(!cfg.exec_allowed() && !cfg.remote_config_allowed() && !cfg.auto_grant_allowed());
-        assert!(!cfg.remote_browse_allowed() && !cfg.rdp_over_mesh_allowed());
+        assert!(!cfg.remote_browse_allowed());
         assert!(!cfg.external_access_allowed() && !cfg.hive_allowed() && !cfg.vault_allowed());
         assert_eq!(cfg.relay_server_allowed(), Some(false));
         assert!(!cfg.exit_node_allowed() && !cfg.subnet_routes_allowed());
@@ -4458,6 +4434,23 @@ mod tests {
             toml::to_string(&stored).unwrap(),
             toml::to_string(&open).unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_config_toml_with_rdp_over_mesh_still_deserializes() {
+        let legacy_toml = r#"
+server_url = "https://meshharbor.example.invalid"
+agent_token = "tok"
+agent_id = "aid"
+tenant_id = "tid"
+machine_id = "mid"
+machine_name = "box"
+rdp_over_mesh = true
+"#;
+        let parsed: AgentConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.machine_name, "box");
+        let reserialized = toml::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("rdp_over_mesh"));
     }
 
     /// FR-127 — what a protected device still lets in is named: its admin SSH and an explicit

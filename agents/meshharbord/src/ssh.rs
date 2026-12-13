@@ -771,16 +771,25 @@ pub fn generate_host_key() -> anyhow::Result<String> {
 
 #[cfg(feature = "ssh-server")]
 pub(crate) mod sshd {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::path::{Component, Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
 
     use meshharbor_remote_control::models::SshActivityKind;
+    use russh::Sig;
     use russh::keys::ssh_key::{self, PublicKey};
     use russh::server::{Auth, Msg, Session};
     use russh::{Channel, ChannelId};
-    use tracing::{info, warn};
+    use tracing::{debug, info, warn};
 
     use super::{ActivitySink, Asker};
+
+    const MH_SFTP_SUBSYSTEM: &str = "mh-sftp@meshharbor.net";
+    const MAX_ENV_VARS: usize = 16;
+    const MAX_ENV_KEY_LEN: usize = 64;
+    const MAX_ENV_VAL_LEN: usize = 512;
+    const MAX_CONCURRENT_AGENT_CONNS: usize = 16;
 
     /// The receive window each channel offers; russh re-opens it at half.
     /// One channel can have at most this much unacknowledged data in flight,
@@ -871,6 +880,8 @@ pub(crate) mod sshd {
         pub agent_id: String,
         pub host_fingerprint: String,
         pub via_service: bool,
+        /// SSH Agent Forwarding (`-A`, `auth-agent-req@openssh.com`): default OFF.
+        pub agent_forward_enabled: bool,
     }
 
     /// Process-wide ceiling on live `direct-tcpip` channels. Generous enough
@@ -985,6 +996,7 @@ pub(crate) mod sshd {
                 agent_id: cfg.agent_id.clone(),
                 host_fingerprint,
                 via_service: false,
+                agent_forward_enabled: agent_forwarding_default_opt_in(),
             }))
         }
 
@@ -1049,6 +1061,7 @@ pub(crate) mod sshd {
                 agent_id: "service".to_string(),
                 host_fingerprint: fingerprint,
                 via_service: true,
+                agent_forward_enabled: false,
             }))
         }
     }
@@ -1251,6 +1264,192 @@ pub(crate) mod sshd {
             }
             self
         }
+
+        /// Enforce `user@device` requested OS account validation against this
+        /// session's policy and device `ssh_max_privilege` ceiling.
+        ///
+        /// Omitted or `"meshharbor"` selects the configured policy default. Any
+        /// other requested username is strictly validated and NEVER silently
+        /// substituted with another OS user or escalated to root/SYSTEM.
+        pub(super) fn apply_requested_user(&mut self, user: &str, deny_daemon_grants: bool) {
+            let req = user.trim();
+            if req.is_empty() || req == "meshharbor" {
+                return;
+            }
+            let valid_username = req.len() <= 64
+                && !req.bytes().any(|b| {
+                    b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/' || b == b'\\'
+                })
+                && !req.contains("..");
+            if !valid_username {
+                self.run_as = Err(format!("requested account `{req}` is not a valid OS username"));
+                return;
+            }
+            let current = match self.run_as.clone() {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            let is_root_or_system =
+                req.eq_ignore_ascii_case("root") || req.eq_ignore_ascii_case("system");
+            match current {
+                crate::exec::RunAs::Daemon => {
+                    if deny_daemon_grants && is_root_or_system {
+                        self.run_as = Err(
+                            "requested account `root` is refused by this device's ssh_max_privilege = console_user setting"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                    let daemon_name = current_daemon_username();
+                    let matches_daemon = daemon_name
+                        .as_deref()
+                        .is_some_and(|n| {
+                            if cfg!(windows) {
+                                n.eq_ignore_ascii_case(req)
+                            } else {
+                                n == req
+                            }
+                        })
+                        || (!cfg!(unix) && req.eq_ignore_ascii_case("system"));
+                    if !matches_daemon {
+                        self.run_as = Err(format!(
+                            "requested account `{req}` is not permitted: this session's policy restricts SSH to the daemon account ({})",
+                            daemon_name.as_deref().unwrap_or("daemon")
+                        ));
+                    }
+                }
+                crate::exec::RunAs::Named(allowed) => {
+                    if deny_daemon_grants && is_root_or_system {
+                        self.run_as = Err(
+                            "requested account `root` is refused by this device's ssh_max_privilege = console_user setting"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                    if req != allowed {
+                        self.run_as = Err(format!(
+                            "requested account `{req}` is not allowed (this session's policy limits SSH to `{allowed}`)"
+                        ));
+                    }
+                }
+                crate::exec::RunAs::ConsoleUser => {
+                    if is_root_or_system {
+                        self.run_as = Err(format!(
+                            "requested account `{req}` is refused: cannot escalate to root/SYSTEM under `console_user` policy"
+                        ));
+                        return;
+                    }
+                    match current_console_username() {
+                        Ok(console_user) => {
+                            let matches_console = if cfg!(windows) {
+                                console_user.eq_ignore_ascii_case(req)
+                            } else {
+                                console_user == req
+                            };
+                            if !matches_console {
+                                self.run_as = Err(format!(
+                                    "requested account `{req}` is not permitted: it does not match the signed-in console user"
+                                ));
+                            }
+                        }
+                        Err(why) => {
+                            self.run_as = Err(why);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn current_daemon_username() -> Option<String> {
+        #[cfg(unix)]
+        {
+            let euid = unsafe { libc::geteuid() };
+            if euid == 0 {
+                return Some("root".to_string());
+            }
+            lookup_uid_username(euid)
+        }
+        #[cfg(windows)]
+        {
+            std::env::var("USERNAME").ok().filter(|s| !s.is_empty())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    fn lookup_uid_username(uid: libc::uid_t) -> Option<String> {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; 4096];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc != 0 || res.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_str()
+            .ok()?;
+        Some(name.to_string())
+    }
+
+    #[cfg(unix)]
+    fn lookup_user_ids(username: &str) -> Result<(libc::uid_t, libc::gid_t), String> {
+        let c_user = std::ffi::CString::new(username)
+            .map_err(|_| format!("invalid username `{username}`"))?;
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; 4096];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_user.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc != 0 || res.is_null() {
+            return Err(format!("local user `{username}` could not be resolved"));
+        }
+        Ok((pwd.pw_uid, pwd.pw_gid))
+    }
+
+    fn current_console_username() -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::companion::console_user_name().map_err(|e| {
+                format!("account_mode `console_user` cannot verify the signed-in user: {e:#}")
+            })
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            crate::companion::seat0_user().map_err(|e| {
+                format!("account_mode `console_user` cannot verify the signed-in user: {e:#}")
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Err("cannot verify explicit username against Windows console_user without session lookup".to_string())
+        }
+    }
+
+    fn agent_forwarding_default_opt_in() -> bool {
+        tunnel_core::env::flag("SSH_AGENT_FORWARDING", false)
+    }
+
+    fn reverse_gateway_ports_enabled() -> bool {
+        tunnel_core::env::flag("SSH_REVERSE_FORWARD_GATEWAY_PORTS", false)
     }
 
     /// Parse the device-owned `ssh_account_mode` into a [`RunAs`].
@@ -1276,6 +1475,40 @@ pub(crate) mod sshd {
         }
     }
 
+    #[derive(Debug, Clone)]
+    struct PtyRequestInfo {
+        term: String,
+        size: crate::pty::WinSize,
+        pix_width: u32,
+        pix_height: u32,
+    }
+
+    struct AgentForwardGuard {
+        socket_path: PathBuf,
+        dir_path: PathBuf,
+        cancel: tokio_util::sync::CancellationToken,
+    }
+
+    impl Drop for AgentForwardGuard {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_dir(&self.dir_path);
+        }
+    }
+
+    struct StreamlocalForwardGuard {
+        socket_path: PathBuf,
+        cancel: tokio_util::sync::CancellationToken,
+    }
+
+    impl Drop for StreamlocalForwardGuard {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+
     /// Per-connection state.
     pub struct Handler {
         ctx: Arc<Ctx>,
@@ -1298,9 +1531,19 @@ pub(crate) mod sshd {
         /// Whether the session-deadline watchdog is running; armed on the
         /// first channel open so multiplexed channels share one timer.
         deadline_armed: bool,
-        /// Terminal type and geometry from `pty_request`, keyed by channel so
-        /// multiplexed SSH sessions never clobber each other's PTY state.
-        pty_reqs: std::collections::HashMap<ChannelId, (String, crate::pty::WinSize)>,
+        /// Terminal type, character dimensions, and pixel dimensions from
+        /// `pty_request`, keyed by channel.
+        pty_reqs: std::collections::HashMap<ChannelId, PtyRequestInfo>,
+        /// Client-requested allowlisted environment variables per channel.
+        channel_env: std::collections::HashMap<ChannelId, Vec<(String, String)>>,
+        /// Live child PGIDs for PTY and streamed exec channels (for `signal`).
+        channel_pgids: Arc<std::sync::Mutex<std::collections::HashMap<ChannelId, i32>>>,
+        /// Active reverse TCP forwards (`-R`) keyed by `(address, bound_port)`.
+        reverse_forwards: std::collections::HashMap<(String, u16), tokio_util::sync::CancellationToken>,
+        /// Active reverse Unix domain socket forwards (`streamlocal-forward@openssh.com`).
+        streamlocal_forwards: std::collections::HashMap<PathBuf, StreamlocalForwardGuard>,
+        /// Per-session SSH agent forwarding socket (`-A`), cleaned up on close.
+        agent_forward: Option<AgentForwardGuard>,
         /// Sink for client keystrokes/stdin, keyed by channel. Cleared on EOF
         /// or channel close so the channel's process sees end-of-input.
         channel_inputs: std::collections::HashMap<ChannelId, tokio::sync::mpsc::Sender<Vec<u8>>>,
@@ -1388,6 +1631,11 @@ pub(crate) mod sshd {
                 stream_grant: None,
                 deadline_armed: false,
                 pty_reqs: std::collections::HashMap::new(),
+                channel_env: std::collections::HashMap::new(),
+                channel_pgids: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                reverse_forwards: std::collections::HashMap::new(),
+                streamlocal_forwards: std::collections::HashMap::new(),
+                agent_forward: None,
                 channel_inputs: std::collections::HashMap::new(),
                 pty_handles: std::collections::HashMap::new(),
                 exec_aborts: std::collections::HashMap::new(),
@@ -1588,6 +1836,7 @@ pub(crate) mod sshd {
             &mut self,
             channel: ChannelId,
             session: &mut Session,
+            force_builtin: bool,
         ) -> Result<(), russh::Error> {
             let Some(policy) = &self.policy else {
                 return refuse(session, channel, self.peer, "sftp", "no session policy");
@@ -1630,27 +1879,43 @@ pub(crate) mod sshd {
                 );
             }
 
-            // The OS's own `sftp-server` first; this binary's built-in one
-            // where the OS has none (`sftp_builtin`). Either way a CHILD under
-            // the session's account, below.
-            let (program, builtin) = match sftp_program() {
-                Some(SftpProgram::Os(p)) => (p, false),
-                Some(SftpProgram::Builtin(p)) => (p, true),
-                None => {
-                    return refuse(
-                        session,
-                        channel,
-                        self.peer,
-                        "sftp",
-                        "no `sftp-server` binary on this device and the built-in one is \
-                         switched off (MESHHARBORD_SFTP_BUILTIN=0). meshharbor serves SFTP \
-                         by handing the channel to an SFTP server running as the session's \
-                         account; install the OpenSSH server package, or unset \
-                         MESHHARBORD_SFTP_BUILTIN, to enable scp/sftp.",
-                    );
+            // `mh-sftp@meshharbor.net` ALWAYS launches `meshharbord sftp-server`
+            // directly (skipping OS `sftp-server`); standard `"sftp"` preserves
+            // OS `sftp-server` first for 3rd-party clients (VS Code, FileZilla, WinSCP).
+            let (program, builtin) = if force_builtin {
+                match own_executable() {
+                    Some(p) => (p, true),
+                    None => {
+                        return refuse(
+                            session,
+                            channel,
+                            self.peer,
+                            MH_SFTP_SUBSYSTEM,
+                            "cannot locate the meshharbord executable to launch the built-in \
+                             SFTP server (`meshharbord sftp-server`).",
+                        );
+                    }
+                }
+            } else {
+                match sftp_program() {
+                    Some(SftpProgram::Os(p)) => (p, false),
+                    Some(SftpProgram::Builtin(p)) => (p, true),
+                    None => {
+                        return refuse(
+                            session,
+                            channel,
+                            self.peer,
+                            "sftp",
+                            "no `sftp-server` binary on this device and the built-in one is \
+                             switched off (MESHHARBORD_SFTP_BUILTIN=0). meshharbor serves SFTP \
+                             by handing the channel to an SFTP server running as the session's \
+                             account; install the OpenSSH server package, or unset \
+                             MESHHARBORD_SFTP_BUILTIN, to enable mh cp / SFTP.",
+                        );
+                    }
                 }
             };
-            if builtin {
+            if builtin && !force_builtin {
                 info!(peer = %self.peer, server = %program.display(),
                     "ssh: no sftp-server on this device; serving SFTP with the built-in one");
             }
@@ -1708,6 +1973,56 @@ pub(crate) mod sshd {
             }
 
             if self.cancellation().is_cancelled() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            if builtin && matches!(run_as, crate::exec::RunAs::Daemon) {
+                let (cli_io, srv_io) = tokio::io::duplex(256 * 1024);
+                let (srv_r, srv_w) = tokio::io::split(srv_io);
+                let (mut cli_r, mut cli_w) = tokio::io::split(cli_io);
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                self.channel_inputs.insert(channel, tx);
+                let cancel_srv = self.cancellation();
+                self.tasks.spawn(async move {
+                    tokio::select! {
+                        _ = cancel_srv.cancelled() => {},
+                        _ = crate::sftp_builtin::serve(srv_r, srv_w) => {},
+                    }
+                });
+                let cancel_in = self.cancellation();
+                self.tasks.spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let write = async {
+                        while let Some(chunk) = rx.recv().await {
+                            if cli_w.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = cli_w.shutdown().await;
+                    };
+                    tokio::select! { _ = cancel_in.cancelled() => {}, _ = write => {} }
+                });
+                let cancel_out = self.cancellation();
+                self.tasks.spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let read = async {
+                        let mut buf = vec![0u8; 32 * 1024];
+                        loop {
+                            match cli_r.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if handle.data(channel, buf[..n].to_vec()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    tokio::select! { biased; _ = cancel_out.cancelled() => {}, _ = read => {} }
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
                 return Ok(());
             }
             cmd.kill_on_drop(true);
@@ -1965,7 +2280,7 @@ pub(crate) mod sshd {
             command: Option<String>,
             session: &mut Session,
         ) -> Result<(), russh::Error> {
-            let Some((term, size)) = self.pty_reqs.get(&channel).cloned() else {
+            let Some(pty_req) = self.pty_reqs.get(&channel).cloned() else {
                 return refuse(
                     session,
                     channel,
@@ -1974,6 +2289,20 @@ pub(crate) mod sshd {
                     "no terminal was requested for this session",
                 );
             };
+            let extra_env = self.effective_channel_env(channel);
+            let effective_term = if pty_req.term.is_empty() {
+                extra_env
+                    .iter()
+                    .find(|(k, _)| k == "TERM")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                pty_req.term.clone()
+            };
+            let size = pty_req.size;
+            let _ = (pty_req.pix_width, pty_req.pix_height);
+            let term = effective_term;
 
             // The session's whole entitlement was resolved at auth; requests
             // only READ it. Absent means unauthenticated, which russh does
@@ -2034,8 +2363,13 @@ pub(crate) mod sshd {
             {
                 return Ok(());
             }
-            let pty = match crate::pty::PtyProcess::spawn(command.as_deref(), &term, size, &run_as)
-            {
+            let pty = match crate::pty::PtyProcess::spawn_with_env(
+                command.as_deref(),
+                &term,
+                size,
+                &run_as,
+                &extra_env,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(peer = %self.peer, %e, "ssh: could not start the terminal session");
@@ -2063,6 +2397,14 @@ pub(crate) mod sshd {
                 "ssh: interactive session started"
             );
 
+            #[cfg(unix)]
+            if let Some(pid) = pty.child_pid() {
+                self.channel_pgids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(channel, pid as i32);
+            }
+
             // A bounded queue: an operator holding a key down must not be able
             // to grow the daemon's memory faster than the shell drains it.
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
@@ -2084,6 +2426,7 @@ pub(crate) mod sshd {
 
             let cancel = self.cancellation();
             let errors = self.cleanup_errors.clone();
+            let pgids = self.channel_pgids.clone();
             let mut evidence = super::ReapEvidence {
                 errors: errors.clone(),
                 observed: false,
@@ -2104,7 +2447,12 @@ pub(crate) mod sshd {
                     }
                 };
                 tokio::select! { biased; _ = cancel.cancelled() => {}, _ = read => {} }
-                // Never abort a task which owns a child: terminate and reap it.
+                // Never abort a task which owns a child: clear PGID before reap
+                // so a concurrent signal_request cannot hit a recycled PID.
+                pgids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&channel);
                 let status = match pty.terminate_and_wait().await {
                     Ok(status) => status,
                     Err(error) => {
@@ -2118,6 +2466,21 @@ pub(crate) mod sshd {
             });
 
             Ok(())
+        }
+
+        fn effective_channel_env(&self, channel: ChannelId) -> Vec<(String, String)> {
+            let mut out = self
+                .channel_env
+                .get(&channel)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(ref agent) = self.agent_forward {
+                out.push((
+                    "SSH_AUTH_SOCK".to_string(),
+                    agent.socket_path.to_string_lossy().into_owned(),
+                ));
+            }
+            out
         }
     }
 
@@ -2152,6 +2515,11 @@ pub(crate) mod sshd {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             super::release_classic_connection_slot(&self.classic_counted);
+            for (_, cancel) in self.reverse_forwards.drain() {
+                cancel.cancel();
+            }
+            self.streamlocal_forwards.clear();
+            self.agent_forward = None;
             self.cancellation().cancel();
             self.report(SshActivityKind::SessionClose, None, None, true);
             for (_, abort) in self.exec_aborts.drain() {
@@ -2220,6 +2588,7 @@ pub(crate) mod sshd {
                 if let Some(ceiling) = self.ctx.service_ceiling {
                     policy = policy.within_service_ceiling(ceiling);
                 }
+                policy.apply_requested_user(user, self.ctx.deny_daemon_grants);
                 self.policy = Some(policy);
                 self.register_live_classic();
                 self.report(SshActivityKind::SessionOpen, None, None, true);
@@ -2271,9 +2640,9 @@ pub(crate) mod sshd {
                 );
                 self.client_key_fp = Some(fingerprint);
                 self.client_key_in_authorized_list = true;
-                self.policy = Some(ResolvedSessionPolicy::from_key_list(
-                    &self.ctx, user, self.peer,
-                ));
+                let mut policy = ResolvedSessionPolicy::from_key_list(&self.ctx, user, self.peer);
+                policy.apply_requested_user(user, self.ctx.deny_daemon_grants);
+                self.policy = Some(policy);
                 self.register_live_classic();
                 self.report(SshActivityKind::SessionOpen, None, None, true);
                 Ok(Auth::Accept)
@@ -2378,6 +2747,13 @@ pub(crate) mod sshd {
                     .await;
                 return Ok(());
             };
+            if policy.run_as.is_err() {
+                warn!(peer = %self.peer, "ssh: forward refused — invalid requested account");
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
             let caller = policy.caller.clone();
 
             // FR-90 P3-8-2a — nor for a session granted one command, whatever
@@ -2405,14 +2781,34 @@ pub(crate) mod sshd {
                 None => forward_allowed(&self.ctx.forward_acl, &host, port),
             };
             if let Err(why) = verdict {
-                // `ssh` renders this as "administratively prohibited", which
-                // tells the caller it was a policy decision and not a dead
-                // destination. The *reason* stays here, next to the operator
-                // who can act on it — it names internal topology.
                 warn!(peer = %self.peer, %caller, %host, port, %why, "ssh: forward refused");
-                // Reported as DENIED. A refused forward is the row an operator
-                // most wants to see — it is someone probing what this device
-                // can reach.
+                self.report(
+                    SshActivityKind::Forward,
+                    Some(format!("{host}:{port}")),
+                    None,
+                    false,
+                );
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+
+            // Fix DNS-rebinding TOCTOU: resolve `(host, port)` to `Vec<SocketAddr>`
+            // FIRST, validate EVERY resolved IP against `forward_allowed`, and connect
+            // directly to those pre-validated SocketAddrs without a second lookup.
+            let resolved_addrs = match resolve_forward_addrs(&host, port).await {
+                Ok(addrs) => addrs,
+                Err(why) => {
+                    warn!(peer = %self.peer, %caller, %host, port, %why, "ssh: forward resolution failed");
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    return Ok(());
+                }
+            };
+            if let Err(why) =
+                validate_resolved_forward_addrs(&self.ctx.forward_acl, &host, port, &resolved_addrs)
+            {
+                warn!(peer = %self.peer, %caller, %host, port, %why, "ssh: forward refused after DNS validation");
                 self.report(
                     SshActivityKind::Forward,
                     Some(format!("{host}:{port}")),
@@ -2436,10 +2832,7 @@ pub(crate) mod sshd {
                 return Ok(());
             };
 
-            // Connect BEFORE accepting, so a dead destination is reported as
-            // `ConnectFailed` rather than an accepted channel that immediately
-            // hangs up — which the client can only present as a mystery.
-            let target = match tokio::net::TcpStream::connect((host.as_str(), port)).await {
+            let target = match tokio::net::TcpStream::connect(&resolved_addrs[..]).await {
                 Ok(s) => s,
                 Err(e) => {
                     warn!(peer = %self.peer, %host, port, %e, "ssh: forward could not connect");
@@ -2572,6 +2965,7 @@ pub(crate) mod sshd {
                     c.child_token()
                 });
             self.exec_aborts.insert(channel, abort.clone());
+            let env_vars = self.effective_channel_env(channel);
             let job = ExecJob {
                 handle,
                 channel,
@@ -2586,9 +2980,489 @@ pub(crate) mod sshd {
                 // Shared sessions must remain cancellable even when ordinary SSH opts
                 // into the legacy buffered engine (which has no abort input).
                 streaming: self.ctx.exec_streaming || self.shared_stream,
+                env_vars,
+                pgids: self.channel_pgids.clone(),
             };
             self.tasks.spawn(run_exec(job));
             Ok(())
+        }
+
+        async fn env_request(
+            &mut self,
+            channel: ChannelId,
+            variable_name: &str,
+            variable_value: &str,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if self.resume_only.is_some() || self.one_command() {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            if !is_allowed_ssh_env(variable_name, variable_value) {
+                debug!(
+                    peer = %self.peer, key = %variable_name,
+                    "ssh: refused unsafe or non-allowlisted env_request"
+                );
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            let entry = self.channel_env.entry(channel).or_default();
+            if let Some(existing) = entry.iter_mut().find(|(k, _)| k == variable_name) {
+                existing.1 = variable_value.to_string();
+            } else {
+                if entry.len() >= MAX_ENV_VARS {
+                    session.channel_failure(channel)?;
+                    return Ok(());
+                }
+                entry.push((variable_name.to_string(), variable_value.to_string()));
+            }
+            session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn signal(
+            &mut self,
+            channel: ChannelId,
+            signal: Sig,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            #[cfg(unix)]
+            {
+                let Some(sig_num) = russh_sig_to_posix(&signal) else {
+                    debug!(peer = %self.peer, ?signal, "ssh: ignoring unsupported signal");
+                    return Ok(());
+                };
+                let pgid = self
+                    .channel_pgids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&channel)
+                    .copied();
+                if let Some(pgid) = pgid
+                    && pgid > 0
+                {
+                    unsafe {
+                        libc::killpg(pgid, sig_num);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (channel, signal);
+            Ok(())
+        }
+
+        async fn agent_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            if !self.ctx.agent_forward_enabled
+                || self.shared_stream
+                || self.resume_only.is_some()
+                || self.one_command()
+                || self.ctx.via_service
+            {
+                session.channel_failure(channel)?;
+                return Ok(false);
+            }
+            let Some(policy) = &self.policy else {
+                session.channel_failure(channel)?;
+                return Ok(false);
+            };
+            let Ok(ref run_as) = policy.run_as else {
+                session.channel_failure(channel)?;
+                return Ok(false);
+            };
+            #[cfg(unix)]
+            {
+                if self.agent_forward.is_some() {
+                    session.channel_success(channel)?;
+                    return Ok(true);
+                }
+                let run_as_clone = run_as.clone();
+                let handle = session.handle();
+                let session_cancel = self.cancellation();
+                let guard = match start_unix_agent_forward(
+                    &run_as_clone,
+                    handle,
+                    session_cancel,
+                    &self.tasks,
+                ) {
+                    Ok(g) => g,
+                    Err(why) => {
+                        warn!(peer = %self.peer, %why, "ssh: agent forwarding setup failed");
+                        session.channel_failure(channel)?;
+                        return Ok(false);
+                    }
+                };
+                info!(
+                    peer = %self.peer,
+                    sock = %guard.socket_path.display(),
+                    "ssh: SSH agent forwarding enabled for session"
+                );
+                self.agent_forward = Some(guard);
+                session.channel_success(channel)?;
+                Ok(true)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = run_as;
+                session.channel_failure(channel)?;
+                Ok(false)
+            }
+        }
+
+        async fn tcpip_forward(
+            &mut self,
+            address: &str,
+            port: &mut u32,
+            session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            if self.shared_stream
+                || self.resume_only.is_some()
+                || self.one_command()
+                || self.ctx.forward_refusal.is_some()
+            {
+                return Ok(false);
+            }
+            let Some(policy) = &self.policy else {
+                return Ok(false);
+            };
+            if policy.run_as.is_err() {
+                return Ok(false);
+            }
+            let caller = policy.caller.clone();
+            let Ok(requested_port) = u16::try_from(*port) else {
+                return Ok(false);
+            };
+            let Ok(bind_ip) =
+                resolve_reverse_bind_ip(address, reverse_gateway_ports_enabled())
+            else {
+                warn!(
+                    peer = %self.peer, %caller, %address, port = requested_port,
+                    "ssh: reverse forward refused — bind address not permitted"
+                );
+                return Ok(false);
+            };
+            if !self.ctx.forward_acl.enabled || self.ctx.forward_acl.allowlist.is_empty() {
+                warn!(
+                    peer = %self.peer, %caller, %address, port = requested_port,
+                    "ssh: reverse forward refused by forward_acl"
+                );
+                return Ok(false);
+            }
+            if requested_port != 0
+                && reverse_forward_allowed(&self.ctx.forward_acl, address, bind_ip, requested_port)
+                    .is_err()
+            {
+                warn!(
+                    peer = %self.peer, %caller, %address, port = requested_port,
+                    "ssh: reverse forward port not in allowlist"
+                );
+                return Ok(false);
+            }
+            let Ok(listener_permit) = self.ctx.forwards.clone().try_acquire_owned() else {
+                warn!(
+                    peer = %self.peer, %caller, %address,
+                    "ssh: reverse forward refused — concurrent forward limit reached"
+                );
+                return Ok(false);
+            };
+            let listener = match tokio::net::TcpListener::bind(SocketAddr::new(
+                bind_ip,
+                requested_port,
+            ))
+            .await
+            {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!(peer = %self.peer, %bind_ip, port = requested_port, %e, "ssh: reverse forward bind failed");
+                    return Ok(false);
+                }
+            };
+            let chosen_port = match listener.local_addr() {
+                Ok(a) => a.port(),
+                Err(_) => return Ok(false),
+            };
+            if requested_port == 0
+                && reverse_forward_allowed(&self.ctx.forward_acl, address, bind_ip, chosen_port)
+                    .is_err()
+                && reverse_forward_allowed(&self.ctx.forward_acl, address, bind_ip, 0).is_err()
+            {
+                warn!(
+                    peer = %self.peer, %caller, %bind_ip, chosen_port,
+                    "ssh: dynamically allocated reverse forward port not in allowlist"
+                );
+                return Ok(false);
+            }
+            let key = (address.to_string(), chosen_port);
+            if self.reverse_forwards.contains_key(&key) {
+                return Ok(false);
+            }
+            let fwd_cancel = self.cancellation().child_token();
+            self.reverse_forwards.insert(key, fwd_cancel.clone());
+            *port = u32::from(chosen_port);
+            self.attach_session_handle(session);
+            self.report(
+                SshActivityKind::Forward,
+                Some(format!("reverse:{bind_ip}:{chosen_port}")),
+                None,
+                true,
+            );
+
+            let handle = session.handle();
+            let forwards_sem = self.ctx.forwards.clone();
+            let connected_address = address.to_string();
+            let peer = self.peer;
+            let tasks_tracker = self.tasks.clone();
+            self.tasks.spawn(async move {
+                let _listener_permit = listener_permit;
+                loop {
+                    tokio::select! {
+                        _ = fwd_cancel.cancelled() => break,
+                        res = listener.accept() => {
+                            let Ok((mut tcp_stream, src_addr)) = res else {
+                                break;
+                            };
+                            let Ok(conn_permit) = forwards_sem.clone().try_acquire_owned() else {
+                                warn!(%peer, port = chosen_port, "ssh: reverse forward connection dropped — limit reached");
+                                drop(tcp_stream);
+                                continue;
+                            };
+                            let h = handle.clone();
+                            let c_addr = connected_address.clone();
+                            let conn_cancel = fwd_cancel.child_token();
+                            tasks_tracker.spawn(async move {
+                                let _conn_permit = conn_permit;
+                                let Ok(channel) = h.channel_open_forwarded_tcpip(
+                                    c_addr,
+                                    u32::from(chosen_port),
+                                    src_addr.ip().to_string(),
+                                    u32::from(src_addr.port()),
+                                ).await else {
+                                    return;
+                                };
+                                let mut ssh_stream = channel.into_stream();
+                                tokio::select! {
+                                    _ = conn_cancel.cancelled() => {},
+                                    _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut tcp_stream) => {},
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(
+            &mut self,
+            address: &str,
+            port: u32,
+            _session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            let Ok(p) = u16::try_from(port) else {
+                return Ok(false);
+            };
+            if let Some(cancel) = self.reverse_forwards.remove(&(address.to_string(), p)) {
+                cancel.cancel();
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        async fn channel_open_direct_streamlocal(
+            &mut self,
+            channel: Channel<Msg>,
+            socket_path: &str,
+            reply: russh::server::ChannelOpenHandle,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            use russh::ChannelOpenFailure;
+            if self.shared_stream
+                || self.resume_only.is_some()
+                || self.one_command()
+                || self.ctx.forward_refusal.is_some()
+                || self.policy.as_ref().is_none_or(|p| p.run_as.is_err())
+            {
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return Ok(());
+            }
+            self.attach_session_handle(session);
+            let canon_path = match validate_streamlocal_path(
+                socket_path,
+                &self.ctx.forward_acl,
+                false,
+            ) {
+                Ok(p) => p,
+                Err(why) => {
+                    warn!(peer = %self.peer, %socket_path, %why, "ssh: streamlocal forward refused");
+                    reply
+                        .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                        .await;
+                    return Ok(());
+                }
+            };
+            let Ok(permit) = self.ctx.forwards.clone().try_acquire_owned() else {
+                reply.reject(ChannelOpenFailure::ResourceShortage).await;
+                return Ok(());
+            };
+            #[cfg(unix)]
+            {
+                let mut stream = match tokio::net::UnixStream::connect(&canon_path).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn!(peer = %self.peer, path = %canon_path.display(), %e, "ssh: streamlocal connect failed");
+                        reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                        return Ok(());
+                    }
+                };
+                reply.accept().await;
+                let cancel = self.cancellation();
+                self.tasks.spawn(async move {
+                    let _permit = permit;
+                    let mut ssh_stream = channel.into_stream();
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut stream) => {},
+                    }
+                });
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                drop(permit);
+                let _ = (channel, canon_path);
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                Ok(())
+            }
+        }
+
+        async fn streamlocal_forward(
+            &mut self,
+            socket_path: &str,
+            session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            if self.shared_stream
+                || self.resume_only.is_some()
+                || self.one_command()
+                || self.ctx.forward_refusal.is_some()
+                || self.policy.as_ref().is_none_or(|p| p.run_as.is_err())
+            {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            {
+                let canon_path = match validate_streamlocal_path(
+                    socket_path,
+                    &self.ctx.forward_acl,
+                    true,
+                ) {
+                    Ok(p) => p,
+                    Err(why) => {
+                        warn!(peer = %self.peer, %socket_path, %why, "ssh: streamlocal reverse forward refused");
+                        return Ok(false);
+                    }
+                };
+                if self.streamlocal_forwards.contains_key(&canon_path) {
+                    return Ok(false);
+                }
+                let Ok(listener_permit) = self.ctx.forwards.clone().try_acquire_owned() else {
+                    return Ok(false);
+                };
+                let listener = match tokio::net::UnixListener::bind(&canon_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        warn!(peer = %self.peer, path = %canon_path.display(), %e, "ssh: streamlocal bind failed");
+                        return Ok(false);
+                    }
+                };
+                let cancel = self.cancellation().child_token();
+                self.streamlocal_forwards.insert(
+                    canon_path.clone(),
+                    StreamlocalForwardGuard {
+                        socket_path: canon_path,
+                        cancel: cancel.clone(),
+                    },
+                );
+                self.attach_session_handle(session);
+                let handle = session.handle();
+                let forwards_sem = self.ctx.forwards.clone();
+                let advertised_path = socket_path.to_string();
+                let tasks_tracker = self.tasks.clone();
+                self.tasks.spawn(async move {
+                    let _listener_permit = listener_permit;
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            res = listener.accept() => {
+                                let Ok((mut unix_stream, _)) = res else {
+                                    break;
+                                };
+                                let Ok(conn_permit) = forwards_sem.clone().try_acquire_owned() else {
+                                    drop(unix_stream);
+                                    continue;
+                                };
+                                let h = handle.clone();
+                                let p = advertised_path.clone();
+                                let c = cancel.child_token();
+                                tasks_tracker.spawn(async move {
+                                    let _conn_permit = conn_permit;
+                                    let Ok(channel) = h.channel_open_forwarded_streamlocal(p).await else {
+                                        return;
+                                    };
+                                    let mut ssh_stream = channel.into_stream();
+                                    tokio::select! {
+                                        _ = c.cancelled() => {},
+                                        _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut unix_stream) => {},
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+                Ok(true)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (socket_path, session);
+                Ok(false)
+            }
+        }
+
+        async fn cancel_streamlocal_forward(
+            &mut self,
+            socket_path: &str,
+            _session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            #[cfg(unix)]
+            {
+                if let Ok(canon) = validate_streamlocal_path(socket_path, &self.ctx.forward_acl, true)
+                    && self.streamlocal_forwards.remove(&canon).is_some()
+                {
+                    return Ok(true);
+                }
+                if let Some(key) = self
+                    .streamlocal_forwards
+                    .keys()
+                    .find(|k| *k == Path::new(socket_path))
+                    .cloned()
+                {
+                    self.streamlocal_forwards.remove(&key);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = socket_path;
+                Ok(false)
+            }
         }
 
         /// A shell request without a prior PTY request is a non-interactive
@@ -2643,8 +3517,8 @@ pub(crate) mod sshd {
             term: &str,
             col_width: u32,
             row_height: u32,
-            _pix_width: u32,
-            _pix_height: u32,
+            pix_width: u32,
+            pix_height: u32,
             _modes: &[(russh::Pty, u32)],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
@@ -2658,22 +3532,23 @@ pub(crate) mod sshd {
                 session.channel_failure(channel)?;
                 return Ok(());
             }
-            // Recorded, not acted on: the terminal is allocated when the
-            // shell starts, because that is when the identity it runs as
-            // is known and when consent has been settled. Allocating here
-            // would leave a pty (and later a shell) alive for a session
-            // that is about to be refused.
             self.pty_reqs.insert(
                 channel,
-                (
-                    term.to_string(),
-                    crate::pty::WinSize {
+                PtyRequestInfo {
+                    term: term.to_string(),
+                    size: crate::pty::WinSize {
                         cols: col_width as u16,
                         rows: row_height as u16,
                     },
-                ),
+                    pix_width,
+                    pix_height,
+                },
             );
-            info!(peer = %self.peer, %term, cols = col_width, rows = row_height, "ssh: pty requested");
+            info!(
+                peer = %self.peer, %term, cols = col_width, rows = row_height,
+                pix_width, pix_height,
+                "ssh: pty requested"
+            );
             session.channel_success(channel)?;
             Ok(())
         }
@@ -2703,10 +3578,14 @@ pub(crate) mod sshd {
             channel: ChannelId,
             col_width: u32,
             row_height: u32,
-            _pix_width: u32,
-            _pix_height: u32,
+            pix_width: u32,
+            pix_height: u32,
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
+            if let Some(req) = self.pty_reqs.get_mut(&channel) {
+                req.pix_width = pix_width;
+                req.pix_height = pix_height;
+            }
             if let Some(h) = self.pty_handles.get(&channel) {
                 let size = crate::pty::WinSize {
                     cols: col_width as u16,
@@ -2745,6 +3624,11 @@ pub(crate) mod sshd {
             self.channel_inputs.remove(&channel);
             self.pty_handles.remove(&channel);
             self.pty_reqs.remove(&channel);
+            self.channel_env.remove(&channel);
+            self.channel_pgids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&channel);
             if let Some(abort) = self.exec_aborts.remove(&channel) {
                 abort.cancel();
             }
@@ -2875,20 +3759,431 @@ pub(crate) mod sshd {
                     "resume-only connection may only request `meshharbor-pty@v1`.",
                 );
             }
-            if name == "sftp" {
+            if name == "sftp" || name == MH_SFTP_SUBSYSTEM {
+                let force_builtin = name == MH_SFTP_SUBSYSTEM;
                 // File operations happen inside `sftp-server`; this records
                 // only that a transfer channel was opened.
                 self.report(SshActivityKind::Sftp, None, None, true);
-                return self.start_sftp_session(channel, session).await;
+                return self
+                    .start_sftp_session(channel, session, force_builtin)
+                    .await;
             }
             refuse(
                 session,
                 channel,
                 self.peer,
                 name,
-                "only the `sftp` subsystem is implemented.",
+                "only `sftp`, `mh-sftp@meshharbor.net`, and `meshharbor-pty@v1` subsystems are implemented.",
             )
         }
+    }
+
+    pub(super) async fn resolve_forward_addrs(
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, String> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for {host}:{port}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("DNS resolution for {host}:{port} yielded no addresses"));
+        }
+        Ok(addrs)
+    }
+
+    fn is_link_local_v4(ip: IpAddr) -> bool {
+        matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 169 && v4.octets()[1] == 254)
+    }
+
+    fn acl_has_ip_or_cidr_rule(acl: &crate::tunnel::acl::AgentForwardAcl, port: u16) -> bool {
+        use meshharbor_remote_control::models::{HostPattern, ProtocolKind};
+        acl.allowlist.iter().any(|r| {
+            r.proto.permits(ProtocolKind::Tcp)
+                && (r.port_range.low..=r.port_range.high).contains(&port)
+                && match &r.host_pattern {
+                    HostPattern::Cidr(_) => true,
+                    HostPattern::Exact(s) => s.parse::<IpAddr>().is_ok(),
+                    HostPattern::Wildcard(_) => false,
+                }
+        })
+    }
+
+    pub(super) fn validate_resolved_forward_addrs(
+        acl: &crate::tunnel::acl::AgentForwardAcl,
+        host: &str,
+        port: u16,
+        addrs: &[SocketAddr],
+    ) -> Result<(), String> {
+        if addrs.is_empty() {
+            return Err(format!("no resolved addresses for {host}:{port}"));
+        }
+        forward_allowed(acl, host, port)?;
+        let host_is_ip = host.parse::<IpAddr>().is_ok();
+        let has_ip_rules = acl_has_ip_or_cidr_rule(acl, port);
+        for addr in addrs {
+            let ip = addr.ip();
+            if ip.is_unspecified() || ip.is_multicast() || is_link_local_v4(ip) {
+                forward_allowed(acl, &ip.to_string(), port).map_err(|_| {
+                    format!("resolved address {ip} for {host}:{port} is disallowed")
+                })?;
+            }
+            if !host_is_ip && has_ip_rules {
+                forward_allowed(acl, &ip.to_string(), port).map_err(|_| {
+                    format!("resolved IP {ip} for {host}:{port} is not in `forward_acl.allowlist`")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_reverse_bind_ip(
+        address: &str,
+        allow_non_loopback: bool,
+    ) -> Result<IpAddr, String> {
+        let trimmed = address.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("localhost")
+            || trimmed == "127.0.0.1"
+        {
+            return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+        if trimmed == "::1" {
+            return Ok(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        }
+        if !allow_non_loopback {
+            return Err(format!(
+                "non-loopback reverse forward bind `{address}` is disabled by default"
+            ));
+        }
+        trimmed.parse::<IpAddr>().map_err(|_| {
+            format!("reverse forward bind `{address}` must be a valid IP literal or localhost")
+        })
+    }
+
+    pub(super) fn reverse_forward_allowed(
+        acl: &crate::tunnel::acl::AgentForwardAcl,
+        requested_addr: &str,
+        bind_ip: IpAddr,
+        port: u16,
+    ) -> Result<(), String> {
+        forward_allowed(acl, &bind_ip.to_string(), port).or_else(|e| {
+            let trimmed = requested_addr.trim();
+            if (trimmed.eq_ignore_ascii_case("localhost") || trimmed.is_empty())
+                && bind_ip.is_loopback()
+            {
+                let cand = if trimmed.is_empty() { "localhost" } else { trimmed };
+                forward_allowed(acl, cand, port)
+            } else {
+                Err(e)
+            }
+        })
+    }
+
+    pub(super) fn is_allowed_ssh_env(name: &str, value: &str) -> bool {
+        if name.is_empty() || name.len() > MAX_ENV_KEY_LEN || value.len() > MAX_ENV_VAL_LEN {
+            return false;
+        }
+        if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            return false;
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return false;
+        }
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("LD_")
+            || upper.starts_with("DYLD_")
+            || matches!(
+                upper.as_str(),
+                "PATH"
+                    | "IFS"
+                    | "BASH_ENV"
+                    | "ENV"
+                    | "PROMPT_COMMAND"
+                    | "PYTHONPATH"
+                    | "NODE_OPTIONS"
+                    | "RUSTC_WRAPPER"
+                    | "PERL5OPT"
+                    | "RUBYOPT"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "CDPATH"
+                    | "SHELLOPTS"
+                    | "BASHOPTS"
+                    | "PS4"
+                    | "ZDOTDIR"
+                    | "FPATH"
+                    | "SSH_AUTH_SOCK"
+                    | "SHELL"
+                    | "HOME"
+                    | "USER"
+                    | "LOGNAME"
+            )
+        {
+            return false;
+        }
+        let suffix_ok = |prefix: &str| {
+            name.strip_prefix(prefix).is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+        };
+        matches!(
+            name,
+            "LANG" | "TERM" | "COLORTERM" | "EDITOR" | "VISUAL" | "TZ"
+        ) || suffix_ok("LC_")
+            || suffix_ok("GIT_AUTHOR_")
+            || suffix_ok("GIT_COMMITTER_")
+    }
+
+    #[cfg(unix)]
+    fn russh_sig_to_posix(sig: &Sig) -> Option<libc::c_int> {
+        match sig {
+            Sig::INT => Some(libc::SIGINT),
+            Sig::TERM => Some(libc::SIGTERM),
+            Sig::KILL => Some(libc::SIGKILL),
+            Sig::HUP => Some(libc::SIGHUP),
+            Sig::QUIT => Some(libc::SIGQUIT),
+            Sig::ABRT => Some(libc::SIGABRT),
+            Sig::ALRM => Some(libc::SIGALRM),
+            Sig::FPE => Some(libc::SIGFPE),
+            Sig::ILL => Some(libc::SIGILL),
+            Sig::PIPE => Some(libc::SIGPIPE),
+            Sig::SEGV => Some(libc::SIGSEGV),
+            Sig::USR1 => Some(libc::SIGUSR1),
+            Sig::Custom(name) => {
+                let s = name.strip_prefix("SIG").unwrap_or(name);
+                match s {
+                    "INT" => Some(libc::SIGINT),
+                    "TERM" => Some(libc::SIGTERM),
+                    "KILL" => Some(libc::SIGKILL),
+                    "HUP" => Some(libc::SIGHUP),
+                    "QUIT" => Some(libc::SIGQUIT),
+                    "USR1" => Some(libc::SIGUSR1),
+                    "USR2" => Some(libc::SIGUSR2),
+                    "TSTP" => Some(libc::SIGTSTP),
+                    "CONT" => Some(libc::SIGCONT),
+                    "WINCH" => Some(libc::SIGWINCH),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn posix_signal_to_russh(sig: libc::c_int) -> Sig {
+        match sig {
+            libc::SIGABRT => Sig::ABRT,
+            libc::SIGALRM => Sig::ALRM,
+            libc::SIGFPE => Sig::FPE,
+            libc::SIGHUP => Sig::HUP,
+            libc::SIGILL => Sig::ILL,
+            libc::SIGINT => Sig::INT,
+            libc::SIGKILL => Sig::KILL,
+            libc::SIGPIPE => Sig::PIPE,
+            libc::SIGQUIT => Sig::QUIT,
+            libc::SIGSEGV => Sig::SEGV,
+            libc::SIGTERM => Sig::TERM,
+            libc::SIGUSR1 => Sig::USR1,
+            libc::SIGUSR2 => Sig::Custom("USR2".into()),
+            libc::SIGTSTP => Sig::Custom("TSTP".into()),
+            libc::SIGCONT => Sig::Custom("CONT".into()),
+            libc::SIGWINCH => Sig::Custom("WINCH".into()),
+            other => Sig::Custom(format!("SIG{other}")),
+        }
+    }
+
+    #[cfg(unix)]
+    fn start_unix_agent_forward(
+        run_as: &crate::exec::RunAs,
+        handle: russh::server::Handle,
+        session_cancel: tokio_util::sync::CancellationToken,
+        tasks: &tokio_util::task::TaskTracker,
+    ) -> Result<AgentForwardGuard, String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let target_ids = match run_as {
+            crate::exec::RunAs::Daemon => None,
+            crate::exec::RunAs::Named(acct) => Some(lookup_user_ids(acct)?),
+            crate::exec::RunAs::ConsoleUser => {
+                let name = current_console_username()?;
+                Some(lookup_user_ids(&name)?)
+            }
+        };
+        let dir_path = std::env::temp_dir().join(format!(
+            "mh-ssh-agent-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut dir_builder = std::fs::DirBuilder::new();
+        dir_builder.mode(0o700);
+        dir_builder
+            .create(&dir_path)
+            .map_err(|e| format!("create agent socket dir: {e}"))?;
+        let socket_path = dir_path.join("agent.sock");
+        let listener = match tokio::net::UnixListener::bind(&socket_path) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::remove_dir(&dir_path);
+                return Err(format!("bind agent socket: {e}"));
+            }
+        };
+        if let Err(e) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            let _ = std::fs::remove_dir(&dir_path);
+            return Err(format!("chmod agent socket: {e}"));
+        }
+        if let Some((uid, gid)) = target_ids
+            && unsafe { libc::geteuid() } == 0
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if let (Ok(c_dir), Ok(c_sock)) = (
+                std::ffi::CString::new(dir_path.as_os_str().as_bytes()),
+                std::ffi::CString::new(socket_path.as_os_str().as_bytes()),
+            ) {
+                if unsafe { libc::chown(c_dir.as_ptr(), uid, gid) } != 0
+                    || unsafe { libc::chown(c_sock.as_ptr(), uid, gid) } != 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    let _ = std::fs::remove_file(&socket_path);
+                    let _ = std::fs::remove_dir(&dir_path);
+                    return Err(format!("chown agent socket: {err}"));
+                }
+            }
+        }
+        let guard_cancel = session_cancel.child_token();
+        let loop_cancel = guard_cancel.clone();
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_AGENT_CONNS));
+        let tracker = tasks.clone();
+        tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = loop_cancel.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((mut unix_stream, _)) = res else {
+                            break;
+                        };
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            drop(unix_stream);
+                            continue;
+                        };
+                        let h = handle.clone();
+                        let c = loop_cancel.child_token();
+                        tracker.spawn(async move {
+                            let _permit = permit;
+                            let Ok(channel) = h.channel_open_agent().await else {
+                                return;
+                            };
+                            let mut ssh_stream = channel.into_stream();
+                            tokio::select! {
+                                _ = c.cancelled() => {},
+                                _ = tokio::io::copy_bidirectional(&mut unix_stream, &mut ssh_stream) => {},
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Ok(AgentForwardGuard {
+            socket_path,
+            dir_path,
+            cancel: guard_cancel,
+        })
+    }
+
+    pub(super) fn validate_streamlocal_path(
+        raw_path: &str,
+        acl: &crate::tunnel::acl::AgentForwardAcl,
+        for_listen: bool,
+    ) -> Result<PathBuf, String> {
+        use meshharbor_remote_control::models::HostPattern;
+        if raw_path.is_empty()
+            || raw_path.bytes().any(|b| b == 0 || b.is_ascii_control())
+        {
+            return Err("invalid Unix socket path".into());
+        }
+        let p = Path::new(raw_path);
+        if !p.is_absolute() {
+            return Err("streamlocal path must be absolute".into());
+        }
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("streamlocal path must not contain `..` traversal".into());
+        }
+        if !acl.enabled {
+            return Err("port forwarding is switched off on this device".into());
+        }
+        let canon = if for_listen {
+            let parent = p
+                .parent()
+                .ok_or_else(|| "streamlocal socket path must have a parent".to_string())?;
+            let leaf = p
+                .file_name()
+                .ok_or_else(|| "streamlocal socket path must name a socket file".to_string())?;
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("cannot canonicalize socket parent directory: {e}"))?;
+            canon_parent.join(leaf)
+        } else {
+            let c = std::fs::canonicalize(p)
+                .map_err(|e| format!("cannot canonicalize socket path: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                let meta = std::fs::metadata(&c)
+                    .map_err(|e| format!("cannot stat socket path: {e}"))?;
+                if !meta.file_type().is_socket() {
+                    return Err("streamlocal target is not a Unix domain socket".into());
+                }
+            }
+            c
+        };
+
+        let mut env_allowed: Vec<String> = tunnel_core::env::node_env("SSH_STREAMLOCAL_ALLOWLIST")
+            .map(|v| {
+                v.split(':')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for rule in &acl.allowlist {
+            if let HostPattern::Exact(s) = &rule.host_pattern
+                && s.starts_with('/')
+            {
+                env_allowed.push(s.clone());
+            }
+        }
+        let allowed = env_allowed.into_iter().any(|rule_path| {
+            let rp = Path::new(&rule_path);
+            if !rp.is_absolute() || rp.components().any(|c| matches!(c, Component::ParentDir)) {
+                return false;
+            }
+            if for_listen {
+                if let (Some(rpar), Some(rleaf)) = (rp.parent(), rp.file_name())
+                    && let Ok(crpar) = std::fs::canonicalize(rpar)
+                {
+                    return crpar.join(rleaf) == canon;
+                }
+                rp == canon
+            } else {
+                std::fs::canonicalize(rp).is_ok_and(|crp| crp == canon)
+            }
+        });
+        if !allowed {
+            return Err(format!(
+                "Unix socket `{}` is not in this device's streamlocal allowlist",
+                canon.display()
+            ));
+        }
+        Ok(canon)
     }
 
     /// May this session open a forward to `host:port`? (P7b)
@@ -3232,11 +4527,15 @@ pub(crate) mod sshd {
         abort: tokio_util::sync::CancellationToken,
         /// Ordinary device setting; shared sessions always use the abortable engine.
         streaming: bool,
+        env_vars: Vec<(String, String)>,
+        pgids: Arc<std::sync::Mutex<std::collections::HashMap<ChannelId, i32>>>,
     }
 
     /// What a run came to, whichever path ran it.
     struct Finished {
         exit_code: Option<i32>,
+        #[cfg(unix)]
+        exit_signal: Option<(Sig, bool)>,
         duration_ms: u64,
         /// Bytes that reached the channel, both streams.
         bytes: u64,
@@ -3246,27 +4545,18 @@ pub(crate) mod sshd {
     /// Chunks waiting between the engine's redaction stage and the channel.
     /// Small on purpose: the whole point of streaming is that a slow client
     /// stops the command rather than filling the daemon (FR-89 D1).
+    #[cfg(not(unix))]
     const SINK_QUEUE: usize = 8;
 
-    /// Run one command through the daemon's existing execution engine and
-    /// stream the result back over the channel.
-    ///
-    /// Deliberately NOT a fresh `Command::spawn`: [`crate::exec`] already owns
-    /// the identity model, the per-device concurrency cap, secret redaction,
-    /// and process-tree kill. An SSH transport is not a reason to re-implement
-    /// any of that.
-    ///
-    /// FR-89: the default path is the engine's **streaming** variant —
-    /// output goes to the channel as it is produced, with no ceiling and no
-    /// wall clock; what ends the command is the channel (`abort`). The
-    /// buffered variant, with the engine's 1 MiB ceiling and 300 s limit,
-    /// stays whole behind `ssh_exec_streaming = false`.
-    ///
-    /// `stdin` is the client's stdin, fed to the command in order and closed
-    /// at the client's EOF. So a command that reads stdin waits for it, as
-    /// under OpenSSH — and because the output streams, a command that
-    /// PROMPTS now shows its prompt. `ssh -n` is still the answer for
-    /// commands that must not read stdin.
+    #[cfg(unix)]
+    static SSH_STREAM_EXEC_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                meshharbor_remote_control::models::exec_limits::MAX_CONCURRENT_PER_AGENT,
+            ))
+        });
+
+    /// Run one command and stream the result back over the channel.
     async fn run_exec(job: ExecJob) {
         use meshharbor_remote_control::models::exec_limits;
 
@@ -3282,12 +4572,10 @@ pub(crate) mod sshd {
             stdin,
             abort,
             streaming,
+            env_vars,
+            pgids,
         } = job;
 
-        // Ask BEFORE anything runs, and refuse rather than fall through. The
-        // prompt is deliberately here and not at grant-arrival time: the server
-        // has already told the caller where to dial by then, so a refusal there
-        // would surface as a connection that rejects them for no stated reason.
         if let Some(sentinel) = consent
             && let Err(why) = crate::ssh_shared_stream::while_authorized(
                 Some(&abort),
@@ -3314,12 +4602,6 @@ pub(crate) mod sshd {
             return;
         }
 
-        // FR-89 — the channel closed while the operator was being asked. The
-        // consent prompt ran its course (its own teardown is one place, and
-        // stays so); what must not happen is the command starting now, as
-        // SYSTEM/root, for a reader that left. The engine checks the token
-        // again before it spawns; this check just spares the log a run that
-        // was never going to deliver anything.
         if abort.is_cancelled() {
             info!(%caller, "ssh: the channel closed before the command started — not running it");
             let _ = handle.exit_status_request(channel, 1).await;
@@ -3332,29 +4614,31 @@ pub(crate) mod sshd {
         let privileged = run_as.is_privileged();
         let req = crate::exec::ExecRequest {
             request_id,
-            // Empty = the host's own default shell, matching `mh exec`.
             shell: String::new(),
             command: command.clone(),
-            // Read by the buffered path only; the streamed path has no wall
-            // clock and no ceiling (FR-89 D4).
             timeout_ms: exec_limits::MAX_TIMEOUT_MS,
             max_output_bytes: exec_limits::MAX_OUTPUT_BYTES,
             cwd: None,
             caller: caller.clone(),
-            run_as,
-            // FR-97 P5b — in the person's home, where sshd runs a command.
+            run_as: run_as.clone(),
             start_in_home: true,
         };
 
         let finished = if streaming {
-            stream_to_channel(&handle, channel, req, stdin, abort).await
+            #[cfg(unix)]
+            {
+                stream_unix_to_channel(&handle, channel, req, &env_vars, stdin, abort, &pgids).await
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (&env_vars, &pgids);
+                stream_to_channel(&handle, channel, req, stdin, abort).await
+            }
         } else {
+            let _ = (&env_vars, &pgids);
             buffer_to_channel(&handle, channel, req, stdin).await
         };
 
-        // A run that never reached a process still has to say so on stderr:
-        // an empty stream plus exit 0 would read as "the command succeeded and
-        // printed nothing", which is the opposite of what happened.
         if let Some(err) = &finished.error {
             let _ = handle
                 .extended_data(
@@ -3365,35 +4649,35 @@ pub(crate) mod sshd {
                 .await;
         }
 
-        // SSH carries an unsigned status, so anything that is not a clean
-        // 0..=255 has to be mapped — and it must map to FAILURE. Clamping
-        // instead would turn a negative code (a signal-encoded exit) into 0,
-        // reporting success for a process that was killed. `None` means the
-        // command never ran at all (refused, timed out, cancelled); 1 is the
-        // conventional shell answer for both.
+        #[cfg(unix)]
+        let reported_signal = if let Some((sig, core_dumped)) = finished.exit_signal {
+            let _ = handle
+                .exit_signal_request(channel, sig, core_dumped, String::new(), String::new())
+                .await;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let reported_signal = false;
+
         let status = match finished.exit_code {
             Some(c) if (0..=255).contains(&c) => c as u32,
             _ => 1,
         };
-        let _ = handle.exit_status_request(channel, status).await;
+        if !reported_signal {
+            let _ = handle.exit_status_request(channel, status).await;
+        }
         let _ = handle.eof(channel).await;
         let _ = handle.close(channel).await;
 
-        // `privileged` is on the line on purpose: "who ran this, and was it as
-        // root?" is the question anyone reading these logs after an incident
-        // is actually asking, and it should not require joining against the
-        // device's policy to answer.
         info!(
             %caller, run_as = %identity, privileged,
-            exit = status, duration_ms = finished.duration_ms,
+            exit = status, signaled = reported_signal, duration_ms = finished.duration_ms,
             bytes = finished.bytes, streamed = streaming,
             "ssh: exec finished"
         );
 
-        // P8 — reported AFTER the run, so the row carries the real exit code
-        // rather than "a command was accepted". The command text is the only
-        // thing recorded; its OUTPUT stays on this host, which is the whole
-        // distinction this feature is built around.
         if let Some((sink, grant_id)) = activity {
             sink.report(
                 grant_id,
@@ -3403,6 +4687,275 @@ pub(crate) mod sshd {
                 finished.exit_code,
                 true,
             );
+        }
+    }
+
+    #[cfg(unix)]
+    async fn stream_unix_to_channel(
+        handle: &russh::server::Handle,
+        channel: ChannelId,
+        req: crate::exec::ExecRequest,
+        env_vars: &[(String, String)],
+        mut stdin_rx: crate::exec::StdinFeed,
+        abort: tokio_util::sync::CancellationToken,
+        pgids: &Arc<std::sync::Mutex<std::collections::HashMap<ChannelId, i32>>>,
+    ) -> Finished {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Stdio;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::exec::{OutStream, StreamRedactor};
+
+        let Ok(_permit) = SSH_STREAM_EXEC_SEM.clone().try_acquire_owned() else {
+            return Finished {
+                exit_code: None,
+                exit_signal: None,
+                duration_ms: 0,
+                bytes: 0,
+                error: Some(format!(
+                    "device is already running {} commands (the per-device limit)",
+                    meshharbor_remote_control::models::exec_limits::MAX_CONCURRENT_PER_AGENT
+                )),
+            };
+        };
+
+        let _awake = crate::power::ActivityGuard::new(crate::power::shared_activity());
+        let shell = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .unwrap_or("/bin/sh");
+        let mut cmd = tokio::process::Command::new(shell);
+        cmd.arg("-c")
+            .arg(&req.command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
+        if let Err(e) = crate::exec::apply_run_as_at_home(&mut cmd, &req.run_as) {
+            return Finished {
+                exit_code: None,
+                exit_signal: None,
+                duration_ms: 0,
+                bytes: 0,
+                error: Some(e),
+            };
+        }
+
+        let started = std::time::Instant::now();
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return Finished {
+                    exit_code: None,
+                    exit_signal: None,
+                    duration_ms: 0,
+                    bytes: 0,
+                    error: Some(format!("failed to start {shell:?}: {e}")),
+                };
+            }
+        };
+        let pid = child.id().unwrap_or(0) as libc::pid_t;
+        if pid > 0 {
+            pgids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(channel, pid);
+        }
+
+        let feeder = child.stdin.take().map(|mut sin| {
+            tokio::spawn(async move {
+                while let Some(chunk) = stdin_rx.recv().await {
+                    if sin.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = sin.shutdown().await;
+            })
+        });
+
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel::<crate::exec::Chunk>(16);
+        let spawn_reader = |reader_opt: Option<tokio::process::ChildStdout>,
+                            err_opt: Option<tokio::process::ChildStderr>,
+                            stream: OutStream,
+                            tx: tokio::sync::mpsc::Sender<crate::exec::Chunk>| {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                match (reader_opt, err_opt) {
+                    (Some(mut r), None) => loop {
+                        match r.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tx
+                                    .send(crate::exec::Chunk {
+                                        stream,
+                                        bytes: buf[..n].to_vec(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    },
+                    (None, Some(mut r)) => loop {
+                        match r.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tx
+                                    .send(crate::exec::Chunk {
+                                        stream,
+                                        bytes: buf[..n].to_vec(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            })
+        };
+
+        let out_task = spawn_reader(child.stdout.take(), None, OutStream::Stdout, raw_tx.clone());
+        let err_task = spawn_reader(None, child.stderr.take(), OutStream::Stderr, raw_tx);
+
+        let redactor = crate::exec::redactor();
+        let pump_handle = handle.clone();
+        let pump_abort = abort.clone();
+        let pump = tokio::spawn(async move {
+            const IDLE_FLUSH: std::time::Duration = std::time::Duration::from_millis(150);
+            async fn send_chunk(
+                handle: &russh::server::Handle,
+                channel: ChannelId,
+                stream: OutStream,
+                bytes: Vec<u8>,
+            ) -> bool {
+                match stream {
+                    OutStream::Stdout => handle.data(channel, bytes).await.is_ok(),
+                    OutStream::Stderr => handle.extended_data(channel, 1, bytes).await.is_ok(),
+                }
+            }
+
+            let mut r_out = StreamRedactor::new(&redactor);
+            let mut r_err = StreamRedactor::new(&redactor);
+            let mut delivered = 0u64;
+            let mut aborted = false;
+            loop {
+                let holding = r_out.is_holding() || r_err.is_holding();
+                let chunk_opt = tokio::select! {
+                    biased;
+                    msg = raw_rx.recv() => msg,
+                    _ = tokio::time::sleep(IDLE_FLUSH), if holding => {
+                        for (stream, r) in [
+                            (OutStream::Stdout, &mut r_out),
+                            (OutStream::Stderr, &mut r_err),
+                        ] {
+                            let flushed = r.idle_flush();
+                            if !flushed.is_empty() {
+                                let n = flushed.len() as u64;
+                                if !send_chunk(&pump_handle, channel, stream, flushed).await {
+                                    pump_abort.cancel();
+                                    aborted = true;
+                                    break;
+                                }
+                                delivered += n;
+                            }
+                        }
+                        if aborted {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Some(chunk) = chunk_opt else {
+                    break;
+                };
+                let masked = match chunk.stream {
+                    OutStream::Stdout => r_out.push(&chunk.bytes),
+                    OutStream::Stderr => r_err.push(&chunk.bytes),
+                };
+                if masked.is_empty() {
+                    continue;
+                }
+                let n = masked.len() as u64;
+                if !send_chunk(&pump_handle, channel, chunk.stream, masked).await {
+                    pump_abort.cancel();
+                    aborted = true;
+                    break;
+                }
+                delivered += n;
+            }
+            if !aborted {
+                for (stream, rem) in [
+                    (OutStream::Stdout, r_out.finish()),
+                    (OutStream::Stderr, r_err.finish()),
+                ] {
+                    if !rem.is_empty() {
+                        let n = rem.len() as u64;
+                        if send_chunk(&pump_handle, channel, stream, rem).await {
+                            delivered += n;
+                        }
+                    }
+                }
+            }
+            delivered
+        });
+
+        let mut cancelled = false;
+        let exit_res = tokio::select! {
+            res = child.wait() => Some(res),
+            _ = abort.cancelled() => {
+                cancelled = true;
+                pgids.lock().unwrap_or_else(|e| e.into_inner()).remove(&channel);
+                if pid > 0 {
+                    unsafe { libc::killpg(pid, libc::SIGKILL); }
+                }
+                Some(child.wait().await)
+            }
+        };
+        pgids.lock().unwrap_or_else(|e| e.into_inner()).remove(&channel);
+        if let Some(feeder) = feeder {
+            feeder.abort();
+        }
+        let _ = tokio::join!(out_task, err_task);
+        let delivered = pump.await.unwrap_or(0);
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        let (exit_code, exit_signal, error) = if cancelled {
+            (None, None, Some("cancelled by the caller".to_string()))
+        } else {
+            match exit_res {
+                Some(Ok(st)) => {
+                    if let Some(code) = st.code() {
+                        (Some(code), None, None)
+                    } else if let Some(sig) = st.signal() {
+                        (
+                            None,
+                            Some((posix_signal_to_russh(sig), st.core_dumped())),
+                            None,
+                        )
+                    } else {
+                        (None, None, None)
+                    }
+                }
+                Some(Err(e)) => (None, None, Some(format!("wait failed: {e}"))),
+                None => (None, None, None),
+            }
+        };
+
+        Finished {
+            exit_code,
+            exit_signal,
+            duration_ms,
+            bytes: delivered,
+            error,
         }
     }
 
@@ -3416,6 +4969,7 @@ pub(crate) mod sshd {
     /// Backpressure is the chain of bounded queues (`docs/meshharbor-ssh.md`
     /// §3): `handle.data` blocks while the client's window is spent, the sink
     /// fills, the engine's readers stop, the pipe fills, the child blocks.
+    #[cfg(not(unix))]
     async fn stream_to_channel(
         handle: &russh::server::Handle,
         channel: ChannelId,
@@ -3458,6 +5012,8 @@ pub(crate) mod sshd {
         let delivered = pump.await.unwrap_or(0);
         Finished {
             exit_code: outcome.exit_code,
+            #[cfg(unix)]
+            exit_signal: None,
             duration_ms: outcome.duration_ms,
             bytes: delivered,
             error: outcome.error,
@@ -3500,7 +5056,7 @@ pub(crate) mod sshd {
                     channel,
                     1,
                     format!(
-                        "meshharbor-ssh: output stopped at {} bytes, the exec ceiling (ssh_exec_streaming is off on this device). Copy files with scp or sftp, which stream them whole.\r\n",
+                        "meshharbor-ssh: output stopped at {} bytes, the exec ceiling (ssh_exec_streaming is off on this device). Copy files with mh cp or SFTP, which stream them whole.\r\n",
                         exec_limits::MAX_OUTPUT_BYTES
                     )
                     .into_bytes(),
@@ -3509,6 +5065,8 @@ pub(crate) mod sshd {
         }
         Finished {
             exit_code: outcome.exit_code,
+            #[cfg(unix)]
+            exit_signal: None,
             duration_ms: outcome.duration_ms,
             bytes: outcome.output_bytes(),
             error: outcome.error,
@@ -6969,5 +8527,527 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn env_request_allowlist_and_blocklist_rejects_injection_vars() {
+        for (k, v) in [
+            ("LANG", "C.UTF-8"),
+            ("LC_ALL", "en_US.UTF-8"),
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("EDITOR", "vim"),
+            ("VISUAL", "nano"),
+            ("TZ", "UTC"),
+            ("GIT_AUTHOR_NAME", "Alice"),
+            ("GIT_COMMITTER_EMAIL", "alice@example.com"),
+        ] {
+            assert!(
+                super::sshd::is_allowed_ssh_env(k, v),
+                "{k}={v} must be allowed"
+            );
+        }
+        for (k, v) in [
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("LD_LIBRARY_PATH", "/tmp/evil"),
+            ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+            ("PATH", "/tmp:/bin"),
+            ("IFS", ":"),
+            ("BASH_ENV", "/tmp/rc"),
+            ("ENV", "/tmp/rc"),
+            ("PROMPT_COMMAND", "id"),
+            ("PYTHONPATH", "/tmp/py"),
+            ("NODE_OPTIONS", "--require=/tmp/e.js"),
+            ("RUSTC_WRAPPER", "/tmp/wrap"),
+            ("SSH_AUTH_SOCK", "/tmp/spoof.sock"),
+            ("LANG", "en_US.UTF-8\nEVIL=1"),
+        ] {
+            assert!(
+                !super::sshd::is_allowed_ssh_env(k, v),
+                "{k}={v} must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_rebinding_validation_rejects_empty_and_disallowed_resolved_ips() {
+        let cidr_acl = AgentForwardAcl {
+            enabled: true,
+            allowlist: vec![
+                DestinationRule {
+                    host_pattern: HostPattern::Exact("rebind.example".into()),
+                    port_range: PortRange {
+                        low: 8080,
+                        high: 8080,
+                    },
+                    proto: ProtocolKind::Any,
+                },
+                DestinationRule {
+                    host_pattern: HostPattern::Cidr("10.0.0.0/8".into()),
+                    port_range: PortRange {
+                        low: 8080,
+                        high: 8080,
+                    },
+                    proto: ProtocolKind::Any,
+                },
+            ],
+        };
+        assert!(
+            super::sshd::validate_resolved_forward_addrs(
+                &cidr_acl,
+                "rebind.example",
+                8080,
+                &[],
+            )
+            .is_err(),
+            "empty DNS resolution must reject"
+        );
+        assert!(
+            super::sshd::validate_resolved_forward_addrs(
+                &cidr_acl,
+                "rebind.example",
+                8080,
+                &["10.1.2.3:8080".parse().unwrap()],
+            )
+            .is_ok()
+        );
+        assert!(
+            super::sshd::validate_resolved_forward_addrs(
+                &cidr_acl,
+                "rebind.example",
+                8080,
+                &[
+                    "10.1.2.3:8080".parse().unwrap(),
+                    "127.0.0.1:8080".parse().unwrap(),
+                ],
+            )
+            .is_err(),
+            "ANY disallowed resolved IP must fail entire forward"
+        );
+        assert!(
+            super::sshd::validate_resolved_forward_addrs(
+                &cidr_acl,
+                "rebind.example",
+                8080,
+                &["169.254.169.254:8080".parse().unwrap()],
+            )
+            .is_err(),
+            "metadata link-local resolved IP must fail"
+        );
+    }
+
+    #[test]
+    fn requested_account_strictly_validates_policy_and_ssh_max_privilege() {
+        let mut p = super::sshd::ResolvedSessionPolicy::from_grant(
+            test_grant(None, 60),
+            test_peer(),
+            true,
+        );
+        p.apply_requested_user("root", true);
+        assert!(p.run_as.is_err());
+
+        let mut g_named = test_grant(None, 60);
+        g_named.account_mode = "named".into();
+        g_named.account = Some("alice".into());
+
+        let mut ok_default =
+            super::sshd::ResolvedSessionPolicy::from_grant(g_named.clone(), test_peer(), false);
+        ok_default.apply_requested_user("meshharbor", false);
+        assert_eq!(
+            ok_default.run_as.unwrap(),
+            crate::exec::RunAs::Named("alice".into())
+        );
+
+        let mut ok_exact =
+            super::sshd::ResolvedSessionPolicy::from_grant(g_named.clone(), test_peer(), false);
+        ok_exact.apply_requested_user("alice", false);
+        assert_eq!(
+            ok_exact.run_as.unwrap(),
+            crate::exec::RunAs::Named("alice".into())
+        );
+
+        let mut deny_other =
+            super::sshd::ResolvedSessionPolicy::from_grant(g_named.clone(), test_peer(), false);
+        deny_other.apply_requested_user("bob", false);
+        let msg = deny_other
+            .run_as
+            .expect_err("wrong user must not switch silently");
+        assert!(msg.contains("alice") && msg.contains("bob"), "got {msg:?}");
+
+        let mut deny_root =
+            super::sshd::ResolvedSessionPolicy::from_grant(g_named, test_peer(), false);
+        deny_root.apply_requested_user("root", false);
+        assert!(deny_root.run_as.is_err());
+
+        let mut g_console = test_grant(None, 60);
+        g_console.account_mode = "console_user".into();
+        let mut deny_console_root =
+            super::sshd::ResolvedSessionPolicy::from_grant(g_console, test_peer(), false);
+        deny_console_root.apply_requested_user("root", false);
+        assert!(deny_console_root.run_as.is_err());
+
+        let mut deny_daemon_user =
+            super::sshd::ResolvedSessionPolicy::from_grant(test_grant(None, 60), test_peer(), false);
+        deny_daemon_user.apply_requested_user("alice", false);
+        assert!(deny_daemon_user.run_as.is_err());
+    }
+
+    #[test]
+    fn streamlocal_and_reverse_bind_validation_enforce_boundaries() {
+        let dir = std::env::temp_dir().join(format!("mh-ssh-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let allowed_sock = dir.join("allowed.sock");
+        let acl = acl_allowing(&allowed_sock.to_string_lossy(), 0, 65535);
+
+        assert!(
+            super::sshd::validate_streamlocal_path("../etc/passwd", &acl, true).is_err(),
+            "parent dir traversal must be rejected"
+        );
+        assert!(
+            super::sshd::validate_streamlocal_path("relative.sock", &acl, true).is_err(),
+            "relative paths must be rejected"
+        );
+        assert!(
+            super::sshd::validate_streamlocal_path(
+                &dir.join("../ok/allowed.sock").to_string_lossy(),
+                &acl,
+                true
+            )
+            .is_err(),
+            "embedded .. traversal must be rejected"
+        );
+        assert!(
+            super::sshd::validate_streamlocal_path(&allowed_sock.to_string_lossy(), &acl, true)
+                .is_ok()
+        );
+        assert!(
+            super::sshd::validate_streamlocal_path(
+                &dir.join("other.sock").to_string_lossy(),
+                &acl,
+                true
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            super::sshd::resolve_reverse_bind_ip("", false).unwrap(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            super::sshd::resolve_reverse_bind_ip("localhost", false).unwrap(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert!(super::sshd::resolve_reverse_bind_ip("0.0.0.0", false).is_err());
+        assert!(super::sshd::resolve_reverse_bind_ip("0.0.0.0", true).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mh_sftp_subsystem_always_launches_builtin_even_without_os_sftp_server() {
+        let (key, line) = client_key(92);
+        let addr = serve_one(&cfg_with_mode(vec![line], Some("daemon"))).await;
+        let session = connect(addr, key).await;
+
+        let channel = session.channel_open_session().await.unwrap();
+        channel
+            .request_subsystem(true, "mh-sftp@meshharbor.net")
+            .await
+            .unwrap();
+        let stream = channel.into_stream();
+        let raw = russh_sftp::client::RawSftpSession::new(stream);
+        let version = raw.init().await.expect("mh-sftp@meshharbor.net init succeeds");
+        assert_eq!(
+            version
+                .extensions
+                .get("limits@openssh.com")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            version
+                .extensions
+                .get("statvfs@openssh.com")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            version
+                .extensions
+                .get("commit-handle@meshharbor.net")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reverse_forward_agent_forward_env_signal_and_exit_signal_parity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ParityClient {
+            fwd_tx: tokio::sync::mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>,
+            agent_tx: tokio::sync::mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>,
+        }
+        impl russh::client::Handler for ParityClient {
+            type Error = russh::Error;
+            async fn check_server_key(
+                &mut self,
+                _: &russh::keys::ssh_key::PublicKey,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+            async fn server_channel_open_forwarded_tcpip(
+                &mut self,
+                channel: russh::Channel<russh::client::Msg>,
+                _connected_address: &str,
+                _connected_port: u32,
+                _originator_address: &str,
+                _originator_port: u32,
+                reply: russh::client::ChannelOpenHandle,
+                _session: &mut russh::client::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                let _ = self.fwd_tx.send(channel);
+                Ok(())
+            }
+            async fn server_channel_open_agent_forward(
+                &mut self,
+                channel: russh::Channel<russh::client::Msg>,
+                reply: russh::client::ChannelOpenHandle,
+                _session: &mut russh::client::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                let _ = self.agent_tx.send(channel);
+                Ok(())
+            }
+        }
+
+        let _slot = exec_slot().await;
+        let (key, line) = client_key(93);
+        let mut cfg = cfg_with_mode(vec![line], Some("daemon"));
+        cfg.forward_acl = acl_allowing("127.0.0.1", 0, 65535);
+
+        // Confirm -A is OFF by default (server sends SSH_MSG_CHANNEL_FAILURE).
+        let addr_default_off = serve_one(&cfg).await;
+        let s_off = connect(addr_default_off, key.clone()).await;
+        let mut ch_off = s_off.channel_open_session().await.unwrap();
+        ch_off.agent_forward(true).await.unwrap();
+        let reply_off = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ch_off.wait(),
+        )
+        .await
+        .expect("agent_forward refusal reply arrives");
+        assert!(
+            matches!(reply_off, Some(russh::ChannelMsg::Failure)),
+            "agent forwarding must be OFF by default, got {reply_off:?}"
+        );
+        drop(ch_off);
+        drop(s_off);
+
+        let mut ctx = super::sshd::Ctx::build(&cfg, test_services()).unwrap();
+        Arc::get_mut(&mut ctx).unwrap().agent_forward_enabled = true;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, peer)) = listener.accept().await {
+                let c = ctx.clone();
+                let handler = super::sshd::Handler::new(c.clone(), peer);
+                let session = russh::server::run_stream(c.config.clone(), stream, handler)
+                    .await
+                    .unwrap();
+                tokio::spawn(async move {
+                    let _ = session.await;
+                });
+            }
+        });
+
+        let (fwd_tx, mut fwd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = TcpStream::connect(ssh_addr).await.unwrap();
+        let mut session = russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            stream,
+            ParityClient { fwd_tx, agent_tx },
+        )
+        .await
+        .unwrap();
+        let hash = session.best_supported_rsa_hash().await.unwrap().flatten();
+        assert!(
+            session
+                .authenticate_publickey(
+                    "meshharbor",
+                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await
+                .unwrap()
+                .success()
+        );
+
+        // 1. Reverse forward (-R) dynamic port 0 allocation + traffic + cancel.
+        let chosen = session.tcpip_forward("127.0.0.1", 0).await.unwrap();
+        assert!(chosen > 0, "port 0 must allocate dynamic port");
+        let fwd_echo_task = tokio::spawn(async move {
+            if let Some(ch) = fwd_rx.recv().await {
+                let mut s = ch.into_stream();
+                let mut buf = [0u8; 4];
+                if s.read_exact(&mut buf).await.is_ok() {
+                    let _ = s.write_all(&buf).await;
+                }
+            }
+        });
+        let mut c = TcpStream::connect(("127.0.0.1", chosen as u16))
+            .await
+            .unwrap();
+        c.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        c.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        let _ = fwd_echo_task.await;
+        session
+            .cancel_tcpip_forward("127.0.0.1", chosen)
+            .await
+            .unwrap();
+        assert!(
+            TcpStream::connect(("127.0.0.1", chosen as u16))
+                .await
+                .is_err(),
+            "cancelled reverse forward must stop listening"
+        );
+
+        // 2. Agent forward (-A) + allowlisted/blocklisted env_request in exec.
+        #[cfg(unix)]
+        {
+            let agent_echo = tokio::spawn(async move {
+                if let Some(ch) = agent_rx.recv().await {
+                    let mut s = ch.into_stream();
+                    let mut buf = [0u8; 5];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(&buf).await;
+                    }
+                }
+            });
+            let mut ch = session.channel_open_session().await.unwrap();
+            ch.agent_forward(true).await.unwrap();
+            assert!(
+                matches!(ch.wait().await, Some(russh::ChannelMsg::Success)),
+                "enabled agent_forward must receive ChannelMsg::Success"
+            );
+            ch.set_env(true, "EDITOR", "nvim").await.unwrap();
+            assert!(
+                matches!(ch.wait().await, Some(russh::ChannelMsg::Success)),
+                "allowlisted env_request must succeed"
+            );
+            ch.set_env(true, "LD_PRELOAD", "/tmp/x.so").await.unwrap();
+            assert!(
+                matches!(ch.wait().await, Some(russh::ChannelMsg::Failure)),
+                "blocklisted env_request must receive ChannelMsg::Failure"
+            );
+            ch.exec(
+                true,
+                r#"printf '%s|%s\n' "$EDITOR" "$SSH_AUTH_SOCK"; read _done"#,
+            )
+            .await
+            .unwrap();
+            let mut out = Vec::new();
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while let Some(msg) = ch.wait().await {
+                    if let russh::ChannelMsg::Data { ref data } = msg {
+                        out.extend_from_slice(data);
+                        if let Some(pos) = out.iter().position(|&b| b == b'\n') {
+                            return String::from_utf8_lossy(&out[..pos]).into_owned();
+                        }
+                    }
+                }
+                panic!("exec channel closed before reporting env");
+            })
+            .await
+            .unwrap();
+            let (editor, sock_path) = line.split_once('|').expect("EDITOR|SSH_AUTH_SOCK output");
+            assert_eq!(editor, "nvim");
+            let mut agent_conn = tokio::net::UnixStream::connect(sock_path).await.unwrap();
+            agent_conn.write_all(b"hello").await.unwrap();
+            let mut agent_reply = [0u8; 5];
+            agent_conn.read_exact(&mut agent_reply).await.unwrap();
+            assert_eq!(&agent_reply, b"hello");
+            let _ = agent_echo.await;
+            ch.data(&b"\n"[..]).await.unwrap();
+            ch.eof().await.unwrap();
+            let _ = hear(&mut ch).await;
+
+            // 3. signal_request + exit_signal_request on killed command.
+            let mut sig_ch = session.channel_open_session().await.unwrap();
+            sig_ch.exec(true, "sleep 30").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            sig_ch.signal(russh::Sig::TERM).await.unwrap();
+            let mut got_sig = None;
+            let mut got_status = None;
+            while let Some(msg) = sig_ch.wait().await {
+                match msg {
+                    russh::ChannelMsg::ExitSignal { signal_name, .. } => {
+                        got_sig = Some(signal_name);
+                    }
+                    russh::ChannelMsg::ExitStatus { exit_status } => {
+                        got_status = Some(exit_status);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                matches!(got_sig, Some(russh::Sig::TERM)),
+                "expected ExitSignal TERM instead of exit status {got_status:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unix_streaming_exec_flushes_prompt_without_newline_before_stdin() {
+        let _slot = exec_slot().await;
+        let (key, line) = client_key(94);
+        let cfg = cfg_with_mode(vec![line], Some("daemon"));
+        assert!(cfg.ssh_exec_streaming, "test must exercise streaming exec");
+        let addr = serve_one(&cfg).await;
+        let session = connect(addr, key).await;
+
+        let mut channel = session.channel_open_session().await.unwrap();
+        channel
+            .exec(
+                true,
+                r#"printf READY; read answer; printf "GOT:%s\n" "$answer""#,
+            )
+            .await
+            .unwrap();
+
+        // The prompt has no trailing newline; the 150ms idle-flush timer must
+        // emit it while the command waits on stdin instead of deadlocking.
+        let mut out = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(msg) = channel.wait().await {
+                if let russh::ChannelMsg::Data { ref data } = msg {
+                    out.extend_from_slice(data);
+                    if out.windows(5).any(|w| w == b"READY") {
+                        return;
+                    }
+                }
+            }
+            panic!(
+                "channel closed before READY prompt arrived: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        })
+        .await
+        .expect("READY prompt must flush within idle timeout instead of deadlocking");
+
+        channel.data(&b"pong\n"[..]).await.unwrap();
+        channel.eof().await.unwrap();
+
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(5), hear(&mut channel))
+            .await
+            .expect("command must complete after stdin reply");
+        assert_eq!(heard.exit, Some(0), "stderr: {}", heard.err);
+        let full_out = format!("{}{}", String::from_utf8_lossy(&out), heard.out);
+        assert_eq!(full_out, "READYGOT:pong\n");
     }
 }

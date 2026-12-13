@@ -10,7 +10,6 @@ import {
   isRetryableTerminateReason,
   terminateAction,
 } from '@/composables/useRemoteControl'
-import { isEligibleRdpFallbackErrorCode } from '@/utils/rdpFallback'
 
 const REASONS = ['two_factor_required', 'two_factor_invalid', 'two_factor_locked'] as const
 
@@ -26,10 +25,6 @@ describe('FR-129 two-factor endings', () => {
     }
     // The control: an involuntary end still is.
     expect(isRetryableTerminateReason('agent_disconnect')).toBe(true)
-  })
-
-  it('never offer an RDP detour around the device check', () => {
-    for (const r of REASONS) expect(isEligibleRdpFallbackErrorCode(r)).toBe(false)
   })
 
   it('say what happened, in words', () => {

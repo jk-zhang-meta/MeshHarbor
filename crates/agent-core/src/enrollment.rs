@@ -342,7 +342,6 @@ pub async fn enroll_with_existing_identity(
         // owner's OFF across a re-enrollment.
         local_restart_enabled: true,
         external_access_enabled: false,
-        rdp_over_mesh: body.personal_device,
         external_access_setup: None,
         external_access_verifier: None,
         external_consent_mode: None,
@@ -1060,17 +1059,16 @@ mod tests {
             .unwrap();
             fixture.join().unwrap();
             println!(
-                "personal_device={personal} ssh={} exec={} rdp={} overlay={}",
-                cfg.ssh_enabled, cfg.exec_enabled, cfg.rdp_over_mesh, cfg.overlay_enabled
+                "personal_device={personal} ssh={} exec={} overlay={}",
+                cfg.ssh_enabled, cfg.exec_enabled, cfg.overlay_enabled
             );
             assert_eq!(
                 (
                     cfg.ssh_enabled,
                     cfg.exec_enabled,
-                    cfg.rdp_over_mesh,
                     cfg.overlay_enabled
                 ),
-                (personal, personal, personal, personal)
+                (personal, personal, personal)
             );
             assert!(!cfg.remote_config_enabled);
         }
@@ -1271,7 +1269,6 @@ mod tests {
         let mut existing = crate::config::test_fixture();
         existing.ssh_enabled = false;
         existing.exec_enabled = false;
-        existing.rdp_over_mesh = false;
         existing.overlay_enabled = true;
         existing.overlay_wg_secret_key = Some("OLD-WG-KEY".into());
         existing.overlay_advertised_routes = vec!["192.168.1.0/24".into()];
@@ -1283,7 +1280,6 @@ mod tests {
         let mut fresh = crate::config::test_fixture();
         fresh.ssh_enabled = true;
         fresh.exec_enabled = true;
-        fresh.rdp_over_mesh = true;
         fresh.server_url = "https://meshharbor.itachi.fans".into();
         fresh.agent_token = "NEW-TOKEN".into();
         fresh.agent_id = "NEW-AGENT-ID".into();
@@ -1315,7 +1311,7 @@ mod tests {
 
         // …and the operator state survives the re-enroll.
         assert!(
-            !merged.ssh_enabled && !merged.exec_enabled && !merged.rdp_over_mesh,
+            !merged.ssh_enabled && !merged.exec_enabled,
             "existing explicit OFF survives personal defaults"
         );
         assert!(merged.overlay_enabled, "overlay opt-in must survive");

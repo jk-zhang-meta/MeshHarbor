@@ -1073,32 +1073,109 @@ pub async fn resolve_overlay_ip(name: &str) -> Result<Option<String>> {
     if let Some(ip) = find(name) {
         return Ok(ip);
     }
-    if !name.contains('.') {
-        return Ok(None);
+    let magic = if name.contains('.') {
+        client
+            .status()
+            .await
+            .ok()
+            .and_then(|s| s.dns)
+            .map(|d| d.magic_domain)
+    } else {
+        None
+    };
+    let label = if name.contains('.') {
+        mesh_label(name, magic.as_deref())
+    } else {
+        None
+    };
+    if let Some(lbl) = label
+        && let Some(ip) = find(lbl).flatten()
+    {
+        return Ok(Some(ip));
     }
-    // Only a qualified name pays for the second round-trip. A daemon that
-    // cannot say (MagicDNS off for the tenant, or older than the field) still
-    // gets `.meshharbor`.
-    let magic = client
-        .status()
+    // Fall back to the primary org's device directory (supports MagicDNS FQDNs,
+    // dashboard display names, hex agent ids, or peers missing from netmap).
+    let rows = primary_devices(&mut client).await;
+    let lookup = label.unwrap_or(name);
+    if let Some(rows) = rows.as_deref() {
+        if let Some(row) = rows.iter().find(|r| {
+            r.name.eq_ignore_ascii_case(lookup)
+                || r.magic_dns_name
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case(lookup))
+                || r.magic_dns_fqdn
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(name.trim_end_matches('.')))
+                || (!r.id.is_empty() && r.id.eq_ignore_ascii_case(lookup))
+        }) {
+            return Ok(row.overlay_ip.clone());
+        }
+        if !name.contains('.') || label.is_some() {
+            match names::resolve_selector(lookup, Some(rows), Need::OverlayIp) {
+                Resolution::Device(row) => return Ok(row.overlay_ip.clone()),
+                Resolution::Ambiguous(candidates) => {
+                    return Err(names::ambiguity_error(lookup, &candidates));
+                }
+                Resolution::AsTyped => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Strip an owned mesh domain suffix (`.mh`, `.meshharbor`, or the tenant's
+/// MagicDNS domain) when present, leaving literal IPs, bare names, and
+/// non-mesh names unchanged.
+pub async fn strip_mesh_suffix(host: &str) -> String {
+    if !host.contains('.') || host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    let magic = if let Ok(mut client) = localapi::connect().await {
+        client
+            .status()
+            .await
+            .ok()
+            .and_then(|s| s.dns)
+            .map(|d| d.magic_domain)
+    } else {
+        None
+    };
+    mesh_label(host, magic.as_deref())
+        .unwrap_or(host)
+        .to_string()
+}
+
+/// Fetch all devices visible in the primary enrollment for `mh ssh-config sync`,
+/// enriching missing `overlay_ip` entries from the local `peers` table.
+pub async fn list_sync_devices() -> Result<Vec<DeviceRowLite>> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    let org = resolve_default_org(&mut client, None).await;
+    let mut rows = fetch_all_devices(&mut client, &org)
         .await
-        .ok()
-        .and_then(|s| s.dns)
-        .map(|d| d.magic_domain);
-    Ok(mesh_label(name, magic.as_deref()).and_then(find).flatten())
+        .map_err(explain_directory_error)?;
+    let peers = client.peers().await.unwrap_or_default();
+    let peers = peers_of_org(peers, &org);
+    for r in &mut rows {
+        if r.overlay_ip.as_deref().is_none_or(str::is_empty)
+            && let Some(p) = names::peer_for_device(r, &peers)
+        {
+            r.overlay_ip = p.overlay_ip.clone();
+        }
+    }
+    Ok(rows)
 }
 
 /// The device label inside a qualified mesh name, or `None` when `name`
 /// carries no suffix this resolver owns.
 ///
-/// Owned: the tenant's MagicDNS domain (when the daemon reports one) and
-/// `.meshharbor`, both case-insensitive, with an absolute name's trailing dot
+/// Owned: the tenant's MagicDNS domain (when the daemon reports one), `.mh`,
+/// and `.meshharbor`, all case-insensitive, with an absolute name's trailing dot
 /// ignored.
 ///
 /// ⚠️ Deliberately NOT "everything after the first dot". A `ProxyCommand`
-/// scoped wider than `Host *.meshharbor` would then turn `github.com` into a
-/// lookup for a device named `github` and hand the user's `git` to it. A mesh
-/// lookup must fail on a name it does not own, never find a different
+/// scoped wider than `Host *.mh` / `*.meshharbor` would then turn `github.com`
+/// into a lookup for a device named `github` and hand the user's `git` to it.
+/// A mesh lookup must fail on a name it does not own, never find a different
 /// destination — the same rule that keeps the OS resolver away from mesh
 /// names.
 fn mesh_label<'a>(name: &'a str, magic_domain: Option<&str>) -> Option<&'a str> {
@@ -1108,7 +1185,7 @@ fn mesh_label<'a>(name: &'a str, magic_domain: Option<&str>) -> Option<&'a str> 
         .filter(|d| !d.is_empty());
     magic
         .into_iter()
-        .chain(["meshharbor"])
+        .chain(["mh", "meshharbor"])
         .find_map(|domain| strip_domain(name, domain))
 }
 
@@ -1130,6 +1207,7 @@ pub struct SshGrant {
     /// The target's SSH host public key. `None` = the device cannot prove
     /// itself; the caller must refuse rather than connect unverified.
     pub host_pubkey: Option<String>,
+    pub expires_at_ms: Option<u64>,
     pub error: Option<String>,
     /// FR-141 — whether this grant permits persistent resumable SSH PTYs.
     pub resume: bool,
@@ -1171,6 +1249,7 @@ async fn ssh_session_once(
             address,
             port,
             host_pubkey,
+            expires_at_ms,
             error,
             two_factor,
             resume,
@@ -1180,6 +1259,7 @@ async fn ssh_session_once(
                 address,
                 port,
                 host_pubkey,
+                expires_at_ms,
                 error,
                 resume,
             },
@@ -4348,6 +4428,9 @@ mod tests {
         let magic = Some("grox.meshharbor.itachi.fans");
         assert_eq!(mesh_label("zeus.meshharbor", magic), Some("zeus"));
         assert_eq!(mesh_label("zeus.meshharbor", None), Some("zeus"));
+        assert_eq!(mesh_label("zeus.mh", magic), Some("zeus"));
+        assert_eq!(mesh_label("zeus.mh", None), Some("zeus"));
+        assert_eq!(mesh_label("ZEUS.MH", None), Some("ZEUS"));
         assert_eq!(
             mesh_label("zeus.grox.meshharbor.itachi.fans", magic),
             Some("zeus")

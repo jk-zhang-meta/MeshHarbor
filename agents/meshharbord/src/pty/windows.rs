@@ -36,7 +36,11 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree,
+};
+use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::Console::{
@@ -45,7 +49,7 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, OpenJobObjectW,
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -148,10 +152,16 @@ pub struct PtyProcess {
     handle: PtyHandle,
 }
 
+#[derive(Debug)]
+struct PtyWriteCmd {
+    bytes: Vec<u8>,
+    done: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
+}
+
 /// Write + resize half, cloneable across tasks.
 #[derive(Clone, Debug)]
 pub struct PtyHandle {
-    in_tx: mpsc::Sender<Vec<u8>>,
+    in_tx: mpsc::Sender<PtyWriteCmd>,
     pc: Arc<PseudoConsole>,
 }
 
@@ -161,20 +171,102 @@ fn last_error(what: &str) -> String {
 
 /// Which shell to run when the client asked for a login shell.
 ///
-/// PowerShell if present, else `cmd.exe`. `%COMSPEC%` is deliberately NOT
+/// PowerShell 7 (`pwsh.exe`) first if installed, then Windows PowerShell
+/// (`powershell.exe`), else `cmd.exe`. `%COMSPEC%` is deliberately NOT
 /// consulted: it describes the DAEMON's environment (SYSTEM's), not the
 /// session's.
 fn default_shell() -> String {
+    let mut pwsh_candidates = Vec::new();
+    for var in ["ProgramFiles", "ProgramW6432"] {
+        if let Ok(root) = std::env::var(var)
+            && !root.trim().is_empty()
+        {
+            let base = root.trim_end_matches(['\\', '/']);
+            pwsh_candidates.push(format!(r"{base}\PowerShell\7\pwsh.exe"));
+            pwsh_candidates.push(format!(r"{base}\PowerShell\7-preview\pwsh.exe"));
+            pwsh_candidates.push(format!(r"{base}\PowerShell\pwsh.exe"));
+        }
+    }
+    pwsh_candidates.push(r"C:\Program Files\PowerShell\7\pwsh.exe".to_string());
+    for cand in pwsh_candidates {
+        if std::path::Path::new(&cand).exists() {
+            return cand;
+        }
+    }
     let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let pwsh = format!(r"{sysroot}\System32\WindowsPowerShell\v1.0\powershell.exe");
-    if std::path::Path::new(&pwsh).exists() {
-        return pwsh;
+    let ps = format!(r"{sysroot}\System32\WindowsPowerShell\v1.0\powershell.exe");
+    if std::path::Path::new(&ps).exists() {
+        return ps;
     }
     format!(r"{sysroot}\System32\cmd.exe")
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn clean_term_value(term: &str) -> String {
+    let cleaned: String = term
+        .chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .take(128)
+        .collect();
+    if cleaned.is_empty() {
+        "xterm-256color".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn build_merged_env_block(
+    base_entries: Vec<Vec<u16>>,
+    term: &str,
+    extra_env: &[(String, String)],
+) -> Vec<u16> {
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(base_entries.len() + 18);
+    for raw in base_entries {
+        let trimmed = raw.strip_suffix(&[0]).unwrap_or(&raw);
+        let s = String::from_utf16_lossy(trimmed);
+        if let Some((k, v)) = s.split_once('=')
+            && !k.is_empty()
+            && !k.contains('\0')
+            && !v.contains('\0')
+        {
+            pairs.push((k.to_string(), v.to_string()));
+        }
+    }
+    let mut upsert = |k: String, v: String| {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            return;
+        }
+        if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
+            existing.0 = k;
+            existing.1 = v;
+        } else {
+            pairs.push((k, v));
+        }
+    };
+    upsert("TERM".to_string(), clean_term_value(term));
+    for (k, v) in meshharbor_node_core::pty_resume::filter_open_env(extra_env) {
+        upsert(k, v);
+    }
+    pairs.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut block = Vec::new();
+    for (k, v) in pairs {
+        block.extend(k.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(v.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn current_process_env_entries() -> Vec<Vec<u16>> {
+    std::env::vars()
+        .filter(|(k, v)| !k.is_empty() && !k.contains('\0') && !v.contains('\0'))
+        .map(|(k, v)| wide(&format!("{k}={v}")))
+        .collect()
 }
 
 impl PtyProcess {
@@ -188,14 +280,28 @@ impl PtyProcess {
         Self::spawn_with_env(command, term, size, run_as, &[])
     }
 
-    /// Start a shell on a fresh pseudoconsole (`extra_env` is accepted for
-    /// cross-platform parity with Unix).
+    /// Start a shell on a fresh pseudoconsole, passing `TERM` and allowlisted
+    /// environment variables (`LANG`, `LC_*`, `TZ`, `COLORTERM`).
     pub fn spawn_with_env(
         command: Option<&str>,
-        _term: &str,
+        term: &str,
         size: WinSize,
         run_as: &crate::exec::RunAs,
-        _extra_env: &[(String, String)],
+        extra_env: &[(String, String)],
+    ) -> Result<Self, String> {
+        Self::spawn_with_env_and_job(command, term, size, run_as, extra_env, None)
+    }
+
+    /// Start a shell on a fresh pseudoconsole attached to an optionally named
+    /// Win32 Job Object (`Global\...` / `Local\...`) so the daemon can
+    /// confirm process-tree death out-of-band.
+    pub fn spawn_with_env_and_job(
+        command: Option<&str>,
+        term: &str,
+        size: WinSize,
+        run_as: &crate::exec::RunAs,
+        extra_env: &[(String, String)],
+        job_name: Option<&str>,
     ) -> Result<Self, String> {
         // Which identity — decided BEFORE anything is allocated, so a session
         // that will be refused never gets a pseudoconsole or a process.
@@ -246,9 +352,9 @@ impl PtyProcess {
         };
 
         let pi = if as_console_user {
-            spawn_attached_as_console_user(&pc, &cmdline, in_read.0, out_write.0)?
+            spawn_attached_as_console_user(&pc, &cmdline, in_read.0, out_write.0, term, extra_env)?
         } else {
-            spawn_attached(&pc, &cmdline, in_read.0, out_write.0)?
+            spawn_attached(&pc, &cmdline, in_read.0, out_write.0, term, extra_env)?
         };
         let child_pid = pi.dwProcessId;
         let process = Owned(pi.hProcess);
@@ -258,7 +364,7 @@ impl PtyProcess {
         // Everything the child started dies with the job. Windows has no
         // process group to signal, so this IS the `killpg` equivalent — and it
         // must be set up before anything can escape.
-        let job = match make_job(pi.hProcess) {
+        let job = match make_job(pi.hProcess, job_name) {
             Ok(job) => Arc::new(job),
             Err(error) => {
                 unsafe {
@@ -362,29 +468,19 @@ impl PtyProcess {
             }
         });
 
-        let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (in_tx, mut in_rx) = mpsc::channel::<PtyWriteCmd>(64);
         let writer = in_write;
         tokio::task::spawn_blocking(move || {
             // Whole-value capture, for the same reason as the reader above.
             let writer = writer;
-            while let Some(chunk) = in_rx.blocking_recv() {
-                let mut off = 0usize;
-                while off < chunk.len() {
-                    let mut wrote: u32 = 0;
-                    // SAFETY: writing a subslice we own to a handle we own.
-                    let ok = unsafe {
-                        WriteFile(
-                            writer.0,
-                            chunk[off..].as_ptr(),
-                            (chunk.len() - off) as u32,
-                            &mut wrote,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    if ok == 0 || wrote == 0 {
-                        return;
-                    }
-                    off += wrote as usize;
+            while let Some(PtyWriteCmd { bytes, done }) = in_rx.blocking_recv() {
+                let res = write_pipe_all(writer.0, &bytes);
+                let failed = res.is_err();
+                if let Some(tx) = done {
+                    let _ = tx.send(res);
+                }
+                if failed {
+                    return;
                 }
             }
         });
@@ -499,6 +595,29 @@ impl PtyProcess {
             unsafe { TerminateJobObject(self.job.0, 1) };
         }
     }
+
+    /// Terminate an existing named Job Object and wait until `ActiveProcesses == 0`.
+    /// Returns `Ok(true)` if the named job existed and is confirmed empty, or
+    /// `Ok(false)` if the kernel reports the named job does not exist.
+    pub(crate) async fn stop_named_job(job_name: &str) -> Result<bool, String> {
+        const JOB_OBJECT_QUERY: u32 = 0x0004;
+        const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+        let wide_name = wide(job_name);
+        let h = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+        if h.is_null() {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_NOT_FOUND {
+                return Ok(false);
+            }
+            return Err(format!("OpenJobObjectW({job_name}): {}", io::Error::from_raw_os_error(err as i32)));
+        }
+        let job = Owned(h);
+        if unsafe { TerminateJobObject(job.0, 1) } == 0 {
+            return Err(last_error("TerminateJobObject"));
+        }
+        wait_job_empty(&job).await?;
+        Ok(true)
+    }
 }
 
 impl Drop for PtyProcess {
@@ -513,10 +632,27 @@ impl Drop for PtyProcess {
 
 impl PtyHandle {
     pub async fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         self.in_tx
-            .send(buf.to_vec())
+            .send(PtyWriteCmd {
+                bytes: buf.to_vec(),
+                done: Some(done_tx),
+            })
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pty input closed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pty input closed"))?;
+        done_rx
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pty input closed"))?
+    }
+
+    /// Deliver Ctrl-C (`0x03`) through ConPTY input without tearing down the session.
+    pub fn send_ctrl_c(&self) -> io::Result<()> {
+        self.in_tx
+            .try_send(PtyWriteCmd {
+                bytes: vec![0x03],
+                done: None,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pty input closed/full"))
     }
 
     pub fn resize(&self, size: WinSize) -> io::Result<()> {
@@ -534,6 +670,42 @@ impl PtyHandle {
         }
         Ok(())
     }
+
+    pub fn resize_with_pixels(
+        &self,
+        size: WinSize,
+        _xpixel: u16,
+        _ypixel: u16,
+    ) -> io::Result<()> {
+        self.resize(size)
+    }
+}
+
+/// Synchronously drain `bytes` to a Win32 pipe handle using `WriteFile`.
+fn write_pipe_all(handle: HANDLE, bytes: &[u8]) -> io::Result<()> {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let mut wrote: u32 = 0;
+        let len = (bytes.len() - off).min(u32::MAX as usize) as u32;
+        // SAFETY: writing a subslice we own to a handle we own.
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                bytes[off..].as_ptr(),
+                len,
+                &mut wrote,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if wrote == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        off += wrote as usize;
+    }
+    Ok(())
 }
 
 /// An inheritable anonymous pipe, `(read, write)`.
@@ -695,9 +867,12 @@ fn spawn_attached(
     cmdline: &str,
     child_in: HANDLE,
     child_out: HANDLE,
+    term: &str,
+    extra_env: &[(String, String)],
 ) -> Result<PROCESS_INFORMATION, String> {
     let mut startup = AttachedStartupInfo::new(pc, child_in, child_out)?;
     let si = &mut startup.si;
+    let env_block = build_merged_env_block(current_process_env_entries(), term, extra_env);
 
     let mut cmd = wide(cmdline);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -715,8 +890,8 @@ fn spawn_attached(
             // CONSOLE's (`CreatePseudoConsole` owns them), and what ends the
             // output stream is `ClosePseudoConsole`, not the child's copies.
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
-            std::ptr::null(),
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+            env_block.as_ptr().cast(),
             std::ptr::null(),
             &si.StartupInfo,
             &mut pi,
@@ -749,6 +924,8 @@ fn spawn_attached_as_console_user(
     cmdline: &str,
     child_in: HANDLE,
     child_out: HANDLE,
+    term: &str,
+    extra_env: &[(String, String)],
 ) -> Result<PROCESS_INFORMATION, String> {
     use crate::win_service::supervisor;
 
@@ -779,9 +956,10 @@ fn spawn_attached_as_console_user(
     // The user's OWN environment, exactly as the one-shot path builds it: a
     // shell started without it has no PATH and no USERPROFILE, which does not
     // read as a policy decision to the person typing into it — it reads as a
-    // broken shell.
+    // broken shell. Merge `TERM` and allowlisted `extra_env` on top.
     let env = supervisor::EnvBlock::for_token(token.raw())
         .map_err(|e| format!("CreateEnvironmentBlock for the console user failed: {e}"))?;
+    let merged_env = build_merged_env_block(env.entries(), term, extra_env);
 
     let mut startup = AttachedStartupInfo::new(pc, child_in, child_out)?;
     // Interactive desktop, matching every other console-user spawn: the shell's
@@ -820,7 +998,7 @@ fn spawn_attached_as_console_user(
             // and suppressing console creation fights the attribute that just
             // gave it one.
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-            env.raw,
+            merged_env.as_ptr().cast(),
             profile.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
             &startup.si.StartupInfo,
             &mut pi,
@@ -833,12 +1011,49 @@ fn spawn_attached_as_console_user(
 }
 
 /// A job object that kills its members when the last handle closes.
-fn make_job(process: HANDLE) -> Result<Owned, String> {
-    // SAFETY: an unnamed job object with default security.
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(last_error("CreateJobObjectW"));
-    }
+fn make_job(process: HANDLE, job_name: Option<&str>) -> Result<Owned, String> {
+    let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+    let job = if let Some(name) = job_name {
+        let sddl = meshharbor_node_core::pty_resume::proof::build_windows_owner_private_sddl()
+            .map_err(|e| format!("build job SD: {e}"))?;
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(last_error("ConvertStringSecurityDescriptorToSecurityDescriptorW(job)"));
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let wide_name = wide(name);
+        // SAFETY: `sa` and `wide_name` outlive the call.
+        let h = unsafe { CreateJobObjectW(&sa, wide_name.as_ptr()) };
+        let err = unsafe { GetLastError() };
+        unsafe { LocalFree(sd) };
+        if h.is_null() {
+            return Err(last_error("CreateJobObjectW"));
+        }
+        if err == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(h) };
+            return Err(format!("named job object `{name}` already exists"));
+        }
+        h
+    } else {
+        // SAFETY: an unnamed job object with default security.
+        let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if h.is_null() {
+            return Err(last_error("CreateJobObjectW"));
+        }
+        h
+    };
     let job = Owned(job);
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -866,7 +1081,7 @@ fn make_job(process: HANDLE) -> Result<Owned, String> {
 pub(crate) struct SftpJob(Owned);
 impl SftpJob {
     pub(crate) fn attach(child: &tokio::process::Child) -> Result<Self, String> {
-        make_job(child.raw_handle().ok_or("SFTP child already reaped")? as HANDLE).map(Self)
+        make_job(child.raw_handle().ok_or("SFTP child already reaped")? as HANDLE, None).map(Self)
     }
     pub(crate) async fn terminate_and_wait(&self) -> Result<(), String> {
         if unsafe { TerminateJobObject(self.0.0, 1) } == 0 {
@@ -1001,5 +1216,35 @@ mod tests {
             .expect("resizing a live pseudoconsole");
         pty.kill_group();
         let _ = pty.wait().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_all_waits_for_writer_completion_and_propagates_errors() {
+        let (in_tx, mut in_rx) = mpsc::channel::<PtyWriteCmd>(8);
+        let handle = PtyHandle {
+            in_tx,
+            pc: Arc::new(PseudoConsole(std::sync::atomic::AtomicIsize::new(0))),
+        };
+
+        let h1 = handle.clone();
+        let w1 = tokio::spawn(async move { h1.write_all(b"abc").await });
+        let cmd1 = in_rx.recv().await.expect("receive write cmd");
+        assert_eq!(cmd1.bytes, b"abc");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !w1.is_finished(),
+            "write_all must not resolve on channel enqueue before WriteFile completes"
+        );
+        cmd1.done.unwrap().send(Ok(())).unwrap();
+        w1.await.unwrap().expect("write_all succeeds after writer ack");
+
+        let h2 = handle.clone();
+        let w2 = tokio::spawn(async move { h2.write_all(b"xyz").await });
+        let cmd2 = in_rx.recv().await.expect("receive second write cmd");
+        cmd2.done
+            .unwrap()
+            .send(Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated WriteFile failure")))
+            .unwrap();
+        assert!(w2.await.unwrap().is_err(), "write_all must surface WriteFile errors");
     }
 }

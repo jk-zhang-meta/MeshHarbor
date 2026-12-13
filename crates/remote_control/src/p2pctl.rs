@@ -83,7 +83,7 @@ pub struct P2pClientRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "snake_case")]
 pub enum P2pReq {
-    /// Query peer capabilities and host/RDP certificate pins.
+    /// Query peer capabilities and host certificate pins.
     DeviceInfo,
     /// Request an offline SSH grant backed by a server-signed `offline_cap`
     /// with `verb == "ssh"`.
@@ -123,12 +123,6 @@ pub struct P2pDeviceInfo {
     pub ssh_host_pubkey: Option<String>,
     #[serde(default)]
     pub exec_enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_available: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_cert_sha256: Option<String>,
     #[serde(default)]
     pub supports_p2pctl: bool,
 }

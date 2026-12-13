@@ -573,31 +573,6 @@ pub struct AgentCaps {
     /// say, so an absent key never means "unavailable".
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub unavailable: std::collections::BTreeMap<String, Unavailable>,
-    /// RC/RDP Phase B — whether a local RDP server is listening on the
-    /// configured RDP TCP port (`Some(false)` on Windows Home SKUs, which ship
-    /// no RDP server, or when nothing is listening on the RDP port). Read-only
-    /// probe; `None` on older agents that predate the field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_available: Option<bool>,
-    /// RC/RDP Phase C — local TCP port of the RDP server (read from
-    /// `HKLM\...\RDP-Tcp\PortNumber` on Windows, falling back to `3389`), when
-    /// `rdp_available` is `Some(true)`. `None` when RDP is unavailable or on
-    /// older agents that predate the field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_port: Option<u16>,
-    /// RC/RDP Phase B — lowercase colon-separated SHA-256 fingerprint of the
-    /// local RDP server's TLS certificate (`aa:bb:…`), when `rdp_available` is
-    /// `Some(true)` and the certificate is readable without elevation or system
-    /// modification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_cert_sha256: Option<String>,
-    /// RDP over the mesh — whether a controller can reach this device's RDP
-    /// server through the overlay: `rdp_available` and either OS-TUN mode or
-    /// the owner's `rdp_over_mesh` opt-in on a netstack node. `None` on older
-    /// agents. The web fallback card and the desktop RDP menu offer RDP only
-    /// when this is `Some(true)`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_mesh_reachable: Option<bool>,
 }
 
 /// FR-67 P7 — why an enrollment will not act on a pushed `rc:agent.update`;
@@ -3337,22 +3312,6 @@ pub struct VisibleDeviceRow {
     /// The caller itself.
     #[serde(default)]
     pub is_self: bool,
-    /// Present (`Some(true)`) only when the agent reports a listening RDP
-    /// server; omitted otherwise so non-RDP rows never emit RDP keys.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_available: Option<bool>,
-    /// Reported RDP TCP port when `rdp_available == Some(true)`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_port: Option<u16>,
-    /// Lowercase colon-separated SHA-256 fingerprint of the RDP TLS leaf
-    /// certificate when `rdp_available == Some(true)` and readable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_cert_sha256: Option<String>,
-    /// Whether that RDP server is reachable through the overlay (OS-TUN mode,
-    /// or the owner's `rdp_over_mesh` opt-in). Present only alongside
-    /// `rdp_available == Some(true)`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rdp_mesh_reachable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3446,10 +3405,6 @@ mod visible_device_tests {
             ephemeral: false,
             invite: None,
             is_self: false,
-            rdp_available: None,
-            rdp_port: None,
-            rdp_cert_sha256: None,
-            rdp_mesh_reachable: None,
             public_ip: None,
             physical_public_ip: None,
             physical_seen_at: None,
@@ -6832,8 +6787,6 @@ pub struct TemporaryMark {
     pub feature_grants: Vec<DeviceFeatureGrant>,
     #[serde(default)]
     pub ssh_port: Option<u16>,
-    #[serde(default)]
-    pub rdp_port: Option<u16>,
     pub invite_id: ObjectId,
     pub inviter_user_id: ObjectId,
     #[serde(default)]
@@ -10800,81 +10753,35 @@ mod backbone_policy_tests {
     }
 
     #[test]
-    fn agent_caps_rdp_mesh_reachable_is_additive() {
-        // An older agent (no key) parses to None and re-serialises without it.
-        let legacy_json = r#"{"hw_encoders":[],"codecs":["h264"],"has_input_permission":true,"supports_clipboard":true,"supports_file_transfer":true,"max_simultaneous_sessions":4,"rdp_available":true}"#;
-        let legacy: AgentCaps = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(legacy.rdp_mesh_reachable, None);
-        assert!(
-            serde_json::to_value(&legacy)
-                .unwrap()
-                .get("rdp_mesh_reachable")
-                .is_none()
-        );
-        // A newer agent round-trips the field ...
-        let mut newer = legacy.clone();
-        newer.rdp_mesh_reachable = Some(false);
-        let v = serde_json::to_value(&newer).unwrap();
-        assert_eq!(v["rdp_mesh_reachable"], serde_json::json!(false));
-        let back: AgentCaps = serde_json::from_value(v.clone()).unwrap();
-        assert_eq!(back.rdp_mesh_reachable, Some(false));
-        // ... and an older reader, which never heard of it, ignores it.
-        #[derive(serde::Deserialize)]
-        struct OlderReader {
-            #[allow(dead_code)]
-            rdp_available: Option<bool>,
-        }
-        let _: OlderReader = serde_json::from_value(v).expect("unknown key ignored");
-    }
-
-    #[test]
-    fn agent_caps_rdp_fields_are_optional_and_forward_backward_compatible() {
-        // 1. Legacy JSON without rdp_available / rdp_cert_sha256 deserializes cleanly
-        //    to (None, None) and omits both keys when re-serialized.
-        let legacy_json = r#"{"hw_encoders":[],"codecs":["h264"],"has_input_permission":true,"supports_clipboard":true,"supports_file_transfer":true,"max_simultaneous_sessions":4}"#;
-        let parsed: AgentCaps = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(parsed.rdp_available, None);
-        assert_eq!(parsed.rdp_port, None);
-        assert_eq!(parsed.rdp_cert_sha256, None);
+    fn agent_caps_and_visible_row_ignore_legacy_rdp_fields() {
+        let legacy_caps = r#"{"hw_encoders":[],"codecs":["h264"],"has_input_permission":true,"supports_clipboard":true,"supports_file_transfer":true,"max_simultaneous_sessions":4,"rdp_available":true,"rdp_port":3389,"rdp_cert_sha256":"00:11","rdp_mesh_reachable":true}"#;
+        let parsed: AgentCaps = serde_json::from_str(legacy_caps).unwrap();
+        assert_eq!(parsed.codecs, vec!["h264".to_string()]);
         let reserialized = serde_json::to_value(&parsed).unwrap();
-        assert!(reserialized.get("rdp_available").is_none());
-        assert!(reserialized.get("rdp_port").is_none());
-        assert!(reserialized.get("rdp_cert_sha256").is_none());
-
-        // 2. New payload carrying rdp_available + rdp_port + rdp_cert_sha256 round-trips
-        //    through JSON and BSON, and is accepted without error by an older
-        //    reader struct that does not know any of those fields.
-        let mut with_rdp = parsed.clone();
-        with_rdp.rdp_available = Some(true);
-        with_rdp.rdp_port = Some(3389);
-        with_rdp.rdp_cert_sha256 = Some(
-            "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff"
-                .to_string(),
-        );
-        let new_json = serde_json::to_string(&with_rdp).unwrap();
-        let round_trip: AgentCaps = serde_json::from_str(&new_json).unwrap();
-        assert_eq!(round_trip.rdp_available, Some(true));
-        assert_eq!(round_trip.rdp_port, Some(3389));
-        assert_eq!(
-            round_trip.rdp_cert_sha256.as_deref(),
-            Some(
-                "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff"
-            )
-        );
-        let encoded_bson = bson::to_bson(&with_rdp).unwrap();
-        let from_bson: AgentCaps = bson::from_bson(encoded_bson).unwrap();
-        assert_eq!(from_bson.rdp_available, Some(true));
-        assert_eq!(from_bson.rdp_port, Some(3389));
-        assert_eq!(from_bson.rdp_cert_sha256, with_rdp.rdp_cert_sha256);
-
-        #[derive(Deserialize)]
-        struct LegacyAgentCapsReader {
-            codecs: Vec<String>,
-            has_input_permission: bool,
+        for key in ["rdp_available", "rdp_port", "rdp_cert_sha256", "rdp_mesh_reachable"] {
+            assert!(reserialized.get(key).is_none(), "{key} must not be emitted");
         }
-        let legacy_reader: LegacyAgentCapsReader = serde_json::from_str(&new_json).unwrap();
-        assert_eq!(legacy_reader.codecs, vec!["h264".to_string()]);
-        assert!(legacy_reader.has_input_permission);
+        let encoded_bson = bson::doc! {
+            "hw_encoders": [],
+            "codecs": ["h264"],
+            "has_input_permission": true,
+            "supports_clipboard": true,
+            "supports_file_transfer": true,
+            "max_simultaneous_sessions": 4_i32,
+            "rdp_available": true,
+            "rdp_port": 3389_i32,
+            "rdp_cert_sha256": "00:11",
+            "rdp_mesh_reachable": true,
+        };
+        let from_bson: AgentCaps = bson::from_document(encoded_bson).unwrap();
+        assert_eq!(from_bson.codecs, vec!["h264".to_string()]);
+
+        let legacy_row = r#"{"kind":"agent","id":"1","name":"n","os":"windows","rdp_available":true,"rdp_port":3389,"rdp_mesh_reachable":true}"#;
+        let parsed_row: VisibleDeviceRow = serde_json::from_str(legacy_row).unwrap();
+        let row_json = serde_json::to_value(&parsed_row).unwrap();
+        for key in ["rdp_available", "rdp_port", "rdp_cert_sha256", "rdp_mesh_reachable"] {
+            assert!(row_json.get(key).is_none(), "{key} must not be emitted on VisibleDeviceRow");
+        }
     }
 
     #[test]

@@ -5,9 +5,11 @@
 //! replay ring, and VT100 snapshot/shadow engine.
 //!
 //! Shared between `meshharbord` (daemon + `ssh-pty-host`) and `meshharbor-cli`
-//! (`mh ssh`). All parsing and state-machine code here is `#![forbid(unsafe_code)]`.
+//! (`mh ssh`). All parsing and state-machine code here is `#![forbid(unsafe_code)]`
+//! on Unix; Windows builds restrict `unsafe` solely to the Win32 ACL helpers in `proof.rs`.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 pub mod frame;
 pub mod ipc;

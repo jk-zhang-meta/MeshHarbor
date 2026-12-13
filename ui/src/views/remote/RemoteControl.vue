@@ -1278,20 +1278,6 @@
         >
           {{ t('remote.viewer.stage.trustKey') }}
         </v-btn>
-        <RdpFallbackCard
-          :phase="rc.phase.value"
-          :error-code="rc.errorCode.value"
-          :error-message="rcSays(rc.error.value, t)"
-          :media-unavailable-reason="rc.mediaUnavailable.value?.code ?? null"
-          :media-unavailable-hint="rc.mediaUnavailable.value?.hint ?? null"
-          :rdp-available="agent?.capabilities?.rdp_available ?? false"
-          :rdp-port="agent?.capabilities?.rdp_port ?? 3389"
-          :rdp-cert-sha256="agent?.capabilities?.rdp_cert_sha256 ?? null"
-          :rdp-mesh-reachable="agent?.capabilities?.rdp_mesh_reachable === true"
-          :device-id="agentId"
-          :device-name="agent?.name ?? null"
-          @retry-rc="startSession"
-        />
       </div>
 
       <div
@@ -1444,43 +1430,6 @@
           <p class="text-caption text-medium-emphasis mt-1">
             {{ t('remote.viewer.stage.otherChannelsFine') }}
           </p>
-          <RdpFallbackCard
-            :phase="rc.phase.value"
-            :error-code="rc.errorCode.value"
-            :error-message="rcSays(rc.error.value, t)"
-            :media-unavailable-reason="rc.mediaUnavailable.value.code"
-            :media-unavailable-hint="rc.mediaUnavailable.value.hint"
-            :rdp-available="agent?.capabilities?.rdp_available ?? false"
-            :rdp-port="agent?.capabilities?.rdp_port ?? 3389"
-            :rdp-cert-sha256="agent?.capabilities?.rdp_cert_sha256 ?? null"
-            :rdp-mesh-reachable="agent?.capabilities?.rdp_mesh_reachable === true"
-            :device-id="agentId"
-            :device-name="agent?.name ?? null"
-            @retry-rc="startSession"
-          />
-        </div>
-        <!-- A Windows host on a lock screen its worker can neither show nor
-             drive (`rc:host_locked` with `input: "blocked"`): the stream is
-             the "Host locked" picture and nothing typed arrives, so RDP is
-             the way in, and the card takes it without asking. -->
-        <div
-          v-else-if="lockedBlockedRdp"
-          class="no-media-overlay"
-          data-testid="rc-locked-rdp"
-        >
-          <v-icon size="72" color="warning">mdi-lock</v-icon>
-          <p class="text-body-1 mt-3">{{ t('remote.viewer.stage.lockScreen') }}</p>
-          <RdpFallbackCard
-            :phase="rc.phase.value"
-            :host-locked-blocked="true"
-            :rdp-available="agent?.capabilities?.rdp_available ?? false"
-            :rdp-port="agent?.capabilities?.rdp_port ?? 3389"
-            :rdp-cert-sha256="agent?.capabilities?.rdp_cert_sha256 ?? null"
-            :rdp-mesh-reachable="agent?.capabilities?.rdp_mesh_reachable === true"
-            :device-id="agentId"
-            :device-name="agent?.name ?? null"
-            @retry-rc="startSession"
-          />
         </div>
         <!-- FR-93 P2d-2 — the host is asking the person at its screen to share
              it. Before this the canvas stayed blank and the viewer re-created
@@ -2694,7 +2643,6 @@ import MobileKeyboard from '@/components/remote/MobileKeyboard.vue'
 import KeepBusyMenu from '@/components/remote/KeepBusyMenu.vue'
 import TouchControls from '@/components/remote/TouchControls.vue'
 import TouchPresetEditor from '@/components/remote/TouchPresetEditor.vue'
-import RdpFallbackCard from '@/components/remote/RdpFallbackCard.vue'
 import TwoFactorCodeInput from '@/components/common/TwoFactorCodeInput.vue'
 import { twoFactorOn } from '@/utils/twoFactor'
 import { useTwoFactorPrompt } from '@/composables/useTwoFactorPrompt'
@@ -2746,15 +2694,6 @@ const agentStore = useAgentStore()
 const authStore = useAuthStore()
 const wsStore = useWsStore()
 const agent = ref<Agent | null>(null)
-/** The host is on a Windows lock screen remote control cannot show or drive,
- *  and it has an RDP server: the overlay with the RDP card replaces the
- *  "Host locked" picture. Without RDP the picture and its chip stay. */
-const lockedBlockedRdp = computed(
-  () =>
-    rc.hostLocked.value &&
-    rc.hostLockedInput.value === 'blocked' &&
-    agent.value?.capabilities?.rdp_available === true,
-)
 // The header's machine-name subtitle — the Devices grid's preference, per
 // user + org, so hiding it there hides it here too.
 const hideDeviceName = useHideDeviceName(() => `${authStore.user?.id ?? 'anon'}:${tenantId.value}`)

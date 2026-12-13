@@ -1060,7 +1060,6 @@ fn resolve_host_shell(requested: &str) -> String {
 
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 fn local_device_info(cfg: &AgentConfig) -> P2pDeviceInfo {
-    let rdp = crate::rdp_caps::current();
     let ssh_host_pubkey = if cfg.ssh_enabled {
         let pk = crate::ssh::host_public_key(cfg);
         (!pk.is_empty()).then_some(pk)
@@ -1074,9 +1073,6 @@ fn local_device_info(cfg: &AgentConfig) -> P2pDeviceInfo {
         ssh_port: cfg.ssh_enabled.then(|| cfg.effective_ssh_port()),
         ssh_host_pubkey,
         exec_enabled: cfg.exec_enabled && !cfg.protected,
-        rdp_available: Some(rdp.available),
-        rdp_port: rdp.port,
-        rdp_cert_sha256: rdp.cert_sha256,
         supports_p2pctl: true,
     }
 }
@@ -2373,7 +2369,6 @@ mod tests {
                 assert!(info.ssh_enabled);
                 assert!(info.exec_enabled);
                 assert_eq!(info.os, std::env::consts::OS);
-                assert!(info.rdp_available.is_some());
             }
             other => panic!("expected DeviceInfo, got {other:?}"),
         }

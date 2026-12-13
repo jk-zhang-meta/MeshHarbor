@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(from = "DeviceAccessFeaturesWire")]
 pub struct DeviceAccessFeatures {
     pub desktop_view: bool,
     pub desktop_control: bool,
@@ -12,8 +12,38 @@ pub struct DeviceAccessFeatures {
     pub files: bool,
     pub ssh: bool,
     pub exec: bool,
-    pub rdp: bool,
     pub network: bool,
+}
+
+/// Wire/DB deserialization shim: keeps `deny_unknown_fields` for strict validation
+/// while accepting & discarding legacy `"rdp"` flags from existing MongoDB
+/// `device_invites` documents and older clients during rolling upgrades.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DeviceAccessFeaturesWire {
+    desktop_view: bool,
+    desktop_control: bool,
+    clipboard: bool,
+    files: bool,
+    ssh: bool,
+    exec: bool,
+    #[serde(rename = "rdp")]
+    _legacy_rdp: bool,
+    network: bool,
+}
+
+impl From<DeviceAccessFeaturesWire> for DeviceAccessFeatures {
+    fn from(w: DeviceAccessFeaturesWire) -> Self {
+        Self {
+            desktop_view: w.desktop_view,
+            desktop_control: w.desktop_control,
+            clipboard: w.clipboard,
+            files: w.files,
+            ssh: w.ssh,
+            exec: w.exec,
+            network: w.network,
+        }
+    }
 }
 
 impl DeviceAccessFeatures {
@@ -25,7 +55,6 @@ impl DeviceAccessFeatures {
             files: false,
             ssh: false,
             exec: false,
-            rdp: false,
             network: false,
         }
     }
@@ -38,7 +67,6 @@ impl DeviceAccessFeatures {
             files: true,
             ssh: true,
             exec: true,
-            rdp: true,
             network: true,
         }
     }
@@ -63,7 +91,6 @@ impl DeviceAccessFeatures {
             DeviceAccessFeature::Files => self.files,
             DeviceAccessFeature::Ssh => self.ssh,
             DeviceAccessFeature::Exec => self.exec,
-            DeviceAccessFeature::Rdp => self.rdp,
             DeviceAccessFeature::Network => self.network,
         }
     }
@@ -77,7 +104,6 @@ pub enum DeviceAccessFeature {
     Files,
     Ssh,
     Exec,
-    Rdp,
     Network,
 }
 
@@ -93,7 +119,6 @@ mod tests {
             "files",
             "ssh",
             "exec",
-            "rdp",
             "network",
         ];
         let features = [
@@ -103,7 +128,6 @@ mod tests {
             DeviceAccessFeature::Files,
             DeviceAccessFeature::Ssh,
             DeviceAccessFeature::Exec,
-            DeviceAccessFeature::Rdp,
             DeviceAccessFeature::Network,
         ];
         for (index, field) in fields.iter().enumerate() {
@@ -134,6 +158,45 @@ mod tests {
         assert!(
             serde_json::from_str::<DeviceAccessFeatures>(r#"{"ssh":true,"admin":true}"#).is_err()
         );
+    }
+
+    #[test]
+    fn legacy_rdp_field_is_ignored_without_granting_anything() {
+        let from_json: DeviceAccessFeatures =
+            serde_json::from_str(r#"{"ssh":true,"rdp":true}"#).unwrap();
+        assert_eq!(
+            from_json,
+            DeviceAccessFeatures {
+                ssh: true,
+                ..DeviceAccessFeatures::none()
+            }
+        );
+        assert!(!from_json.network);
+        assert_eq!(
+            serde_json::from_str::<DeviceAccessFeatures>(r#"{"rdp":true}"#).unwrap(),
+            DeviceAccessFeatures::none()
+        );
+        assert_eq!(
+            serde_json::from_str::<DeviceAccessFeatures>(r#"{"rdp":false}"#).unwrap(),
+            DeviceAccessFeatures::none()
+        );
+        assert!(
+            serde_json::to_value(from_json)
+                .unwrap()
+                .get("rdp")
+                .is_none()
+        );
+
+        let doc = bson::doc! { "desktop_view": true, "rdp": true };
+        let from_bson: DeviceAccessFeatures = bson::from_document(doc).unwrap();
+        assert_eq!(
+            from_bson,
+            DeviceAccessFeatures {
+                desktop_view: true,
+                ..DeviceAccessFeatures::none()
+            }
+        );
+        assert!(!from_bson.network);
     }
     #[test]
     fn control_and_clipboard_require_view() {

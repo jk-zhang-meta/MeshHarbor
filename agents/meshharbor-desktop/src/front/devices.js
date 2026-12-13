@@ -133,7 +133,6 @@
     inFlight: 0,
     nextAt: 0,
     timer: null,
-    rdpActionError: null,
     viewerNote: null, // why the last Connect landed in a browser tab, if it did
   };
 
@@ -617,84 +616,6 @@
     };
   }
 
-  function resetSplitMenuState(menu) {
-    if (!menu) return;
-    const item = menu.querySelector('.dv-split-item-rdp');
-    const confirmBox = menu.querySelector('.dv-rdp-confirm');
-    if (item) item.hidden = item.dataset.offer !== '1';
-    if (confirmBox) confirmBox.hidden = true;
-  }
-
-  function closeAllSplitMenus(exceptMenu, restoreFocus) {
-    const openMenus = document.querySelectorAll('.dv-split-menu:not([hidden])');
-    for (const m of openMenus) {
-      if (m !== exceptMenu) {
-        m.hidden = true;
-        resetSplitMenuState(m);
-        const wrap = m.closest('.dv-split-wrap');
-        const toggle = wrap && wrap.querySelector('.dv-split-toggle');
-        if (toggle) {
-          toggle.setAttribute('aria-expanded', 'false');
-          if (restoreFocus && typeof toggle.focus === 'function') toggle.focus();
-        }
-      }
-    }
-  }
-
-  function visibleSplitMenuButtons(menu) {
-    if (!menu || typeof menu.querySelectorAll !== 'function') return [];
-    return Array.from(menu.querySelectorAll('button')).filter(
-      (b) => !b.hidden && !b.disabled && (!b.parentElement || !b.parentElement.hidden),
-    );
-  }
-
-  document.addEventListener('click', (ev) => {
-    const target = ev.target;
-    if (!(target instanceof Element) || !target.closest('.dv-split-wrap')) {
-      closeAllSplitMenus(null);
-    }
-  });
-
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') {
-      const openMenus = document.querySelectorAll('.dv-split-menu:not([hidden])');
-      if (openMenus.length > 0) {
-        ev.preventDefault();
-        closeAllSplitMenus(null, true);
-      }
-    }
-  });
-
-  // The grid sits in a scroll container (`.tbl-wrap`), which clips an
-  // absolutely positioned dropdown whenever the table is short (one row).
-  // Pin the open menu to the viewport instead: below the button, or above
-  // it when there is no room below.
-  function placeSplitMenu(menu) {
-    if (!menu || menu.hidden) return;
-    const wrap = menu.closest('.dv-split-wrap');
-    if (!wrap) return;
-    const a = wrap.getBoundingClientRect();
-    const gap = 4;
-    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-    const h = menu.offsetHeight;
-    const w = menu.offsetWidth;
-    let top = a.bottom + gap;
-    if (vh && top + h > vh && a.top - gap - h >= 0) top = a.top - gap - h;
-    let left = a.left;
-    if (vw && left + w > vw) left = Math.max(0, vw - w - gap);
-    menu.style.top = Math.round(top) + 'px';
-    menu.style.left = Math.round(left) + 'px';
-  }
-
-  function placeOpenSplitMenus() {
-    for (const m of document.querySelectorAll('.dv-split-menu:not([hidden])')) {
-      placeSplitMenu(m);
-    }
-  }
-  window.addEventListener('resize', placeOpenSplitMenus);
-  document.addEventListener('scroll', placeOpenSplitMenus, true);
-
   const COLUMNS = [
     {
       key: 'actions',
@@ -704,22 +625,14 @@
       build(td) {
         const s = {
           agentId: null,
-          rdpTarget: null,
-          rdpPort: null,
-          rdpCertSha256: null,
-          rdpOffer: false,
         };
-        const wrap = el('div', 'dv-split-wrap');
-        const group = el('div', 'dv-split-group');
 
-        const btn = el('button', 'sm dv-split-main', t('dv.action.connect', null, 'Connect'));
+        const btn = el('button', 'sm', t('dv.action.connect', null, 'Connect'));
         btn.type = 'button';
         btn.title = t('dv.action.connectTip', null, 'Remote control (does not lock the remote screen)');
         btn.addEventListener('click', async () => {
-          closeAllSplitMenus(null);
           if (!s.agentId || !isPersonalReady()) return;
           const epoch = epochNow();
-          st.rdpActionError = null;
           btn.disabled = true;
           try {
             const where = await invoke('cmd_open_remote', { agentId: s.agentId, org: orgArg() });
@@ -742,236 +655,15 @@
           }
         });
 
-        const toggleBtn = el('button', 'sm dv-split-toggle', '▾');
-        toggleBtn.type = 'button';
-        toggleBtn.title = t('dv.action.moreTip', null, 'More ways to connect (RDP)');
-        toggleBtn.setAttribute('aria-haspopup', 'menu');
-        toggleBtn.setAttribute('aria-expanded', 'false');
-
-        const menu = el('div', 'dv-split-menu');
-        menu.setAttribute('role', 'menu');
-        menu.hidden = true;
-
-        async function runRdpConfirmed(acceptBtn) {
-          if (!s.rdpOffer || !isPersonalReady()) {
-            closeAllSplitMenus(null);
-            return;
-          }
-          const target = s.rdpTarget || s.agentId;
-          if (!target) {
-            closeAllSplitMenus(null);
-            return;
-          }
-          const epoch = epochNow();
-          st.rdpActionError = null;
-          const errBanner = $('dv-grid-error');
-          if (errBanner && !st.error) {
-            setText(errBanner, '');
-            errBanner.hidden = true;
-          }
-          acceptBtn.disabled = true;
-          toggleBtn.disabled = true;
-          closeAllSplitMenus(null);
-          const payload = { target, org: orgArg() };
-          if (s.rdpPort !== null) payload.port = s.rdpPort;
-          if (s.rdpCertSha256 !== null) payload.certSha256 = s.rdpCertSha256;
-          try {
-            await invoke('cmd_open_rdp', payload);
-            if (!isPersonalReady() || epoch !== epochNow()) return;
-            toggleBtn.classList.remove('is-error');
-          } catch (err) {
-            if (!isPersonalReady() || epoch !== epochNow()) return;
-            const msg = formatErr(err, 'open_rdp');
-            toggleBtn.title = msg;
-            toggleBtn.classList.add('is-error');
-            st.rdpActionError = msg;
-            if (errBanner) {
-              setText(errBanner, msg);
-              errBanner.hidden = false;
-            }
-          } finally {
-            acceptBtn.disabled = false;
-            toggleBtn.disabled = false;
-          }
-        }
-
-        const rdpItem = el('button', 'dv-split-item dv-split-item-rdp', t('dv.action.connectRdp', null, 'Connect with RDP'));
-        rdpItem.type = 'button';
-        rdpItem.setAttribute('role', 'menuitem');
-        rdpItem.title = t('dv.action.connectRdpTip', null, 'Open the system RDP client (an RDP session locks the remote computer’s local screen)');
-        // RDP over the mesh: offered only when the target reports it reachable
-        // (`rdp_mesh_reachable`); an RDP server with no mesh path gets a hint.
-        const meshHint = el('div', 'dv-split-hint', t('dv.action.rdpMeshHint', null, 'Turn on RDP over the mesh on the target device (rdp_over_mesh = true).'));
-        meshHint.hidden = true;
-
-        const confirmBox = el('div', 'dv-rdp-confirm');
-        confirmBox.setAttribute('role', 'alertdialog');
-        confirmBox.setAttribute('aria-label', t('dv.action.rdpConfirmAria', null, 'Confirm RDP connection'));
-        confirmBox.hidden = true;
-
-        const confirmText = el(
-          'div',
-          'dv-rdp-confirm-text',
-          t('dv.action.rdpConfirmText', null, 'An RDP session locks the remote computer’s local screen.'),
-        );
-        const unpinnedNote = el(
-          'div',
-          'dv-rdp-unpinned-note',
-          t('dv.action.rdpUnpinnedNote', null, 'This device reported no certificate fingerprint; the RDP client will check the certificate itself.'),
-        );
-        const confirmActions = el('div', 'dv-rdp-confirm-actions');
-        const confirmAcceptBtn = el(
-          'button',
-          'sm primary dv-rdp-confirm-accept',
-          t('dv.action.connect', null, 'Connect'),
-        );
-        confirmAcceptBtn.type = 'button';
-        const confirmCancelBtn = el(
-          'button',
-          'sm dv-rdp-confirm-cancel',
-          t('common.cancel', null, 'Cancel'),
-        );
-        confirmCancelBtn.type = 'button';
-
-        rdpItem.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          rdpItem.hidden = true;
-          unpinnedNote.hidden = !!s.rdpCertSha256;
-          confirmBox.hidden = false;
-          placeSplitMenu(menu);
-          if (typeof confirmCancelBtn.focus === 'function') confirmCancelBtn.focus();
-        });
-
-        confirmAcceptBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          void runRdpConfirmed(confirmAcceptBtn);
-        });
-
-        confirmCancelBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          closeAllSplitMenus(null, true);
-        });
-
-        confirmActions.append(confirmAcceptBtn, confirmCancelBtn);
-        confirmBox.append(confirmText, unpinnedNote, confirmActions);
-        menu.append(rdpItem, meshHint, confirmBox);
-
-        function openMenuAndFocus(index) {
-          closeAllSplitMenus(menu);
-          resetSplitMenuState(menu);
-          menu.hidden = false;
-          placeSplitMenu(menu);
-          toggleBtn.setAttribute('aria-expanded', 'true');
-          const items = visibleSplitMenuButtons(menu);
-          if (items.length > 0) {
-            const target = items[index < 0 ? items.length - 1 : Math.min(index, items.length - 1)];
-            if (target && typeof target.focus === 'function') target.focus();
-          }
-        }
-
-        toggleBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          const willOpen = menu.hidden;
-          closeAllSplitMenus(menu);
-          resetSplitMenuState(menu);
-          menu.hidden = !willOpen;
-          if (willOpen) {
-            placeSplitMenu(menu);
-            if (ev.detail === 0) {
-              const items = visibleSplitMenuButtons(menu);
-              if (items[0] && typeof items[0].focus === 'function') items[0].focus();
-            }
-          }
-          toggleBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-        });
-
-        toggleBtn.addEventListener('keydown', (ev) => {
-          if (ev.key === 'ArrowDown') {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openMenuAndFocus(0);
-          } else if (ev.key === 'ArrowUp') {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openMenuAndFocus(-1);
-          } else if (ev.key === 'Escape' && !menu.hidden) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            closeAllSplitMenus(null, true);
-          }
-        });
-
-        menu.addEventListener('keydown', (ev) => {
-          if (ev.key === 'Escape') {
-            ev.preventDefault();
-            ev.stopPropagation();
-            closeAllSplitMenus(null, true);
-            return;
-          }
-          if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
-            const items = visibleSplitMenuButtons(menu);
-            if (items.length === 0) return;
-            ev.preventDefault();
-            ev.stopPropagation();
-            let nextIdx = 0;
-            if (ev.key === 'End') {
-              nextIdx = items.length - 1;
-            } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-              const cur = items.indexOf(document.activeElement);
-              if (cur < 0) {
-                nextIdx = ev.key === 'ArrowUp' ? items.length - 1 : 0;
-              } else {
-                const step = ev.key === 'ArrowDown' ? 1 : -1;
-                nextIdx = (cur + step + items.length) % items.length;
-              }
-            }
-            const nextBtn = items[nextIdx];
-            if (nextBtn && typeof nextBtn.focus === 'function') nextBtn.focus();
-          }
-        });
-
-        group.append(btn, toggleBtn);
-        wrap.append(group, menu);
-        td.appendChild(wrap);
-        s.wrap = wrap;
+        td.appendChild(btn);
         s.btn = btn;
-        s.toggleBtn = toggleBtn;
-        s.menu = menu;
-        s.unpinnedNote = unpinnedNote;
-        s.rdpItem = rdpItem;
-        s.meshHint = meshHint;
         return s;
       },
       update(s, row) {
         // Agents only (a tunnel client has no screen), never this device.
         const ok = row.kind === 'agent' && !row.is_self && isHex24(row.id);
         s.agentId = ok ? row.id : null;
-        s.rdpTarget = ok ? (row.overlay_node_id || row.node_id || row.id || row.name || null) : null;
-        s.rdpPort =
-          ok && typeof row.rdp_port === 'number' && row.rdp_port >= 1 && row.rdp_port <= 65535
-            ? row.rdp_port
-            : null;
-        s.rdpCertSha256 =
-          ok && typeof row.rdp_cert_sha256 === 'string' && row.rdp_cert_sha256.trim()
-            ? row.rdp_cert_sha256.trim()
-            : null;
-        if (s.unpinnedNote) {
-          s.unpinnedNote.hidden = !!s.rdpCertSha256;
-        }
-        s.rdpOffer = ok && row.rdp_mesh_reachable === true;
-        const rdpHint = ok && !s.rdpOffer && row.rdp_available === true;
-        if (s.rdpItem) {
-          s.rdpItem.dataset.offer = s.rdpOffer ? '1' : '0';
-          s.rdpItem.hidden = !s.rdpOffer;
-        }
-        if (s.meshHint) s.meshHint.hidden = !rdpHint;
-        if (s.toggleBtn) s.toggleBtn.hidden = !(s.rdpOffer || rdpHint);
-        s.wrap.hidden = !ok;
         s.btn.hidden = !ok;
-        if (!ok && s.menu) {
-          s.menu.hidden = true;
-          s.toggleBtn.setAttribute('aria-expanded', 'false');
-        }
       },
     },
     {
@@ -1701,16 +1393,11 @@
           retryText(),
       );
     }
-    const combinedWarn = st.rdpActionError
-      ? warn
-        ? st.rdpActionError + ' · ' + warn
-        : st.rdpActionError
-      : warn;
     if (st.viewerNote) note = note ? st.viewerNote + ' ' + note : st.viewerNote;
     setText(status, note || '');
     status.hidden = !note;
-    setText(error, combinedWarn || '');
-    error.hidden = !combinedWarn;
+    setText(error, warn || '');
+    error.hidden = !warn;
   }
 
   function retryText() {
@@ -1844,7 +1531,6 @@
     st.page = 1;
     st.q = '';
     st.nextAt = 0;
-    st.rdpActionError = null;
     st.viewerNote = null;
     mesh.view = null;
     mesh.error = null;
@@ -1854,7 +1540,6 @@
     mapFeed.rows = [];
     mapFeed.lastAskAt = 0;
     pingResults.clear();
-    closeAllSplitMenus(null);
     if (grid) grid.render([]);
     const search = $('dv-search');
     if (search) search.value = '';

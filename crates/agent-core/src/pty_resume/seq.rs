@@ -141,22 +141,41 @@ impl C2sClientQueue {
         self.buf.len() >= self.max_bytes
     }
 
-    /// Enqueue newly typed input bytes, returning `(seq, accepted_bytes)`.
-    /// Returns `None` if the queue is at capacity.
+    pub fn available_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.buf.len())
+    }
+
+    /// Enqueue newly typed input bytes without ever splitting a UTF-8 scalar,
+    /// returning `(seq, accepted_bytes)`. `accepted_bytes.len()` is the exact
+    /// prefix of `data` consumed; returns `None` if the queue is full or no
+    /// complete scalar prefix fits in remaining space.
     pub fn push(&mut self, data: &[u8]) -> Option<(u64, Vec<u8>)> {
+        let (accepted, _) = self.push_preserving_tail(data);
+        accepted
+    }
+
+    /// Enqueue as many complete UTF-8 scalars / bytes as fit without dropping
+    /// unaccepted tail bytes, returning `(Some((seq, accepted)), unconsumed_tail)`.
+    pub fn push_preserving_tail<'a>(
+        &mut self,
+        data: &'a [u8],
+    ) -> (Option<(u64, Vec<u8>)>, &'a [u8]) {
         if data.is_empty() {
-            return None;
+            return (None, data);
         }
         let avail = self.max_bytes.saturating_sub(self.buf.len());
         if avail == 0 {
-            return None;
+            return (None, data);
         }
-        let take = data.len().min(avail);
+        let take = utf8_safe_prefix_len(data, avail);
+        if take == 0 {
+            return (None, data);
+        }
         let slice = &data[..take];
         let seq = self.next_seq;
         self.buf.extend(slice.iter().copied());
         self.next_seq = self.next_seq.saturating_add(take as u64);
-        Some((seq, slice.to_vec()))
+        (Some((seq, slice.to_vec())), &data[take..])
     }
 
     /// Advance cumulative ACK watermark, discarding confirmed input bytes.
@@ -252,6 +271,7 @@ pub struct GroundStateTracker {
     state: ParseState,
     pending: Vec<u8>,
     max_pending: usize,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +299,7 @@ impl GroundStateTracker {
             state: ParseState::Ground,
             pending: Vec::new(),
             max_pending: 64 * 1024,
+            truncated: false,
         }
     }
 
@@ -286,7 +307,8 @@ impl GroundStateTracker {
         self.state == ParseState::Ground
     }
 
-    /// Raw incomplete UTF-8 or escape sequence bytes since the last ground state.
+    /// Raw incomplete UTF-8 or escape sequence bytes since the last ground state
+    /// (or minimal sink re-entry prefix if >64 KiB sequence is active).
     pub fn pending_bytes(&self) -> &[u8] {
         &self.pending
     }
@@ -302,18 +324,22 @@ impl GroundStateTracker {
             ParseState::Ground => {
                 if b == 0x1b {
                     self.pending.clear();
+                    self.truncated = false;
                     self.pending.push(b);
                     self.state = ParseState::Esc;
                 } else if (0xC2..=0xDF).contains(&b) {
                     self.pending.clear();
+                    self.truncated = false;
                     self.pending.push(b);
                     self.state = ParseState::Utf8(1);
                 } else if (0xE0..=0xEF).contains(&b) {
                     self.pending.clear();
+                    self.truncated = false;
                     self.pending.push(b);
                     self.state = ParseState::Utf8(2);
                 } else if (0xF0..=0xF4).contains(&b) {
                     self.pending.clear();
+                    self.truncated = false;
                     self.pending.push(b);
                     self.state = ParseState::Utf8(3);
                 }
@@ -332,80 +358,155 @@ impl GroundStateTracker {
                 }
             }
             ParseState::Esc => {
+                if matches!(b, 0x18 | 0x1A) {
+                    self.reset_ground();
+                    return;
+                }
                 self.push_pending(b);
                 match b {
                     b'[' => self.state = ParseState::Csi,
                     b']' => self.state = ParseState::Osc,
-                    b'P' | b'^' | b'_' => self.state = ParseState::StringSeq,
+                    b'P' | b'X' | b'^' | b'_' => self.state = ParseState::StringSeq,
                     0x20..=0x2F => self.state = ParseState::EscIntermediate,
                     0x1b => {
                         self.pending.clear();
+                        self.truncated = false;
                         self.pending.push(b);
                     }
                     _ => self.reset_ground(),
                 }
             }
             ParseState::EscIntermediate => {
+                if matches!(b, 0x18 | 0x1A) {
+                    self.reset_ground();
+                    return;
+                }
                 self.push_pending(b);
                 if !(0x20..=0x2F).contains(&b) {
                     self.reset_ground();
                 }
             }
             ParseState::Csi => {
-                self.push_pending(b);
-                if (0x40..=0x7E).contains(&b) {
+                if matches!(b, 0x18 | 0x1A) {
                     self.reset_ground();
-                } else if b == 0x1b {
+                    return;
+                }
+                if b == 0x1b {
                     self.pending.clear();
+                    self.truncated = false;
                     self.pending.push(b);
                     self.state = ParseState::Esc;
+                } else if (0x40..=0x7E).contains(&b) {
+                    self.reset_ground();
+                } else {
+                    self.push_pending(b);
                 }
             }
             ParseState::Osc => {
-                self.push_pending(b);
-                if b == 0x07 {
+                if matches!(b, 0x07 | 0x18 | 0x1A) {
                     self.reset_ground();
                 } else if b == 0x1b {
                     self.state = ParseState::OscEsc;
+                    self.push_pending(b);
+                } else {
+                    self.push_pending(b);
                 }
             }
             ParseState::OscEsc => {
-                self.push_pending(b);
-                if b == b'\\' {
+                if matches!(b, b'\\' | 0x07 | 0x18 | 0x1A) {
                     self.reset_ground();
-                } else if b != 0x1b {
+                } else if b == 0x1b {
+                    self.push_pending(b);
+                } else {
                     self.state = ParseState::Osc;
+                    self.push_pending(b);
                 }
             }
             ParseState::StringSeq => {
-                self.push_pending(b);
-                if b == 0x1b {
+                if matches!(b, 0x18 | 0x1A) {
+                    self.reset_ground();
+                } else if b == 0x1b {
                     self.state = ParseState::StringEsc;
+                    self.push_pending(b);
+                } else {
+                    self.push_pending(b);
                 }
             }
             ParseState::StringEsc => {
-                self.push_pending(b);
-                if b == b'\\' {
+                if matches!(b, b'\\' | 0x18 | 0x1A) {
                     self.reset_ground();
-                } else if b != 0x1b {
+                } else if b == 0x1b {
+                    self.push_pending(b);
+                } else {
                     self.state = ParseState::StringSeq;
+                    self.push_pending(b);
                 }
             }
         }
     }
 
     fn push_pending(&mut self, b: u8) {
-        if self.pending.len() < self.max_pending {
+        if !self.truncated && self.pending.len() < self.max_pending {
             self.pending.push(b);
-        } else {
-            self.reset_ground();
+            return;
         }
+        // Sequence exceeds max_pending (64 KiB): NEVER drop back to `Ground`
+        // mid-sequence (that would leak raw payload text after a snapshot!).
+        // Keep `self.state` active until the real terminator arrives, and keep
+        // `self.pending` holding a harmless sink re-entry prefix.
+        self.truncated = true;
+        self.sync_truncated_reentry_prefix();
+    }
+
+    fn sync_truncated_reentry_prefix(&mut self) {
+        self.pending.clear();
+        let prefix: &[u8] = match self.state {
+            ParseState::Osc => b"\x1b]65535;",
+            ParseState::OscEsc => b"\x1b]65535;\x1b",
+            ParseState::StringSeq => b"\x1b_",
+            ParseState::StringEsc => b"\x1b_\x1b",
+            ParseState::Csi => b"\x1b[",
+            ParseState::Esc | ParseState::EscIntermediate => b"\x1b",
+            ParseState::Ground | ParseState::Utf8(_) => b"",
+        };
+        self.pending.extend_from_slice(prefix);
     }
 
     fn reset_ground(&mut self) {
         self.pending.clear();
+        self.truncated = false;
         self.state = ParseState::Ground;
     }
+}
+
+/// Return the largest prefix length `<= limit` of `data` that does not split a
+/// valid multi-byte UTF-8 scalar.
+fn utf8_safe_prefix_len(data: &[u8], limit: usize) -> usize {
+    let take = data.len().min(limit);
+    if take == 0 || take == data.len() {
+        return take;
+    }
+    if (data[take] & 0xC0) != 0x80 {
+        return take;
+    }
+    let min_start = take.saturating_sub(3);
+    for i in (min_start..take).rev() {
+        let b = data[i];
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        let expected_len = match b {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return take,
+        };
+        if i + expected_len > take && data[i + 1..take].iter().all(|&c| (c & 0xC0) == 0x80) {
+            return i;
+        }
+        return take;
+    }
+    take
 }
 
 /// Safe `vt100::Parser` wrapper used on both:
@@ -502,6 +603,22 @@ impl VtScreenTracker {
         }
     }
 
+    /// Return explicit cursor + SGR restore sequence from the shadow screen
+    /// without touching the terminal's `DECSC` (`ESC 7` / `ESC 8`) slot.
+    pub fn cursor_restore_seq(&self) -> Option<Vec<u8>> {
+        let p = self.parser.as_ref()?;
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let screen = p.screen();
+            let mut out = screen.cursor_state_formatted();
+            out.extend_from_slice(&screen.attributes_formatted());
+            out
+        }));
+        match res {
+            Ok(bytes) => Some(bytes),
+            Err(_) => None,
+        }
+    }
+
     /// Render the ANSI sequence needed to repaint row 0 (top row) from the
     /// client-side shadow screen and return the cursor to its true position
     /// and visibility state — erases our reconnect status bar with zero artifacts.
@@ -513,26 +630,15 @@ impl VtScreenTracker {
             if rows == 0 || cols == 0 {
                 return Vec::new();
             }
-            let (cur_row, cur_col) = screen.cursor_position();
-            let hide = screen.hide_cursor();
             let mut out = Vec::new();
             // Hide cursor during repaint, jump to 1;1, clear line, paint shadow row 0.
             out.extend_from_slice(b"\x1b[?25l\x1b[1;1H\x1b[0m\x1b[2K");
             if let Some(first_row) = screen.rows_formatted(0, cols).next() {
                 out.extend_from_slice(&first_row);
             }
-            // Restore attributes and exact cursor location (1-based CUP).
-            out.extend_from_slice(
-                format!(
-                    "\x1b[0m\x1b[{};{}H",
-                    cur_row.saturating_add(1),
-                    cur_col.saturating_add(1)
-                )
-                .as_bytes(),
-            );
-            if !hide {
-                out.extend_from_slice(b"\x1b[?25h");
-            }
+            // Restore exact cursor position, visibility, and active SGR attributes.
+            out.extend_from_slice(&screen.cursor_state_formatted());
+            out.extend_from_slice(&screen.attributes_formatted());
             out
         }));
         match res {
@@ -659,5 +765,86 @@ mod tests {
         // Top-row restore returns non-empty repaint sequence.
         let restore = client_vt.render_top_row_restore().expect("restore");
         assert!(!restore.is_empty());
+    }
+
+    #[test]
+    fn fr141_c2s_queue_respects_64k_utf8_boundaries_and_preserves_tail() {
+        let mut q = C2sClientQueue::new(64 * 1024);
+        let fill = vec![b'a'; 64 * 1024 - 2];
+        let (seq0, accepted0) = q.push(&fill).unwrap();
+        assert_eq!(seq0, 0);
+        assert_eq!(accepted0.len(), fill.len());
+        assert_eq!(q.available_bytes(), 2);
+
+        // 3-byte UTF-8 scalar ("中") does NOT fit in 2 bytes -> must NOT be sliced!
+        let han = "中!".as_bytes();
+        let (acc1, tail1) = q.push_preserving_tail(han);
+        assert!(acc1.is_none());
+        assert_eq!(tail1, han);
+        assert!(q.push(han).is_none());
+
+        // Prefix "xy中" when avail == 4: consumes "xy" (2B), leaves "中" (3B) intact!
+        let mut q2 = C2sClientQueue::new(1024);
+        q2.push(&vec![b'p'; 1020]).unwrap();
+        let mixed = "xy中".as_bytes();
+        let (acc2, tail2) = q2.push_preserving_tail(mixed);
+        let (_, bytes2) = acc2.expect("ascii prefix accepted");
+        assert_eq!(bytes2, b"xy");
+        assert_eq!(tail2, "中".as_bytes());
+        // Acking 3 bytes frees enough room for the full 3-byte UTF-8 scalar.
+        q2.ack(q2.acked_seq() + 3);
+        let (acc3, tail3) = q2.push_preserving_tail(tail2);
+        let (_, bytes3) = acc3.expect("full utf8 char accepted after ack");
+        assert_eq!(bytes3, "中".as_bytes());
+        assert!(tail3.is_empty());
+    }
+
+    #[test]
+    fn fr141_ground_state_gt_64k_osc_and_stringseq_never_leak_raw_text() {
+        let mut vt = VtScreenTracker::new(80, 24, 100);
+        vt.process(b"BEFORE ");
+
+        // Feed >64 KiB OSC 52 payload split across a snapshot boundary.
+        let mut part1 = Vec::from(&b"\x1b]52;c;"[..]);
+        part1.extend(std::iter::repeat_n(b'A', 70 * 1024));
+        vt.process(&part1);
+        assert!(!vt.ground.is_ground(), "must remain in OSC state past 64 KiB");
+
+        let snap = vt.build_snapshot(0, 0).expect("snapshot mid-OSC");
+        let tail = [vec![b'B'; 1024], b"\x07AFTER".to_vec()].concat();
+        vt.process(&tail);
+
+        let mut client_vt = VtScreenTracker::new(80, 24, 100);
+        client_vt.process(&snap);
+        client_vt.process(&tail);
+        let rendered = client_vt.contents().expect("contents");
+        assert!(rendered.contains("BEFORE"));
+        assert!(rendered.contains("AFTER"));
+        assert!(
+            !rendered.contains("BBBB"),
+            "oversized OSC payload must not leak raw text after snapshot: {rendered:?}"
+        );
+
+        // Same check for >64 KiB DCS / APC StringSeq terminated by ESC \.
+        let mut vt2 = VtScreenTracker::new(80, 24, 100);
+        vt2.process(b"HEAD ");
+        let mut str1 = Vec::from(&b"\x1bP"[..]);
+        str1.extend(std::iter::repeat_n(b'Z', 70 * 1024));
+        vt2.process(&str1);
+        assert!(!vt2.ground.is_ground());
+        let snap2 = vt2.build_snapshot(0, 0).expect("snapshot mid-StringSeq");
+        let str_tail = [vec![b'Q'; 1024], b"\x1b\\TAIL".to_vec()].concat();
+        vt2.process(&str_tail);
+
+        let mut client_vt2 = VtScreenTracker::new(80, 24, 100);
+        client_vt2.process(&snap2);
+        client_vt2.process(&str_tail);
+        let rendered2 = client_vt2.contents().expect("contents");
+        assert!(rendered2.contains("HEAD"));
+        assert!(rendered2.contains("TAIL"));
+        assert!(
+            !rendered2.contains("QQQQ"),
+            "oversized StringSeq payload must not leak raw text after snapshot: {rendered2:?}"
+        );
     }
 }

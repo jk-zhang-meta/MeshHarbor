@@ -9,10 +9,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use meshharbor_node_core::pty_resume::{SessionId, now_unix_ms};
+use meshharbor_node_core::pty_resume::{
+    SessionId, now_unix_ms,
+    proof::{ensure_private_dir, write_private_atomic},
+};
 use serde::{Deserialize, Serialize};
 
-/// Persisted client-side resume credentials (stored mode `0600`, deleted on exit/kill).
+/// Persisted client-side resume credentials (owner-only permissions, deleted on exit/kill).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSession {
     pub sid: SessionId,
@@ -28,6 +31,12 @@ pub struct StoredSession {
     pub deadline_ms: u64,
     pub last_rx: u64,
     pub c2s_next: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 impl StoredSession {
@@ -59,17 +68,11 @@ pub fn default_store_dir() -> Result<PathBuf> {
 }
 
 pub fn save_in(dir: &Path, session: &StoredSession) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
+    ensure_private_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     let final_path = dir.join(format!("{}.json", session.sid.to_hex()));
-    let tmp_path = dir.join(format!("{}.json.tmp", session.sid.to_hex()));
     let bytes = serde_json::to_vec_pretty(session)?;
-    write_private(&tmp_path, &bytes)?;
-    std::fs::rename(&tmp_path, &final_path)?;
+    write_private_atomic(&final_path, &bytes)
+        .with_context(|| format!("writing {}", final_path.display()))?;
     Ok(final_path)
 }
 
@@ -153,40 +156,89 @@ pub fn find_by_prefix(device: &str, prefix: Option<&str>) -> Result<StoredSessio
     find_by_prefix_in(&dir, device, prefix)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
+/// Remove stored sessions matching the supplied account filters (`tenant_id`,
+/// `user_id`, `agent_id`). Returns the number of session files deleted. If all
+/// three filters are `None`, performs no deletions (use `purge_all_in` for that).
+pub fn purge_for_account_in(
+    dir: &Path,
+    tenant_id: Option<&str>,
+    user_id: Option<&str>,
+    agent_id: Option<&str>,
+) -> usize {
+    if tenant_id.is_none() && user_id.is_none() && agent_id.is_none() {
+        return 0;
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)?;
-        Ok(())
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(sess) = serde_json::from_slice::<StoredSession>(&raw) else {
+            continue;
+        };
+        let tenant_ok = tenant_id.is_none_or(|t| sess.tenant_id.as_deref() == Some(t));
+        let user_ok = user_id.is_none_or(|u| sess.user_id.as_deref() == Some(u));
+        let agent_ok = agent_id.is_none_or(|a| sess.agent_id.as_deref() == Some(a));
+        if tenant_ok && user_ok && agent_ok && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
     }
+    removed
+}
+
+pub fn purge_for_account(
+    tenant_id: Option<&str>,
+    user_id: Option<&str>,
+    agent_id: Option<&str>,
+) -> usize {
+    default_store_dir()
+        .map(|d| purge_for_account_in(&d, tenant_id, user_id, agent_id))
+        .unwrap_or(0)
+}
+
+/// Remove ALL persisted resumable SSH session files in `dir` (e.g. on logout).
+pub fn purge_all_in(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let ext = path.extension().and_then(|e| e.to_str());
+        if (ext == Some("json") || ext == Some("tmp")) && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub fn purge_all() -> usize {
+    default_store_dir()
+        .map(|d| purge_all_in(&d))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn fr141_local_store_roundtrip_prefix_and_expiry() {
-        let dir = tempfile::tempdir().unwrap();
-        let sid = SessionId::generate();
+    fn sample_session(
+        device: &str,
+        tenant_id: Option<&str>,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+    ) -> StoredSession {
         let now = now_unix_ms();
-        let sess = StoredSession {
-            sid,
-            device: "gpu-node-a".into(),
+        StoredSession {
+            sid: SessionId::generate(),
+            device: device.into(),
             address: "100.64.0.10".into(),
             port: 2222,
             socks_port: None,
@@ -197,15 +249,52 @@ mod tests {
             deadline_ms: now + 60_000,
             last_rx: 512,
             c2s_next: 12,
-        };
+            tenant_id: tenant_id.map(str::to_string),
+            user_id: user_id.map(str::to_string),
+            agent_id: agent_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn fr141_local_store_roundtrip_prefix_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess = sample_session("gpu-node-a", Some("t1"), Some("u1"), Some("a1"));
+        let sid = sess.sid;
         save_in(dir.path(), &sess).unwrap();
 
         let found =
             find_by_prefix_in(dir.path(), "gpu-node-a", Some(&sid.short_hex()[..6])).unwrap();
         assert_eq!(found.sid, sid);
         assert_eq!(found.resume_secret().unwrap(), [0x42u8; 32]);
+        assert_eq!(found.tenant_id.as_deref(), Some("t1"));
+        assert_eq!(found.user_id.as_deref(), Some("u1"));
+        assert_eq!(found.agent_id.as_deref(), Some("a1"));
 
         delete_in(dir.path(), &sid);
         assert!(list_in(dir.path(), Some("gpu-node-a")).is_empty());
+    }
+
+    #[test]
+    fn fr141_purge_for_account_and_purge_all_and_legacy_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = sample_session("dev-1", Some("t1"), Some("u1"), Some("a1"));
+        let s2 = sample_session("dev-2", Some("t1"), Some("u2"), Some("a2"));
+        let s3 = sample_session("dev-3", Some("t2"), Some("u1"), Some("a3"));
+        save_in(dir.path(), &s1).unwrap();
+        save_in(dir.path(), &s2).unwrap();
+        save_in(dir.path(), &s3).unwrap();
+
+        assert_eq!(purge_for_account_in(dir.path(), None, None, None), 0);
+        assert_eq!(
+            purge_for_account_in(dir.path(), Some("t1"), Some("u1"), None),
+            1
+        );
+        let remaining = list_in(dir.path(), None);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|s| s.sid == s2.sid));
+        assert!(remaining.iter().any(|s| s.sid == s3.sid));
+
+        assert_eq!(purge_all_in(dir.path()), 2);
+        assert!(list_in(dir.path(), None).is_empty());
     }
 }

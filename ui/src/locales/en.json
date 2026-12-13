@@ -584,29 +584,6 @@
         "end": "End",
         "delete": "Delete"
       },
-      "rdp": {
-        "switch": "Switch to RDP",
-        "switchedAuto": "Switched to RDP automatically",
-        "lockWarning": "An RDP session locks the remote computer’s local screen.",
-        "unpinned": "This device reported no certificate fingerprint; the RDP client will check the certificate itself.",
-        "meshHint": "Turn on RDP over the mesh on the target device (rdp_over_mesh = true).",
-        "autoOpened": "Remote control cannot show this device’s screen, so it was opened with RDP. Windows asks for the account only the first time and saves it on this computer.",
-        "autoRetrying": "Remote control was interrupted and is retrying once by itself; RDP is used only if that fails too.",
-        "resetCredential": "Windows password changed, or another account? Enter it again",
-        "connect": "Connect with RDP",
-        "retryRc": "Retry remote control",
-        "openInDesktop": "Open in the desktop app",
-        "noBridge": "This browser has no bridge to the desktop app. Open this page in the MeshHarbor desktop app to start the system RDP client, or run this command in a terminal:",
-        "copied": "Copied",
-        "copyCommand": "Copy command",
-        "lockedBlocked": "This device is on the Windows lock screen, which remote control cannot show or operate with this kind of install.",
-        "noPicture": "Remote control picture unavailable ({code})",
-        "failedCode": "Remote control connection failed ({code})",
-        "failed": "Remote control connection failed",
-        "noTarget": "No target device given",
-        "noBridgeError": "No desktop app bridge here: open this in the desktop app, or use the mh rdp command",
-        "devicePlaceholder": "<device>"
-      },
       "tpe": {
         "refused": {
           "name_empty": "Give the layout a name.",
@@ -4139,7 +4116,6 @@
     "files": "Files (read and write)",
     "ssh": "SSH shell",
     "exec": "Remote commands",
-    "rdp": "RDP",
     "network": "Network services",
     "networkWarning": "Network access includes system services such as SSH and RDP; disabling an app feature is not a firewall for those services. Host permissions and authentication still apply."
   },

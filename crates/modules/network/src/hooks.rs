@@ -134,6 +134,20 @@ impl FleetLifecycle for NetworkHooks {
         agent_id: ObjectId,
     ) -> anyhow::Result<()> {
         crate::overlay::refresh_access_authority(&self.state, tenant_id, agent_id).await?;
+        let _ = self.state.fleet.rc_hub.push_ssh_revoke_agent(
+            tenant_id,
+            agent_id,
+            "org",
+            None,
+            None,
+            Some("agent_access_changed".to_string()),
+        );
+        meshharbor_mod_fleet::ctrl::publish_rc_ctrl(
+            &self.state.fleet,
+            "ssh_revoke",
+            access_changed_ssh_revoke_payload(tenant_id, agent_id),
+        )
+        .await;
         Ok(())
     }
 }
@@ -233,5 +247,30 @@ impl TenantLifecycle for NetworkTenantHooks {
             nodes_released,
             block_quarantined,
         })
+    }
+}
+
+fn access_changed_ssh_revoke_payload(tenant_id: ObjectId, agent_id: ObjectId) -> serde_json::Value {
+    serde_json::json!({
+        "tenant_id": tenant_id.to_hex(),
+        "agent_id": agent_id.to_hex(),
+        "scope": "org",
+        "reason": "agent_access_changed",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_changed_ssh_revoke_payload_targets_affected_agent_with_org_scope() {
+        let tid = ObjectId::new();
+        let aid = ObjectId::new();
+        let payload = access_changed_ssh_revoke_payload(tid, aid);
+        assert_eq!(payload["tenant_id"].as_str(), Some(tid.to_hex().as_str()));
+        assert_eq!(payload["agent_id"].as_str(), Some(aid.to_hex().as_str()));
+        assert_eq!(payload["scope"].as_str(), Some("org"));
+        assert_eq!(payload["reason"].as_str(), Some("agent_access_changed"));
     }
 }

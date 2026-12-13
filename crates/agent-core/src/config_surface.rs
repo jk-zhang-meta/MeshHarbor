@@ -349,17 +349,7 @@ const KEYS: &[KeyMeta] = &[
         // `adopt_local`.)
         live: false,
         kind: "bool",
-        description: "FR-127 - a protected device. Refuses every way in this device did not allow itself: fleet exec, remote configuration, unattended remote desktop (a person here must approve), file browse/transfer/clipboard, RDP over the mesh, tunnel exits and SSH forwards without an explicit forward_acl allowlist, serving as a relay or exit node, subnet routes, cross-org access, agent sessions and the vault. MeshHarbor SSH stays as configured: your admin path. NEVER settable by the server. Turning it off restores your previous settings. Takes effect at the next service start. Default: OFF.",
-    },
-    KeyMeta {
-        key: "rdp_over_mesh",
-        group: Group::Access,
-        tier: Tier::Standard,
-        // LIVE: the forward re-reads the FILE for every connection, so an OFF
-        // refuses the very next one.
-        live: true,
-        kind: "bool",
-        description: "RDP over the mesh on a node without OS TUN (a per-user install running the userspace stack): forward overlay connections on the RDP port this device reports to 127.0.0.1 only, after the overlay ACL and zone checks. An OS-TUN node needs no opt-in. NEVER settable by the server. Default: OFF.",
+        description: "FR-127 - a protected device. Refuses every way in this device did not allow itself: fleet exec, remote configuration, unattended remote desktop (a person here must approve), file browse/transfer/clipboard, tunnel exits and SSH forwards without an explicit forward_acl allowlist, serving as a relay or exit node, subnet routes, cross-org access, agent sessions and the vault. MeshHarbor SSH stays as configured: your admin path. NEVER settable by the server. Turning it off restores your previous settings. Takes effect at the next service start. Default: OFF.",
     },
     KeyMeta {
         key: "external_access_enabled",
@@ -2144,7 +2134,6 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "protected" => Some(fmt_bool(cfg.protected)),
         "local_restart_enabled" => Some(fmt_bool(cfg.local_restart_enabled)),
         "external_access_enabled" => Some(fmt_bool(cfg.external_access_enabled)),
-        "rdp_over_mesh" => Some(fmt_bool(cfg.rdp_over_mesh)),
         "external_consent_mode" => cfg.external_consent_mode.clone(),
         "external_max_permissions" => cfg.external_max_permissions.clone(),
         "ssh_enabled" => Some(fmt_bool(cfg.ssh_enabled)),
@@ -2447,9 +2436,6 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         // be one push away from meaningless. See `docs/remote-config.md`.
         "remote_config_enabled" => cfg.remote_config_enabled = parse_bool_or(value, false)?,
         "protected" => cfg.protected = parse_bool_or(value, false)?,
-        // Same fail-safe direction and the same locality: settable here (CLI,
-        // desktop companion), never from a server push.
-        "rdp_over_mesh" => cfg.rdp_over_mesh = parse_bool_or(value, false)?,
         // FR-84 D3 — clearing restores the built-in ON: unlike the gates
         // above, this grants nothing, so OFF is an owner's choice rather than
         // the fail-safe direction. Settable only from here (never pushed).
@@ -3578,7 +3564,6 @@ mod tests {
         let expected: std::collections::BTreeSet<String> = [
             "exec_enabled",
             "remote_config_enabled",
-            "rdp_over_mesh",
             "record_dir",
             "local_restart_enabled",
             "files_dir",

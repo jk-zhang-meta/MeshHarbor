@@ -8,8 +8,8 @@ The meshharbor answer to [Tailscale SSH](https://tailscale.com/kb/1193/tailscale
 Status: **the whole programme, P1 through P8, is shipped and field-proven** —
 transport, server, the full four-gate authorization path, the privilege model
 and interactive shells on **both** Windows and Unix, operator consent, the
-audit log, host-key verification, the `mh ssh` / `mh proxy` clients,
-SFTP/scp, port forwarding, the device-reported session-activity log, and the
+audit log, host-key verification, the `mh ssh` / `mh ssh-config` / `mh proxy` clients,
+unified `mh cp` file transfer & sync, port forwarding, the device-reported session-activity log, and the
 admin UI for all of it.
 
 **Field-proven on `corplap-3`** (a corp-managed laptop with no `sshd`, all
@@ -418,7 +418,7 @@ could not write to.
 - Fleet RPC is unchanged: a command starts in its `cwd`, or where it always has.
 - ⚠️ Until FR-122 (0.4.188) a `daemon` session stayed in the service's directory —
   `/` under systemd and launchd, `System32` under a Windows service. With
-  `mh scp` that turned a relative target into a write into the system's root on
+  `mh cp` (previously `mh scp`) that turned a relative target into a write into the system's root on
   Linux, a `Failure` on macOS's read-only root, and a file in
   `C:\Windows\System32` (all three measured 2026-11-20). `daemon` is the default
   mode, so this was the common case, not an edge (`unix_priv::start_daemon_in_home`,
@@ -830,18 +830,22 @@ It is re-derived on every hello, so rotating the key on the device and
 restarting moves the fleet view with it; and it is rewritten even when empty,
 so a device that switches SSH off stops advertising a key it no longer holds.
 
-### `mh ssh <device>` (P6b — shipped)
+### `mh ssh [user@]<device>` (P6b — shipped)
 
 ```
 mh ssh winhost-a
+mh ssh alice@winhost-a        # request a specific remote SSH account
 mh ssh winhost-a -- uptime
+mh ssh winhost-a -- -L 5432:localhost:5432 -N   # local port forwarding
 mh ssh "Office PC"            # a dashboard display name works too
 ```
 
 `<device>` is a device name or a hex agent id — the server resolves it, as for
 `exec` — or a dashboard display name, which the CLI translates to the hex id
 before the grant request by the rule in `docs/device-naming.md` (never over a
-device name, and refused when two devices share it).
+device name, and refused when two devices share it). Prefixing `<user>@`
+requests that SSH username on the target (omitting it preserves the server/policy
+default `meshharbor` account and keeps interactive PTY resume active).
 
 An overlay IPv4 or published overlay IPv6 address also selects an SSH device:
 `mh ssh 100.64.0.2 -- id`. The CLI resolves it to exactly one agent in
@@ -849,22 +853,29 @@ the primary organization's authenticated mesh view before requesting the grant. 
 ambiguous and client-only addresses are refused.
 
 On a netstack-only controller, the updated daemon reports its primary
-`overlay_socks5_port` through LocalAPI status. SSH then uses a temporary
-loopback connection through that existing SOCKS front; it needs no OS TUN or
-route. The grant's host key stays pinned at that temporary endpoint. Listener
-and streams close when the client exits or is cancelled. A SOCKS failure is
-reported without retrying through an OS route. An older netstack controller
-daemon may need updating to report the port; exit-client daemons that already
-report `exit_node.socks5_port` remain supported.
+`overlay_socks5_port` through LocalAPI status. SSH then uses a multi-connection
+loopback bridge through that existing SOCKS front; it needs no OS TUN or route.
+Because the loopback bridge stays open for the lifetime of the session, OpenSSH
+`ControlMaster`, `-J` jump hosts, and `-L` / `-D` / `-W` forwards work seamlessly
+over netstack as well as OS TUN. The grant's host key stays pinned at that
+endpoint, and active streams close when the client exits or is cancelled. A SOCKS
+failure is reported without retrying through an OS route.
 
-**It execs the system `ssh` rather than embedding a client.** What meshharbor adds
+On Unix OpenSSH launches, `mh ssh` also configures a private (`0700`) per-user
+`ControlMaster=auto` / `ControlPersist=120s` socket pool under
+`~/.cache/meshharbor/ssh-mux/`, keyed by `(device_id, requested_user, grant_expiry_bucket)`
+so sockets never outlive the grant TTL. Pass `-S`, `-O`, `-o ControlMaster=...`,
+`--no-resume`, or set `MESHHARBORD_SSH_MUX=0` to disable multiplexing.
+
+**When invoking OpenSSH (with `--no-resume`, `user@device`, or forwarding flags),
+it execs the system `ssh` rather than embedding a client.** What meshharbor adds
 is discovery, authorization and host-key distribution — which device, may you,
 where does it live, what key will answer. Once those are known, the rest (raw
-mode, resize, escape sequences, agent forwarding, `scp`) is a problem OpenSSH
-already solves better than a second implementation would, and embedding a
-client would have meant owning a terminal stack forever. MeshHarbor is not in the
-data path, which is the same property the server has by design — and it makes
-P6c a small step rather than a rewrite.
+mode, resize, escape sequences, agent forwarding, port forwarding) is a problem
+OpenSSH already solves better than a second implementation would, and embedding
+a client would have meant owning a terminal stack forever. MeshHarbor is not in
+the data path, which is the same property the server has by design — and it
+makes P6c a small step rather than a rewrite.
 
 The flow: `sshcmd::run` mints an ed25519 key **in the CLI process** (so the
 private half never crosses the LocalAPI socket) → LocalAPI `SshSession` → the
@@ -879,8 +890,8 @@ ambient user and system client configuration, including system `Include`
 files an ordinary user cannot read. The grant supplies the destination, port,
 session identity and pinned host key explicitly. `Host`, `ProxyJump` and other
 defaults in `~/.ssh/config` do not apply to these managed sessions. The
-user-configured `mh proxy` integration below retains its existing behavior.
-This uses OpenSSH's documented
+user-configured `mh ssh-config` / `mh proxy` integration below retains stock
+OpenSSH behavior. This uses OpenSSH's documented
 [`-F` option](https://man.openbsd.org/ssh.1#F), without creating or editing an
 SSH configuration file.
 
@@ -1027,46 +1038,52 @@ reaches that server, which offers passwords too. A "Permission denied
 (publickey,password,keyboard-interactive)" is that `sshd` answering, not
 meshharbor. The first P4b run dialled 22 and met exactly that.
 
-### `mh scp` and `mh sftp` — no password, no key setup (MeshHarbor)
+### Unified `mh cp` — copy, sync, and remote FS ops (replaces `mh scp` and `mh sftp`)
+
+`mh scp`, `mh sftp`, and `mh rdp` have been retired from the CLI. All file
+transfers, directory syncs, remote-to-remote copies, and remote SFTP filesystem
+operations now go through unified `mh cp` (`agents/meshharbor-cli/src/cpcmd.rs`),
+which runs an embedded pipelined SFTP client over MeshHarbor SSH grants:
 
 ```
-mh scp report.pdf build-box:/tmp/
-mh scp build-box:~/logs/today.txt .
-mh scp -r ./site build-box:www
-mh sftp build-box
-mh sftp build-box -- -b batch.txt
+mh cp report.pdf build-box:/tmp/
+mh cp build-box:~/logs/today.txt .
+mh cp -r ./site build-box:www
+mh cp -r --sync --delete ./site build-box:www
+mh cp box-a:/data/model.bin box-b:/data/
+mh cp --ls build-box:/var/log
+mh cp --stat build-box:/tmp/report.pdf
 ```
 
-The same grant as `mh ssh`, handed to the system `scp` or `sftp` instead of
-`ssh` (`agents/meshharbor-cli/src/sshcmd.rs`, `Grant`): a single-use key minted
-in the CLI process, the server's grant, the device's host key pinned in a
-`0700` directory, and `-F none`, `IdentitiesOnly=yes`, `IdentityAgent=none`,
-`PasswordAuthentication=no`, `KbdInteractiveAuthentication=no`. Nothing to type
-and nothing to set up, on any device the caller may SSH to. `mh proxy` (below)
-stays the path for keys **you** manage.
+Because `mh cp` owns the SFTP protocol directly instead of wrapping external
+`scp`/`sftp`, transfers survive link flaps via `.part` checkpoint resume
+(`--resume`, `--jobs-list`, `--cancel`), pipeline concurrent chunks (`-j`/`--jobs`,
+`--concurrency`), support adaptive compression (`-z`), bandwidth limits
+(`--bwlimit`), incremental sync (`--sync`, `-c`/`--checksum`, `--dry-run`,
+`--verify`), and remote operations (`--ls`, `--stat`, `--tree`, `--hash`,
+`--mkdir`, `--mv`, `--rm`).
 
 ```mermaid
 sequenceDiagram
-    participant U as mh scp
+    participant U as mh cp
     participant D as local daemon
     participant S as server
     participant T as device (meshharbor SSH)
-    U->>U: mint ed25519 key, parse operands (one device)
+    U->>U: mint ed25519 key, parse operands
     U->>D: SshSession(device, public key)
     D->>S: ClientMsg::SshRequest (its authenticated WS)
     S-->>D: grant: address, port, host key
     D-->>U: grant
-    U->>T: scp -F none -i key -P port … meshharbor@addr:path
+    U->>T: embedded SFTP client (subsystem sftp, offset resume, atomic .part commit)
     T->>T: subsystem sftp → OS sftp-server, else meshharbord sftp-server
 ```
 
 | Rule | Why |
 |---|---|
-| The device's side is `<device>:<path>`, by OpenSSH's own test: a colon before any slash; a Windows drive (`C:\x`) is local; `[addr]:path` names an overlay IPv6 | an operand means what it would mean to `scp` |
-| **One** device per copy; `user@device:` is refused | the account comes from the device's SSH policy (`ssh_account_mode`), never the command line, and a grant is one connection |
-| `~/x` is sent as `x` | both servers start in the account's home, so a relative path is home-relative — and it works against a server without `expand-path` |
-| `-F`, `-i`, `-P`, `-o` are refused (the grant sets them); `-J`, `-S`, `-D`, sftp's `-s` are refused (they route around the grant) | an option that replaced the key, the host key check or the transport would make the session something the grant did not cover |
-| `-r -p -q -v -C -3 -4 -6 -O -T`, `-l <kbit/s>`, `-c`, `-X` (and sftp's `-b -B -R -l -c -r`) pass through | they change the copy, not who or where |
+| The device's side is `[user@]<device>:<path>` (a colon before any slash; a Windows drive `C:\x` is local; `[user@][ipv6]:path` names an overlay IPv6); `-` streams stdin/stdout | familiar operand syntax with explicit per-host account override |
+| Remote-to-remote `mh cp host-a:src host-b:dst` is supported natively | avoids staging huge files manually via local disk |
+| `~/x` is sent relative to home | both servers start in the account's home, so a relative path works without requiring `expand-path` |
+| Automatic reconnect + byte-offset resume (`--max-retries`, `--verify`) | link drops, DERP failovers, or daemon restarts resume instead of aborting |
 
 ### Bulk throughput: the channel window
 
@@ -1229,62 +1246,74 @@ both are properties of the design rather than caveats that go away later. A
 refused row is rendered in error red, since a forward the device turned down
 is the row an operator is usually hunting for.
 
-### `mh proxy` for stock tools (P6c — shipped)
+### `mh ssh-config` and `mh proxy` for stock tools (`ssh`, `git`, `rsync`, VS Code Remote-SSH, JetBrains)
+
+For seamless integration with native `ssh`, `git`, `rsync`, VS Code Remote-SSH,
+and JetBrains without hand-editing `~/.ssh/config`, run:
 
 ```
-# ~/.ssh/config
-Host *.meshharbor
+mh ssh-config enable    # prepend managed Include in ~/.ssh/config & sync
+mh ssh-config sync      # regenerate ~/.ssh/meshharbor/config & known_hosts
+mh ssh-config status    # show enabled state, managed host count & paths
+mh ssh-config disable   # remove managed Include & ~/.ssh/meshharbor/
+```
+
+`mh ssh-config enable` idempotently inserts a `# BEGIN MeshHarbor managed include`
+block referencing `~/.ssh/meshharbor/config` at the top of `~/.ssh/config`
+(preserving every existing user entry untouched) and writes `Host <device> <device>.mh`
+entries atomically (`0700` dir, `0600` files) with:
+- `HostName <device>` (prevents any lower `HostName <public_ip>` block from hijacking `%h`)
+- `ProxyCommand <mh> proxy %h %p`
+- `Port 2222`, `User meshharbor`
+- `StrictHostKeyChecking yes` + `UserKnownHostsFile ~/.ssh/meshharbor/known_hosts` (populated from verified device host keys; never writes private keys into config)
+- `ServerAliveInterval 15`, `ServerAliveCountMax 3` (plus `ControlMaster auto` / `ControlPersist 120s` on Unix)
+
+Under the hood, `mh proxy [--grant] <host> [port]` (default port `2222`) resolves
+the target across **both** OS TUN and netstack SOCKS5, and pipes stdio↔TCP:
+
+```
+# Manual ~/.ssh/config equivalent
+Host *.mh *.meshharbor
   ProxyCommand mh proxy %h %p
   Port 2222
 
-scp report.pdf corplap-3.meshharbor:/tmp/
+git clone ssh://corplap-3.mh:/srv/repo.git
 ```
-
-Resolves a device **name** to its overlay address and pipes stdio. A literal
-IP short-circuits the lookup, so `%h` works either way. `Port 2222` is meshharbor
-SSH's default intercept port; without it `%p` is 22, which reaches only a
-device's own `sshd`.
 
 | `%h` as it arrives | looked up as | why it is accepted |
 |---|---|---|
 | `corplap-3` | `corplap-3` | the bare label — tried first, exactly as before |
-| `corplap-3.meshharbor` | `corplap-3` | what the `Host *.meshharbor` pattern above always produces |
+| `corplap-3.mh` / `corplap-3.meshharbor` | `corplap-3` | managed short `.mh` and `.meshharbor` aliases |
 | `corplap-3.<magic domain>` | `corplap-3` | the MagicDNS name, when the daemon reports a magic domain |
 | anything else | verbatim — and fails | see below |
 
+Passing `--grant` to `mh proxy` requests an authorized MeshHarbor SSH session
+grant and records the verified device host key before connecting the TCP pipe.
+
 ⚠️ Until #1573 the lookup was verbatim, so the recipe this section had always
 shown failed for **every** host (`no device named "zeus.meshharbor"`). The fix
-strips only suffixes the mesh owns: stripping "everything after the first dot"
-would let a `ProxyCommand` scoped wider than `*.meshharbor` turn `github.com`
-into a lookup for a device named `github` (`localclient::mesh_label`).
+strips only suffixes the mesh owns (`.mh`, `.meshharbor`, and the org's MagicDNS
+suffix): stripping "everything after the first dot" would let a `ProxyCommand`
+scoped wider than `*.mh` / `*.meshharbor` turn `github.com` into a lookup for a
+device named `github` (`localclient::mesh_label`).
 
-⚠️ **OpenSSH applies `HostName` before it substitutes `%h`.** A host that
-also has a `Host zeus / HostName <public ip>` block hands the ProxyCommand its
-*public* address, and the failure is a bare `actively refused` / `timed out`
-that names no device and reads exactly like a broken overlay. `scp -v` shows
-it (`Executing proxy command: exec mh proxy <public ip> 2222`), and the
-proxy now says so itself when a connect to a non-overlay literal fails.
-
-⚠️ **Transport and resolution only, and the two commands are not
-interchangeable.** `ProxyCommand` hands the client a byte pipe; it cannot
-supply an identity or a host key, because by the time it runs `ssh` has
-already chosen which key to offer and which `known_hosts` to check. A grant is
-a single-use key with a ~60 s life, so it could not live in a static
-`~/.ssh/config` either.
+⚠️ **OpenSSH applies `HostName` before it substitutes `%h`.** A manual user
+block like `Host zeus / HostName <public ip>` hands `ProxyCommand` its *public*
+address, and the failure is a bare `actively refused` / `timed out`. `mh ssh-config`
+sets `HostName <device>` explicitly above user rules so `%h` stays clean, and
+`mh proxy` warns when a non-overlay literal connect fails.
 
 | | what it gives you |
 |---|---|
-| `mh ssh` | the grant, the policy-resolved account, host key verified **for** you |
-| `mh proxy` | reach it **by name** with keys **you** manage — its own `sshd`, or your key in `ssh_authorized_keys` |
-
-Don't "unify" them: doing so would quietly drop verification from one path.
+| `mh ssh` / `mh cp` | ephemeral grant + policy-resolved or `user@device` account + verified host key + resumable PTY / pipelined SFTP |
+| `mh ssh-config` + `mh proxy` | standard OpenSSH (`ssh`, `git`, `rsync`, VS Code Remote-SSH, JetBrains) reaching `<device>` and `<device>.mh` by name across TUN and netstack |
 
 ⚠️ An unresolvable name is an **error, never a fallthrough**. Letting the OS
 resolver see a mesh name invites it to find something else — a LAN host, a
 search-domain match, a wildcard DNS answer.
 
-For rsync with the grant path, `rsync -e 'mh ssh' src box:/dst` already
-works: the trailing args reach `ssh` verbatim.
+For rsync over the direct grant path, `rsync -e 'mh ssh' src box:/dst` still
+works: trailing args after `--` (or passed by rsync) reach `ssh` verbatim.
 
 ### The audit trail (P3c-1 — shipped)
 
@@ -1619,7 +1648,7 @@ before this ships enabled.
 ## 7. Offline LAN fallback via Overlay P2P Control (FR-140 Phase 3)
 
 When an org opts into `offline_access` (default **off**) and the control plane is
-unreachable, `mh ssh` / `mh scp` / `mh sftp` fall back to the daemon's overlay
+unreachable, `mh ssh` / `mh cp` fall back to the daemon's overlay
 P2P control plane (`p2pctl`, TCP port `41642` intercepted via `SplitTun::wrap_ports`
 with unconditional `/32` WireGuard static-key ingress binding):
 

@@ -109,6 +109,12 @@ pub struct SshRequestBody {
     /// device in the grant, and checked there.
     #[serde(default)]
     pub two_factor_code: Option<meshharbor_remote_control::models::Confidential>,
+    /// Optional explicit OS account requested (`user@device`). Omitted, `""`,
+    /// or `"meshharbor"` selects the device's configured `SshPolicy.account_mode`
+    /// default; any other value is strictly validated against policy and
+    /// device privilege ceilings.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -308,15 +314,81 @@ struct Granted {
     resume_allowed: bool,
 }
 
+/// Validate an explicit OS account request (`user@device`) against the target
+/// device's `SshPolicy.account_mode`, configured account, and optional SYSTEM
+/// service ceiling.
+///
+/// `None`, `""`, and `"meshharbor"` mean "use the device policy's default".
+/// Any other username MUST be authorized explicitly and NEVER silently falls
+/// back to a different user or escalates to root/SYSTEM.
+pub fn validate_requested_account(
+    requested_account: Option<&str>,
+    account_mode: SshAccountMode,
+    configured_account: Option<&str>,
+    via_service: bool,
+    service_ceiling: Option<SshServiceCeiling>,
+) -> Result<(), String> {
+    let Some(req) = requested_account
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "meshharbor")
+    else {
+        return Ok(());
+    };
+    if req.len() > 64
+        || req.bytes().any(|b| {
+            b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/' || b == b'\\'
+        })
+        || req.contains("..")
+    {
+        return Err(format!("requested account `{req}` is not a valid OS username"));
+    }
+    let is_root_or_system = req.eq_ignore_ascii_case("root") || req.eq_ignore_ascii_case("system");
+    match account_mode {
+        SshAccountMode::Named => {
+            let allowed = configured_account.map(str::trim).filter(|a| !a.is_empty());
+            if allowed == Some(req) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "requested account `{req}` is not permitted by this device's SshPolicy (account_mode is `named:{}`)",
+                    allowed.unwrap_or("")
+                ))
+            }
+        }
+        SshAccountMode::ConsoleUser => {
+            if is_root_or_system {
+                return Err(format!(
+                    "requested account `{req}` is refused: privilege escalation to root/SYSTEM is not allowed when SshPolicy is `console_user`"
+                ));
+            }
+            if via_service && !service_ceiling.is_some_and(|c| c.permits(SshAccountMode::ConsoleUser))
+            {
+                return Err(
+                    "requested account is refused by this device's SYSTEM service SSH ceiling"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        SshAccountMode::Daemon => {
+            if !is_root_or_system {
+                return Err(format!(
+                    "requested account `{req}` does not match this device's SshPolicy (`daemon`)"
+                ));
+            }
+            if via_service && !service_ceiling.is_some_and(|c| c.permits(SshAccountMode::Daemon)) {
+                return Err(
+                    "requested account is refused: SYSTEM/root sessions are not permitted by this device's service ceiling"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Gate, mint, push, answer. The ONE path a session request takes, whether it
 /// came from the browser, the API, or a device's LocalAPI.
-///
-/// The decision itself lives in [`decide`]; this wrapper exists so that EVERY
-/// outcome — grant or refusal — passes through a single audit write on its way
-/// out. Previously each refusal site called a `deny` helper, which meant a new
-/// refusal was audited only if whoever added it remembered to route through
-/// that helper. Now the type system does it: `decide` can only return
-/// `Result<Granted, SshDenyReason>`, and both arms are recorded here.
 pub async fn dispatch(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -326,11 +398,7 @@ pub async fn dispatch(
     session_secs: u64,
     two_factor_code: Option<&meshharbor_remote_control::models::Confidential>,
 ) -> SshResponseBody {
-    let agent_id = agent.id.unwrap_or_default();
-    // FR-90 P3-8-1b — a session's ticket that does not hold refuses the
-    // request here, audited like any other refusal, and is never answered as
-    // the device owner's request instead.
-    let outcome = decide(
+    dispatch_with_account(
         state,
         tenant_id,
         agent,
@@ -338,9 +406,41 @@ pub async fn dispatch(
         public_key,
         session_secs,
         two_factor_code,
+        None,
+    )
+    .await
+}
+
+/// Gate, mint, push, answer, with optional explicit `user@device` OS account
+/// validation before issuing a grant.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_with_account(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent: &Agent,
+    caller: &Caller,
+    public_key: &str,
+    session_secs: u64,
+    two_factor_code: Option<&meshharbor_remote_control::models::Confidential>,
+    requested_account: Option<&str>,
+) -> SshResponseBody {
+    let agent_id = agent.id.unwrap_or_default();
+    let outcome = decide_with_account(
+        state,
+        tenant_id,
+        agent,
+        caller,
+        public_key,
+        session_secs,
+        two_factor_code,
+        requested_account,
     )
     .await;
-    record_audit(state, tenant_id, agent_id, caller, &outcome).await;
+    let audit_outcome = match &outcome {
+        Ok(g) => Ok(g),
+        Err((reason, _)) => Err(*reason),
+    };
+    record_audit_ref(state, tenant_id, agent_id, caller, &audit_outcome).await;
 
     match outcome {
         Ok(g) => {
@@ -381,11 +481,6 @@ pub async fn dispatch(
                 });
             SshResponseBody {
                 address: Some(g.address),
-                // The worker's port is agent-side config, and the server does
-                // not carry it: the built-in default is what an unconfigured
-                // device serves, and a device that moved its port tells its
-                // own users. FR-105's service port is fixed, and the server
-                // picks it, because the worker cannot route by inspection.
                 port: Some(g.port),
                 name: g.name,
                 grant_id: Some(g.grant_id),
@@ -396,20 +491,25 @@ pub async fn dispatch(
                 resume: g.resume_allowed,
             }
         }
-        Err(reason) => {
+        Err((reason, detail)) => {
             warn!(
-                agent = %agent_id, caller = %caller.display, ?reason,
+                agent = %agent_id, caller = %caller.display, ?reason, ?detail,
                 "ssh: request denied"
             );
-            SshResponseBody::denied(reason)
+            let mut body = SshResponseBody::denied(reason);
+            if let Some(msg) = detail {
+                body.error = Some(msg);
+            }
+            body
         }
     }
 }
 
 /// Everything between "a request arrived" and "a grant is on its way to the
-/// device". Returns the refusal reason rather than a response body so it
-/// cannot answer the caller without [`dispatch`] auditing first.
-async fn decide(
+/// device". Returns the refusal reason (plus optional human-facing explanation)
+/// rather than a response body so it cannot answer the caller without auditing first.
+#[allow(clippy::too_many_arguments)]
+async fn decide_with_account(
     state: &NetworkState,
     tenant_id: ObjectId,
     agent: &Agent,
@@ -417,20 +517,22 @@ async fn decide(
     public_key: &str,
     session_secs: u64,
     two_factor_code: Option<&meshharbor_remote_control::models::Confidential>,
-) -> Result<Granted, SshDenyReason> {
+    requested_account: Option<&str>,
+) -> Result<Granted, (SshDenyReason, Option<String>)> {
+    let map_reason = |r: SshDenyReason| (r, None);
     let authorization_started = bson::DateTime::now();
     let access_epoch = meshharbor_mod_fleet::device_invite::authorization_epoch(
         &state.fleet,
         agent.id.unwrap_or_default(),
     )
     .await
-    .map_err(|_| SshDenyReason::CallerNotAllowed)?;
+    .map_err(|_| (SshDenyReason::CallerNotAllowed, None))?;
     let agent_id = agent.id.unwrap_or_default();
 
     // Validate the key BEFORE consulting policy: a caller who sent garbage
     // should be told that, not told their permissions are wrong.
     if !is_supported_public_key(public_key) {
-        return Err(SshDenyReason::BadPublicKey);
+        return Err((SshDenyReason::BadPublicKey, None));
     }
 
     // The ONE place the target's policy is consumed: `split` routes every
@@ -447,9 +549,53 @@ async fn decide(
     .await
     .unwrap_or(false)
     {
-        return Err(SshDenyReason::CallerNotAllowed);
+        return Err((SshDenyReason::CallerNotAllowed, None));
     }
-    authorize(state, tenant_id, &gates, caller).await?;
+    authorize(state, tenant_id, &gates, caller)
+        .await
+        .map_err(map_reason)?;
+
+    let via_service_preview = routes_ssh_via_service(state, agent, spec.account_mode, false);
+    if let Err(msg) = validate_requested_account(
+        requested_account,
+        spec.account_mode,
+        spec.account.as_deref(),
+        via_service_preview,
+        agent.ssh_service.as_ref().map(|s| s.ceiling),
+    ) {
+        return Err((SshDenyReason::CallerNotAllowed, Some(msg)));
+    }
+
+    decide_after_auth(
+        state,
+        tenant_id,
+        agent,
+        caller,
+        public_key,
+        session_secs,
+        two_factor_code,
+        authorization_started,
+        access_epoch,
+        spec,
+    )
+    .await
+    .map_err(map_reason)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decide_after_auth(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent: &Agent,
+    caller: &Caller,
+    public_key: &str,
+    session_secs: u64,
+    two_factor_code: Option<&meshharbor_remote_control::models::Confidential>,
+    authorization_started: bson::DateTime,
+    access_epoch: String,
+    spec: SshGrantSpec,
+) -> Result<Granted, SshDenyReason> {
+    let agent_id = agent.id.unwrap_or_default();
 
     // Ceiling, enforced AFTER the identity gates so a refusal is attributable
     // (and audited by `dispatch`) rather than an anonymous throttle. This is
@@ -793,31 +939,41 @@ async fn withdraw_service_grant(state: &NetworkState, grant_id: &str, tenant_id:
 /// decide whether someone gets a session, so a failed insert is logged loudly
 /// — it is the record someone will come looking for — and the request
 /// proceeds.
-async fn record_audit(
+async fn record_audit_ref(
     state: &NetworkState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
     caller: &Caller,
-    outcome: &Result<Granted, SshDenyReason>,
+    outcome: &Result<&Granted, SshDenyReason>,
 ) {
-    let event = audit_event(tenant_id, agent_id, caller, outcome);
+    let event = audit_event_ref(tenant_id, agent_id, caller, outcome);
     if let Err(e) = state.ssh_audit.record(event).await {
         warn!(%agent_id, %e, "ssh: audit write failed");
     }
 }
 
-/// Build the row. Split from the write for the same reason [`authorize`] is
-/// split from [`dispatch`] — the interesting part is which fields a refusal is
-/// allowed to carry, and that should be assertable without a database.
+#[cfg(test)]
 fn audit_event(
     tenant_id: ObjectId,
     agent_id: ObjectId,
     caller: &Caller,
     outcome: &Result<Granted, SshDenyReason>,
 ) -> SshAuditEvent {
+    audit_event_ref(tenant_id, agent_id, caller, &outcome.as_ref().map_err(|e| *e))
+}
+
+/// Build the row. Split from the write for the same reason [`authorize`] is
+/// split from [`dispatch`] — the interesting part is which fields a refusal is
+/// allowed to carry, and that should be assertable without a database.
+fn audit_event_ref(
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    caller: &Caller,
+    outcome: &Result<&Granted, SshDenyReason>,
+) -> SshAuditEvent {
     // Bound once so a refusal cannot accidentally carry grant-only fields:
     // everything below reads from THIS, not from the outcome directly.
-    let granted = outcome.as_ref().ok();
+    let granted = outcome.as_ref().ok().copied();
     SshAuditEvent {
         id: None,
         tenant_id,
@@ -1008,7 +1164,7 @@ pub async fn request_session(
     let agent = load_agent(&state, tid, &agent_id).await?;
     let caller = http_caller(&state, &auth).await;
     Ok(Json(
-        dispatch(
+        dispatch_with_account(
             &state,
             tid,
             &agent,
@@ -1016,6 +1172,7 @@ pub async fn request_session(
             &body.public_key,
             body.session_secs,
             body.two_factor_code.as_ref(),
+            body.account.as_deref(),
         )
         .await,
     ))
@@ -2236,5 +2393,114 @@ mod service_route_tests {
         assert!(!said("tid=000000000000000000000001"));
         assert!(said("tid=000000000000000000000001&one_command=true"));
         assert!(!said("one_command=false"));
+    }
+
+    #[test]
+    fn requested_account_validation_rejects_escalation_and_unauthorized_users() {
+        // Default / omitted / "meshharbor" always accepted.
+        assert!(
+            validate_requested_account(None, SshAccountMode::Named, Some("alice"), false, None)
+                .is_ok()
+        );
+        assert!(
+            validate_requested_account(Some(""), SshAccountMode::ConsoleUser, None, false, None)
+                .is_ok()
+        );
+        assert!(
+            validate_requested_account(
+                Some("meshharbor"),
+                SshAccountMode::ConsoleUser,
+                None,
+                false,
+                None
+            )
+            .is_ok()
+        );
+
+        // Named mode: only configured account matches; root & other accounts refused.
+        assert!(
+            validate_requested_account(Some("alice"), SshAccountMode::Named, Some("alice"), false, None)
+                .is_ok()
+        );
+        assert!(
+            validate_requested_account(Some("bob"), SshAccountMode::Named, Some("alice"), false, None)
+                .is_err()
+        );
+        assert!(
+            validate_requested_account(Some("root"), SshAccountMode::Named, Some("alice"), false, None)
+                .is_err()
+        );
+
+        // ConsoleUser mode: never escalates to root/SYSTEM; non-root checked at device.
+        let root_err = validate_requested_account(
+            Some("root"),
+            SshAccountMode::ConsoleUser,
+            None,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(root_err.contains("root"), "got: {root_err}");
+        assert!(
+            validate_requested_account(
+                Some("SYSTEM"),
+                SshAccountMode::ConsoleUser,
+                None,
+                false,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_requested_account(
+                Some("alice"),
+                SshAccountMode::ConsoleUser,
+                None,
+                false,
+                None
+            )
+            .is_ok()
+        );
+
+        // Daemon mode: only daemon/root matches, never silently runs another account.
+        assert!(
+            validate_requested_account(Some("root"), SshAccountMode::Daemon, None, false, None)
+                .is_ok()
+        );
+        assert!(
+            validate_requested_account(Some("alice"), SshAccountMode::Daemon, None, false, None)
+                .is_err()
+        );
+        assert!(
+            validate_requested_account(
+                Some("root"),
+                SshAccountMode::Daemon,
+                None,
+                true,
+                Some(SshServiceCeiling::ConsoleUser)
+            )
+            .is_err()
+        );
+
+        // Path traversal / control chars rejected.
+        assert!(
+            validate_requested_account(
+                Some("../root"),
+                SshAccountMode::ConsoleUser,
+                None,
+                false,
+                None
+            )
+            .is_err()
+        );
+
+        // SshRequestBody still deserializes without `account` and with `account`.
+        let legacy: SshRequestBody =
+            serde_json::from_str(r#"{"public_key":"ssh-ed25519 AAAA"}"#).unwrap();
+        assert!(legacy.account.is_none());
+        let with_acct: SshRequestBody =
+            serde_json::from_str(r#"{"public_key":"ssh-ed25519 AAAA","account":"alice"}"#)
+                .unwrap();
+        assert_eq!(with_acct.account.as_deref(), Some("alice"));
     }
 }

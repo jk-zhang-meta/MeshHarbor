@@ -98,11 +98,17 @@ pub struct DerpAllowTable {
     /// them, and they may not register at all ([`Self::refuses_registration`]).
     /// The netmap, which offers such a pair no DERP tier, is the first line.
     central_relay_denied: HashSet<DerpPubKey>,
+    /// Phase 0 / guest devices (`temporary.is_some()`): always enforced by the
+    /// DERP relay even when `OverlayAclMode::Off` and no zones are configured.
+    temporary_keys: HashSet<DerpPubKey>,
+    /// Permitted `(src, dst)` pairs touching at least one temporary key,
+    /// derived from `shape_temporary_pair` / `pair_any_direction_visible`.
+    temporary_allow: HashSet<(DerpPubKey, DerpPubKey)>,
 }
 
 impl DerpAllowTable {
-    /// May `src` relay a frame to `dst`? Always `true` when neither the ACL
-    /// nor the isolation is enforced.
+    /// May `src` relay a frame to `dst`? Always `true` when neither the ACL,
+    /// zone isolation, nor temporary-guest isolation restricts the pair.
     pub fn permits(&self, src: &DerpPubKey, dst: &DerpPubKey) -> bool {
         if self.central_relay_denied.contains(src) || self.central_relay_denied.contains(dst) {
             return false;
@@ -124,7 +130,19 @@ impl DerpAllowTable {
             return false;
         }
         if self.zones.is_some() && self.servers.contains(src) && self.servers.contains(dst) {
-            return self.links.contains(&(*src, *dst));
+            if !self.links.contains(&(*src, *dst)) {
+                return false;
+            }
+            if self.temporary_keys.contains(src) || self.temporary_keys.contains(dst) {
+                return self.temporary_allow.contains(&(*src, *dst));
+            }
+            return true;
+        }
+        if self.temporary_keys.contains(src) || self.temporary_keys.contains(dst) {
+            return self.temporary_allow.contains(&(*src, *dst))
+                && self.zones.as_ref().is_none_or(|z| {
+                    matches!((z.get(src), z.get(dst)), (Some(a), Some(b)) if a == b)
+                });
         }
         (!self.enforcing || self.allow.get(src).is_some_and(|s| s.contains(dst)))
             && self
@@ -258,11 +276,17 @@ fn build_overlay_allow_table(
     let bidir = super::overlay::bidir_peer_visibility_enabled();
     let mut allow: HashMap<DerpPubKey, HashSet<DerpPubKey>> = HashMap::new();
     for (src_node, src) in nodes.iter().zip(sources) {
+        if src_node.temporary.is_some() {
+            continue;
+        }
         let Some(src_pk) = pubkey_of(src_node) else {
             continue;
         };
         allow.entry(src_pk).or_default();
-        for peer in nodes.iter().filter(|p| p.id != src_node.id) {
+        for peer in nodes
+            .iter()
+            .filter(|p| p.id != src_node.id && p.temporary.is_none())
+        {
             let Some(peer_pk) = pubkey_of(peer) else {
                 continue;
             };
@@ -290,6 +314,51 @@ fn build_overlay_allow_table(
         }
     }
     allow
+}
+
+/// Build DERP relay allow/block sets for temporary (`temporary.is_some()`)
+/// guest nodes, matching `shape_temporary_pair` and `pair_any_direction_visible`:
+/// - Two temporary nodes never relay to each other.
+/// - A `(temporary, permanent)` pair relays iff BOTH nodes support invite
+///   deadlines (`supports_invite_deadlines`) and the temporary mark allows the
+///   permanent peer's owner or role IDs.
+fn build_temporary_isolation_sets(
+    nodes: &[OverlayNode],
+    sources: &[tunnel_core::policy::OverlaySource],
+) -> (HashSet<DerpPubKey>, HashSet<(DerpPubKey, DerpPubKey)>) {
+    let mut temporary_keys = HashSet::new();
+    for n in nodes {
+        if n.temporary.is_some()
+            && let Some(pk) = pubkey_of(n)
+        {
+            temporary_keys.insert(pk);
+        }
+    }
+    if temporary_keys.is_empty() {
+        return (temporary_keys, HashSet::new());
+    }
+    let mut temporary_allow = HashSet::new();
+    for (i, (a, a_src)) in nodes.iter().zip(sources).enumerate() {
+        let Some(a_pk) = pubkey_of(a) else {
+            continue;
+        };
+        for (b, b_src) in nodes.iter().zip(sources).skip(i + 1) {
+            if a.id == b.id || (a.temporary.is_none() && b.temporary.is_none()) {
+                continue;
+            }
+            if !a.supports_invite_deadlines || !b.supports_invite_deadlines {
+                continue;
+            }
+            let Some(b_pk) = pubkey_of(b) else {
+                continue;
+            };
+            if super::overlay::pair_any_direction_visible(&[], a, a_src, b, b_src) {
+                temporary_allow.insert((a_pk, b_pk));
+                temporary_allow.insert((b_pk, a_pk));
+            }
+        }
+    }
+    (temporary_keys, temporary_allow)
 }
 
 fn install_fenced_derp_table(
@@ -323,11 +392,12 @@ fn commit_open_or_keep_on_zone_read<T>(
     network_id: ObjectId,
     acl_gating: bool,
     isolating: bool,
+    has_temporary: bool,
     zone_snapshot: Result<(bool, u64, T), ()>,
     current_db_rev: Option<u64>,
 ) -> Option<(bool, u64, T)> {
     let (has_zones, snap_rev, snap) = zone_snapshot.ok()?;
-    if !acl_gating && !isolating && !has_zones {
+    if !acl_gating && !isolating && !has_zones && !has_temporary {
         let open = Arc::new(DerpAllowTable {
             zone_revision: Some(snap_rev),
             ..DerpAllowTable::default()
@@ -377,31 +447,23 @@ async fn rebuild_locked(state: &NetworkState, tenant_id: ObjectId, network_id: O
     } else {
         Ok((snap.has_zones(), snap.revision, snap))
     };
-    let db_rev_for_open = if snap_res
-        .as_ref()
-        .is_ok_and(|(has_zones, _, _)| !acl.gating() && !isolating && !*has_zones)
-    {
-        current_db_zone_revision(state, tenant_id).await
-    } else {
-        None
-    };
-    let Some((has_network_zones, snap_rev, snap)) = commit_open_or_keep_on_zone_read(
-        &state.derp_acl,
-        network_id,
-        acl.gating(),
-        isolating,
-        snap_res,
-        db_rev_for_open,
-    ) else {
+    if snap_res.is_err() {
+        let _ = commit_open_or_keep_on_zone_read::<()>(
+            &state.derp_acl,
+            network_id,
+            acl.gating(),
+            isolating,
+            false,
+            Err(()),
+            None,
+        );
         return false;
-    };
-    // `Off` gets an OPEN table rather than no entry: a miss now means "not
-    // built" and denies, so an ungated network must still be marked built.
-    // `DerpAllowTable::default()` permits every pair, and costs a few empty
-    // collections per network.
-    if !acl.gating() && !isolating && !has_network_zones {
-        return true;
     }
+
+    // Load active authorized nodes BEFORE committing an open table so that the
+    // presence of ANY `temporary` guest node forces table construction &
+    // enforcement even when `OverlayAclMode::Off`, isolation, and zones are
+    // all disabled.
     let now = bson::DateTime::now();
     let nodes: Vec<_> = match state
         .overlay_nodes
@@ -419,12 +481,39 @@ async fn rebuild_locked(state: &NetworkState, tenant_id: ObjectId, network_id: O
             return false;
         }
     };
+    let has_temporary = nodes.iter().any(|n| n.temporary.is_some());
+
+    let db_rev_for_open = if snap_res
+        .as_ref()
+        .is_ok_and(|(has_zones, _, _)| !acl.gating() && !isolating && !*has_zones && !has_temporary)
+    {
+        current_db_zone_revision(state, tenant_id).await
+    } else {
+        None
+    };
+    let Some((has_network_zones, snap_rev, snap)) = commit_open_or_keep_on_zone_read(
+        &state.derp_acl,
+        network_id,
+        acl.gating(),
+        isolating,
+        has_temporary,
+        snap_res,
+        db_rev_for_open,
+    ) else {
+        return false;
+    };
+    // `Off` gets an OPEN table rather than no entry (when no temporary nodes
+    // exist): a miss now means "not built" and denies, so an ungated network
+    // without guests must still be marked built.
+    if !acl.gating() && !isolating && !has_network_zones && !has_temporary {
+        return true;
+    }
 
     // One `OverlaySource` per node (owner + roles), resolved once and reused
-    // across the N² pair evaluation. None when only the isolation gates: the
-    // pair loop below then has nothing to zip.
+    // across the N² pair evaluation whenever ACL gating or temporary isolation
+    // needs owner/role sets.
     let mut sources = Vec::with_capacity(nodes.len());
-    for n in nodes.iter().filter(|_| acl.gating()) {
+    for n in nodes.iter().filter(|_| acl.gating() || has_temporary) {
         sources.push(super::overlay::overlay_source_of(state, n).await);
     }
 
@@ -441,7 +530,16 @@ async fn rebuild_locked(state: &NetworkState, tenant_id: ObjectId, network_id: O
         }
     }
 
-    let allow = build_overlay_allow_table(&acl.policies, &nodes, &sources);
+    let allow = if acl.gating() {
+        build_overlay_allow_table(&acl.policies, &nodes, &sources)
+    } else {
+        HashMap::new()
+    };
+    let (temporary_keys, temporary_allow) = if has_temporary {
+        build_temporary_isolation_sets(&nodes, &sources)
+    } else {
+        (HashSet::new(), HashSet::new())
+    };
 
     // The server topology and approved-role set: which keys are servers, which
     // server pairs are linked, and which keys hold an approved role.
@@ -530,6 +628,8 @@ async fn rebuild_locked(state: &NetworkState, tenant_id: ObjectId, network_id: O
         network_zones,
         zone_revision: Some(snap_rev),
         central_relay_denied,
+        temporary_keys,
+        temporary_allow,
     });
     if !warn_unknown.is_empty() {
         let mut unknown_with_peers = Vec::new();
@@ -836,8 +936,10 @@ mod tests {
         //    must return None (rebuild -> false) and leave cache empty (miss = deny),
         //    NEVER inserting DerpAllowTable::default()!
         assert!(
-            commit_open_or_keep_on_zone_read::<()>(&cache, net_id, false, false, Err(()), None)
-                .is_none()
+            commit_open_or_keep_on_zone_read::<()>(
+                &cache, net_id, false, false, false, Err(()), None
+            )
+            .is_none()
         );
         assert!(
             !cache.contains_key(&net_id),
@@ -861,8 +963,10 @@ mod tests {
         cache.insert(net_id, existing);
 
         assert!(
-            commit_open_or_keep_on_zone_read::<()>(&cache, net_id, false, false, Err(()), None)
-                .is_none()
+            commit_open_or_keep_on_zone_read::<()>(
+                &cache, net_id, false, false, false, Err(()), None
+            )
+            .is_none()
         );
         let preserved = cache.get(&net_id).expect("previous table preserved");
         assert!(
@@ -932,6 +1036,7 @@ mod tests {
                 net_id,
                 false,
                 false,
+                false,
                 Ok((false, 1, ())),
                 Some(2)
             )
@@ -944,5 +1049,214 @@ mod tests {
             !final_tbl.permits(&cn, &hk),
             "r=2 RouterOnly restriction must remain enforced"
         );
+    }
+
+    #[test]
+    fn phase0_temporary_nodes_are_strictly_isolated_even_with_overlay_acl_off() {
+        use meshharbor_remote_control::models::{
+            AgentStatus, NodeRef, OverlayPolicy, OverlayRule, OverlaySelector, OverlayTarget,
+            PortRange, ProtocolKind, TemporaryMark,
+        };
+        use tunnel_core::policy::OverlaySource;
+
+        let now = bson::DateTime::now();
+        let tid = ObjectId::new();
+        let net_id = ObjectId::new();
+        let cache: DerpAclCache = Arc::new(DashMap::new());
+        // With `has_temporary = true`, even ACL=off / isolation=off / zones=off
+        // must NEVER install an open table!
+        let cont = commit_open_or_keep_on_zone_read(
+            &cache,
+            net_id,
+            false,
+            false,
+            true,
+            Ok((false, 1, ())),
+            Some(1),
+        );
+        assert!(
+            cont.is_some() && !cache.contains_key(&net_id),
+            "temporary nodes present: must not insert open table"
+        );
+
+        let inviter_uid = ObjectId::new();
+        let role_id = ObjectId::new();
+        let outsider_uid = ObjectId::new();
+
+        let mk_node = |name: &str,
+                       ip: &str,
+                       key: DerpPubKey,
+                       temp: Option<TemporaryMark>,
+                       deadlines: bool| OverlayNode {
+            supports_invite_deadlines: deadlines,
+            personal_access_owner_id: None,
+            temporary: temp,
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_ref: NodeRef::Agent {
+                agent_id: ObjectId::new(),
+            },
+            network_id: net_id,
+            machine_id: name.into(),
+            name: name.into(),
+            overlay_ip: ip.into(),
+            wg_public_key: BASE64.encode(key),
+            key_epoch: 0,
+            retired_wg_keys: vec![],
+            key_issued_at: Some(now),
+            key_ttl_secs: None,
+            key_expires_at: None,
+            key_revoked_at: None,
+            reauth_required: false,
+            endpoints: vec![],
+            lan_endpoints: vec![],
+            srflx_endpoints: vec![],
+            srflx_nat: None,
+            caps: None,
+            caps_measured_at: None,
+            udp_dialer_ok: None,
+            relay_home: None,
+            warm_relay_endpoint: None,
+            supports_quic: false,
+            supports_relay_single: false,
+            supports_derp: true,
+            supports_forced_derp: false,
+            supports_server_relay_strategy: false,
+            supports_derp_floor: false,
+            supports_overlay_echo: false,
+            supports_p2pctl: false,
+            supports_org_relay: false,
+            advertised_routes: vec![],
+            approved_routes: vec![],
+            is_exit_node: false,
+            routes_zone: None,
+            route_offer_withheld: None,
+            status: AgentStatus::Online,
+            last_seen_at: now,
+            applied_auth_revision: 0,
+            applied_netmap_epoch: 0,
+            applied_auth_at: None,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+
+        let mark = TemporaryMark {
+            feature_grants: vec![],
+            ssh_port: Some(2222),
+            invite_id: ObjectId::new(),
+            inviter_user_id: inviter_uid,
+            allow_role_ids: vec![role_id],
+            also_user_ids: vec![],
+        };
+
+        let (k_inviter, k_roled, k_outsider, k_guest1, k_guest2, k_legacy) = (
+            pk(0x71),
+            pk(0x72),
+            pk(0x73),
+            pk(0x74),
+            pk(0x75),
+            pk(0x76),
+        );
+        let n_inviter = mk_node("inviter", "100.64.0.1", k_inviter, None, true);
+        let n_roled = mk_node("roled", "100.64.0.2", k_roled, None, true);
+        let n_outsider = mk_node("outsider", "100.64.0.3", k_outsider, None, true);
+        let n_guest1 = mk_node("guest1", "100.64.0.4", k_guest1, Some(mark.clone()), true);
+        let n_guest2 = mk_node("guest2", "100.64.0.5", k_guest2, Some(mark.clone()), true);
+        let n_legacy = mk_node("legacy", "100.64.0.6", k_legacy, None, false);
+
+        let nodes = vec![
+            n_inviter.clone(),
+            n_roled.clone(),
+            n_outsider.clone(),
+            n_guest1.clone(),
+            n_guest2.clone(),
+            n_legacy.clone(),
+        ];
+        let sources = vec![
+            OverlaySource {
+                node_id: n_inviter.id.unwrap(),
+                owner_user_id: Some(inviter_uid),
+                role_ids: vec![],
+            },
+            OverlaySource {
+                node_id: n_roled.id.unwrap(),
+                owner_user_id: Some(outsider_uid),
+                role_ids: vec![role_id],
+            },
+            OverlaySource {
+                node_id: n_outsider.id.unwrap(),
+                owner_user_id: Some(outsider_uid),
+                role_ids: vec![],
+            },
+            OverlaySource {
+                node_id: n_guest1.id.unwrap(),
+                owner_user_id: None,
+                role_ids: vec![],
+            },
+            OverlaySource {
+                node_id: n_guest2.id.unwrap(),
+                owner_user_id: None,
+                role_ids: vec![],
+            },
+            OverlaySource {
+                node_id: n_legacy.id.unwrap(),
+                owner_user_id: Some(inviter_uid),
+                role_ids: vec![],
+            },
+        ];
+
+        let (temp_keys, temp_allow) = build_temporary_isolation_sets(&nodes, &sources);
+
+        // Even with OverlayAclMode::Off (`enforcing: false`) temporary isolation rejects
+        // unauthorized peers, legacy peers lacking deadline support, and guest<->guest pairs!
+        let off_table = DerpAllowTable {
+            enforcing: false,
+            temporary_keys: temp_keys.clone(),
+            temporary_allow: temp_allow.clone(),
+            ..DerpAllowTable::default()
+        };
+        assert!(off_table.permits(&k_inviter, &k_outsider));
+        assert!(off_table.permits(&k_inviter, &k_guest1));
+        assert!(off_table.permits(&k_guest1, &k_inviter));
+        assert!(off_table.permits(&k_roled, &k_guest1));
+        assert!(off_table.permits(&k_guest1, &k_roled));
+        assert!(!off_table.permits(&k_outsider, &k_guest1));
+        assert!(!off_table.permits(&k_guest1, &k_outsider));
+        assert!(!off_table.permits(&k_guest1, &k_guest2));
+        assert!(!off_table.permits(&k_guest2, &k_guest1));
+        assert!(!off_table.permits(&k_legacy, &k_guest1));
+        assert!(!off_table.permits(&k_guest1, &k_legacy));
+        assert!(!off_table.permits(&pk(0x99), &k_guest1));
+
+        // And even with OverlayAclMode::Enforce + blanket allow policy, temporary isolation holds!
+        let blanket_policies = vec![OverlayPolicy {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            name: "allow-all".into(),
+            enabled: true,
+            sources: vec![OverlaySelector::AllNodes],
+            via: vec![OverlayTarget::AllNodes],
+            destinations: vec![OverlayRule {
+                expires_at_ms: None,
+                cidr: "0.0.0.0/0".into(),
+                port_range: PortRange { low: 1, high: u16::MAX },
+                proto: ProtocolKind::Any,
+            }],
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        }];
+        let allow = build_overlay_allow_table(&blanket_policies, &nodes, &sources);
+        let enforce_table = DerpAllowTable {
+            enforcing: true,
+            allow,
+            temporary_keys: temp_keys,
+            temporary_allow: temp_allow,
+            ..DerpAllowTable::default()
+        };
+        assert!(!enforce_table.permits(&k_outsider, &k_guest1));
+        assert!(!enforce_table.permits(&k_guest1, &k_outsider));
+        assert!(!enforce_table.permits(&k_guest1, &k_guest2));
     }
 }

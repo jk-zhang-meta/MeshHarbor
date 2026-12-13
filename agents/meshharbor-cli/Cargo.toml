@@ -22,7 +22,7 @@ name = "mh"
 path = "src/main.rs"
 
 [dependencies]
-# Daemon-free shared client building blocks (including `rdp_client` for `mh rdp`)
+# Daemon-free shared client building blocks
 meshharbor-node-core = { path = "../../crates/agent-core" }
 # Shared transport, signalling, ACL, forwarding pump
 meshharbor-tunnel-core = { path = "../../crates/tunnel-core" }
@@ -107,6 +107,7 @@ unicode-width = "0.2"
 # ring-only, zero OpenSSL / aws-lc-rs) and resumable `mh cp` SFTP transfer.
 russh = { version = "0.62", default-features = false, features = ["ring"] }
 russh-sftp = "=2.1.1"
+flate2 = "1"
 
 # SIGPIPE reset at the CLI entry (cli::run_from) so `meshharbor … | head` dies
 # quietly on EPIPE instead of panicking — Rust starts with SIGPIPE ignored.
@@ -115,7 +116,6 @@ libc = "0.2"
 # FR-97 P6b — `self-update` on Linux and macOS reads the binary out of the
 # release tarball in memory (nothing is extracted to disk), and writes the
 # verified `.deb` into a private dir before `dpkg -i`.
-flate2 = "1"
 tar = "0.4"
 tempfile = { workspace = true }
 

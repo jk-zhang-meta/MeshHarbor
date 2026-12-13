@@ -62,9 +62,6 @@ pub mod profiles;
 /// local IPC framing (frozen `0x00 Terminate`), stateless HKDF/HMAC resume
 /// proofs, byte-offset replay ring, and VT100 snapshot/shadow engine.
 pub mod pty_resume;
-/// Client-side RDP session planner, per-session `127.77.x.y:0` loopback tunnel,
-/// and OS secure credential store shared by `mh rdp` and `meshharbor-desktop`.
-pub mod rdp_client;
 pub mod recording_dir;
 /// macOS privacy-permission probes. Here rather than in `meshharbord`
 /// because the desktop companion needs them too and deliberately does NOT

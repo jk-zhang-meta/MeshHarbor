@@ -71,10 +71,7 @@ impl MasterKey {
             std::fs::create_dir_all(parent)?;
         }
         let encoded = Zeroizing::new(hex::encode(self.as_bytes()));
-        let tmp = path.with_extension("key.tmp");
-        write_restricted_file(&tmp, encoded.as_bytes())?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        write_private_atomic(path, encoded.as_bytes())
     }
 }
 
@@ -102,31 +99,426 @@ fn decode_key_file(raw: &[u8]) -> Option<MasterKey> {
     None
 }
 
-fn write_restricted_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Ensure `dir` exists and is restricted to the current owner (`0700` on Unix,
+/// protected owner-only DACL on Windows).
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        win_acl::ensure_private_dir(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Write `bytes` to a freshly created file at `path` with strict owner-only
+/// permissions from creation (`0600 | O_NOFOLLOW` on Unix; protected owner-only
+/// `SECURITY_DESCRIPTOR` on Windows).
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let res = (|| -> std::io::Result<()> {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        win_acl::write_private_file(path, bytes)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
-            .mode(0o600)
             .open(path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+}
+
+/// Atomically write `bytes` to `path` via a private sibling temp file and rename.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private");
+    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+    write_private_file(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Return the current Windows process user's SID string (e.g. `S-1-5-18` or `S-1-5-21-...`).
+#[cfg(windows)]
+pub fn current_process_user_sid_string() -> std::io::Result<String> {
+    win_acl::current_user_sid_string()
+}
+
+/// Build a NUL-terminated UTF-16 SDDL granting `FILE_ALL_ACCESS` solely to the
+/// current process user (`O:{sid}D:P(A;;FA;;;{sid})`).
+#[cfg(windows)]
+pub fn build_windows_owner_private_sddl() -> std::io::Result<Vec<u16>> {
+    let sid = win_acl::current_user_sid_string()?;
+    Ok(format!("O:{sid}D:P(A;;FA;;;{sid})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_acl {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::path::Path;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const CREATE_NEW: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut core::ffi::c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut core::ffi::c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+        fn LocalFree(hMem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn CreateDirectoryW(
+            lpPathName: *const u16,
+            lpSecurityAttributes: *const SecurityAttributes,
+        ) -> i32;
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const SecurityAttributes,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            ProcessHandle: *mut core::ffi::c_void,
+            DesiredAccess: u32,
+            TokenHandle: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            TokenHandle: *mut core::ffi::c_void,
+            TokenInformationClass: u32,
+            TokenInformation: *mut core::ffi::c_void,
+            TokenInformationLength: u32,
+            ReturnLength: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(
+            Sid: *mut core::ffi::c_void,
+            StringSid: *mut *mut u16,
+        ) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: *const u16,
+            StringSDRevision: u32,
+            SecurityDescriptor: *mut *mut core::ffi::c_void,
+            SecurityDescriptorSize: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorOwner(
+            pSecurityDescriptor: *mut core::ffi::c_void,
+            pOwner: *mut *mut core::ffi::c_void,
+            lpbOwnerDefaulted: *mut i32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            pSecurityDescriptor: *mut core::ffi::c_void,
+            lpbDaclPresent: *mut i32,
+            pDacl: *mut *mut core::ffi::c_void,
+            lpbDaclDefaulted: *mut i32,
+        ) -> i32;
+        fn SetSecurityInfo(
+            handle: *mut core::ffi::c_void,
+            ObjectType: u32,
+            SecurityInfo: u32,
+            psidOwner: *mut core::ffi::c_void,
+            psidGroup: *mut core::ffi::c_void,
+            pDacl: *mut core::ffi::c_void,
+            pSacl: *mut core::ffi::c_void,
+        ) -> u32;
+    }
+
+    pub(super) fn current_user_sid_string() -> std::io::Result<String> {
+        let mut token: *mut core::ffi::c_void = core::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(token, TOKEN_USER_CLASS, core::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            unsafe { CloseHandle(token) };
+            return Err(std::io::Error::other("GetTokenInformation size query failed"));
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let user_sid = unsafe { (*(buf.as_ptr() as *const SidAndAttributes)).sid };
+        let mut sid_w: *mut u16 = core::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(user_sid, &mut sid_w) } == 0 || sid_w.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let sid_str = unsafe {
+            let mut len = 0usize;
+            while *sid_w.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(core::slice::from_raw_parts(sid_w, len));
+            LocalFree(sid_w.cast());
+            s
+        };
+        Ok(sid_str)
+    }
+
+    fn alloc_owner_sd() -> std::io::Result<*mut core::ffi::c_void> {
+        let sddl = super::build_windows_owner_private_sddl()?;
+        let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                core::ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(sd)
+    }
+
+    fn apply_owner_dacl_to_handle(
+        handle: *mut core::ffi::c_void,
+        sd: *mut core::ffi::c_void,
+    ) -> std::io::Result<()> {
+        let mut owner: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut owner_def: i32 = 0;
+        let mut dacl_present: i32 = 0;
+        let mut dacl_def: i32 = 0;
+        let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+        if unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_def) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_def) } == 0
+            || dacl_present == 0
+        {
+            return Err(std::io::Error::other("owner-private SD missing DACL"));
+        }
+        let status = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                core::ptr::null_mut(),
+                dacl,
+                core::ptr::null_mut(),
+            )
+        };
+        if status == 0 {
+            return Ok(());
+        }
+        // Fallback if token lacks WRITE_OWNER on an existing object: still enforce protected DACL.
+        let status2 = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                dacl,
+                core::ptr::null_mut(),
+            )
+        };
+        if status2 != 0 {
+            return Err(std::io::Error::from_raw_os_error(status2 as i32));
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let sd = alloc_owner_sd()?;
+        let sa = SecurityAttributes {
+            n_length: core::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let pw: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe { CreateDirectoryW(pw.as_ptr(), &sa) };
+        let err = std::io::Error::last_os_error();
+        if ok == 0 && err.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
+            unsafe { LocalFree(sd) };
+            return Err(err);
+        }
+        let h = unsafe {
+            CreateFileW(
+                pw.as_ptr(),
+                READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                FILE_SHARE_ALL,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        let invalid = (-1isize) as *mut core::ffi::c_void;
+        let h = if h.is_null() || h == invalid {
+            unsafe {
+                CreateFileW(
+                    pw.as_ptr(),
+                    READ_CONTROL | WRITE_DAC,
+                    FILE_SHARE_ALL,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    core::ptr::null_mut(),
+                )
+            }
+        } else {
+            h
+        };
+        if h.is_null() || h == invalid {
+            let e = std::io::Error::last_os_error();
+            unsafe { LocalFree(sd) };
+            return Err(e);
+        }
+        let file = unsafe { std::fs::File::from_raw_handle(h) };
+        let res = apply_owner_dacl_to_handle(h, sd);
+        drop(file);
+        unsafe { LocalFree(sd) };
+        res
+    }
+
+    pub(super) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let sd = alloc_owner_sd()?;
+        let sa = SecurityAttributes {
+            n_length: core::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let pw: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                pw.as_ptr(),
+                GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                0,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        let invalid = (-1isize) as *mut core::ffi::c_void;
+        if h.is_null() || h == invalid {
+            let e = std::io::Error::last_os_error();
+            unsafe { LocalFree(sd) };
+            return Err(e);
+        }
+        let mut file = unsafe { std::fs::File::from_raw_handle(h) };
+        let res = (|| -> std::io::Result<()> {
+            apply_owner_dacl_to_handle(h, sd)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        unsafe { LocalFree(sd) };
+        if let Err(e) = res {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
         Ok(())
     }
 }

@@ -13,7 +13,7 @@
 //!
 //! The decision (which browser, which command line) is pure and takes its
 //! platform as an argument, so both platforms' rules are tested on any host.
-//! It lives here, beside `rdp_client`, because the companion crate links the
+//! It lives here, in agent-core, because the companion crate links the
 //! system webview and cannot be built or tested on a host without it.
 
 use std::ffi::OsString;

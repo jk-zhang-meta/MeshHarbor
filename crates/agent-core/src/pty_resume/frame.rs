@@ -30,12 +30,14 @@ pub const WIRE_SNAPSHOT: u8 = 0x12;
 pub const WIRE_RESIZE: u8 = 0x13;
 pub const WIRE_SIGNAL: u8 = 0x14;
 pub const WIRE_EOF: u8 = 0x15;
+pub const WIRE_RESIZE_PX: u8 = 0x16;
 pub const WIRE_PING: u8 = 0x20;
 pub const WIRE_PONG: u8 = 0x21;
 pub const WIRE_NOTICE: u8 = 0x30;
 pub const WIRE_EXITED: u8 = 0x40;
 pub const WIRE_DETACH: u8 = 0x41;
 pub const WIRE_TERMINATE: u8 = 0x42;
+pub const WIRE_EXIT_ACK: u8 = 0x43;
 pub const WIRE_REFUSED: u8 = 0x50;
 
 /// Returns `true` if `frame_type` is in the `meshharbor-pty@v1` wire range.
@@ -53,12 +55,14 @@ pub const fn is_wire_frame_type(frame_type: u8) -> bool {
             | WIRE_RESIZE
             | WIRE_SIGNAL
             | WIRE_EOF
+            | WIRE_RESIZE_PX
             | WIRE_PING
             | WIRE_PONG
             | WIRE_NOTICE
             | WIRE_EXITED
             | WIRE_DETACH
             | WIRE_TERMINATE
+            | WIRE_EXIT_ACK
             | WIRE_REFUSED
     )
 }
@@ -105,6 +109,12 @@ pub enum WireFrame {
         cols: u16,
         rows: u16,
     },
+    ResizePx {
+        cols: u16,
+        rows: u16,
+        xpixel: u16,
+        ypixel: u16,
+    },
     Signal {
         signal: SignalKind,
     },
@@ -121,6 +131,7 @@ pub enum WireFrame {
     Exited(ExitStatusInfo),
     Detach,
     Terminate,
+    ExitAck,
     Refused(RefuseReason),
 }
 
@@ -143,6 +154,12 @@ pub struct OpenFrame {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_request_id: Option<SessionId>,
+    #[serde(default)]
+    pub xpixel: u16,
+    #[serde(default)]
+    pub ypixel: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +186,10 @@ pub struct AttachFrame {
     pub c2s_next: u64,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default)]
+    pub xpixel: u16,
+    #[serde(default)]
+    pub ypixel: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +257,19 @@ impl WireFrame {
                 buf.extend_from_slice(&rows.to_be_bytes());
                 (WIRE_RESIZE, buf)
             }
+            Self::ResizePx {
+                cols,
+                rows,
+                xpixel,
+                ypixel,
+            } => {
+                let mut buf = Vec::with_capacity(8);
+                buf.extend_from_slice(&cols.to_be_bytes());
+                buf.extend_from_slice(&rows.to_be_bytes());
+                buf.extend_from_slice(&xpixel.to_be_bytes());
+                buf.extend_from_slice(&ypixel.to_be_bytes());
+                (WIRE_RESIZE_PX, buf)
+            }
             Self::Signal { signal } => (
                 WIRE_SIGNAL,
                 json_encode(WIRE_SIGNAL, &SignalPayload { signal: *signal })?,
@@ -250,6 +284,7 @@ impl WireFrame {
             Self::Exited(e) => (WIRE_EXITED, json_encode(WIRE_EXITED, e)?),
             Self::Detach => (WIRE_DETACH, Vec::new()),
             Self::Terminate => (WIRE_TERMINATE, Vec::new()),
+            Self::ExitAck => (WIRE_EXIT_ACK, Vec::new()),
             Self::Refused(r) => (WIRE_REFUSED, json_encode(WIRE_REFUSED, r)?),
         };
         if 1 + body.len() > MAX_FRAME_BYTES {
@@ -334,6 +369,20 @@ impl WireFrame {
                     rows: u16::from_be_bytes(body[2..4].try_into().unwrap()),
                 })
             }
+            WIRE_RESIZE_PX => {
+                if body.len() != 8 {
+                    return Err(FrameError::Malformed(
+                        frame_type,
+                        "resize_px frame must be 8 bytes".into(),
+                    ));
+                }
+                Ok(Self::ResizePx {
+                    cols: u16::from_be_bytes(body[0..2].try_into().unwrap()),
+                    rows: u16::from_be_bytes(body[2..4].try_into().unwrap()),
+                    xpixel: u16::from_be_bytes(body[4..6].try_into().unwrap()),
+                    ypixel: u16::from_be_bytes(body[6..8].try_into().unwrap()),
+                })
+            }
             WIRE_SIGNAL => {
                 let p: SignalPayload = json_decode(frame_type, body)?;
                 Ok(Self::Signal { signal: p.signal })
@@ -368,6 +417,7 @@ impl WireFrame {
             WIRE_EXITED => Ok(Self::Exited(json_decode(frame_type, body)?)),
             WIRE_DETACH => Ok(Self::Detach),
             WIRE_TERMINATE => Ok(Self::Terminate),
+            WIRE_EXIT_ACK => Ok(Self::ExitAck),
             WIRE_REFUSED => Ok(Self::Refused(json_decode(frame_type, body)?)),
             other => Err(FrameError::UnknownType(other)),
         }
@@ -515,6 +565,9 @@ mod tests {
                 rows: 40,
                 command: Some("htop".into()),
                 env: vec![("LANG".into(), "en_US.UTF-8".into())],
+                open_request_id: Some(sid),
+                xpixel: 1200,
+                ypixel: 800,
             }),
             WireFrame::Opened(OpenedFrame {
                 session_id: sid,
@@ -533,6 +586,8 @@ mod tests {
                 c2s_next: 77,
                 cols: 100,
                 rows: 30,
+                xpixel: 1000,
+                ypixel: 600,
             }),
             WireFrame::Attached(AttachedFrame {
                 server_proof: [12u8; 32],
@@ -560,6 +615,12 @@ mod tests {
                 cols: 132,
                 rows: 50,
             },
+            WireFrame::ResizePx {
+                cols: 132,
+                rows: 50,
+                xpixel: 1320,
+                ypixel: 900,
+            },
             WireFrame::Signal {
                 signal: SignalKind::Int,
             },
@@ -574,6 +635,7 @@ mod tests {
             WireFrame::Exited(ExitStatusInfo::from_code(0)),
             WireFrame::Detach,
             WireFrame::Terminate,
+            WireFrame::ExitAck,
             WireFrame::Refused(RefuseReason::Revoked {
                 detail: "policy".into(),
             }),
@@ -605,5 +667,27 @@ mod tests {
             dec2.next_raw(),
             Err(FrameError::InvalidLength(n)) if n == huge
         ));
+    }
+
+    #[test]
+    fn fr141_open_and_attach_backward_compat_defaults() {
+        let old_open = br#"{"mode":"pty","term":"xterm","cols":80,"rows":24}"#;
+        let WireFrame::Open(o) = WireFrame::decode_parts(WIRE_OPEN, old_open).unwrap() else {
+            panic!("expected Open");
+        };
+        assert_eq!(o.open_request_id, None);
+        assert_eq!((o.xpixel, o.ypixel), (0, 0));
+
+        let sid = SessionId::generate();
+        let old_attach = format!(
+            r#"{{"session_id":"{}","client_nonce":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"proof":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"last_rx":0,"c2s_next":0,"cols":80,"rows":24}}"#,
+            sid.to_hex()
+        );
+        let WireFrame::Attach(a) =
+            WireFrame::decode_parts(WIRE_ATTACH, old_attach.as_bytes()).unwrap()
+        else {
+            panic!("expected Attach");
+        };
+        assert_eq!((a.xpixel, a.ypixel), (0, 0));
     }
 }

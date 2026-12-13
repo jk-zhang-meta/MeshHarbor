@@ -584,29 +584,6 @@
         "end": "行尾键 (End)",
         "delete": "删除键 (Del)"
       },
-      "rdp": {
-        "switch": "改用 RDP",
-        "switchedAuto": "已自动改用 RDP",
-        "lockWarning": "RDP 会话会锁定远端电脑的本地屏幕",
-        "unpinned": "被控端未上报证书指纹，将由远程桌面客户端自行校验证书",
-        "meshHint": "需在目标设备上开启网格 RDP（rdp_over_mesh = true）",
-        "autoOpened": "远控无法显示这台设备的画面，已自动用 RDP 打开。Windows 账户只在第一次询问，保存在这台电脑上。",
-        "autoRetrying": "远控连接中断，正在自动重试一次；仍然失败才会改用 RDP。",
-        "resetCredential": "Windows 密码改了，或想换账户？重新输入",
-        "connect": "用 RDP 连接",
-        "retryRc": "重试远控",
-        "openInDesktop": "在桌面应用中打开",
-        "noBridge": "当前浏览器环境无桌面应用桥接。请在 MeshHarbor 桌面应用中打开以直接拉起系统 RDP 客户端，或在终端运行以下命令：",
-        "copied": "已复制",
-        "copyCommand": "复制命令",
-        "lockedBlocked": "这台设备停在 Windows 锁屏界面，它的远控在这种安装方式下无法显示或操作锁屏。",
-        "noPicture": "远控画面不可用（{code}）",
-        "failedCode": "远控连接失败（{code}）",
-        "failed": "远控连接失败",
-        "noTarget": "缺少目标设备标识",
-        "noBridgeError": "当前环境无桌面应用桥接，请在桌面应用中打开或使用 mh rdp 命令",
-        "devicePlaceholder": "<设备名>"
-      },
       "tpe": {
         "refused": {
           "name_empty": "给布局起个名字。",
@@ -4139,7 +4116,6 @@
     "files": "文件读写",
     "ssh": "SSH 终端",
     "exec": "远程命令",
-    "rdp": "RDP",
     "network": "网络服务",
     "networkWarning": "网络访问包含系统自带的 SSH、RDP 等服务；关闭应用功能不等于防火墙阻断这些服务，主机权限和身份验证仍然生效。"
   },

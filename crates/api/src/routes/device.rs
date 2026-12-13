@@ -120,14 +120,6 @@ pub struct DeviceRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invite: Option<InviteWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rdp_available: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rdp_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rdp_cert_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rdp_mesh_reachable: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub public_ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical_public_ip: Option<String>,
@@ -499,17 +491,6 @@ pub(crate) fn agent_row(
     let geoip = &fleet.core.geoip;
     let (overlay_ip, overlay_node_id, magic_dns_name, magic_dns_fqdn) = node_bits(node, dns_domain);
     let name_sync = Some(meshharbor_mod_fleet::name_sync::view(&a));
-    let (rdp_available, rdp_port, rdp_cert_sha256) = if a.capabilities.rdp_available == Some(true) {
-        (
-            Some(true),
-            a.capabilities.rdp_port,
-            a.capabilities.rdp_cert_sha256.clone(),
-        )
-    } else {
-        (None, None, None)
-    };
-    // Only alongside `rdp_available == Some(true)`, like the three above.
-    let rdp_mesh_reachable = rdp_available.and(a.capabilities.rdp_mesh_reachable);
     let resolved_ip =
         a.id.and_then(|aid| fleet.rc_hub.agent_live_public_ip(aid))
             .or_else(|| {
@@ -574,10 +555,6 @@ pub(crate) fn agent_row(
         ephemeral: a.ephemeral,
         // Filled in by the listing, which reads the tenant's invitations once.
         invite: None,
-        rdp_available,
-        rdp_port,
-        rdp_cert_sha256,
-        rdp_mesh_reachable,
         public_ip: resolved_ip.map(|ip| ip.to_string()),
         physical_public_ip,
         physical_seen_at,
@@ -657,10 +634,6 @@ pub(crate) fn client_row(
         ephemeral: false,
         // Invitations bind agents only.
         invite: None,
-        rdp_available: None,
-        rdp_port: None,
-        rdp_cert_sha256: None,
-        rdp_mesh_reachable: None,
         public_ip: resolved_ip.map(|ip| ip.to_string()),
         physical_public_ip: None,
         physical_seen_at: None,
