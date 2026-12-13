@@ -293,6 +293,126 @@ pub(crate) fn rate_plan(
     }
 }
 
+// ── Still-frame QP convergence polish (anti-blur rest settle) ──────────────────
+
+/// Converged quantization parameter threshold for H.264 / HEVC (0..=51 scale).
+pub const STILL_QP_CONVERGED_H26X: u8 = 18;
+/// Converged quantization index threshold for AV1 / VP9 (0..=255 scale).
+pub const STILL_QP_CONVERGED_AV1_VP9: u8 = 60;
+/// Maximum quiet polish frames emitted after motion stops before 0 fps sleep.
+pub const STILL_POLISH_MAX_FRAMES: u8 = 2;
+/// Minimum quiet gap between trailing motion / consecutive polish frames.
+pub const STILL_POLISH_GAP: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Codec QP scale family for still-frame convergence detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolishCodec {
+    H26x,
+    Av1Vp9,
+}
+
+impl PolishCodec {
+    pub fn from_encoder_name(name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("vp9") || lower.contains("av1") || lower.contains("vpx") {
+            Self::Av1Vp9
+        } else {
+            Self::H26x
+        }
+    }
+
+    pub const fn converged_qp_threshold(self) -> u8 {
+        match self {
+            Self::H26x => STILL_QP_CONVERGED_H26X,
+            Self::Av1Vp9 => STILL_QP_CONVERGED_AV1_VP9,
+        }
+    }
+}
+
+/// True when `qp` has converged to crisp lossless-near rest quality for `codec`.
+pub const fn is_qp_converged(codec: PolishCodec, qp: u8) -> bool {
+    qp <= codec.converged_qp_threshold()
+}
+
+/// Bounded 1-2 frame polish state machine invoked when desktop motion stops.
+///
+/// Emits quiet polish frames only while trailing motion QP remains above the codec's
+/// sharpness threshold, settling into 0 fps idle sleep without rebuilding the encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StillPolishState {
+    codec: PolishCodec,
+    polish_sent: u8,
+    max_polish_frames: u8,
+    last_qp: Option<u8>,
+    settled: bool,
+    last_frame_at: Option<std::time::Instant>,
+}
+
+impl StillPolishState {
+    pub fn new(codec: PolishCodec) -> Self {
+        Self {
+            codec,
+            polish_sent: 0,
+            max_polish_frames: STILL_POLISH_MAX_FRAMES,
+            last_qp: None,
+            settled: true,
+            last_frame_at: None,
+        }
+    }
+
+    pub fn for_encoder(encoder_name: &str) -> Self {
+        Self::new(PolishCodec::from_encoder_name(encoder_name))
+    }
+
+    /// Reset polish budget when a new motion frame is encoded.
+    pub fn on_motion_frame(&mut self, qp: Option<u8>, now: std::time::Instant) {
+        self.polish_sent = 0;
+        if qp.is_some() {
+            self.last_qp = qp;
+        }
+        self.settled = false;
+        self.last_frame_at = Some(now);
+    }
+
+    /// Record completion of a quiet polish frame while desktop remains still.
+    pub fn on_still_encoded(&mut self, qp: Option<u8>, now: std::time::Instant) {
+        self.polish_sent = self.polish_sent.saturating_add(1);
+        if qp.is_some() {
+            self.last_qp = qp;
+        }
+        self.last_frame_at = Some(now);
+        if self.polish_sent >= self.max_polish_frames
+            || self.last_qp.is_some_and(|v| is_qp_converged(self.codec, v))
+        {
+            self.settled = true;
+        }
+    }
+
+    /// True if one quiet polish frame should be encoded now before sleeping at 0 fps.
+    pub fn wants_polish_frame(&self, now: std::time::Instant) -> bool {
+        if self.settled || self.polish_sent >= self.max_polish_frames {
+            return false;
+        }
+        if self.last_qp.is_some_and(|v| is_qp_converged(self.codec, v)) {
+            return false;
+        }
+        self.last_frame_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= STILL_POLISH_GAP)
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    pub fn polish_sent(&self) -> u8 {
+        self.polish_sent
+    }
+
+    pub fn last_qp(&self) -> Option<u8> {
+        self.last_qp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,5 +782,38 @@ mod tests {
             2560, 1600, 2560, 1600, 30, true, "HEVC", true, 1.0, false, 100,
         );
         assert_eq!(capped.ceiling_bps, refined.ceiling_bps);
+    }
+
+    #[test]
+    fn still_polish_emits_bounded_frames_only_until_qp_converges() {
+        let t0 = std::time::Instant::now();
+
+        // H.26x: QP <= 18 skips polish and sleeps immediately.
+        let mut h26x = StillPolishState::for_encoder("hevc_nvenc");
+        h26x.on_motion_frame(Some(18), t0);
+        assert!(!h26x.wants_polish_frame(t0 + STILL_POLISH_GAP));
+
+        // High QP (28) emits 1st polish frame; if it settles to QP=17, stops at 1.
+        h26x.on_motion_frame(Some(28), t0);
+        assert!(!h26x.wants_polish_frame(t0));
+        assert!(h26x.wants_polish_frame(t0 + STILL_POLISH_GAP));
+        h26x.on_still_encoded(Some(17), t0 + STILL_POLISH_GAP);
+        assert!(h26x.is_settled());
+        assert_eq!(h26x.polish_sent(), 1);
+        assert!(!h26x.wants_polish_frame(t0 + STILL_POLISH_GAP * 3));
+
+        // AV1/VP9: QP > 60 caps cleanly after max 2 polish frames even if bit-constrained.
+        let mut av1 = StillPolishState::for_encoder("av1_qsv");
+        assert!(is_qp_converged(PolishCodec::Av1Vp9, 60));
+        assert!(!is_qp_converged(PolishCodec::Av1Vp9, 61));
+        av1.on_motion_frame(Some(88), t0);
+        assert!(av1.wants_polish_frame(t0 + STILL_POLISH_GAP));
+        av1.on_still_encoded(Some(72), t0 + STILL_POLISH_GAP);
+        assert!(!av1.is_settled());
+        assert!(av1.wants_polish_frame(t0 + STILL_POLISH_GAP * 2));
+        av1.on_still_encoded(Some(64), t0 + STILL_POLISH_GAP * 2);
+        assert!(av1.is_settled());
+        assert_eq!(av1.polish_sent(), 2);
+        assert!(!av1.wants_polish_frame(t0 + STILL_POLISH_GAP * 4));
     }
 }

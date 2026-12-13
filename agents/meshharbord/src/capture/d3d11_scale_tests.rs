@@ -113,6 +113,8 @@ fn frame(data: Vec<u8>, dims: (u32, u32), source: Option<(u32, u32)>) -> Arc<Fra
         monitor: 0,
         damage: Damage::Unknown,
         source,
+        move_rects: Vec::new(),
+        gpu_surface: None,
     })
 }
 

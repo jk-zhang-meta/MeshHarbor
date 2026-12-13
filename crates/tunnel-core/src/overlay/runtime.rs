@@ -46,10 +46,12 @@ use super::wg::{
 };
 use crate::localapi::{
     ConnectionType, DnsStatus, ExitNodeStatus, OverlayView, PathProbe, PeerCarrierDebug, PeerInfo,
-    PeerWhy, TierWhy,
+    PeerWhy, ServiceView, TierWhy,
 };
 use crate::transport::derp::DerpMux;
-use meshharbor_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, OverlayNetworkInfo};
+use meshharbor_remote_control::signaling::{
+    ClientMsg, IceServer, NetmapPeer, NetmapService, OverlayNetworkInfo, ServiceProto,
+};
 
 // rc.284 — the god-file split. The establishment half, the inbound-adopt
 // handler, and the route-ownership/exit-routing half live in CHILD modules of
@@ -1764,7 +1766,30 @@ pub enum OverlayEvent {
     /// stable-port band). The runtime now rebuilds its direct plane in
     /// place instead. Also useful for tests and future embedder triggers.
     RebuildDirect,
+    /// M2 — full authoritative Service Exposure directory snapshot push
+    /// (`rc:overlay.service_map`).
+    ServiceMap {
+        revision: u64,
+        services: Vec<NetmapService>,
+    },
 }
+
+/// Alias requested by callers integrating `RuntimeMsg::ServiceMap`.
+pub type RuntimeMsg = OverlayEvent;
+
+/// Agent callback factory spawning the gateway proxy loop (`Loopback` / `UnixSocket`
+/// / `Lan`) over `SplitTun`'s Service VIP TCP/UDP channels.
+#[cfg(feature = "overlay-netstack")]
+pub type ServiceProxySink = Arc<
+    dyn Fn(
+            mpsc::Receiver<super::split_tun::ServiceTcpAccept>,
+            mpsc::Receiver<super::split_tun::ServiceUdpPacket>,
+            mpsc::Sender<Vec<u8>>,
+            watch::Receiver<super::split_tun::ServiceInterceptTable>,
+        ) -> tokio::task::JoinHandle<()>
+        + Send
+        + Sync,
+>;
 
 /// Builds the WG carrier for a peer. Production wires a direct UDP socket
 /// or a coturn relay; tests inject pre-wired loopback carriers. Returning
@@ -2841,6 +2866,11 @@ pub struct OverlayRuntime {
     /// Optional atomic on-disk persistence path for Layer 1 edge relay
     /// demotions (`<config_dir>/overlay/relay-demote-<tenant_id>.json`).
     relay_demotion_path: Option<std::path::PathBuf>,
+    /// M2 — latest rendered Service Views grafted onto every published `OverlayView`.
+    service_views: std::sync::Mutex<Vec<ServiceView>>,
+    /// M2 — agent-provided gateway proxy sink consuming `SplitTun` TCP/UDP channels.
+    #[cfg(feature = "overlay-netstack")]
+    service_proxy_sink: Option<ServiceProxySink>,
 }
 
 /// FR-139 — state handed to the agent's local signed netmap-cache writer
@@ -3036,6 +3066,7 @@ fn build_overlay_view(
         direct_socks: Vec::new(),
         // Set by `publish_view` from the process-global evidence counters.
         derp_inbound_drops: None,
+        services: Vec::new(),
     }
 }
 
@@ -3104,6 +3135,9 @@ impl OverlayRuntime {
             p2pctl_supported: false,
             disco_peer_cursor: std::sync::atomic::AtomicUsize::new(0),
             relay_demotion_path: None,
+            service_views: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "overlay-netstack")]
+            service_proxy_sink: None,
         }
     }
 
@@ -3150,7 +3184,18 @@ impl OverlayRuntime {
             p2pctl_supported: false,
             disco_peer_cursor: std::sync::atomic::AtomicUsize::new(0),
             relay_demotion_path: None,
+            service_views: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "overlay-netstack")]
+            service_proxy_sink: None,
         }
+    }
+
+    /// M2 — attach the gateway service proxy sink consuming `SplitTun` TCP/UDP
+    /// Service VIP streams and hot-reloaded `ServiceInterceptTable` rules.
+    #[cfg(feature = "overlay-netstack")]
+    pub fn with_service_proxy_sink(mut self, sink: Option<ServiceProxySink>) -> Self {
+        self.service_proxy_sink = sink;
+        self
     }
 
     /// FR-140 — declare whether this runtime actually serves the intercepted
@@ -3812,6 +3857,11 @@ impl OverlayRuntime {
                 crate::evidence::DERP_INBOUND_BACKPRESSURE
                     .load(std::sync::atomic::Ordering::Relaxed),
             ));
+            view.services = self
+                .service_views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             // send_replace never fails (unlike send) even if the receiver is
             // transiently absent, and keeps the value for the next borrow.
             tx.send_replace(view);
@@ -3965,6 +4015,7 @@ impl OverlayRuntime {
 
         // Phase 1 — wait for the first full netmap (it carries self_ip).
         let mut pending_self_name: Option<SelfNameUpdate> = None;
+        let mut pending_service_map: Option<(u64, Vec<NetmapService>)> = None;
         let mut pre_join_retry_attempt: u32 = 0;
         let mut pre_join_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let (
@@ -4011,6 +4062,13 @@ impl OverlayRuntime {
                             .is_none_or(|old| update.revision > old.revision)
                     {
                         pending_self_name = Some(update);
+                    }
+                    continue;
+                }
+                Some(OverlayEvent::ServiceMap { revision, services }) => {
+                    let prev_rev = pending_service_map.as_ref().map_or(0, |(r, _)| *r);
+                    if revision == 0 || revision >= prev_rev {
+                        pending_service_map = Some((prev_rev.max(revision), services));
                     }
                     continue;
                 }
@@ -4197,6 +4255,34 @@ impl OverlayRuntime {
                 warn!(%e, %self_v4, "overlay: TUN bring-up failed; aborting runtime");
                 return;
             }
+        };
+        #[cfg(feature = "overlay-netstack")]
+        let svc_split = super::split_tun::SplitTun::wrap_services(
+            tun,
+            self_v4,
+            prefix_of_cidr(&network.cidr).unwrap_or(10),
+            self.mtu,
+        );
+        #[cfg(feature = "overlay-netstack")]
+        let tun: Arc<dyn TunIo> = svc_split.clone();
+        #[cfg(feature = "overlay-netstack")]
+        let (service_rules_watch_tx, service_rules_watch_rx) =
+            watch::channel(super::split_tun::ServiceInterceptTable::new());
+        #[cfg(feature = "overlay-netstack")]
+        let mut service_proxy_task: Option<tokio::task::JoinHandle<()>> = if let Some(sink) =
+            self.service_proxy_sink.as_ref()
+        {
+            match (
+                svc_split.take_service_tcp_rx().await,
+                svc_split.take_service_udp_rx().await,
+            ) {
+                (Some(tcp_rx), Some(udp_rx)) => {
+                    Some(sink(tcp_rx, udp_rx, svc_split.raw_out_tx(), service_rules_watch_rx))
+                }
+                _ => None,
+            }
+        } else {
+            None
         };
         info!(%self_v4, mtu = self.mtu, "overlay: TUN up");
 
@@ -4483,6 +4569,7 @@ impl OverlayRuntime {
         // reach our resolver (a corporate DNS-enforcement layer refusing the
         // host's own queries), put the names in the hosts file instead.
         let mut dns_ladder: Option<dns_hosts::Ladder> = None;
+        let dns_services: dns::NameMap = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
         let dns_names: Option<dns::NameMap> = if let Some(magic_domain) = dns_magic.clone() {
             let names: dns::NameMap = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
             sync_name_map(
@@ -4519,6 +4606,7 @@ impl OverlayRuntime {
                     magic_domain: magic_domain.clone(),
                     upstream: dns_upstream,
                     names: names.clone(),
+                    services: dns_services.clone(),
                     // AAAA (derived overlay v6) default-on; MESHHARBORD_DNS_AAAA=0
                     // reverts to A-only without a rebuild — the mixed-fleet escape
                     // hatch (an old peer's OS doesn't own its derived v6, so v6 to
@@ -4912,7 +5000,7 @@ impl OverlayRuntime {
             }
         };
         let mut exit_state = ExitRoutingState {
-            dns_magic_domain: dns_magic,
+            dns_magic_domain: dns_magic.clone(),
             dns_target: Some(dns_target),
             dns_bound,
             socks5_port: self.netstack_socks,
@@ -4934,6 +5022,38 @@ impl OverlayRuntime {
             &path_trials,
             server_path_trial_v1,
         );
+
+        let mut service_revision: u64 = 0;
+        let mut current_services: Vec<NetmapService> = Vec::new();
+        let mut service_router = super::router::Router::new();
+        let mut installed_service_vips: HashSet<Ipv4Addr> = HashSet::new();
+        if let Some((rev, svcs)) = pending_service_map.take() {
+            self.apply_service_map_update(
+                rev,
+                svcs,
+                &mut service_revision,
+                &mut current_services,
+                &mut service_router,
+                &mut installed_service_vips,
+                self_v4,
+                network.self_node_id,
+                dns_magic.as_deref(),
+                &dns_services,
+                &mut wg,
+                &tun,
+                &by_node,
+                &current_peers,
+                &upgrade_probes,
+                exit_node_status(self.exit_node.as_deref(), &exit_state),
+                &path_trials,
+                server_path_trial_v1,
+                #[cfg(feature = "overlay-netstack")]
+                &svc_split,
+                #[cfg(feature = "overlay-netstack")]
+                &service_rules_watch_tx,
+            )
+            .await;
+        }
 
         // Phase C (D8) — re-upgrade tick counter (see `REUPGRADE_EVERY_N_TICKS`).
         let mut reupgrade_ticks: u32 = 0;
@@ -6244,7 +6364,12 @@ impl OverlayRuntime {
                         // rc.285 — the wave runs the DECLARATIVE defended set
                         // (every peer /32, then our own /32 + v6 twins —
                         // composed in one place, `route_guard::defended_routes`).
-                        let set = defended_routes(&by_node, self_v4);
+                        let mut set = defended_routes(&by_node, self_v4);
+                        for &vip in &installed_service_vips {
+                            if !by_node.values().any(|i| i.overlay_ip == vip) {
+                                set.push(Defend::AssertPeer(vip));
+                            }
+                        }
                         // #1282 — attribute the wave to the TICK arm.
                         crate::evidence::ROUTE_WAVES_TICK
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6428,7 +6553,12 @@ impl OverlayRuntime {
                                     // route storm that re-adds the hijacking
                                     // /32 for our own address; evict it NOW
                                     // rather than waiting for the 2 s tick.
-                                    let set = defended_routes(&by_node, self_v4);
+                                    let mut set = defended_routes(&by_node, self_v4);
+                                    for &vip in &installed_service_vips {
+                                        if !by_node.values().any(|i| i.overlay_ip == vip) {
+                                            set.push(Defend::AssertPeer(vip));
+                                        }
+                                    }
                                     // #1282 — attribute the wave to the EVENT arm.
                                     crate::evidence::ROUTE_WAVES_EVENT
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7726,6 +7856,33 @@ impl OverlayRuntime {
                             });
                         }
                     }
+                    Some(OverlayEvent::ServiceMap { revision, services }) => {
+                        self.apply_service_map_update(
+                            revision,
+                            services,
+                            &mut service_revision,
+                            &mut current_services,
+                            &mut service_router,
+                            &mut installed_service_vips,
+                            self_v4,
+                            network.self_node_id,
+                            dns_magic.as_deref(),
+                            &dns_services,
+                            &mut wg,
+                            &tun,
+                            &by_node,
+                            &current_peers,
+                            &upgrade_probes,
+                            exit_node_status(self.exit_node.as_deref(), &exit_state),
+                            &path_trials,
+                            server_path_trial_v1,
+                            #[cfg(feature = "overlay-netstack")]
+                            &svc_split,
+                            #[cfg(feature = "overlay-netstack")]
+                            &service_rules_watch_tx,
+                        )
+                        .await;
+                    }
                     Some(OverlayEvent::RebuildDirect) => {
                         // R4 — the embedder saw the LAN-IP fingerprint change
                         // on a WS reconnect. Authoritative: bypass the
@@ -7748,6 +7905,16 @@ impl OverlayRuntime {
         // deleted); S3.5 adds the process::exit + boot-reconciler paths (A2).
         self.teardown_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state)
             .await;
+
+        for vip in installed_service_vips.drain() {
+            if !by_node.values().any(|i| i.overlay_ip == vip) {
+                tun.del_peer_route(vip).await;
+            }
+        }
+        #[cfg(feature = "overlay-netstack")]
+        if let Some(h) = service_proxy_task.take() {
+            h.abort();
+        }
 
         inbound.abort();
         // rc.213 — stop the dedicated outbound TUN reader; aborting drops its
@@ -7782,6 +7949,228 @@ impl OverlayRuntime {
             // successor cannot lose the race to its own aborted predecessor.
             let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_service_map_update(
+        &self,
+        revision: u64,
+        services: Vec<NetmapService>,
+        current_revision: &mut u64,
+        current_services: &mut Vec<NetmapService>,
+        service_router: &mut super::router::Router,
+        installed_vips: &mut HashSet<Ipv4Addr>,
+        self_v4: Ipv4Addr,
+        self_node_id: Option<ObjectId>,
+        magic_domain: Option<&str>,
+        dns_services: &dns::NameMap,
+        wg: &mut WgDevice,
+        tun: &Arc<dyn TunIo>,
+        by_node: &HashMap<ObjectId, Installed>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        upgrade_probes: &HashMap<ObjectId, UpgradeProbe>,
+        exit_status: Option<ExitNodeStatus>,
+        path_trials: &path_trial::Engine,
+        server_path_trial_v1: bool,
+        #[cfg(feature = "overlay-netstack")] svc_split: &super::split_tun::SplitTun,
+        #[cfg(feature = "overlay-netstack")] rules_watch_tx: &watch::Sender<
+            super::split_tun::ServiceInterceptTable,
+        >,
+    ) {
+        if revision != 0 && revision < *current_revision {
+            debug!(
+                revision,
+                current = *current_revision,
+                "overlay services: ignoring stale ServiceMap revision"
+            );
+            return;
+        }
+        *current_revision = (*current_revision).max(revision);
+        *current_services = services.clone();
+
+        let mut service_routes: HashMap<Ipv4Addr, Vec<[u8; 32]>> = HashMap::new();
+        let mut local_vips: HashSet<Ipv4Addr> = HashSet::new();
+        let mut target_vips: HashSet<Ipv4Addr> = HashSet::new();
+        let mut dns_map: HashMap<String, Ipv4Addr> = HashMap::new();
+        let mut views: Vec<ServiceView> = Vec::with_capacity(services.len());
+        #[cfg(feature = "overlay-netstack")]
+        let mut intercept_rules = super::split_tun::ServiceInterceptTable::new();
+
+        for svc in &services {
+            let Ok(vip_v4) = svc.vip_v4.parse::<Ipv4Addr>() else {
+                warn!(service = %svc.name, vip = %svc.vip_v4, "overlay services: skipping unparseable VIP");
+                continue;
+            };
+            let label = svc.name.trim().to_ascii_lowercase();
+            if !label.is_empty() {
+                dns_map.insert(label.clone(), vip_v4);
+            }
+
+            let mut gw_pubkeys = Vec::new();
+            let mut is_local_gateway = false;
+            #[cfg(feature = "overlay-netstack")]
+            let mut local_target = None;
+            let mut enabled_gateways = 0usize;
+            let mut remote_healthy = false;
+
+            let self_pubkey = self.keypair.public.to_bytes();
+            for ep in &svc.endpoints {
+                if !ep.enabled {
+                    continue;
+                }
+                enabled_gateways += 1;
+                let pk_opt = super::decode_public(&ep.gateway_wg_public_key);
+                let ep_is_local = self_node_id.is_some_and(|id| id == ep.gateway_node_id)
+                    || ep.gateway_overlay_ip.parse::<Ipv4Addr>().ok() == Some(self_v4)
+                    || pk_opt.is_some_and(|pk| pk == self_pubkey);
+                if ep_is_local {
+                    is_local_gateway = true;
+                    local_vips.insert(vip_v4);
+                    #[cfg(feature = "overlay-netstack")]
+                    if let Some(t) = &ep.target {
+                        local_target = Some(t.clone());
+                    }
+                } else {
+                    if let Some(pk) = pk_opt
+                        && !gw_pubkeys.contains(&pk)
+                    {
+                        gw_pubkeys.push(pk);
+                    }
+                    if by_node
+                        .get(&ep.gateway_node_id)
+                        .is_some_and(|inst| inst.bad_sweeps == 0)
+                    {
+                        remote_healthy = true;
+                    }
+                }
+            }
+
+            if !gw_pubkeys.is_empty() || is_local_gateway {
+                target_vips.insert(vip_v4);
+            }
+            if !gw_pubkeys.is_empty() {
+                service_routes.insert(vip_v4, gw_pubkeys);
+            }
+
+            #[cfg(feature = "overlay-netstack")]
+            if let Some(target) = local_target {
+                let mut allowed_source_ips: HashSet<Ipv4Addr> = svc
+                    .allowed_source_ips
+                    .iter()
+                    .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+                    .collect();
+                // Gateway node is always authorized to consume services it hosts locally.
+                allowed_source_ips.insert(self_v4);
+                let key = super::split_tun::ServiceInterceptKey {
+                    vip_v4,
+                    proto: svc.proto,
+                    listen_port: svc.listen_port,
+                };
+                intercept_rules.insert(
+                    key,
+                    super::split_tun::ServiceInterceptRule {
+                        service_id: svc.service_id.to_hex(),
+                        name: svc.name.clone(),
+                        vip_v4,
+                        listen_port: svc.listen_port,
+                        proto: svc.proto,
+                        target,
+                        allowed_source_ips,
+                        revision: svc.revision,
+                    },
+                );
+            }
+
+            let fqdn = match magic_domain {
+                Some(d) if !d.is_empty() => format!("{label}.svc.{d}"),
+                _ => format!("{label}.svc"),
+            };
+            let proto = match svc.proto {
+                ServiceProto::Tcp => "tcp".to_string(),
+                ServiceProto::Udp => "udp".to_string(),
+            };
+            views.push(ServiceView {
+                service_id: svc.service_id.to_hex(),
+                name: svc.name.clone(),
+                fqdn,
+                vip_v4: vip_v4.to_string(),
+                vip_v6: Some(super::router::derive_overlay_v6(vip_v4).to_string()),
+                listen_port: svc.listen_port,
+                proto,
+                healthy: is_local_gateway || remote_healthy,
+                gateway_count: enabled_gateways,
+                is_local_gateway,
+                revision: svc.revision,
+            });
+        }
+
+        // Keep BOTH ServiceRouter (status/HA tracking) AND WgDevice's live outbound
+        // crypto-router synchronized so outbound client traffic to Service VIPs
+        // routes through B5 sticky HA failover to the active healthy gateway!
+        wg.set_service_routes(service_routes.clone());
+        service_router.set_service_routes(service_routes);
+        for inst in by_node.values() {
+            let health = if inst.bad_sweeps > 0 {
+                super::router::RouterHealth::Stalled
+            } else if inst.is_direct {
+                super::router::RouterHealth::HealthyDirect
+            } else {
+                super::router::RouterHealth::HealthyRelay
+            };
+            service_router.set_peer_health(inst.pubkey, health);
+        }
+
+        // Update MagicDNS service records.
+        {
+            let mut guard = dns_services.write().await;
+            *guard = dns_map;
+        }
+
+        // Admit traffic to this node's active Service VIPs on WgDevice without
+        // relaxing LocalScope to `unconstrained`.
+        let mut scope_routes = self.advertised_routes.clone();
+        let mut sorted_local_vips: Vec<Ipv4Addr> = local_vips.iter().copied().collect();
+        sorted_local_vips.sort();
+        for vip in sorted_local_vips {
+            scope_routes.push(format!("{vip}/32"));
+        }
+        wg.set_local_scope(Some(self_v4), &scope_routes);
+        wg.set_service_vips(local_vips.clone());
+
+        // Hot-reload OS `/32` routes for active Service VIPs on SystemTun/NetstackTun.
+        for vip in target_vips.difference(installed_vips) {
+            if let Err(e) = tun.add_peer_route(*vip).await {
+                debug!(%vip, %e, "overlay services: add_peer_route failed");
+            }
+        }
+        for vip in installed_vips.difference(&target_vips) {
+            if !by_node.values().any(|i| i.overlay_ip == *vip) {
+                tun.del_peer_route(*vip).await;
+            }
+        }
+        *installed_vips = target_vips;
+
+        // Hot-reload dynamic SplitTun v2 rules and gateway proxy cancellation state.
+        #[cfg(feature = "overlay-netstack")]
+        {
+            svc_split.set_service_rules(intercept_rules.clone());
+            let _ = rules_watch_tx.send(intercept_rules);
+        }
+
+        *self
+            .service_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = views;
+        self.publish_view(
+            &self_v4.to_string(),
+            by_node,
+            current_peers,
+            upgrade_probes,
+            exit_status,
+            wg,
+            path_trials,
+            server_path_trial_v1,
+        );
     }
 }
 
@@ -7893,6 +8282,7 @@ mod tests {
                 magic_domain: "test.meshharbor.net".into(),
                 upstream: "127.0.0.1:0".parse().unwrap(),
                 names: names.clone(),
+                services: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
                 answer_aaaa: true,
             },
             tx,
@@ -17833,6 +18223,225 @@ mod org_upgrade_tests {
             assert_eq!(last.peers.len(), 1);
             assert_eq!(last.peers[0].ingress_rules, Some(vec![]));
         }
+
+        drop(evt_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(feature = "overlay-netstack")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sole_local_gateway_consumes_own_vip_tcp_and_udp_and_ignores_stale_service_map() {
+        use meshharbor_remote_control::signaling::{NetmapServiceEndpoint, ServiceTargetWire};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let self_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let vip_tcp = Ipv4Addr::new(100, 64, 250, 50);
+        let vip_udp = Ipv4Addr::new(100, 64, 250, 51);
+        let kp_self = WgKeypair::generate();
+        let nid_self = ObjectId::new();
+
+        let tcp_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_backend_port = tcp_backend.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_backend.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let udp_backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_backend_port = udp_backend.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, peer)) = udp_backend.recv_from(&mut buf).await {
+                let mut reply = b"udp-echo:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = udp_backend.send_to(&reply, peer).await;
+            }
+        });
+
+        let local_ns = super::super::netstack::Netstack::start(self_ip, 10, 1280);
+        let local_tun = local_ns.tun.clone() as Arc<dyn TunIo>;
+        let tun_factory: TunFactory = Box::new(move |_ip, _mask, _mtu| Ok(local_tun.clone()));
+
+        let proxy_sink: ServiceProxySink = Arc::new(|mut tcp_rx, mut udp_rx, raw_out_tx, _rules_rx| {
+            let udp_mux = super::super::split_tun::ServiceUdpMux::new(
+                raw_out_tx,
+                32,
+                Duration::from_secs(30),
+            );
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        Some(mut accept) = tcp_rx.recv() => {
+                            tokio::spawn(async move {
+                                let addr = match accept.target {
+                                    ServiceTargetWire::Loopback { port, .. } => {
+                                        std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+                                    }
+                                    _ => return,
+                                };
+                                if let Ok(mut backend) = tokio::net::TcpStream::connect(addr).await {
+                                    let _ = tokio::io::copy_bidirectional(&mut accept.stream, &mut backend).await;
+                                }
+                            });
+                        }
+                        Some(pkt) = udp_rx.recv() => {
+                            udp_mux.dispatch(pkt).await;
+                        }
+                        else => break,
+                    }
+                }
+            })
+        });
+
+        let (out_tx, _out_rx) = mpsc::channel(16);
+        let (view_tx, view_rx) = watch::channel(OverlayView::default());
+        let (evt_tx, evt_rx) = mpsc::channel(32);
+
+        let rt = OverlayRuntime::new_relay(kp_self.clone(), out_tx, tun_factory, 1280)
+            .with_peer_view(view_tx)
+            .with_service_proxy_sink(Some(proxy_sink));
+        let handle = tokio::spawn(rt.run(evt_rx, vec![]));
+
+        let net = OverlayNetworkInfo {
+            org_relay_fallback_v1: false,
+            org_relay_loss_v1: false,
+            path_quality_v1: false,
+            cidr: "100.64.0.0/10".into(),
+            cidrs: vec!["100.64.0.0/10".into()],
+            mtu: 1280,
+            magic_domain: None,
+            nameservers: vec![],
+            self_name: Some("sole-gw".into()),
+            self_node_id: Some(nid_self),
+            self_name_revision: None,
+            stun_urls: vec![],
+            strict_stun: false,
+            central_relay_denied: false,
+            relay_probe_targets: vec![],
+            backbone_probe_targets: vec![],
+            auth_revision: 1,
+            network_id: None,
+            offline_cap_keys: Vec::new(),
+            offline_caps_not_before_ms: None,
+            offline_max_age_s: None,
+        };
+        evt_tx
+            .send(OverlayEvent::Netmap {
+                self_ip: self_ip.to_string(),
+                network: net,
+                peers: vec![],
+                org_relay_discovery: false,
+                path_trial_v1: false,
+            })
+            .await
+            .unwrap();
+
+        let svc_tcp = NetmapService {
+            service_id: ObjectId::new(),
+            name: "local-web".into(),
+            vip_v4: vip_tcp.to_string(),
+            listen_port: 443,
+            proto: ServiceProto::Tcp,
+            endpoints: vec![NetmapServiceEndpoint {
+                gateway_node_id: nid_self,
+                gateway_wg_public_key: kp_self.public_base64(),
+                gateway_overlay_ip: self_ip.to_string(),
+                target: Some(ServiceTargetWire::Loopback {
+                    port: tcp_backend_port,
+                    bind_ip: None,
+                }),
+                enabled: true,
+            }],
+            allowed_source_ips: vec![self_ip.to_string()],
+            revision: 1,
+        };
+        let svc_udp = NetmapService {
+            service_id: ObjectId::new(),
+            name: "local-dns".into(),
+            vip_v4: vip_udp.to_string(),
+            listen_port: 5353,
+            proto: ServiceProto::Udp,
+            endpoints: vec![NetmapServiceEndpoint {
+                gateway_node_id: nid_self,
+                gateway_wg_public_key: kp_self.public_base64(),
+                gateway_overlay_ip: self_ip.to_string(),
+                target: Some(ServiceTargetWire::Loopback {
+                    port: udp_backend_port,
+                    bind_ip: None,
+                }),
+                enabled: true,
+            }],
+            allowed_source_ips: vec![self_ip.to_string()],
+            revision: 1,
+        };
+
+        evt_tx
+            .send(OverlayEvent::ServiceMap {
+                revision: 11,
+                services: vec![svc_tcp, svc_udp],
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if view_rx.borrow().services.len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("sole local gateway must publish both services");
+
+        // Delayed lower revision 10 must be ignored when revision 11 is already applied.
+        evt_tx
+            .send(OverlayEvent::ServiceMap {
+                revision: 10,
+                services: vec![],
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let v = view_rx.borrow();
+            assert_eq!(v.services.len(), 2);
+            assert!(v.services.iter().all(|s| s.healthy && s.is_local_gateway));
+        }
+
+        // TCP self-consumption roundtrip from the sole local gateway to its own VIP.
+        let mut tcp_stream = local_ns
+            .handle
+            .connect(std::net::SocketAddr::from((vip_tcp, 443)))
+            .await
+            .expect("sole local gateway TCP connect to own VIP");
+        tcp_stream.write_all(b"self-tcp-ok").await.unwrap();
+        tcp_stream.shutdown().await.unwrap();
+        let mut tcp_out = Vec::new();
+        tcp_stream.read_to_end(&mut tcp_out).await.unwrap();
+        assert_eq!(tcp_out, b"self-tcp-ok");
+
+        // UDP self-consumption roundtrip from the sole local gateway to its own VIP.
+        let mut udp_sock = local_ns.handle.udp_bind().await.unwrap();
+        udp_sock
+            .send_to(b"self-udp-ok", std::net::SocketAddr::from((vip_udp, 5353)))
+            .await
+            .unwrap();
+        let (udp_reply, udp_from) = tokio::time::timeout(Duration::from_secs(3), udp_sock.recv_from())
+            .await
+            .expect("sole local gateway UDP reply from own VIP")
+            .unwrap();
+        assert_eq!(udp_reply, b"udp-echo:self-udp-ok");
+        assert_eq!(udp_from, std::net::SocketAddr::from((vip_udp, 5353)));
 
         drop(evt_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;

@@ -112,3 +112,235 @@ export function createDecodeRecovery(): DecodeRecovery {
     },
   }
 }
+
+// ── Wave 2 — Tiered Recovery Ladder & Make-Before-Break Standby Handover ─────
+
+export type RecoveryTier = 'keyframe' | 'decoder-reset' | 'standby-handover'
+export type RecoveryLadderAction = RecoveryTier | 'reconnect' | 'none'
+
+export interface RecoveryLadderConfig {
+  keyframeAfterMs?: number
+  decoderResetAfterMs?: number
+  standbyHandoverAfterMs?: number
+  reconnectAfterMs?: number
+}
+
+export interface RecoveryLadderInput {
+  nowMs: number
+  mediaAdvanced: boolean
+  transportAlive: boolean
+  /** True when the host intentionally pauses at 0 fps (stationary desktop):
+   *  suppresses spurious Tier 1..4 recovery and clears stall escalation. */
+  stationary: boolean
+  hasCustomDecoder: boolean
+  standbySupported?: boolean
+}
+
+export interface RecoveryLadder {
+  evaluate(input: RecoveryLadderInput): RecoveryLadderAction
+  reset(): void
+  readonly currentTier: number
+  readonly stalledSinceMs: number | null
+  stalledMs(nowMs: number): number
+}
+
+export const DEFAULT_RECOVERY_LADDER_CONFIG: Required<RecoveryLadderConfig> = {
+  keyframeAfterMs: 2500,
+  decoderResetAfterMs: 5000,
+  standbyHandoverAfterMs: 8000,
+  reconnectAfterMs: 18_000,
+}
+
+/**
+ * Tiered stall-recovery progression:
+ *   Tier 1: keyframe request (`PLI` / `rc:keyframe`)
+ *   Tier 2: custom decoder reset (`reset-decoder`)
+ *   Tier 3: make-before-break standby peer handover
+ *   Fallback: full session reconnect if standby cannot land
+ *
+ * In-session ICE reoffers are intentionally omitted because the hub rejects
+ * active-session SDP offers with `bad_phase`.
+ *
+ * Stationary 0 fps desktops (`stationary: true`) suppress all recovery tiers.
+ */
+export function createRecoveryLadder(config?: RecoveryLadderConfig): RecoveryLadder {
+  const cfg: Required<RecoveryLadderConfig> = {
+    keyframeAfterMs: config?.keyframeAfterMs ?? DEFAULT_RECOVERY_LADDER_CONFIG.keyframeAfterMs,
+    decoderResetAfterMs: config?.decoderResetAfterMs ?? DEFAULT_RECOVERY_LADDER_CONFIG.decoderResetAfterMs,
+    standbyHandoverAfterMs: config?.standbyHandoverAfterMs ?? DEFAULT_RECOVERY_LADDER_CONFIG.standbyHandoverAfterMs,
+    reconnectAfterMs: config?.reconnectAfterMs ?? DEFAULT_RECOVERY_LADDER_CONFIG.reconnectAfterMs,
+  }
+  let stallSinceMs: number | null = null
+  let lastFiredTier = 0
+
+  return {
+    evaluate(input: RecoveryLadderInput): RecoveryLadderAction {
+      if (input.mediaAdvanced || input.stationary) {
+        stallSinceMs = null
+        lastFiredTier = 0
+        return 'none'
+      }
+      if (stallSinceMs === null) {
+        stallSinceMs = input.nowMs
+      }
+      const elapsed = Math.max(0, input.nowMs - stallSinceMs)
+      if (lastFiredTier < 1 && elapsed >= cfg.keyframeAfterMs) {
+        lastFiredTier = 1
+        return 'keyframe'
+      }
+      if (lastFiredTier < 2 && elapsed >= cfg.decoderResetAfterMs) {
+        lastFiredTier = 2
+        if (input.hasCustomDecoder) return 'decoder-reset'
+      }
+      if (lastFiredTier < 3 && elapsed >= cfg.standbyHandoverAfterMs) {
+        lastFiredTier = 3
+        if (input.standbySupported !== false) return 'standby-handover'
+      }
+      if (lastFiredTier < 4 && elapsed >= cfg.reconnectAfterMs) {
+        lastFiredTier = 4
+        return 'reconnect'
+      }
+      return 'none'
+    },
+    reset(): void {
+      stallSinceMs = null
+      lastFiredTier = 0
+    },
+    get currentTier(): number {
+      return lastFiredTier
+    },
+    get stalledSinceMs(): number | null {
+      return stallSinceMs
+    },
+    stalledMs(nowMs: number): number {
+      return stallSinceMs === null ? 0 : Math.max(0, nowMs - stallSinceMs)
+    },
+  }
+}
+
+export interface StandbyPeerSlot {
+  gen: number
+  sessionId: string | null
+  iceConnected: boolean
+  firstFrameRendered: boolean
+}
+
+export interface StandbySwapResult {
+  previousGen: number
+  previousSessionId: string | null
+  activeGen: number
+  activeSessionId: string | null
+}
+
+export interface StandbyHandoverState {
+  setPrimary(sessionId: string | null): number
+  bindPrimarySession(gen: number, sessionId: string): void
+  beginStandby(sessionId?: string | null): number
+  bindStandbySession(gen: number, sessionId: string): void
+  markStandbyIceConnected(gen: number): boolean
+  markStandbyFirstFrame(gen: number): boolean
+  canCommitStandby(gen?: number): boolean
+  commitStandby(): StandbySwapResult | null
+  abortStandby(gen?: number): void
+  acceptsGeneration(gen: number): boolean
+  isStandbyGeneration(gen: number): boolean
+  reset(): void
+  readonly activeGen: number
+  readonly primarySessionId: string | null
+  readonly standby: Readonly<StandbyPeerSlot> | null
+}
+
+/**
+ * Make-before-break standby-peer ownership guard.
+ * Keeps `activeGen` painting & owning input until the standby generation has
+ * completed BOTH ICE connectivity AND its first decoded frame, then swaps
+ * atomically so older-generation late frames/events are rejected cleanly.
+ */
+export function createStandbyHandoverState(): StandbyHandoverState {
+  let genSeq = 0
+  let activeGen = 0
+  let primarySessionId: string | null = null
+  let standby: StandbyPeerSlot | null = null
+
+  return {
+    setPrimary(sessionId: string | null): number {
+      genSeq += 1
+      activeGen = genSeq
+      primarySessionId = sessionId
+      standby = null
+      return activeGen
+    },
+    bindPrimarySession(gen: number, sessionId: string): void {
+      if (gen === activeGen) primarySessionId = sessionId
+    },
+    beginStandby(sessionId: string | null = null): number {
+      genSeq += 1
+      standby = {
+        gen: genSeq,
+        sessionId,
+        iceConnected: false,
+        firstFrameRendered: false,
+      }
+      return genSeq
+    },
+    bindStandbySession(gen: number, sessionId: string): void {
+      if (standby && standby.gen === gen) {
+        standby.sessionId = sessionId
+      }
+    },
+    markStandbyIceConnected(gen: number): boolean {
+      if (!standby || standby.gen !== gen) return false
+      standby.iceConnected = true
+      return true
+    },
+    markStandbyFirstFrame(gen: number): boolean {
+      if (!standby || standby.gen !== gen) return false
+      standby.firstFrameRendered = true
+      return true
+    },
+    canCommitStandby(gen?: number): boolean {
+      if (!standby) return false
+      if (gen !== undefined && standby.gen !== gen) return false
+      return standby.iceConnected && standby.firstFrameRendered
+    },
+    commitStandby(): StandbySwapResult | null {
+      if (!standby || !standby.iceConnected || !standby.firstFrameRendered) return null
+      const previousGen = activeGen
+      const previousSessionId = primarySessionId
+      activeGen = standby.gen
+      primarySessionId = standby.sessionId
+      standby = null
+      return {
+        previousGen,
+        previousSessionId,
+        activeGen,
+        activeSessionId: primarySessionId,
+      }
+    },
+    abortStandby(gen?: number): void {
+      if (!standby) return
+      if (gen !== undefined && standby.gen !== gen) return
+      standby = null
+    },
+    acceptsGeneration(gen: number): boolean {
+      return activeGen > 0 && gen === activeGen
+    },
+    isStandbyGeneration(gen: number): boolean {
+      return standby !== null && standby.gen === gen
+    },
+    reset(): void {
+      activeGen = 0
+      primarySessionId = null
+      standby = null
+    },
+    get activeGen(): number {
+      return activeGen
+    },
+    get primarySessionId(): string | null {
+      return primarySessionId
+    },
+    get standby(): Readonly<StandbyPeerSlot> | null {
+      return standby ? { ...standby } : null
+    },
+  }
+}

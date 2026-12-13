@@ -21,7 +21,8 @@ use async_trait::async_trait;
 use tokio::sync::{Notify, watch};
 use tunnel_core::localapi::{
     ConnectionType, ConsentRequest, DaemonMode, ExternalPasswordState, FlowInfo, LocalApiState,
-    NodeStatus, OverlayView, PeerInfo, Response, Secret,
+    NodeStatus, OverlayView, PeerInfo, Response, Secret, ServiceEndpointStatus, ServiceView,
+    WhyCheckState, WhyDiagCheck, WhyDiagReport, WhyMode,
 };
 
 /// How often the RTT prober ICMP-pings each carrier-reachable peer (P3b-3).
@@ -4437,6 +4438,44 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    async fn service_expose(
+        &self,
+        name: &str,
+        proto: &str,
+        listen_port: u16,
+        target_kind: &str,
+        target_host: Option<&str>,
+        target_port: Option<u16>,
+        target_path: Option<&str>,
+    ) -> Response {
+        self.handle_service_expose(
+            name,
+            proto,
+            listen_port,
+            target_kind,
+            target_host,
+            target_port,
+            target_path,
+        )
+        .await
+    }
+
+    async fn service_list(&self) -> Response {
+        self.handle_service_list().await
+    }
+
+    async fn service_status(&self, name: &str) -> Response {
+        self.handle_service_status(name).await
+    }
+
+    async fn service_remove(&self, name: &str) -> Response {
+        self.handle_service_remove(name).await
+    }
+
+    async fn why_diag(&self, target: &str, mode: WhyMode) -> Response {
+        Response::WhyDiag(self.build_why_diag(target, mode))
+    }
+
     /// FR-139 — recent GPU alerts received on `rc:gpu.alert` strictly newer
     /// than `after_seq`. Read-only from the host-wide GPU supervisor ring.
     fn gpu_alerts(&self, after_seq: u64) -> tunnel_core::localapi::GpuAlertsPage {
@@ -4868,6 +4907,1442 @@ pub async fn wait_for_inflight_leave_rpc(max_wait: Duration) {
         if observed || elapsed_ms < FLUSH_GRACE_MS {
             let grace = Duration::from_millis(FLUSH_GRACE_MS.saturating_sub(elapsed_ms).max(50));
             tokio::time::sleep(grace.min(max_wait)).await;
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ServerServiceExposedBody {
+    service_id: String,
+    name: String,
+    fqdn: String,
+    vip_v4: String,
+    #[serde(default)]
+    vip_v6: Option<String>,
+    listen_port: u16,
+    proto: String,
+    #[serde(default)]
+    revision: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ServerServiceSummaryRow {
+    service_id: String,
+    name: String,
+    fqdn: String,
+    vip_v4: String,
+    #[serde(default)]
+    vip_v6: Option<String>,
+    listen_port: u16,
+    proto: String,
+    #[serde(default)]
+    gateway_count: usize,
+    #[serde(default)]
+    healthy: bool,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    is_local_gateway: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    target_summary: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ServerServiceListBody {
+    #[serde(default)]
+    services: Vec<ServerServiceSummaryRow>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ServerServiceDetailBody {
+    service_id: String,
+    name: String,
+    fqdn: String,
+    vip_v4: String,
+    #[serde(default)]
+    vip_v6: Option<String>,
+    listen_port: u16,
+    proto: String,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    endpoints: Vec<ServiceEndpointStatus>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ServerServiceRemoveBody {
+    removed: bool,
+    name: String,
+}
+
+enum ServiceHttpError {
+    Reachability(String),
+    Http { status: u16, message: String },
+}
+
+impl ServiceHttpError {
+    fn into_response(self) -> Response {
+        match self {
+            ServiceHttpError::Reachability(msg) => Response::Error { message: msg },
+            ServiceHttpError::Http { status, message } => Response::Error {
+                message: if message.is_empty() {
+                    format!("server returned HTTP {status}")
+                } else {
+                    format!("{message} (HTTP {status})")
+                },
+            },
+        }
+    }
+}
+
+fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+        ) {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn extract_server_error_message(status: u16, body: &[u8]) -> String {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(msg) = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.get("message").and_then(|x| x.as_str()))
+            && !msg.trim().is_empty()
+        {
+            return msg.trim().to_string();
+        }
+    }
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        trimmed.chars().take(240).collect()
+    }
+}
+
+impl DaemonState {
+    fn primary_http_identity(&self) -> Result<(String, String), Response> {
+        if self.is_primary_retired() {
+            return Err(Self::primary_retired_error());
+        }
+        if let Some(reg) = self.primary_http_registry.as_ref()
+            && let Ok(rows) = reg.lock()
+            && let Some(row) = rows.iter().find(|r| r.primary)
+        {
+            if !row.enabled {
+                return Err(Response::Error {
+                    message: "primary enrollment is disabled on this device".into(),
+                });
+            }
+            if !row.server_url.trim().is_empty() {
+                return Ok((row.server_url.clone(), row.token.get()));
+            }
+        }
+        if let Some((path, _)) = self.config_persist.as_ref()
+            && let Some(cfg) = crate::config::read_if_present(path)
+            && !cfg.is_standby()
+            && !cfg.server_url.trim().is_empty()
+            && !cfg.agent_token.trim().is_empty()
+        {
+            return Ok((cfg.server_url, cfg.agent_token));
+        }
+        Err(Response::Error {
+            message: "this daemon was started without an enrolled server identity".into(),
+        })
+    }
+
+    fn primary_is_temporary_guest(&self) -> bool {
+        let nid = self.current_node_id();
+        let markers = self.temporary_markers();
+        Self::is_enrollment_temporary(&markers, &nid, true)
+            || self
+                .orgs
+                .as_ref()
+                .and_then(|o| o.lock().ok())
+                .is_some_and(|rows| {
+                    rows.iter()
+                        .any(|r| r.primary && Self::is_enrollment_temporary(&markers, &r.agent_id, true))
+                })
+    }
+
+    async fn service_http_request(
+        server_url: &str,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Vec<u8>, ServiceHttpError> {
+        let base = server_url.trim().trim_end_matches('/');
+        if !(base.starts_with("https://") || base.starts_with("http://")) {
+            return Err(ServiceHttpError::Reachability(format!(
+                "enrollment server URL is not http(s): {base:?}"
+            )));
+        }
+        let url = format!("{base}{path}");
+        let host = meshharbor_node_core::management_path::centre_host(base);
+        let (mut candidates, _) =
+            meshharbor_node_core::management_path::http_candidates_for_url(base);
+        if candidates.is_empty() {
+            candidates.push(meshharbor_node_core::management_path::Candidate::Direct);
+        }
+        let mut last_err: Option<ServiceHttpError> = None;
+        for candidate in candidates {
+            let builder = meshharbor_node_core::management_path::route_http_candidate(
+                meshharbor_node_core::http_client::builder(),
+                &host,
+                candidate,
+            )
+            .user_agent(concat!("meshharbord-localapi/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10));
+            let client = match builder.build() {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(ServiceHttpError::Reachability(format!(
+                        "building HTTP client: {e}"
+                    )));
+                    continue;
+                }
+            };
+            let mut req = client.request(method.clone(), &url).bearer_auth(token);
+            if let Some(json_body) = body {
+                req = req.json(json_body);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let bytes = resp.bytes().await.map_err(|e| {
+                        ServiceHttpError::Reachability(format!("reading server response: {e}"))
+                    })?;
+                    if (200..300).contains(&status) {
+                        return Ok(bytes.to_vec());
+                    }
+                    let message = extract_server_error_message(status, &bytes);
+                    return Err(ServiceHttpError::Http { status, message });
+                }
+                Err(e) => {
+                    last_err = Some(ServiceHttpError::Reachability(format!(
+                        "server unreachable at {base}: {e}"
+                    )));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ServiceHttpError::Reachability(format!("server unreachable at {base}"))
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_service_expose(
+        &self,
+        name: &str,
+        proto: &str,
+        listen_port: u16,
+        target_kind: &str,
+        target_host: Option<&str>,
+        target_port: Option<u16>,
+        target_path: Option<&str>,
+    ) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        if self.primary_is_temporary_guest() {
+            return Response::Error {
+                message: "temporary guest devices cannot publish org services".into(),
+            };
+        }
+        let svc_name = name.trim();
+        if svc_name.is_empty() {
+            return Response::Error {
+                message: "service name cannot be empty".into(),
+            };
+        }
+        let proto_norm = proto.trim().to_ascii_lowercase();
+        if proto_norm != "tcp" && proto_norm != "udp" {
+            return Response::Error {
+                message: format!("unsupported service protocol {proto:?} (expected tcp or udp)"),
+            };
+        }
+        if listen_port == 0 {
+            return Response::Error {
+                message: "listen_port must be between 1 and 65535".into(),
+            };
+        }
+        let target_json = match target_kind.trim().to_ascii_lowercase().as_str() {
+            "loopback" => {
+                let Some(port) = target_port.filter(|p| *p > 0) else {
+                    return Response::Error {
+                        message: "loopback target requires a non-zero target_port".into(),
+                    };
+                };
+                if let Some(raw_ip) = target_host.map(str::trim).filter(|h| !h.is_empty()) {
+                    let unbracketed = raw_ip
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(raw_ip);
+                    let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() else {
+                        return Response::Error {
+                            message: format!(
+                                "loopback bind_ip {raw_ip:?} must be a valid loopback IPv4 (127.0.0.0/8) or IPv6 (::1) address"
+                            ),
+                        };
+                    };
+                    if !ip.is_loopback() {
+                        return Response::Error {
+                            message: format!(
+                                "loopback bind_ip {ip} is not a valid loopback address (expected 127.0.0.0/8 or ::1)"
+                            ),
+                        };
+                    }
+                    serde_json::json!({ "kind": "loopback", "port": port, "bind_ip": ip.to_string() })
+                } else {
+                    serde_json::json!({ "kind": "loopback", "port": port })
+                }
+            }
+            "unix_socket" => {
+                if proto_norm == "udp" {
+                    return Response::Error {
+                        message: "UDP services cannot target a unix_socket backend (use tcp)"
+                            .into(),
+                    };
+                }
+                let Some(path) = target_path.map(str::trim).filter(|p| !p.is_empty()) else {
+                    return Response::Error {
+                        message: "unix_socket target requires a non-empty target_path".into(),
+                    };
+                };
+                serde_json::json!({ "kind": "unix_socket", "path": path })
+            }
+            "lan" => {
+                let Some(host) = target_host.map(str::trim).filter(|h| !h.is_empty()) else {
+                    return Response::Error {
+                        message: "lan target requires a non-empty target_host".into(),
+                    };
+                };
+                let Some(port) = target_port.filter(|p| *p > 0) else {
+                    return Response::Error {
+                        message: "lan target requires a non-zero target_port".into(),
+                    };
+                };
+                serde_json::json!({ "kind": "lan", "host": host, "port": port })
+            }
+            other => {
+                return Response::Error {
+                    message: format!("unsupported service target kind {other:?}"),
+                };
+            }
+        };
+
+        let (server_url, token) = match self.primary_http_identity() {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+        let payload = serde_json::json!({
+            "name": svc_name,
+            "proto": proto_norm,
+            "listen_port": listen_port,
+            "target": target_json,
+        });
+        let bytes = match Self::service_http_request(
+            &server_url,
+            &token,
+            reqwest::Method::POST,
+            "/api/agent/self/services",
+            Some(&payload),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return e.into_response(),
+        };
+        match serde_json::from_slice::<ServerServiceExposedBody>(&bytes) {
+            Ok(ok) => Response::ServiceExposed {
+                service_id: ok.service_id,
+                name: ok.name,
+                fqdn: ok.fqdn,
+                vip_v4: ok.vip_v4,
+                vip_v6: ok.vip_v6,
+                listen_port: ok.listen_port,
+                proto: ok.proto,
+                revision: ok.revision,
+            },
+            Err(e) => Response::Error {
+                message: format!("could not decode service expose response: {e}"),
+            },
+        }
+    }
+
+    async fn handle_service_list(&self) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        if self.primary_is_temporary_guest() {
+            return Response::ServiceList {
+                services: Vec::new(),
+                cached: false,
+            };
+        }
+        let overlay_services = self.overlay.borrow().services.clone();
+        let connected = self.connected.load(Ordering::Relaxed);
+        let Ok((server_url, token)) = self.primary_http_identity() else {
+            return Response::ServiceList {
+                services: overlay_services.clone(),
+                cached: !overlay_services.is_empty(),
+            };
+        };
+        if !connected && !overlay_services.is_empty() {
+            return Response::ServiceList {
+                services: overlay_services,
+                cached: true,
+            };
+        }
+        match Self::service_http_request(
+            &server_url,
+            &token,
+            reqwest::Method::GET,
+            "/api/agent/self/services",
+            None,
+        )
+        .await
+        {
+            Ok(bytes) => match serde_json::from_slice::<ServerServiceListBody>(&bytes) {
+                Ok(parsed) => {
+                    let services = parsed
+                        .services
+                        .into_iter()
+                        .map(|s| {
+                            let local_gw = s.is_local_gateway
+                                || overlay_services.iter().any(|ov| {
+                                    (ov.service_id == s.service_id
+                                        || ov.name.eq_ignore_ascii_case(&s.name))
+                                        && ov.is_local_gateway
+                                });
+                            ServiceView {
+                                service_id: s.service_id,
+                                name: s.name,
+                                fqdn: s.fqdn,
+                                vip_v4: s.vip_v4,
+                                vip_v6: s.vip_v6,
+                                listen_port: s.listen_port,
+                                proto: s.proto,
+                                healthy: s.healthy,
+                                gateway_count: s.gateway_count,
+                                is_local_gateway: local_gw,
+                                revision: s.revision,
+                            }
+                        })
+                        .collect();
+                    Response::ServiceList {
+                        services,
+                        cached: false,
+                    }
+                }
+                Err(e) => Response::Error {
+                    message: format!("could not decode service list response: {e}"),
+                },
+            },
+            Err(ServiceHttpError::Reachability(_)) => Response::ServiceList {
+                services: overlay_services,
+                cached: true,
+            },
+            Err(ServiceHttpError::Http { status, .. }) if status >= 500 => Response::ServiceList {
+                services: overlay_services,
+                cached: true,
+            },
+            Err(e) => e.into_response(),
+        }
+    }
+
+    async fn handle_service_status(&self, name: &str) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        if self.primary_is_temporary_guest() {
+            return Response::Error {
+                message: "temporary guest devices do not have access to org services".into(),
+            };
+        }
+        let svc_name = name.trim();
+        if svc_name.is_empty() {
+            return Response::Error {
+                message: "service name cannot be empty".into(),
+            };
+        }
+        let (server_url, token) = match self.primary_http_identity() {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+        let path = format!(
+            "/api/agent/self/services/{}",
+            percent_encode_path_segment(svc_name)
+        );
+        let bytes = match Self::service_http_request(
+            &server_url,
+            &token,
+            reqwest::Method::GET,
+            &path,
+            None,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return e.into_response(),
+        };
+        match serde_json::from_slice::<ServerServiceDetailBody>(&bytes) {
+            Ok(ok) => Response::ServiceStatus {
+                service_id: ok.service_id,
+                name: ok.name,
+                fqdn: ok.fqdn,
+                vip_v4: ok.vip_v4,
+                vip_v6: ok.vip_v6,
+                listen_port: ok.listen_port,
+                proto: ok.proto,
+                revision: ok.revision,
+                endpoints: ok.endpoints,
+            },
+            Err(e) => Response::Error {
+                message: format!("could not decode service status response: {e}"),
+            },
+        }
+    }
+
+    async fn handle_service_remove(&self, name: &str) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        if self.primary_is_temporary_guest() {
+            return Response::Error {
+                message: "temporary guest devices cannot remove org services".into(),
+            };
+        }
+        let svc_name = name.trim();
+        if svc_name.is_empty() {
+            return Response::Error {
+                message: "service name cannot be empty".into(),
+            };
+        }
+        let (server_url, token) = match self.primary_http_identity() {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+        let path = format!(
+            "/api/agent/self/services/{}",
+            percent_encode_path_segment(svc_name)
+        );
+        let bytes = match Self::service_http_request(
+            &server_url,
+            &token,
+            reqwest::Method::DELETE,
+            &path,
+            None,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return e.into_response(),
+        };
+        match serde_json::from_slice::<ServerServiceRemoveBody>(&bytes) {
+            Ok(ok) => Response::ServiceRemoved {
+                name: ok.name,
+                removed: ok.removed,
+            },
+            Err(e) => Response::Error {
+                message: format!("could not decode service remove response: {e}"),
+            },
+        }
+    }
+
+    fn build_why_diag(&self, target: &str, mode: WhyMode) -> WhyDiagReport {
+        let status = self.status();
+        let primary_retired = self.is_primary_retired();
+        let overlay = if primary_retired {
+            OverlayView::default()
+        } else {
+            self.overlay.borrow().clone()
+        };
+        let peers = self.peers();
+        let markers = self.temporary_markers();
+        let is_temp_guest = Self::is_enrollment_temporary(&markers, &status.node_id, true)
+            || status.personal_enrolled == Some(false)
+            || status.orgs.iter().any(|o| o.primary && o.temporary);
+        let identity_kind = if primary_retired || status.node_id.trim().is_empty() {
+            "unassigned"
+        } else if is_temp_guest {
+            "guest_temporary"
+        } else {
+            "permanent"
+        }
+        .to_string();
+        let primary_overlay_mode = status
+            .orgs
+            .iter()
+            .find(|o| o.primary)
+            .map(|o| o.overlay_mode.clone());
+        let socks5_port = status
+            .overlay_socks5_port
+            .or_else(|| status.exit_node.as_ref().and_then(|e| e.socks5_port));
+
+        let mut checks = Vec::with_capacity(4);
+        let mut hints: Vec<String> = Vec::new();
+        let mut push_hint = |h: String| {
+            if !hints.iter().any(|existing| existing == &h) {
+                hints.push(h);
+            }
+        };
+
+        // 1. Device Identity check
+        let id_check = if primary_retired {
+            push_hint("Sign in or finish pending daemon reload (`mh status`).".into());
+            WhyDiagCheck {
+                area: "identity".into(),
+                label: "Device Identity".into(),
+                state: WhyCheckState::Fail,
+                summary: "Primary enrollment is retired (reload/standby pending)".into(),
+                detail: Some(format!("node={}, device={}", status.node_id, status.name)),
+            }
+        } else if status.node_id.trim().is_empty() {
+            push_hint("Enroll this device with `meshharbord enroll` or accept an invitation.".into());
+            WhyDiagCheck {
+                area: "identity".into(),
+                label: "Device Identity".into(),
+                state: WhyCheckState::Fail,
+                summary: "Device is not enrolled in any organization".into(),
+                detail: None,
+            }
+        } else if is_temp_guest {
+            let guest_detail = markers
+                .get(meshharbor_node_core::device_invite::PRIMARY_KEY)
+                .or_else(|| markers.get(&status.node_id))
+                .map(|m| {
+                    let g = m.each();
+                    format!(
+                        "org={:?}, grants={}, inviter={:?}",
+                        m.org,
+                        g.len(),
+                        m.inviter
+                    )
+                });
+            if mode == WhyMode::Service {
+                push_hint(
+                    "Temporary guest devices cannot access or publish org services; enroll as a permanent device (`meshharbord enroll`)."
+                        .into(),
+                );
+                WhyDiagCheck {
+                    area: "identity".into(),
+                    label: "Device Identity".into(),
+                    state: WhyCheckState::Fail,
+                    summary: "Temporary guest device (`guest_temporary`) — org services are isolated"
+                        .into(),
+                    detail: guest_detail,
+                }
+            } else {
+                WhyDiagCheck {
+                    area: "identity".into(),
+                    label: "Device Identity".into(),
+                    state: WhyCheckState::Warn,
+                    summary: "Temporary guest device (`guest_temporary`) — scoped to invitation grants"
+                        .into(),
+                    detail: guest_detail,
+                }
+            }
+        } else if let Some(ref reason) = status.attention_reason {
+            push_hint("Check device attention / re-authenticate if rejected (`mh status`).".into());
+            WhyDiagCheck {
+                area: "identity".into(),
+                label: "Device Identity".into(),
+                state: WhyCheckState::Fail,
+                summary: format!("Permanent org device has attention alert: {reason}"),
+                detail: status.attention_message.clone(),
+            }
+        } else {
+            let mode_str = primary_overlay_mode.as_deref().unwrap_or("unknown");
+            let conn_word = if status.connected {
+                "connected"
+            } else {
+                "disconnected"
+            };
+            WhyDiagCheck {
+                area: "identity".into(),
+                label: "Device Identity".into(),
+                state: if status.connected {
+                    WhyCheckState::Pass
+                } else {
+                    WhyCheckState::Warn
+                },
+                summary: format!(
+                    "Permanent org device ({}, {conn_word}, overlay={mode_str})",
+                    status.name
+                ),
+                detail: status
+                    .overlay_ip
+                    .as_ref()
+                    .map(|ip| format!("node_id={}, overlay_ip={ip}", status.node_id)),
+            }
+        };
+        checks.push(id_check);
+
+        // 2. Target Resolution + DNS/SOCKS5 check
+        let raw_target = target.trim();
+        let host_part = if matches!(mode, WhyMode::Ssh | WhyMode::Cp) {
+            raw_target
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or(raw_target)
+        } else {
+            raw_target
+        };
+        let host_no_port = if host_part.starts_with('[') {
+            host_part
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once(']').map(|(ip, _)| ip))
+                .unwrap_or(host_part)
+        } else if host_part.matches(':').count() == 1 {
+            host_part
+                .split_once(':')
+                .filter(|(_, p)| p.parse::<u16>().is_ok())
+                .map(|(h, _)| h)
+                .unwrap_or(host_part)
+        } else {
+            host_part
+        };
+        let host_low = host_no_port.to_ascii_lowercase();
+        let host_label = host_low
+            .strip_suffix(".mh")
+            .or_else(|| host_low.strip_suffix(".meshharbor"))
+            .or_else(|| {
+                status.dns.as_ref().and_then(|d| {
+                    let suffix = format!(".{}", d.magic_domain.to_ascii_lowercase());
+                    host_low
+                        .trim_end_matches('.')
+                        .strip_suffix(&suffix)
+                        .map(|s| s.strip_suffix(".svc").unwrap_or(s))
+                })
+            })
+            .unwrap_or(&host_low);
+
+        let matched_service =
+            if is_temp_guest || matches!(mode, WhyMode::Ssh | WhyMode::Cp | WhyMode::Rc) {
+                None
+            } else {
+                overlay
+                    .services
+                    .iter()
+                    .find(|s| {
+                        s.name.eq_ignore_ascii_case(&host_low)
+                            || s.name.eq_ignore_ascii_case(host_label)
+                            || s.fqdn.eq_ignore_ascii_case(host_low.trim_end_matches('.'))
+                            || s.vip_v4 == host_no_port
+                            || s.vip_v6.as_deref() == Some(host_no_port)
+                            || s.service_id.eq_ignore_ascii_case(&host_low)
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        if mode == WhyMode::Service {
+                            let sub: Vec<&ServiceView> = overlay
+                                .services
+                                .iter()
+                                .filter(|s| s.name.to_ascii_lowercase().contains(&host_low))
+                                .collect();
+                            if sub.len() == 1 {
+                                Some(sub[0].clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+            };
+
+        let matched_peer = if mode == WhyMode::Service {
+            None
+        } else {
+            peers
+                .iter()
+                .find(|p| {
+                    p.node_id.eq_ignore_ascii_case(&host_low)
+                        || p.agent_id
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(&host_low))
+                        || p.overlay_ip.as_deref() == Some(host_no_port)
+                        || p.overlay_ip6.as_deref() == Some(host_no_port)
+                        || p.name.eq_ignore_ascii_case(&host_low)
+                        || p.name.eq_ignore_ascii_case(host_label)
+                })
+                .or_else(|| {
+                    let sub: Vec<&PeerInfo> = peers
+                        .iter()
+                        .filter(|p| p.name.to_ascii_lowercase().contains(&host_low))
+                        .collect();
+                    if sub.len() == 1 { Some(sub[0]) } else { None }
+                })
+        };
+
+        let matched_self = !status.node_id.is_empty()
+            && (host_low == "self"
+                || host_low == "localhost"
+                || status.name.eq_ignore_ascii_case(&host_low)
+                || status.node_id.eq_ignore_ascii_case(&host_low)
+                || status.overlay_ip.as_deref() == Some(host_no_port)
+                || status.overlay_ip6.as_deref() == Some(host_no_port));
+
+        let dns_summary = match (&status.dns, socks5_port) {
+            (Some(dns), socks) => {
+                let steer = if !dns.resolver_bound {
+                    push_hint(
+                        "MagicDNS resolver is down; restart daemon or use `mh service connect` / SOCKS5."
+                            .into(),
+                    );
+                    "resolver DOWN"
+                } else if !dns.os_steer_active {
+                    if let Some(p) = socks {
+                        push_hint(format!(
+                            "MagicDNS OS steer failed; use netstack SOCKS5 127.0.0.1:{p} or `mh service connect`."
+                        ));
+                    } else {
+                        push_hint(
+                            "MagicDNS OS steer failed; dial overlay IPs directly or check DNS permissions."
+                                .into(),
+                        );
+                    }
+                    "resolver up, OS steer FAILED"
+                } else if dns.os_steer_bypassed.is_some() {
+                    if let Some(p) = socks {
+                        push_hint(format!(
+                            "Host resolver bypasses MagicDNS; use netstack SOCKS5 127.0.0.1:{p} or `mh service connect`."
+                        ));
+                    } else {
+                        push_hint(
+                            "Host resolver bypasses MagicDNS (e.g. static /etc/resolv.conf); use `mh service connect` or overlay IP."
+                                .into(),
+                        );
+                    }
+                    "steered but BYPASSED"
+                } else {
+                    "active"
+                };
+                let socks_note = socks
+                    .map(|p| format!("; netstack SOCKS5 127.0.0.1:{p}"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "MagicDNS {} ({steer}, AAAA={}){socks_note}",
+                    dns.magic_domain,
+                    if dns.answer_aaaa { "on" } else { "off" }
+                ))
+            }
+            (None, Some(p)) => Some(format!(
+                "MagicDNS OS steer off; netstack SOCKS5 proxy at 127.0.0.1:{p} resolves peers & *.svc.<domain>"
+            )),
+            (None, None) => {
+                if primary_overlay_mode.as_deref() == Some("netstack") {
+                    push_hint(
+                        "Netstack SOCKS5 port not bound yet; wait for overlay join (`mh status`)."
+                            .into(),
+                    );
+                    Some("MagicDNS off; netstack SOCKS5 port pending".into())
+                } else {
+                    Some("MagicDNS inactive".into())
+                }
+            }
+        };
+
+        let (target_kind, resolved_name, resolved_ip, resolved_fqdn, res_check) =
+            if mode == WhyMode::Service {
+                if let Some(ref svc) = matched_service {
+                    let dns_warn = status
+                        .dns
+                        .as_ref()
+                        .is_some_and(|d| {
+                            !d.resolver_bound || !d.os_steer_active || d.os_steer_bypassed.is_some()
+                        })
+                        && socks5_port.is_none();
+                    if dns_warn || socks5_port.is_some() {
+                        push_hint(format!(
+                            "For apps without TUN/MagicDNS, run `mh service connect {}` to forward locally.",
+                            svc.name
+                        ));
+                    }
+                    (
+                        "service".to_string(),
+                        Some(svc.name.clone()),
+                        Some(svc.vip_v4.clone()),
+                        Some(svc.fqdn.clone()),
+                        WhyDiagCheck {
+                            area: "resolution".into(),
+                            label: "Target Resolution".into(),
+                            state: if dns_warn {
+                                WhyCheckState::Warn
+                            } else {
+                                WhyCheckState::Pass
+                            },
+                            summary: format!(
+                                "Service '{}' -> {} ({}:{}, {})",
+                                svc.name, svc.fqdn, svc.vip_v4, svc.listen_port, svc.proto
+                            ),
+                            detail: dns_summary.clone(),
+                        },
+                    )
+                } else if is_temp_guest {
+                    (
+                        "unresolved".to_string(),
+                        None,
+                        None,
+                        None,
+                        WhyDiagCheck {
+                            area: "resolution".into(),
+                            label: "Target Resolution".into(),
+                            state: WhyCheckState::Fail,
+                            summary: format!(
+                                "Service {raw_target:?} not visible — temporary guests receive zero org services"
+                            ),
+                            detail: dns_summary.clone(),
+                        },
+                    )
+                } else {
+                    push_hint(
+                        "Run `mh service ls` to inspect published services or `mh expose` on the gateway host."
+                            .into(),
+                    );
+                    (
+                        "unresolved".to_string(),
+                        None,
+                        None,
+                        None,
+                        WhyDiagCheck {
+                            area: "resolution".into(),
+                            label: "Target Resolution".into(),
+                            state: WhyCheckState::Fail,
+                            summary: format!(
+                                "No published service matches {raw_target:?} in live OverlayView.services"
+                            ),
+                            detail: dns_summary.clone(),
+                        },
+                    )
+                }
+            } else if let Some(p) = matched_peer {
+                let fqdn = status
+                    .dns
+                    .as_ref()
+                    .map(|d| format!("{}.{}", p.name, d.magic_domain));
+                (
+                    "peer".to_string(),
+                    Some(p.name.clone()),
+                    p.overlay_ip.clone(),
+                    fqdn,
+                    WhyDiagCheck {
+                        area: "resolution".into(),
+                        label: "Target Resolution".into(),
+                        state: WhyCheckState::Pass,
+                        summary: format!(
+                            "Peer '{}' (node_id={}, overlay_ip={})",
+                            p.name,
+                            p.node_id,
+                            p.overlay_ip.as_deref().unwrap_or("—")
+                        ),
+                        detail: dns_summary.clone(),
+                    },
+                )
+            } else if mode == WhyMode::Auto && matched_service.is_some() {
+                let svc = matched_service.as_ref().unwrap();
+                (
+                    "service".to_string(),
+                    Some(svc.name.clone()),
+                    Some(svc.vip_v4.clone()),
+                    Some(svc.fqdn.clone()),
+                    WhyDiagCheck {
+                        area: "resolution".into(),
+                        label: "Target Resolution".into(),
+                        state: WhyCheckState::Pass,
+                        summary: format!(
+                            "Service '{}' -> {} ({}:{}, {})",
+                            svc.name, svc.fqdn, svc.vip_v4, svc.listen_port, svc.proto
+                        ),
+                        detail: dns_summary.clone(),
+                    },
+                )
+            } else if matched_self {
+                (
+                    "self".to_string(),
+                    Some(status.name.clone()),
+                    status.overlay_ip.clone(),
+                    status
+                        .dns
+                        .as_ref()
+                        .map(|d| format!("{}.{}", status.name, d.magic_domain)),
+                    WhyDiagCheck {
+                        area: "resolution".into(),
+                        label: "Target Resolution".into(),
+                        state: WhyCheckState::Pass,
+                        summary: format!("Resolved to this device ({})", status.name),
+                        detail: dns_summary.clone(),
+                    },
+                )
+            } else {
+                if !status.connected {
+                    push_hint(
+                        "Control connection is offline; check `mh status` and `mh peers`.".into(),
+                    );
+                } else {
+                    push_hint(
+                        "Run `mh peers` and `mh devices` to confirm the target name and visibility."
+                            .into(),
+                    );
+                }
+                (
+                    "unresolved".to_string(),
+                    None,
+                    None,
+                    None,
+                    WhyDiagCheck {
+                        area: "resolution".into(),
+                        label: "Target Resolution".into(),
+                        state: WhyCheckState::Fail,
+                        summary: format!("No peer or service matches {raw_target:?}"),
+                        detail: dns_summary.clone(),
+                    },
+                )
+            };
+        checks.push(res_check);
+
+        // 3. Access Policy (Guest isolation / ACL / Zone / Firewall)
+        let mut policy_parts: Vec<String> = Vec::new();
+        let mut policy_state = WhyCheckState::Pass;
+        if is_temp_guest {
+            let grants = markers
+                .get(meshharbor_node_core::device_invite::PRIMARY_KEY)
+                .or_else(|| markers.get(&status.node_id))
+                .map(|m| m.each())
+                .unwrap_or_default();
+            match mode {
+                WhyMode::Service => {
+                    policy_state = WhyCheckState::Fail;
+                    policy_parts.push(
+                        "guest isolation blocks org Service VIPs and service discovery".into(),
+                    );
+                }
+                WhyMode::Ssh => {
+                    if !grants.is_empty()
+                        && grants
+                            .iter()
+                            .all(|g| g.features.as_ref().is_some_and(|f| !f.ssh))
+                    {
+                        policy_state = WhyCheckState::Fail;
+                        policy_parts
+                            .push("temporary invitation disables `ssh` capability".into());
+                        push_hint(
+                            "Ask the inviter or device owner to enable `ssh` on the invitation."
+                                .into(),
+                        );
+                    } else {
+                        policy_parts
+                            .push("guest isolation: only explicitly invited peers permitted".into());
+                    }
+                }
+                WhyMode::Cp => {
+                    if !grants.is_empty()
+                        && grants
+                            .iter()
+                            .all(|g| g.features.as_ref().is_some_and(|f| !f.files))
+                    {
+                        policy_state = WhyCheckState::Fail;
+                        policy_parts
+                            .push("temporary invitation disables `files` capability (`mh cp`)".into());
+                        push_hint(
+                            "Ask the inviter or device owner to enable `files` on the invitation."
+                                .into(),
+                        );
+                    } else {
+                        policy_parts
+                            .push("guest isolation: `mh cp` scoped to invited grant".into());
+                    }
+                }
+                WhyMode::Rc => {
+                    if !grants.is_empty()
+                        && grants
+                            .iter()
+                            .all(|g| g.features.as_ref().is_some_and(|f| !f.desktop_view))
+                    {
+                        policy_state = WhyCheckState::Fail;
+                        policy_parts.push(
+                            "temporary invitation disables `desktop_view` capability".into(),
+                        );
+                        push_hint(
+                            "Enable `desktop_view` in invitation permissions before starting RC."
+                                .into(),
+                        );
+                    } else {
+                        policy_parts
+                            .push("guest isolation: RC scoped to invitation features".into());
+                    }
+                }
+                WhyMode::Auto => {
+                    policy_parts
+                        .push("guest isolation: org services and uninvited peers hidden".into());
+                }
+            }
+        } else {
+            policy_parts.push("permanent org identity (guest isolation: not restricted)".into());
+        }
+
+        if target_kind == "service"
+            && let Some(ref svc) = matched_service
+        {
+            if !svc.healthy || svc.gateway_count == 0 {
+                if policy_state == WhyCheckState::Pass {
+                    policy_state = WhyCheckState::Warn;
+                }
+                policy_parts.push(format!(
+                    "service '{}' healthy={} gateways={}",
+                    svc.name, svc.healthy, svc.gateway_count
+                ));
+            } else {
+                policy_parts.push(format!(
+                    "service '{}' allowed for permanent org peers ({} gateway(s))",
+                    svc.name, svc.gateway_count
+                ));
+            }
+        }
+        if let Some(ref eg) = status.egress {
+            if let Some(ref z) = eg.zone_name.as_ref().or(eg.zone_id.as_ref()) {
+                policy_parts.push(format!("zone={z}"));
+            }
+            if eg.default_route_vpn {
+                policy_parts.push("OS default route on VPN/virtual interface".into());
+            }
+        }
+        if let Some(ref refusal) = status.join_refusal
+            && !status.connected
+        {
+            policy_state = WhyCheckState::Fail;
+            policy_parts.push(format!("overlay join refused: {}", refusal.reason));
+            push_hint(format!(
+                "Overlay join refused ({}) — {}",
+                refusal.reason, refusal.detail
+            ));
+        }
+        if let Some(ref fw) = status.host_firewall
+            && !fw.admits_all
+        {
+            if policy_state == WhyCheckState::Pass {
+                policy_state = WhyCheckState::Warn;
+            }
+            policy_parts.push(format!(
+                "host firewall ({}) restricts {} (admits: {})",
+                fw.kind,
+                fw.interface,
+                if fw.admits.is_empty() {
+                    "none".to_string()
+                } else {
+                    fw.admits.join(", ")
+                }
+            ));
+            push_hint(format!(
+                "Allow overlay traffic on {} in {} if inbound peers/gateways fail.",
+                fw.interface, fw.kind
+            ));
+        }
+        if matches!(mode, WhyMode::Ssh | WhyMode::Cp) && !status.connected {
+            if overlay.self_ip.is_none() {
+                policy_state = WhyCheckState::Fail;
+                policy_parts.push(
+                    "control WS disconnected and overlay inactive (cannot request SSH grant)"
+                        .into(),
+                );
+                push_hint("Reconnect to the server or wait for overlay bring-up (`mh status`).".into());
+            } else if policy_state == WhyCheckState::Pass {
+                policy_state = WhyCheckState::Warn;
+                policy_parts.push(
+                    "control WS disconnected; SSH/CP uses offline P2P grant path if target peer is direct"
+                        .into(),
+                );
+            }
+        }
+        if mode == WhyMode::Rc && !status.connected {
+            policy_state = WhyCheckState::Fail;
+            policy_parts.push("remote control requires active control WS signaling".into());
+            push_hint("Restore server connectivity (`mh status`) before initiating RC.".into());
+        }
+        let policy_summary = Some(policy_parts.join("; "));
+        checks.push(WhyDiagCheck {
+            area: "policy".into(),
+            label: "Access Policy".into(),
+            state: policy_state,
+            summary: policy_summary.clone().unwrap_or_default(),
+            detail: None,
+        });
+
+        // 4. Transport Path (Direct / Relay / DERP / Stalled / Netcheck / Services)
+        let mut peer_connection = None;
+        let mut peer_rtt_ms = None;
+        let mut peer_relay_kind = None;
+        let mut peer_relay_server = None;
+
+        let (transport_state, transport_summary, transport_detail) =
+            if primary_overlay_mode.as_deref() == Some("off") && mode != WhyMode::Rc {
+                push_hint(
+                    "Primary overlay is OFF; run `mh config set overlay_mode netstack` (or `tun`) and restart daemon."
+                        .into(),
+                );
+                (
+                    WhyCheckState::Fail,
+                    "Overlay is OFF (`overlay_mode = off`)".to_string(),
+                    None,
+                )
+            } else if target_kind == "service"
+                && let Some(ref svc) = matched_service
+            {
+                if svc.is_local_gateway {
+                    (
+                        WhyCheckState::Pass,
+                        format!(
+                            "Local device is a gateway for '{}' ({}:{}, {})",
+                            svc.name, svc.vip_v4, svc.listen_port, svc.proto
+                        ),
+                        None,
+                    )
+                } else if !svc.healthy || svc.gateway_count == 0 {
+                    push_hint(format!(
+                        "Run `mh service status {}` to check which gateway is offline.",
+                        svc.name
+                    ));
+                    (
+                        WhyCheckState::Fail,
+                        format!(
+                            "Service '{}' has no healthy gateway (healthy={}, gateways={})",
+                            svc.name, svc.healthy, svc.gateway_count
+                        ),
+                        None,
+                    )
+                } else if overlay.self_ip.is_none() {
+                    push_hint("Wait for overlay IP assignment (`mh status`).".into());
+                    (
+                        WhyCheckState::Fail,
+                        "Local overlay IP not assigned yet".to_string(),
+                        None,
+                    )
+                } else {
+                    let mode_word = if let Some(p) = socks5_port {
+                        format!("netstack SOCKS5 127.0.0.1:{p}")
+                    } else {
+                        "OS TUN".to_string()
+                    };
+                    (
+                        WhyCheckState::Pass,
+                        format!(
+                            "VIP {} reachable via {} healthy gateway(s) ({mode_word})",
+                            svc.vip_v4, svc.gateway_count
+                        ),
+                        status.netcheck.as_ref().map(|nc| {
+                            format!(
+                                "netcheck: stun_udp={}, derp_ws_ok={}",
+                                nc.stun_udp, nc.derp_ws_ok
+                            )
+                        }),
+                    )
+                }
+            } else if let Some(p) = matched_peer {
+                peer_connection = Some(p.connection);
+                peer_rtt_ms = p.rtt_ms;
+                peer_relay_kind = p.relay_kind.clone();
+                peer_relay_server = p.relay_server.clone();
+
+                let rtt_txt = p
+                    .rtt_ms
+                    .map(|ms| format!(" ({ms} ms)"))
+                    .unwrap_or_default();
+                let mut extra_notes: Vec<String> = Vec::new();
+                if let Some(ref caps) = status.lan_captures
+                    && !caps.is_empty()
+                {
+                    extra_notes.push(format!("{} LAN prefix(es) captured by VPN", caps.len()));
+                    push_hint(
+                        "VPN split-prefix capture blocks LAN direct path; allow local-LAN access in VPN profile."
+                            .into(),
+                    );
+                }
+                if let Some(ref srflx) = status.srflx
+                    && srflx.candidates.is_empty()
+                {
+                    extra_notes.push("STUN/UDP blocked (srflx NONE)".into());
+                }
+                if let Some(ref nc) = status.netcheck {
+                    extra_notes.push(format!(
+                        "netcheck(stun_udp={}, derp_ws_ok={})",
+                        nc.stun_udp, nc.derp_ws_ok
+                    ));
+                }
+
+                if !p.online {
+                    push_hint(format!(
+                        "Target '{}' is offline; check its host service.",
+                        p.name
+                    ));
+                    (
+                        WhyCheckState::Fail,
+                        format!("Peer '{}' is offline", p.name),
+                        (!extra_notes.is_empty()).then(|| extra_notes.join("; ")),
+                    )
+                } else if p.stalled {
+                    push_hint(format!(
+                        "Carrier to '{}' is stalled (one-way); run `mh why {}` for tier penalties.",
+                        p.name, p.name
+                    ));
+                    (
+                        WhyCheckState::Fail,
+                        format!("Stalled carrier (one-way traffic){rtt_txt}"),
+                        (!extra_notes.is_empty()).then(|| extra_notes.join("; ")),
+                    )
+                } else if p.connection == ConnectionType::Blocked {
+                    push_hint("All carriers blocked; run `mh netcheck` and check UDP/443 egress.".into());
+                    (
+                        WhyCheckState::Fail,
+                        "All carriers blocked".to_string(),
+                        (!extra_notes.is_empty()).then(|| extra_notes.join("; ")),
+                    )
+                } else if p.connection == ConnectionType::Direct {
+                    (
+                        WhyCheckState::Pass,
+                        format!("Direct P2P{rtt_txt}"),
+                        (!extra_notes.is_empty()).then(|| extra_notes.join("; ")),
+                    )
+                } else if p.connection == ConnectionType::Relay {
+                    let kind = p.relay_kind.as_deref().unwrap_or("relay");
+                    let xport = p
+                        .relay_transport
+                        .as_deref()
+                        .map(|t| format!("/{t}"))
+                        .unwrap_or_default();
+                    let state = if kind == "derp" {
+                        WhyCheckState::Warn
+                    } else {
+                        WhyCheckState::Pass
+                    };
+                    if kind == "derp" {
+                        push_hint(format!(
+                            "Traffic rides /derp fallback; run `mh why {}` (no flags) to see why direct/TURN were bypassed.",
+                            p.name
+                        ));
+                    }
+                    (
+                        state,
+                        format!("Relay via {kind}{xport}{rtt_txt}"),
+                        (!extra_notes.is_empty()).then(|| extra_notes.join("; ")),
+                    )
+                } else if p.connection == ConnectionType::Tunnel {
+                    (
+                        WhyCheckState::Pass,
+                        format!("Tunnel carrier active{rtt_txt}"),
+                        (!extra_notes.is_empty()).then(|| extra_notes.join("; ")),
+                    )
+                } else {
+                    push_hint(format!(
+                        "No carrier active yet for '{}'; run `mh ping {}` or check `mh status`.",
+                        p.name, p.name
+                    ));
+                    (
+                        WhyCheckState::Warn,
+                        "No active carrier established yet".to_string(),
+                        (!extra_notes.is_empty()).then(|| extra_notes.join("; ")),
+                    )
+                }
+            } else if mode == WhyMode::Rc {
+                let mut rc_notes = Vec::new();
+                if let Some(ref nc) = status.netcheck {
+                    rc_notes.push(format!(
+                        "stun_udp={}, relay_band_udp={:?}, derp_ws_ok={}",
+                        nc.stun_udp, nc.relay_band_udp, nc.derp_ws_ok
+                    ));
+                }
+                if let Some(ref wr) = status.warm_relay {
+                    rc_notes.push(format!("warm_relay={}", wr.state));
+                }
+                if rc_notes.is_empty() {
+                    (
+                        if status.connected {
+                            WhyCheckState::Warn
+                        } else {
+                            WhyCheckState::Fail
+                        },
+                        "Target peer not in local overlay view; RC will negotiate WebRTC ICE/TURN via control WS"
+                            .to_string(),
+                        None,
+                    )
+                } else {
+                    (
+                        WhyCheckState::Warn,
+                        format!("RC media path indicators: {}", rc_notes.join(", ")),
+                        None,
+                    )
+                }
+            } else {
+                (
+                    WhyCheckState::Fail,
+                    "Target unresolved — no transport path selected".to_string(),
+                    None,
+                )
+            };
+
+        checks.push(WhyDiagCheck {
+            area: "transport".into(),
+            label: "Transport Path".into(),
+            state: transport_state,
+            summary: transport_summary.clone(),
+            detail: transport_detail,
+        });
+
+        let first_fail = checks.iter().find(|c| c.state == WhyCheckState::Fail);
+        let first_warn = checks.iter().find(|c| c.state == WhyCheckState::Warn);
+        let overall_status = if first_fail.is_some() {
+            "blocked"
+        } else if first_warn.is_some() {
+            "degraded"
+        } else {
+            "ok"
+        }
+        .to_string();
+        let blocking_reason = first_fail
+            .or(first_warn)
+            .map(|c| format!("{}: {}", c.label, c.summary));
+
+        WhyDiagReport {
+            target: target.to_string(),
+            mode,
+            status: overall_status,
+            identity_kind,
+            node_id: status.node_id,
+            device_name: status.name,
+            connected: status.connected,
+            overlay_ip: status.overlay_ip,
+            overlay_mode: primary_overlay_mode,
+            overlay_socks5_port: socks5_port,
+            is_temporary_guest: is_temp_guest,
+            target_kind,
+            resolved_name,
+            resolved_ip,
+            resolved_fqdn,
+            dns_summary,
+            policy_summary,
+            transport_summary: Some(transport_summary),
+            checks,
+            blocking_reason,
+            hints,
+            matched_service,
+            peer_connection,
+            peer_rtt_ms,
+            peer_relay_kind,
+            peer_relay_server,
         }
     }
 }
@@ -6897,6 +8372,7 @@ mod tests {
             srflx: None,
             warm_relay: None,
             direct_socks: Vec::new(),
+            services: Vec::new(),
         }
     }
 
@@ -12177,5 +13653,680 @@ mod tests {
         let guest_caps = guest.encoder_caps().unwrap();
         assert_eq!(guest_caps.state, "not_probed");
         assert!(guest_caps.cells.is_empty());
+    }
+
+    #[tokio::test]
+    async fn service_http_proxy_offline_fallback_and_guest_isolation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut total = 0usize;
+                    loop {
+                        let Ok(n) = s.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                        if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            let cl = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while total < pos + 4 + cl {
+                                let Ok(m) = s.read(&mut buf[total..]).await else {
+                                    return;
+                                };
+                                if m == 0 {
+                                    break;
+                                }
+                                total += m;
+                            }
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..total]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    assert!(
+                        req_text.contains("authorization: Bearer tok-services")
+                            || req_text.contains("Authorization: Bearer tok-services"),
+                        "missing bearer auth: {req_text}"
+                    );
+                    let body = if first_line.starts_with("POST /api/agent/self/services ") {
+                        serde_json::json!({
+                            "service_id": "svc-pg-1",
+                            "name": "pg",
+                            "fqdn": "pg.svc.acme.meshharbor.net",
+                            "vip_v4": "100.127.0.1",
+                            "vip_v6": "fd72:6f6f:6d6c::7f00:1",
+                            "listen_port": 5432,
+                            "proto": "tcp",
+                            "revision": 7
+                        })
+                        .to_string()
+                    } else if first_line.starts_with("GET /api/agent/self/services/pg ") {
+                        serde_json::json!({
+                            "service_id": "svc-pg-1",
+                            "name": "pg",
+                            "fqdn": "pg.svc.acme.meshharbor.net",
+                            "vip_v4": "100.127.0.1",
+                            "vip_v6": null,
+                            "listen_port": 5432,
+                            "proto": "tcp",
+                            "revision": 7,
+                            "endpoints": [{
+                                "gateway_node_id": "aid-perm",
+                                "gateway_name": "db-box",
+                                "gateway_overlay_ip": "100.64.0.2",
+                                "enabled": true,
+                                "online": true
+                            }]
+                        })
+                        .to_string()
+                    } else if first_line.starts_with("GET /api/agent/self/services ") {
+                        serde_json::json!({
+                            "services": [{
+                                "service_id": "svc-pg-1",
+                                "name": "pg",
+                                "fqdn": "pg.svc.acme.meshharbor.net",
+                                "vip_v4": "100.127.0.1",
+                                "vip_v6": null,
+                                "listen_port": 5432,
+                                "proto": "tcp",
+                                "gateway_count": 1,
+                                "healthy": true,
+                                "revision": 7,
+                                "target_summary": "192.168.10.25:5432"
+                            }]
+                        })
+                        .to_string()
+                    } else if first_line.starts_with("DELETE /api/agent/self/services/pg ") {
+                        serde_json::json!({
+                            "removed": true,
+                            "name": "pg"
+                        })
+                        .to_string()
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let cached_svc = ServiceView {
+            service_id: "svc-pg-1".into(),
+            name: "pg".into(),
+            fqdn: "pg.svc.acme.meshharbor.net".into(),
+            vip_v4: "100.127.0.1".into(),
+            vip_v6: None,
+            listen_port: 5432,
+            proto: "tcp".into(),
+            healthy: true,
+            gateway_count: 1,
+            is_local_gateway: true,
+            revision: 7,
+        };
+        let connected = Arc::new(AtomicBool::new(true));
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.2".into()),
+            services: vec![cached_svc.clone()],
+            ..Default::default()
+        });
+        let registry: crate::self_view::OrgHttpRegistry =
+            Arc::new(Mutex::new(vec![crate::self_view::OrgHttp {
+                label: "primary".into(),
+                server_url: format!("http://{addr}"),
+                token: crate::token_slot::TokenSlot::new("tok-services"),
+                primary: true,
+                enabled: true,
+            }]));
+        let st = DaemonState::new(
+            "aid-perm".into(),
+            "db-box".into(),
+            DaemonMode::Service,
+            Some("tid-perm".into()),
+            Arc::clone(&connected),
+            ov_rx.clone(),
+            consent_broker("services-perm"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_org_http(registry);
+
+        match st
+            .service_expose(
+                "pg",
+                "tcp",
+                5432,
+                "lan",
+                Some("192.168.10.25"),
+                Some(5432),
+                None,
+            )
+            .await
+        {
+            Response::ServiceExposed {
+                service_id,
+                vip_v4,
+                revision,
+                ..
+            } => {
+                assert_eq!(service_id, "svc-pg-1");
+                assert_eq!(vip_v4, "100.127.0.1");
+                assert_eq!(revision, 7);
+            }
+            other => panic!("expected ServiceExposed, got {other:?}"),
+        }
+
+        match st.service_list().await {
+            Response::ServiceList { services, cached } => {
+                assert!(!cached);
+                assert_eq!(services.len(), 1);
+                assert!(services[0].is_local_gateway);
+            }
+            other => panic!("expected online ServiceList, got {other:?}"),
+        }
+
+        match st.service_status("pg").await {
+            Response::ServiceStatus { endpoints, .. } => {
+                assert_eq!(endpoints.len(), 1);
+                assert_eq!(endpoints[0].gateway_name, "db-box");
+            }
+            other => panic!("expected ServiceStatus, got {other:?}"),
+        }
+
+        // Offline fallback to OverlayView.services when disconnected
+        connected.store(false, Ordering::SeqCst);
+        match st.service_list().await {
+            Response::ServiceList { services, cached } => {
+                assert!(cached);
+                assert_eq!(services, vec![cached_svc]);
+            }
+            other => panic!("expected cached ServiceList, got {other:?}"),
+        }
+        connected.store(true, Ordering::SeqCst);
+
+        match st.service_remove("pg").await {
+            Response::ServiceRemoved { name, removed } => {
+                assert_eq!(name, "pg");
+                assert!(removed);
+            }
+            other => panic!("expected ServiceRemoved, got {other:?}"),
+        }
+
+        // Guest temporary enrollment must be isolated from service mutations and listing.
+        meshharbor_node_core::device_invite::write_marker_for(
+            &cfg_path,
+            "aid-perm",
+            true,
+            Some(&meshharbor_node_core::device_invite::TemporaryInfo {
+                access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                inviter: "Inviter".into(),
+                org: "Guest".into(),
+                grants: vec![],
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            st.service_expose("pg", "tcp", 5432, "loopback", None, Some(5432), None)
+                .await,
+            Response::Error { .. }
+        ));
+        match st.service_list().await {
+            Response::ServiceList { services, cached } => {
+                assert!(services.is_empty());
+                assert!(!cached);
+            }
+            other => panic!("expected empty ServiceList for guest, got {other:?}"),
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn why_diag_inspects_identity_dns_socks5_guest_isolation_and_carrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut peer_relayed = PeerInfo {
+            node_id: "n-ssh".into(),
+            name: "build-box".into(),
+            org: String::new(),
+            overlay_ip: Some("100.64.0.8".into()),
+            overlay_ip6: None,
+            online: true,
+            connection: ConnectionType::Relay,
+            upgrading: false,
+            stalled: false,
+            relay_kind: Some("derp".into()),
+            relay_transport: Some("tcp".into()),
+            relay_server: Some("derp.example:443".into()),
+            rtt_ms: Some(95),
+            last_seen_ms: None,
+            agent_id: None,
+            relay_local: None,
+            relay_dst: None,
+            debug: None,
+            why: None,
+            probes: Vec::new(),
+        };
+        let svc = ServiceView {
+            service_id: "svc-1".into(),
+            name: "pg".into(),
+            fqdn: "pg.svc.acme.meshharbor.net".into(),
+            vip_v4: "100.127.0.1".into(),
+            vip_v6: None,
+            listen_port: 5432,
+            proto: "tcp".into(),
+            healthy: true,
+            gateway_count: 1,
+            is_local_gateway: false,
+            revision: 1,
+        };
+        let (ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.2".into()),
+            overlay_socks5_port: Some(1089),
+            peers: vec![peer_relayed.clone()],
+            dns: Some(tunnel_core::localapi::DnsStatus {
+                self_name: None,
+                self_name_revision: None,
+                magic_domain: "acme.meshharbor.net".into(),
+                resolver_bound: true,
+                os_steer_active: true,
+                upstream: "1.1.1.1:53".into(),
+                answer_aaaa: false,
+                os_steer_bypassed: Some("static /etc/resolv.conf".into()),
+            }),
+            services: vec![svc],
+            ..Default::default()
+        });
+        let st = DaemonState::new(
+            "aid-perm".into(),
+            "devbox".into(),
+            DaemonMode::Service,
+            Some("tid-perm".into()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent_broker("why-diag"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_startup_config_generation(Some("gen-1".into()));
+
+        // Permanent device checking SSH onto a DERP-relayed peer
+        let ssh_rep = st.build_why_diag("alice@build-box", WhyMode::Ssh);
+        assert_eq!(ssh_rep.identity_kind, "permanent");
+        assert_eq!(ssh_rep.target_kind, "peer");
+        assert_eq!(ssh_rep.resolved_name.as_deref(), Some("build-box"));
+        assert_eq!(ssh_rep.overlay_socks5_port, Some(1089));
+        assert!(
+            ssh_rep
+                .dns_summary
+                .as_deref()
+                .is_some_and(|d| d.contains("BYPASSED") && d.contains("1089")),
+            "{:?}",
+            ssh_rep.dns_summary
+        );
+        assert_eq!(ssh_rep.status, "degraded"); // DERP fallback warning
+        assert!(
+            ssh_rep
+                .transport_summary
+                .as_deref()
+                .is_some_and(|t| t.contains("derp")),
+            "{:?}",
+            ssh_rep.transport_summary
+        );
+
+        // Permanent device checking published service
+        let svc_rep = st.build_why_diag("pg", WhyMode::Service);
+        assert_eq!(svc_rep.target_kind, "service");
+        assert_eq!(svc_rep.resolved_ip.as_deref(), Some("100.127.0.1"));
+        assert_eq!(svc_rep.status, "ok");
+
+        // Stalled peer blocks CP
+        peer_relayed.stalled = true;
+        ov_tx.send_modify(|v| v.peers = vec![peer_relayed]);
+        let cp_rep = st.build_why_diag("build-box", WhyMode::Cp);
+        assert_eq!(cp_rep.status, "blocked");
+        assert!(
+            cp_rep
+                .blocking_reason
+                .as_deref()
+                .is_some_and(|b| b.contains("Stalled")),
+            "{:?}",
+            cp_rep.blocking_reason
+        );
+
+        // Temporary guest device isolated from services and with disabled `files`
+        let mut guest_features = meshharbor_remote_control::models::DeviceAccessFeatures::all();
+        guest_features.files = false;
+        meshharbor_node_core::device_invite::write_marker_for(
+            &cfg_path,
+            "aid-perm",
+            true,
+            Some(&meshharbor_node_core::device_invite::TemporaryInfo {
+                access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                inviter: "Inviter".into(),
+                org: "Guest".into(),
+                grants: vec![meshharbor_node_core::device_invite::GrantInfo {
+                    invite_id: "65f000000000000000000011".into(),
+                    inviter: "Inviter".into(),
+                    org: "Guest".into(),
+                    access_until_ms: (unix_now_ms() as i64) + 3_600_000,
+                    features: Some(guest_features),
+                    features_revision: 1,
+                    revocation_pending: false,
+                }],
+            }),
+        )
+        .unwrap();
+
+        let guest_svc = st.build_why_diag("pg", WhyMode::Service);
+        assert_eq!(guest_svc.identity_kind, "guest_temporary");
+        assert!(guest_svc.is_temporary_guest);
+        assert_eq!(guest_svc.status, "blocked");
+        assert_eq!(guest_svc.target_kind, "unresolved");
+
+        let guest_cp = st.build_why_diag("build-box", WhyMode::Cp);
+        assert_eq!(guest_cp.status, "blocked");
+        assert!(
+            guest_cp
+                .policy_summary
+                .as_deref()
+                .is_some_and(|p| p.contains("disables `files`")),
+            "{:?}",
+            guest_cp.policy_summary
+        );
+    }
+
+    #[tokio::test]
+    async fn why_diag_service_mode_uses_service_not_same_named_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut peer_named_pg = PeerInfo {
+            node_id: "n-pg".into(),
+            name: "pg".into(),
+            org: String::new(),
+            overlay_ip: Some("100.64.0.99".into()),
+            overlay_ip6: None,
+            online: false,
+            connection: ConnectionType::Blocked,
+            upgrading: false,
+            stalled: true,
+            relay_kind: None,
+            relay_transport: None,
+            relay_server: None,
+            rtt_ms: None,
+            last_seen_ms: None,
+            agent_id: None,
+            relay_local: None,
+            relay_dst: None,
+            debug: None,
+            why: None,
+            probes: Vec::new(),
+        };
+        let mut svc_pg = ServiceView {
+            service_id: "svc-pg".into(),
+            name: "pg".into(),
+            fqdn: "pg.svc.acme.meshharbor.net".into(),
+            vip_v4: "100.127.0.10".into(),
+            vip_v6: None,
+            listen_port: 5432,
+            proto: "tcp".into(),
+            healthy: true,
+            gateway_count: 1,
+            is_local_gateway: false,
+            revision: 3,
+        };
+        let (ov_tx, ov_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.0.2".into()),
+            overlay_socks5_port: Some(1089),
+            peers: vec![peer_named_pg.clone()],
+            services: vec![svc_pg.clone()],
+            ..Default::default()
+        });
+        let st = DaemonState::new(
+            "aid-perm".into(),
+            "devbox".into(),
+            DaemonMode::Service,
+            Some("tid-perm".into()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent_broker("why-diag-collision"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(cfg_path, Arc::new(tokio::sync::Mutex::new(())))
+        .with_startup_config_generation(Some("gen-1".into()));
+
+        // Case 1: peer `pg` is offline/stalled/blocked, service `pg` is healthy -> WhyMode::Service must pass!
+        let rep_ok = st.build_why_diag("pg", WhyMode::Service);
+        assert_eq!(rep_ok.target_kind, "service");
+        assert_eq!(rep_ok.status, "ok");
+        assert_eq!(rep_ok.resolved_ip.as_deref(), Some("100.127.0.10"));
+        assert!(rep_ok.peer_connection.is_none());
+        assert!(
+            rep_ok
+                .transport_summary
+                .as_deref()
+                .is_some_and(|t| t.contains("VIP 100.127.0.10 reachable")),
+            "{:?}",
+            rep_ok.transport_summary
+        );
+
+        // Case 2: peer `pg` is healthy Direct, service `pg` has no healthy gateway -> WhyMode::Service must fail!
+        peer_named_pg.online = true;
+        peer_named_pg.stalled = false;
+        peer_named_pg.connection = ConnectionType::Direct;
+        svc_pg.healthy = false;
+        ov_tx.send_modify(|v| {
+            v.peers = vec![peer_named_pg];
+            v.services = vec![svc_pg];
+        });
+        let rep_fail = st.build_why_diag("pg", WhyMode::Service);
+        assert_eq!(rep_fail.target_kind, "service");
+        assert_eq!(rep_fail.status, "blocked");
+        assert!(rep_fail.peer_connection.is_none());
+        assert!(
+            rep_fail
+                .transport_summary
+                .as_deref()
+                .is_some_and(|t| t.contains("no healthy gateway")),
+            "{:?}",
+            rep_fail.transport_summary
+        );
+    }
+
+    #[tokio::test]
+    async fn service_expose_preserves_loopback_bind_ip_and_rejects_udp_unix_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let captured_conn = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut total = 0usize;
+                    loop {
+                        let Ok(n) = s.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        total += n;
+                        if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            let cl = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while total < pos + 4 + cl {
+                                let Ok(m) = s.read(&mut buf[total..]).await else {
+                                    return;
+                                };
+                                if m == 0 {
+                                    break;
+                                }
+                                total += m;
+                            }
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(&buf[pos + 4..pos + 4 + cl]).unwrap();
+                            captured_conn.lock().await.push(parsed);
+                            break;
+                        }
+                    }
+                    let body = serde_json::json!({
+                        "service_id": "svc-loop-1",
+                        "name": "web",
+                        "fqdn": "web.svc.acme.meshharbor.net",
+                        "vip_v4": "100.127.0.5",
+                        "vip_v6": null,
+                        "listen_port": 3000,
+                        "proto": "tcp",
+                        "revision": 1
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let registry: crate::self_view::OrgHttpRegistry =
+            Arc::new(Mutex::new(vec![crate::self_view::OrgHttp {
+                label: "primary".into(),
+                server_url: format!("http://{addr}"),
+                token: crate::token_slot::TokenSlot::new("tok-loop"),
+                primary: true,
+                enabled: true,
+            }]));
+        let st = DaemonState::new(
+            "aid-perm".into(),
+            "db-box".into(),
+            DaemonMode::Service,
+            Some("tid-perm".into()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent_broker("services-loop"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(cfg_path, Arc::new(tokio::sync::Mutex::new(())))
+        .with_org_http(registry);
+
+        // Explicit [::1] and 127.0.0.2 loopback addresses must preserve `bind_ip`.
+        assert!(matches!(
+            st.service_expose("web", "tcp", 3000, "loopback", Some("::1"), Some(3000), None)
+                .await,
+            Response::ServiceExposed { .. }
+        ));
+        assert!(matches!(
+            st.service_expose(
+                "web2",
+                "tcp",
+                3001,
+                "loopback",
+                Some("127.0.0.2"),
+                Some(3001),
+                None
+            )
+            .await,
+            Response::ServiceExposed { .. }
+        ));
+
+        // UDP + unix_socket and non-loopback bind_ip must fail before HTTP.
+        match st
+            .service_expose(
+                "sock",
+                "udp",
+                8080,
+                "unix_socket",
+                None,
+                None,
+                Some("/var/run/app.sock"),
+            )
+            .await
+        {
+            Response::Error { message } => assert!(message.contains("UDP"), "{message}"),
+            other => panic!("expected Error for udp+unix_socket, got {other:?}"),
+        }
+        assert!(matches!(
+            st.service_expose(
+                "badloop",
+                "tcp",
+                3000,
+                "loopback",
+                Some("192.168.1.5"),
+                Some(3000),
+                None
+            )
+            .await,
+            Response::Error { .. }
+        ));
+
+        let sent = captured.lock().await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0]["target"],
+            serde_json::json!({ "kind": "loopback", "port": 3000, "bind_ip": "::1" })
+        );
+        assert_eq!(
+            sent[1]["target"],
+            serde_json::json!({ "kind": "loopback", "port": 3001, "bind_ip": "127.0.0.2" })
+        );
+
+        srv.abort();
     }
 }

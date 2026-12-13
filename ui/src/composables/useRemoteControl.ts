@@ -56,6 +56,10 @@ import {
   DEFAULT_RCAS_SHARPNESS,
   type SharpenMode,
 } from '@/workers/rc-fsr-render'
+import {
+  createRecoveryLadder,
+  createStandbyHandoverState,
+} from '@/workers/rc-decode-recovery'
 import { StreamingSha256, hashBlobSha256Hex } from '@/utils/sha256'
 
 /**
@@ -3079,6 +3083,13 @@ export type RcDecodeDiag = {
   ctxMode: string
   longTasksPerSec: number
   longTaskMsPerSec: number
+  /** Wave 2 — host encode time & telemetry / FEC / pacer / lossless counters. */
+  hostEncode?: HopWindow | null
+  hostEncodeUs?: number | null
+  lastInputSeq?: number | null
+  fecRecovered?: number
+  pacerDropped?: number
+  losslessTilesApplied?: number
 }
 
 /** Feature-detect WebCodecs + RTCRtpScriptTransform. Returns true only
@@ -5251,6 +5262,7 @@ export function useRemoteControl(
     size?: number | null
     mime?: string
     etag?: string
+    channel?: RTCDataChannel
     resolve: (meta: { name: string; size: number | null; mime?: string; etag?: string }) => void
     reject: (err: Error) => void
     timer: ReturnType<typeof setTimeout>
@@ -5694,6 +5706,15 @@ export function useRemoteControl(
   let deadTicks = 0
   let lastMediaProgress: MediaProgress = { rtpBytes: 0, vp9Frames: 0, hevcFrames: 0 }
   let lastTransportBytes = 0
+  // Wave 2 — tiered recovery ladder, stationary-desktop suppression & make-before-break standby peer
+  const recoveryLadder = createRecoveryLadder()
+  const recoveryTier = ref(0)
+  const peerGuard = createStandbyHandoverState()
+  const activePeerGen = ref(0)
+  const standbyHandoverActive = ref(false)
+  let workerDecodeStalled = false
+  let lastUserInputSentAtMs = 0
+  let lastControlOrCursorInboundMs = 0
 
   function clearPcDisconnectedTimer() {
     if (pcDisconnectedTimer !== null) {
@@ -5922,6 +5943,8 @@ export function useRemoteControl(
     deadTicks = 0
     lastMediaProgress = { rtpBytes: 0, vp9Frames: 0, hevcFrames: 0 }
     lastTransportBytes = 0
+    recoveryLadder.reset()
+    recoveryTier.value = 0
     degraded.value = null
   }
 
@@ -5931,14 +5954,16 @@ export function useRemoteControl(
    * pipeline death, WS displacement with a zombie peer, one-way
    * network failure). Progress = ANY of: inbound RTP bytes (classic
    * <video> + WebCodecs paths), VP9-444 DC frames, HEVC DC frames.
-   * Static desktops legitimately go flat → probe with rc:keyframe
-   * first (see nextStallAction) and only reconnect when the probe
-   * goes unanswered.
+   * Wave 2: climbs Tier 1 keyframe -> Tier 2 decoder-reset ->
+   * Tier 3 ICE restart -> Tier 4 make-before-break standby handover ->
+   * reconnect, while suppressing recovery on stationary 0 fps desktops.
    */
   function startMediaWatchdog() {
     if (watchdogTimer !== null) return
     stallTicks = 0
     deadTicks = 0
+    recoveryLadder.reset()
+    recoveryTier.value = 0
     lastMediaProgress = { rtpBytes: statsPrevBytes, vp9Frames: 0, hevcFrames: 0 }
     lastTransportBytes = statsTransportBytes
     // FR-93 P5f — when the interval this tick counts began (see advanceEndsWait).
@@ -5952,52 +5977,73 @@ export function useRemoteControl(
         vp9Frames: vp9_444FramesDecoded.value,
         hevcFrames: hevcFramesDecoded.value,
       }
-      // No hasMedia special-case: a session that reached 'connected'
-      // but never produced a track/frame is just as dead as one that
-      // stalled mid-flight — both count ticks toward probe/reconnect.
       const advanced = mediaAdvanced(lastMediaProgress, cur, sessionDecodeRecover)
       lastMediaProgress = cur
-      // Media actually moving is the ONLY proof this pair has a working
-      // path — reaching `connected` is not. Reset the ladders here rather
-      // than on the connection state, so a session that connects and then
-      // sits in dead air keeps climbing instead of restarting at 250 ms.
+      if (advanced) {
+        workerDecodeStalled = false
+      }
       if (advanced && !mediaEverFlowed) {
         mediaEverFlowed = true
         deadAirStreak.value = 0
         reconnectAttempt.value = 0
       }
-      // FR-93 P2d-2 — the first frame ends any wait the agent announced. P5f —
-      // the first frame after the notice: one counted with it may predate it.
       if (
         mediaWaiting.value !== null
         && advanceEndsWait(advanced, intervalFromMs, mediaWaitingSinceMs)
       ) mediaWaiting.value = null
-      // FR-93 — an agent that said it cannot capture is believed: no probe,
-      // no re-create, the reason stays on the screen. P2d-2 — and so is one
-      // that said it waits for the person at the screen, until the dialog's
-      // deadline: a re-created session would only hand the person's answer to
-      // a session this viewer no longer shows.
       const agentSaidNoPixels =
         mediaUnavailable.value !== null || agentIsWaiting(mediaWaiting.value, Date.now())
-      stallTicks = nextStallTicks(stallTicks, advanced, agentSaidNoPixels)
-      // rcfix 2026-11-04 — liveness is the transport's: RTCP, the control
-      // channel's answers and the cursor channel all prove the peer is alive
-      // when a static screen sends no frame.
+
+      const nowPerf = performance.now()
       const transportAdvanced = statsTransportBytes > lastTransportBytes
       lastTransportBytes = statsTransportBytes
-      deadTicks = nextDeadTicks(deadTicks, advanced, transportAdvanced, agentSaidNoPixels)
+      const controlRecentlyAlive =
+        lastControlOrCursorInboundMs > 0 && nowPerf - lastControlOrCursorInboundMs <= 3500
+      const transportAlive = transportAdvanced || controlRecentlyAlive
+      const hasCustomDecoder = Boolean(hevcWorker || vp9_444Worker)
+      // Respect a stationary 0 fps desktop: once media has flowed and the
+      // transport is still alive (clock/RTCP/control keepalives) with no
+      // decode-stall reported and no recent un-answered user input, suppress
+      // spurious keyframe/reset/ICE/standby escalations.
+      const stationary =
+        agentSaidNoPixels
+        || (
+          mediaEverFlowed
+          && !advanced
+          && transportAlive
+          && !workerDecodeStalled
+          && (lastUserInputSentAtMs === 0 || nowPerf - lastUserInputSentAtMs > 1500)
+        )
+
+      stallTicks = nextStallTicks(stallTicks, advanced, stationary)
+      deadTicks = nextDeadTicks(deadTicks, advanced, transportAdvanced, stationary)
       degraded.value = classifyDegraded({
         pcState: pc?.connectionState ?? null,
         wsConnected: ws.status === 'connected',
         stallTicks: deadTicks,
         held: hold.holding(),
       })
-      const action = nextStallAction(stallTicks, deadTicks)
-      if (action === 'probe') {
-        console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
+
+      const ladderAction = recoveryLadder.evaluate({
+        nowMs: nowPerf,
+        mediaAdvanced: advanced,
+        transportAlive,
+        stationary,
+        hasCustomDecoder,
+        standbySupported: !externalMode && !sharedMode && !!lastConnectArgs && ws.status === 'connected',
+      })
+      recoveryTier.value = recoveryLadder.currentTier
+      if (ladderAction === 'keyframe') {
+        console.info('[rc] recovery tier 1 (keyframe): media stalled', Math.round(recoveryLadder.stalledMs(nowPerf)), 'ms — requesting rc:keyframe')
         requestKeyframe()
-      } else if (action === 'reconnect') {
-        console.warn('[rc] media stalled', stallTicks, 's, transport flat', deadTicks, 's, keyframe probe unanswered — re-creating session')
+      } else if (ladderAction === 'decoder-reset') {
+        console.warn('[rc] recovery tier 2 (decoder-reset): resetting active custom decoder in place')
+        resetActiveDecoder()
+      } else if (ladderAction === 'standby-handover') {
+        console.warn('[rc] recovery tier 3 (standby-handover): launching make-before-break standby peer')
+        startStandbyHandover()
+      } else if (ladderAction === 'reconnect') {
+        console.warn('[rc] recovery exhausted tiers 1-3 — re-creating session')
         sendSessionQuality({ escaped: true, escapeReason: 'media_stall' })
         scheduleReconnect()
       }
@@ -6300,6 +6346,12 @@ export function useRemoteControl(
    *  been sent — an unframed stream parsed as framed is garbage, not a
    *  degraded picture, so the two must move together. */
   let sessionChunkFraming = false
+  /** Wave 2 — per-session negotiated capability gates (`AgentCaps` gated;
+   *  older agents lacking these strings preserve 100% legacy behavior). */
+  let sessionDcFec = false
+  let sessionLosslessTiles = false
+  let sessionFrameTelemetry = false
+  let sessionCursorClip = false
   /** FR-131 P2 (upstream FR-135 R1) — true when THIS session recovers a decode
    *  error in place (`workers/rc-decode-recovery.ts`), which is all of them
    *  unless this browser set `meshharbor-rc-decode-recover=0`. Resolved beside
@@ -7299,6 +7351,7 @@ export function useRemoteControl(
     writeError: Error | null
     /** Transfers-panel row id (stays stable across re-ids). */
     transferRowId: string
+    channel?: RTCDataChannel
     onDcClosed?: () => void
     onEtagMismatch?: (message: string) => void
   }
@@ -7328,6 +7381,7 @@ export function useRemoteControl(
     expectedSha256?: string
     /** Transfers-panel row id (stays stable if fresh-begin rebinds wire id). */
     transferRowId: string
+    channel?: RTCDataChannel
     onDcClosed?: () => void
   }
   type RegistryEntry = UploadEntry | DownloadEntry
@@ -7376,6 +7430,7 @@ export function useRemoteControl(
     prefixSha256?: string
   }
   type ResumeWaiter = {
+    channel?: RTCDataChannel
     resolve: (reply: ResumeReply) => void
     reject: (err: Error) => void
     timer: ReturnType<typeof setTimeout>
@@ -7522,6 +7577,7 @@ export function useRemoteControl(
   }
 
   function handleClockEcho(t0: number, agentUs: number) {
+    lastControlOrCursorInboundMs = performance.now()
     const s = clockSample(t0, epochNowUs(), agentUs)
     if (!s) return
     clockSamples.push(s)
@@ -7591,6 +7647,8 @@ export function useRemoteControl(
    *  what the keyboard holds on the host. */
   const keyboardPaused = ref(false)
   const hostCursorHidden = ref(false)
+  /** Wave 2 — host advertised `cursor:clip` confinement (`confined: true`). */
+  const hostCursorClipped = ref(false)
   /** This cursor channel has carried the host's pointer (`cursor:pos` or
    *  `cursor:shape`). A tracker that cannot see the pointer (Linux without DRM
    *  capture, macOS) sends one `cursor:hide` at the start and nothing more, so
@@ -7690,8 +7748,11 @@ export function useRemoteControl(
 
   /** FR-109 P3 — the host's cursor is visible again (`cursor:pos` after a
    *  `cursor:hide`): an auto-entered lock goes, and the next hide may switch
-   *  again. A lock the person took from the toolbar stays theirs. */
+   *  again. A lock the person took from the toolbar stays theirs.
+   *  While `hostCursorClipped` holds (`cursor:clip { confined: true }`),
+   *  host cursor warps (`cursor:pos`) must NOT exit auto-entered relative mode. */
   function onHostCursorShown() {
+    if (hostCursorClipped.value) return
     if (!hostCursorHidden.value) return
     hostCursorHidden.value = false
     relativeAutoSuppressed = false
@@ -7734,6 +7795,7 @@ export function useRemoteControl(
     // FR-101 P4b-2b — this input is activity: the device withdraws its idle
     // warning on its next look, and the countdown goes now, not seconds later.
     if (idleEndsAt.value !== null) idleEndsAt.value = null
+    lastUserInputSentAtMs = performance.now()
     try {
       ch.send(JSON.stringify(msg))
     } catch {
@@ -8781,6 +8843,12 @@ export function useRemoteControl(
     decodeQueueSize?: number
     framesDroppedBacklog?: number
     ctxMode?: string
+    hostEncode?: HopWindow | null
+    hostEncodeUs?: number | null
+    lastInputSeq?: number | null
+    fecRecovered?: number
+    pacerDropped?: number
+    losslessTilesApplied?: number
   }) {
     const lt = snapshotLongTasks()
     decodeDiag.value = {
@@ -8797,6 +8865,12 @@ export function useRemoteControl(
       ctxMode: typeof m.ctxMode === 'string' ? m.ctxMode : 'legacy',
       longTasksPerSec: lt.perSec,
       longTaskMsPerSec: lt.msPerSec,
+      hostEncode: m.hostEncode ?? null,
+      hostEncodeUs: typeof m.hostEncodeUs === 'number' ? m.hostEncodeUs : null,
+      lastInputSeq: typeof m.lastInputSeq === 'number' ? m.lastInputSeq : null,
+      fecRecovered: typeof m.fecRecovered === 'number' ? m.fecRecovered : 0,
+      pacerDropped: typeof m.pacerDropped === 'number' ? m.pacerDropped : 0,
+      losslessTilesApplied: typeof m.losslessTilesApplied === 'number' ? m.losslessTilesApplied : 0,
     }
   }
 
@@ -8897,16 +8971,22 @@ export function useRemoteControl(
       } else if (msg.type === 'backlog-drop') {
         console.warn('[rc] vp9-444 backlog drop — decode queue', msg.queue, '— gate re-armed, resync IDR requested (total dropped', msg.dropped, ')')
       } else if (msg.type === 'decode-stall') {
+        workerDecodeStalled = true
         // 2026-07-24 — frames are arriving but the decoder produced no
         // output for gapMs with work queued: a decoder/GPU-process stall,
         // NOT transport and NOT the resync gate. Field-diagnosis marker.
         console.warn('[rc] vp9-444 DECODE STALL — no decoder output for', msg.gapMs, 'ms; queue', msg.queue)
       } else if (msg.type === 'decode-stall-recovered') {
+        workerDecodeStalled = false
         console.warn('[rc] vp9-444 decode stall recovered after', msg.gapMs, 'ms')
       } else if (msg.type === 'render-fallback') {
         // P7 — GL unavailable/lost for good this session; the worker
-        // reverted to the byte-identical 2D paint path.
-        console.warn('[rc] vp9-444 FSR unavailable — 2D paint path:', msg.reason)
+        // reverted to 2D or hit unrecoverable WebGL context loss.
+        console.warn('[rc] vp9-444 FSR unavailable —', msg.unrecoverable ? 'unrecoverable WebGL loss:' : '2D paint path:', msg.reason)
+        if (msg.unrecoverable === true && lastConnectArgs) {
+          stopVp9_444Path()
+          scheduleReconnect()
+        }
       } else if (msg.type === 'frame-decoded') {
         if (msg.surfaceVisible !== false) {
           vp9_444FramesDecoded.value++
@@ -9004,6 +9084,10 @@ export function useRemoteControl(
           maxQueue: flowParams.maxQueue,
           // FR-17 — negotiated per session; see `sessionChunkFraming`.
           chunkFraming: sessionChunkFraming,
+          dcFec: sessionDcFec,
+          losslessTiles: sessionLosslessTiles,
+          frameTelemetry: sessionFrameTelemetry,
+          peerGen: peerGuard.activeGen,
           // FR-16 L4 — resolved per session; see `sessionBench`.
           bench: sessionBench,
           // FR-131 P2 — resolved per session; see `sessionDecodeRecover`.
@@ -9038,13 +9122,20 @@ export function useRemoteControl(
     dc.binaryType = 'arraybuffer'
     lastVideoDcMsgMs = 0 // fresh path — don't count the setup silence as a gap
     startJankDetector()
+    const channelPeerGen = peerGuard.activeGen
     dc.onmessage = (ev) => {
+      if (!peerGuard.acceptsGeneration(channelPeerGen)) return
       if (!(ev.data instanceof ArrayBuffer)) return
       noteVideoDcDelivery()
       try {
         // P1 — sentAt stamps the main→worker forwarding hop (epoch-absolute).
         worker.postMessage(
-          { type: 'chunk', bytes: ev.data, sentAt: performance.timeOrigin + performance.now() },
+          {
+            type: 'chunk',
+            bytes: ev.data,
+            sentAt: performance.timeOrigin + performance.now(),
+            peerGen: channelPeerGen,
+          },
           [ev.data],
         )
       } catch (err) {
@@ -9204,15 +9295,21 @@ export function useRemoteControl(
         // Round 3 — was silently dropped; parity with the vp9-444 handler.
         console.warn('[rc] hevc backlog drop — decode queue', msg.queue, '— gate re-armed, resync IDR requested (total dropped', msg.dropped, ')')
       } else if (msg.type === 'decode-stall') {
+        workerDecodeStalled = true
         // 2026-07-24 — see the vp9-444 handler: decoder/GPU-process stall
         // marker (frames arriving, work queued, no output for gapMs).
         console.warn('[rc] hevc DECODE STALL — no decoder output for', msg.gapMs, 'ms; queue', msg.queue)
       } else if (msg.type === 'decode-stall-recovered') {
+        workerDecodeStalled = false
         console.warn('[rc] hevc decode stall recovered after', msg.gapMs, 'ms')
       } else if (msg.type === 'render-fallback') {
         // P7 — GL unavailable/lost for good this session; the worker
-        // reverted to the byte-identical 2D paint path.
-        console.warn('[rc] hevc FSR unavailable — 2D paint path:', msg.reason)
+        // reverted to 2D or hit unrecoverable WebGL context loss.
+        console.warn('[rc] hevc FSR unavailable —', msg.unrecoverable ? 'unrecoverable WebGL loss:' : '2D paint path:', msg.reason)
+        if (msg.unrecoverable === true && lastConnectArgs) {
+          stopHevcPath()
+          scheduleReconnect()
+        }
       } else if (msg.type === 'frame-decoded') {
         if (msg.surfaceVisible !== false) {
           hevcFramesDecoded.value++
@@ -9284,6 +9381,10 @@ export function useRemoteControl(
           maxQueue: flowParams.maxQueue,
           // FR-17 — negotiated per session; see `sessionChunkFraming`.
           chunkFraming: sessionChunkFraming,
+          dcFec: sessionDcFec,
+          losslessTiles: sessionLosslessTiles,
+          frameTelemetry: sessionFrameTelemetry,
+          peerGen: peerGuard.activeGen,
           // FR-16 L4 — resolved per session; see `sessionBench`.
           bench: sessionBench,
           // FR-131 P2 — resolved per session; see `sessionDecodeRecover`.
@@ -9320,13 +9421,20 @@ export function useRemoteControl(
     dc.binaryType = 'arraybuffer'
     lastVideoDcMsgMs = 0 // fresh path — don't count the setup silence as a gap
     startJankDetector()
+    const channelPeerGen = peerGuard.activeGen
     dc.onmessage = (ev) => {
+      if (!peerGuard.acceptsGeneration(channelPeerGen)) return
       if (!(ev.data instanceof ArrayBuffer)) return
       noteVideoDcDelivery()
       try {
         // P1 — sentAt stamps the main→worker forwarding hop (epoch-absolute).
         worker.postMessage(
-          { type: 'chunk', bytes: ev.data, sentAt: performance.timeOrigin + performance.now() },
+          {
+            type: 'chunk',
+            bytes: ev.data,
+            sentAt: performance.timeOrigin + performance.now(),
+            peerGen: channelPeerGen,
+          },
           [ev.data],
         )
       } catch (err) {
@@ -9487,12 +9595,1120 @@ export function useRemoteControl(
   // HMR double-mount).
   let rcUnsubs: Array<() => void> = []
 
+  type StandbyPeerState = {
+    gen: number
+    sessionId: string | null
+    pc: RTCPeerConnection
+    channels: Record<string, RTCDataChannel>
+    probeWorker: Worker | null
+    pendingIce: RTCIceCandidateInit[]
+    localIce: RTCIceCandidateInit[]
+    remoteDescriptionSet: boolean
+    answerAccepted: boolean
+    offerSent: boolean
+    videoTrack: MediaStreamTrack | null
+    videoReceiver: RTCRtpReceiver | null
+    cleanupVideoProbe: (() => void) | null
+    audioTrack: MediaStreamTrack | null
+    recentVideoChunks: ArrayBuffer[]
+    permissions: string | null
+    recordRefused: string | null
+    privacyRefused: string | null
+    featuresRefused: Record<string, string>
+    peerAuthAsked: { sessionId: string; nonce: string; offerFingerprint: string; agentId: string; userId: string } | null
+  }
+  let standbySession: StandbyPeerState | null = null
+  let standbyRequestTemplate: {
+    agentId: string
+    permissions: string
+    browserCaps: string[]
+    preferredTransport: RcVideoTransport | null
+    chromaOverride: string | null
+    hevcRextPick: boolean
+    h264_444Pick: boolean
+    h264DcCodec: string | null
+    silentMonitor: boolean
+    audioEnabled: boolean
+  } | null = null
+  let activeFilesChannel: RTCDataChannel | null = null
+  let bindFilesChannel: ((ch: RTCDataChannel) => void) | null = null
+  let bindClipboardChannel: ((ch: RTCDataChannel) => void) | null = null
+
+  function resetActiveDecoder(): void {
+    const targetWorker = hevcWorker ?? vp9_444Worker
+    if (!targetWorker) return
+    try {
+      targetWorker.postMessage({
+        type: 'reset-decoder',
+        peerGen: peerGuard.activeGen,
+        chunkFraming: sessionChunkFraming,
+        dcFec: sessionDcFec,
+        losslessTiles: sessionLosslessTiles,
+        frameTelemetry: sessionFrameTelemetry,
+      })
+      requestKeyframe()
+    } catch {
+      /* worker torn down mid-reset */
+    }
+  }
+
+  function closePeerAndChannels(
+    targetPc: RTCPeerConnection | null,
+    targetChannels: Record<string, RTCDataChannel | undefined>,
+  ): void {
+    for (const ch of Object.values(targetChannels)) {
+      if (!ch) continue
+      ch.onopen = null
+      ch.onclose = null
+      ch.onmessage = null
+      try { ch.close() } catch { /* ignore */ }
+    }
+    if (targetPc) {
+      targetPc.ontrack = null
+      targetPc.onicecandidate = null
+      targetPc.onconnectionstatechange = null
+      try { targetPc.close() } catch { /* ignore */ }
+    }
+  }
+
+  function abortStandbyHandover(gen?: number, reason = 'standby_aborted'): void {
+    const s = standbySession
+    if (!s) {
+      peerGuard.abortStandby(gen)
+      standbyHandoverActive.value = false
+      return
+    }
+    if (gen !== undefined && s.gen !== gen) return
+    standbySession = null
+    standbyHandoverActive.value = false
+    peerGuard.abortStandby(s.gen)
+    s.cleanupVideoProbe?.()
+    s.cleanupVideoProbe = null
+    if (s.probeWorker) {
+      s.probeWorker.onmessage = null
+      try { s.probeWorker.postMessage({ type: 'close' }) } catch { /* ignore */ }
+      try { s.probeWorker.terminate() } catch { /* ignore */ }
+      s.probeWorker = null
+    }
+    if (s.sessionId && reason !== 'signaling_error' && ws.status === 'connected') {
+      try {
+        ws.sendRaw({ t: 'rc:terminate', session_id: s.sessionId, reason })
+      } catch { /* socket closing */ }
+    }
+    closePeerAndChannels(s.pc, s.channels)
+  }
+
+  function attachPrimaryPcListeners(targetPc: RTCPeerConnection, peerGen: number): void {
+    targetPc.ontrack = (ev) => {
+      if (!peerGuard.acceptsGeneration(peerGen) || pc !== targetPc) return
+      if (ev.track.kind === 'audio') {
+        remoteAudioStream.value = new MediaStream([ev.track])
+        return
+      }
+      remoteStream.value = new MediaStream([ev.track])
+      hasMedia.value = true
+      const wantsWebCodecs =
+        sessionDcTransport == null
+        && renderPath.value === 'webcodecs'
+        && webcodecsSupported.value
+        && ev.track.kind === 'video'
+      if (wantsWebCodecs) {
+        try {
+          const receiver = ev.receiver as RTCRtpReceiver & {
+            jitterBufferTarget?: number | null
+            playoutDelayHint?: number | null
+          }
+          receiver.jitterBufferTarget = 0
+          receiver.playoutDelayHint = 0
+        } catch { /* best-effort */ }
+        if (installWebCodecsTransform(ev.receiver)) {
+          return
+        }
+      }
+      try {
+        const receiver = ev.receiver as RTCRtpReceiver & {
+          jitterBufferTarget?: number | null
+          playoutDelayHint?: number | null
+        }
+        receiver.jitterBufferTarget = 0
+        receiver.playoutDelayHint = 0
+      } catch {
+        // Best-effort — browser will use its own adaptive default.
+      }
+      try {
+        ;(ev.track as MediaStreamTrack & { contentHint?: string }).contentHint = 'motion'
+      } catch {
+        /* ignore */
+      }
+    }
+
+    targetPc.onicecandidate = (ev) => {
+      if (!peerGuard.acceptsGeneration(peerGen) || pc !== targetPc) return
+      if (!sessionId.value) return
+      if (hold.holding()) return
+      if (!ev.candidate) return
+      localIceOutbox.onCandidate(sessionId.value, ev.candidate.toJSON())
+    }
+
+    targetPc.onconnectionstatechange = () => {
+      if (!peerGuard.acceptsGeneration(peerGen) || pc !== targetPc) return
+      const state = targetPc.connectionState
+      if (!state) return
+      if (state === 'connected') {
+        markConnect('pc_connected')
+        phase.value = 'connected'
+        continuesFromId = null
+        continuesUntilMs = 0
+        if (ws.status !== 'connected') hold.socketDown()
+        if (isKeptSleepNotice(mediaWaiting.value, Date.now())) mediaWaiting.value = null
+        cancelReconnect({ keepAttempts: true })
+        clearPcDisconnectedTimer()
+        clearSignalingTimeout()
+        startMediaWatchdog()
+      } else if (state === 'disconnected') {
+        if (pcDisconnectedTimer === null) {
+          pcDisconnectedTimer = setTimeout(() => {
+            pcDisconnectedTimer = null
+            if (peerGuard.acceptsGeneration(peerGen) && pc === targetPc && targetPc.connectionState === 'disconnected') {
+              console.warn('[rc] peer sat in \'disconnected\' past grace — re-creating session')
+              scheduleReconnect()
+            }
+          }, RC_PC_DISCONNECTED_GRACE_MS)
+        }
+      } else if (state === 'failed') {
+        scheduleReconnect()
+      } else if (state === 'closed' && phase.value !== 'error' && phase.value !== 'closed' && phase.value !== 'reconnecting') {
+        phase.value = 'closed'
+        teardown()
+      }
+    }
+  }
+
+  function attachCursorChannelHandlers(cursorCh: RTCDataChannel, peerGen: number): void {
+    hostCursorHidden.value = false
+    hostCursorClipped.value = false
+    hostCursorTracked = false
+    cursorCh.onmessage = (ev) => {
+      if (!peerGuard.acceptsGeneration(peerGen) || channels.cursor !== cursorCh) return
+      lastControlOrCursorInboundMs = performance.now()
+      if (typeof ev.data !== 'string') return
+      let msg: { t?: string } & Record<string, unknown>
+      try {
+        msg = JSON.parse(ev.data)
+      } catch {
+        return
+      }
+      if (msg.t === 'cursor:pos') {
+        const id = Number(msg.id)
+        const x = Number(msg.x)
+        const y = Number(msg.y)
+        if (Number.isFinite(id) && Number.isFinite(x) && Number.isFinite(y)) {
+          cursor.value = { ...cursor.value, pos: { id, x, y } }
+        }
+        hostCursorTracked = true
+        onHostCursorShown()
+      } else if (msg.t === 'cursor:peer') {
+        const sid = typeof msg.sid === 'string' ? msg.sid : ''
+        const x = Number(msg.x)
+        const y = Number(msg.y)
+        if (sid && Number.isFinite(x) && Number.isFinite(y)) {
+          peerCursors.value = {
+            ...peerCursors.value,
+            [sid]: {
+              name: typeof msg.name === 'string' ? msg.name : '',
+              x,
+              y,
+              mon: Number.isFinite(Number(msg.mon)) ? Number(msg.mon) : 0,
+              ts: Date.now(),
+            },
+          }
+        }
+      } else if (msg.t === 'cursor:shape') {
+        hostCursorTracked = true
+        void applyCursorShape(msg)
+      } else if (msg.t === 'cursor:hide') {
+        cursor.value = { ...cursor.value, pos: null }
+        hostCursorHidden.value = true
+      } else if (sessionCursorClip && msg.t === 'cursor:clip') {
+        const confined = msg.confined === true
+        hostCursorClipped.value = confined
+        if (confined) {
+          hostCursorTracked = true
+        } else {
+          relativeAutoSuppressed = false
+          if (!hostCursorHidden.value && relativeMouse.value && relativeMouseAuto.value) {
+            exitRelativeMouse()
+          }
+        }
+      }
+    }
+  }
+
+  function attachControlChannelHandlers(
+    controlCh: RTCDataChannel,
+    controlPc: RTCPeerConnection,
+    peerGen: number,
+  ): void {
+    controlCh.onopen = () => {
+      if (!peerGuard.acceptsGeneration(peerGen) || channels.control !== controlCh) return
+      markConnect('dc_open')
+      sendQualityPreference()
+      sendResolutionPreference()
+      const dm = heldDisplayMatch.take()
+      if (dm) sendDisplayMatch(dm.value)
+      sendPriorityPreference()
+      sendFrameRatePreference()
+    }
+    controlCh.onclose = () => {
+      if (!peerGuard.acceptsGeneration(peerGen) || channels.control !== controlCh) return
+      if (phase.value === 'connected') {
+        console.warn('[rc] control channel closed mid-session — re-creating session')
+        scheduleReconnect()
+      }
+    }
+    controlCh.onmessage = (ev) => {
+      if (!peerGuard.acceptsGeneration(peerGen) || channels.control !== controlCh) return
+      lastControlOrCursorInboundMs = performance.now()
+      if (typeof ev.data === 'string') {
+        // eslint-disable-next-line no-console
+        console.log(
+          '[rc:control] inbound:',
+          ev.data.length > 200 ? ev.data.slice(0, 200) + '…' : ev.data
+        )
+        try {
+          const raw = JSON.parse(ev.data) as { t?: string; child_id?: string }
+          if (raw?.t === 'rc:file.child.register.ack') {
+            if (pendingChildRegister) {
+              clearTimeout(pendingChildRegister.timer)
+              const r = pendingChildRegister
+              pendingChildRegister = null
+              fileChildRegistered = true
+              r.resolve()
+            }
+            return
+          }
+          if (raw?.t === 'rc:file.child.prepare.ack' && typeof raw.child_id === 'string') {
+            const w = pendingChildPrepare.get(raw.child_id)
+            if (w) {
+              clearTimeout(w.timer)
+              pendingChildPrepare.delete(raw.child_id)
+              w.resolve()
+            }
+            return
+          }
+        } catch {
+          /* fall through to parseControlInbound */
+        }
+      }
+      const parsed = parseControlInbound(ev.data)
+      if (parsed?.kind === 'host_locked') {
+        hostLocked.value = parsed.locked
+        hostLockedInput.value = parsed.input
+      } else if (parsed?.kind === 'desktop_note') {
+        desktopNote.value = { code: parsed.code, text: parsed.text }
+        console.warn('[rc] host desktop:', parsed.code, parsed.text)
+      } else if (parsed?.kind === 'keep_busy') {
+        keepBusy.value = parsed.state
+      } else if (parsed?.kind === 'display_match') {
+        displayMatchState.value = parsed.state
+      } else if (parsed?.kind === 'clock_echo') {
+        handleClockEcho(parsed.t0, parsed.agentUs)
+      } else if (parsed?.kind === 'desktop_changed') {
+        currentDesktop.value = parsed.name
+      } else if (parsed?.kind === 'layout') {
+        remoteLayout.value = {
+          activeHkl: parsed.activeHkl,
+          activeTag: parsed.activeTag,
+          installed: parsed.installed,
+        }
+      } else if (parsed?.kind === 'video_info') {
+        videoInfo.value = parsed.info
+        console.info('[rc] video-info', parsed.info)
+        const swFps = parsed.info.sw_sustain_fps
+        if (
+          typeof swFps === 'number'
+          && swFps < SW_SUSTAIN_PICK_FLOOR_FPS
+          && liveVp9SwSustainFps === undefined
+        ) {
+          liveVp9SwSustainFps = swFps
+          if (videoTransport.value === 'auto'
+            && sessionDcTransport === 'data-channel-vp9-444'
+            && parsed.info.encoder === 'libvpx'
+            && lastConnectArgs) {
+            console.warn(`[rc] this host's software VP9 delivers ${swFps} fps even at its smallest size - reconnecting on H.264`)
+            notice.value = `This device's processor cannot keep up with VP9 (${swFps} fps measured) - switching to H.264...`
+            scheduleReconnect()
+          }
+        }
+      } else if (parsed?.kind === 'media_unavailable') {
+        mediaUnavailable.value = parsed.reason
+        mediaWaiting.value = null
+        console.warn(
+          `[rc] the host cannot capture its screen (${parsed.reason.code}) — ${parsed.reason.hint}`,
+          parsed.reason.detail,
+        )
+        deadAirStreak.value = 0
+        reconnectAttempt.value = 0
+        notice.value = null
+      } else if (parsed?.kind === 'audio_unavailable') {
+        audioUnavailable.value = parsed.reason
+        console.warn(
+          `[rc] the host sends no sound (${parsed.reason.code}) — ${parsed.reason.hint}`,
+          parsed.reason.detail,
+        )
+      } else if (parsed?.kind === 'media_waiting') {
+        mediaWaiting.value = {
+          for: parsed.for,
+          deadlineMs: Date.now() + parsed.waitsMs,
+          hint: parsed.hint,
+        }
+        mediaWaitingSinceMs = Date.now()
+        console.info(
+          `[rc] the host is waiting for the person at the screen (${parsed.for}), up to ${Math.round(parsed.waitsMs / 1000)} s`,
+        )
+        deadAirStreak.value = 0
+        reconnectAttempt.value = 0
+        notice.value = null
+      } else if (parsed?.kind === 'ended') {
+        onDeviceEnded(parsed.reason, parsed.limit, controlPc, parsed.etaMs, parsed.toVersion)
+      } else if (parsed?.kind === 'idle') {
+        idleEndsAt.value = parsed.endsInMs === null ? null : Date.now() + parsed.endsInMs
+      } else if (parsed?.kind === 'input_reach') {
+        inputReach.value = parsed.reach
+        console.warn(`[rc] input reaches ${parsed.reach.reach} of this desktop — ${parsed.reach.reason}`)
+      } else if (parsed?.kind === 'control_state') {
+        controlState.value = parsed.state
+        const live = new Set(parsed.state.participants.map((p) => p.session))
+        const next: Record<string, PeerCursor> = {}
+        for (const [sid, p] of Object.entries(peerCursors.value)) {
+          if (live.has(sid)) next[sid] = p
+        }
+        peerCursors.value = next
+      } else if (parsed?.kind === 'logs_fetch_reply') {
+        agentLogs.value = parsed.reply
+        agentLogsLoading.value = false
+        const resolve = pendingLogsResolver
+        pendingLogsResolver = null
+        if (resolve) resolve(parsed.reply)
+      } else if (parsed?.kind === 'logs_fetch_start') {
+        streamingLogsAcc = {
+          ok: true,
+          path: parsed.path,
+          lines: [],
+          truncated: parsed.truncated,
+        }
+      } else if (parsed?.kind === 'logs_fetch_chunk') {
+        if (streamingLogsAcc && streamingLogsAcc.lines) {
+          streamingLogsAcc.lines.push(...parsed.lines)
+        }
+      } else if (parsed?.kind === 'logs_fetch_end') {
+        const reply = streamingLogsAcc ?? { ok: false, error: 'no start envelope' }
+        streamingLogsAcc = null
+        agentLogs.value = reply
+        agentLogsLoading.value = false
+        const resolve = pendingLogsResolver
+        pendingLogsResolver = null
+        if (resolve) resolve(reply)
+      } else if (parsed?.kind === 'apps_list_reply') {
+        appsLoading.value = false
+        appsSupported.value = parsed.reply.supported
+        appsCoverage.value = parsed.reply.coverage ?? null
+        if (parsed.reply.ok) {
+          remoteWindows.value = parsed.reply.windows
+          launchableApps.value = parsed.reply.launchable
+          appsError.value = parsed.reply.supported
+            ? null
+            : (parsed.reply.unavailable?.reason ?? APPS_UNAVAILABLE_NO_REASON)
+        } else {
+          appsError.value = parsed.reply.error ?? 'apps list failed'
+        }
+        if (parsed.id) settleAppsRequest(parsed.id)?.resolve(parsed.reply)
+      } else if (parsed?.kind === 'apps_focus_reply') {
+        if (parsed.id) settleAppsRequest(parsed.id)?.resolve(parsed.reply)
+      } else if (parsed?.kind === 'apps_launch_reply') {
+        if (parsed.id) settleAppsRequest(parsed.id)?.resolve(parsed.reply)
+      }
+    }
+  }
+
+  function startStandbyRtpFrameProbe(
+    s: StandbyPeerState,
+    standbyGen: number,
+    track: MediaStreamTrack,
+    receiver?: RTCRtpReceiver | null,
+  ): void {
+    s.cleanupVideoProbe?.()
+    s.cleanupVideoProbe = null
+    let settled = false
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+    let probeVideo: HTMLVideoElement | null = null
+    let rvfcHandle: number | null = null
+
+    const cleanup = () => {
+      settled = true
+      if (pollTimer !== null) {
+        clearInterval(pollTimer)
+        pollTimer = null
+      }
+      if (probeVideo) {
+        if (rvfcHandle !== null) {
+          try {
+            ;(probeVideo as HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void })
+              .cancelVideoFrameCallback?.(rvfcHandle)
+          } catch { /* ignore */ }
+          rvfcHandle = null
+        }
+        try { probeVideo.pause() } catch { /* ignore */ }
+        try { probeVideo.srcObject = null } catch { /* ignore */ }
+        probeVideo = null
+      }
+      if (s.cleanupVideoProbe === cleanup) {
+        s.cleanupVideoProbe = null
+      }
+    }
+    s.cleanupVideoProbe = cleanup
+
+    const confirmFrame = () => {
+      if (settled) return
+      if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) {
+        cleanup()
+        return
+      }
+      cleanup()
+      peerGuard.markStandbyFirstFrame(standbyGen)
+      maybeCommitStandby(standbyGen)
+    }
+
+    const checkStatsReport = (report: RTCStatsReport | undefined | null): boolean => {
+      if (!report || typeof report.forEach !== 'function') return false
+      let decoded = false
+      report.forEach((raw) => {
+        const stat = raw as { type?: string; kind?: string; mediaType?: string; framesDecoded?: unknown }
+        if (
+          stat?.type === 'inbound-rtp'
+          && (stat.kind === undefined || stat.kind === 'video' || stat.mediaType === 'video')
+          && typeof stat.framesDecoded === 'number'
+          && stat.framesDecoded > 0
+        ) {
+          decoded = true
+        }
+      })
+      return decoded
+    }
+
+    const pollStats = async () => {
+      if (settled || !peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) {
+        cleanup()
+        return
+      }
+      try {
+        if (receiver && typeof receiver.getStats === 'function') {
+          if (checkStatsReport(await receiver.getStats())) {
+            confirmFrame()
+            return
+          }
+        }
+        if (typeof s.pc.getStats === 'function') {
+          if (checkStatsReport(await s.pc.getStats())) {
+            confirmFrame()
+          }
+        }
+      } catch {
+        /* stats may reject during teardown; retry on next poll */
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof MediaStream === 'function') {
+      try {
+        const v = document.createElement('video')
+        if (v && typeof v === 'object') {
+          v.muted = true
+          v.playsInline = true
+          v.autoplay = true
+          try { v.srcObject = new MediaStream([track]) } catch { /* minimal mock */ }
+          probeVideo = v
+          const rvfc = (v as HTMLVideoElement & {
+            requestVideoFrameCallback?: (cb: () => void) => number
+          }).requestVideoFrameCallback
+          if (typeof rvfc === 'function') {
+            rvfcHandle = rvfc.call(v, () => confirmFrame())
+          }
+          try {
+            void v.play?.()?.catch?.(() => {})
+          } catch { /* ignore */ }
+        }
+      } catch {
+        /* DOM/MediaStream unavailable in unit test environment */
+      }
+    }
+
+    pollTimer = setInterval(() => {
+      void pollStats()
+    }, 150)
+    void pollStats()
+  }
+
+  function maybeCommitStandby(standbyGen: number): boolean {
+    const s = standbySession
+    if (!s || s.gen !== standbyGen) return false
+    if (!peerGuard.canCommitStandby(standbyGen)) return false
+
+    const swap = peerGuard.commitStandby()
+    if (!swap) return false
+
+    const oldPc = pc
+    const oldChannels = { ...channels }
+    const oldSessionId = swap.previousSessionId ?? sessionId.value
+
+    standbySession = null
+    standbyHandoverActive.value = false
+    s.cleanupVideoProbe?.()
+    s.cleanupVideoProbe = null
+    activePeerGen.value = swap.activeGen
+    sessionId.value = swap.activeSessionId
+    pc = s.pc
+    answerAcceptedForPc = s.pc
+    remoteDescriptionSet = true
+    pendingRemoteIce.length = 0
+    ;(window as unknown as Record<string, unknown>).__meshharbor_remote_pc = s.pc
+
+    if (s.probeWorker) {
+      s.probeWorker.onmessage = null
+      try { s.probeWorker.postMessage({ type: 'close' }) } catch { /* ignore */ }
+      try { s.probeWorker.terminate() } catch { /* ignore */ }
+      s.probeWorker = null
+    }
+
+    // Notify/abort any in-flight file transfers bound to the retiring `files` DC
+    // BEFORE swapping `channels.files` so promises never strand and chunks never
+    // split across channels without `files:begin`.
+    const oldFilesCh = oldChannels.files
+    activeFilesChannel = null
+    if (oldFilesCh) {
+      notifyFilesChannelClosed(oldFilesCh)
+    }
+
+    // Atomically flip DataChannel ownership onto the validated standby channels.
+    channels.input = s.channels.input!
+    channels.inputReliable = s.channels.inputReliable!
+    channels.control = s.channels.control!
+    channels.cursor = s.channels.cursor!
+    channels.clipboard = s.channels.clipboard!
+    channels.files = s.channels.files!
+    if (s.channels.videoBytes) {
+      channels.videoBytes = s.channels.videoBytes
+    } else {
+      delete channels.videoBytes
+    }
+
+    const perms = s.permissions
+    inputGranted.value = perms === null || perms.includes('INPUT')
+    clipboardGranted.value = grantAllowsClipboard(perms)
+    recordGranted.value = grantHoldsRecord(perms)
+    recordRefused.value = s.recordRefused
+    privacyGranted.value = grantHoldsPrivacy(perms)
+    privacyRefused.value = s.privacyRefused
+    featuresRefused.value = s.featuresRefused
+
+    recording.detach()
+    if (s.channels.record) {
+      channels.record = s.channels.record
+      recording.attach(channels.record as unknown as RecordChannel)
+    } else {
+      delete channels.record
+    }
+
+    const wasPrivacyOn = privacy.on.value
+    if (s.channels.privacy) {
+      channels.privacy = s.channels.privacy
+      privacy.attach(channels.privacy as unknown as PrivacyChannel)
+      if (channels.privacy.readyState === 'open') {
+        ;(channels.privacy as unknown as PrivacyChannel).onopen?.()
+        if (wasPrivacyOn) privacy.set(true)
+      } else if (wasPrivacyOn) {
+        const prevOnOpen = (channels.privacy as unknown as PrivacyChannel).onopen
+        ;(channels.privacy as unknown as PrivacyChannel).onopen = () => {
+          prevOnOpen?.()
+          privacy.set(true)
+        }
+      }
+    } else {
+      delete channels.privacy
+      privacy.detach()
+    }
+
+    inputChannelOpen.value = channels.input.readyState === 'open'
+    channels.input.onopen = () => {
+      if (!peerGuard.acceptsGeneration(swap.activeGen) || channels.input !== s.channels.input) return
+      inputChannelOpen.value = true
+      startBench()
+    }
+    channels.input.onclose = () => {
+      if (!peerGuard.acceptsGeneration(swap.activeGen) || channels.input !== s.channels.input) return
+      inputChannelOpen.value = false
+      stopBench()
+    }
+
+    activeFilesChannel = channels.files
+    if (bindFilesChannel) bindFilesChannel(channels.files)
+    if (!clipboardGranted.value) {
+      dropClipboardChannel(channels)
+    } else if (bindClipboardChannel) {
+      bindClipboardChannel(channels.clipboard)
+    }
+    attachCursorChannelHandlers(channels.cursor, swap.activeGen)
+    attachControlChannelHandlers(channels.control, s.pc, swap.activeGen)
+    attachPrimaryPcListeners(s.pc, swap.activeGen)
+
+    const liveWorker = sessionDcTransport === 'data-channel-hevc' ? hevcWorker : vp9_444Worker
+    if (sessionDcTransport !== null && liveWorker && s.channels.videoBytes) {
+      const committedDc = s.channels.videoBytes
+      const recent = s.recentVideoChunks.splice(0)
+      liveWorker.postMessage({
+        type: 'reset-decoder',
+        peerGen: swap.activeGen,
+        chunkFraming: sessionChunkFraming,
+        dcFec: sessionDcFec,
+        losslessTiles: sessionLosslessTiles,
+        frameTelemetry: sessionFrameTelemetry,
+      })
+      committedDc.onmessage = (ev) => {
+        if (!peerGuard.acceptsGeneration(swap.activeGen) || channels.videoBytes !== committedDc) return
+        if (!(ev.data instanceof ArrayBuffer)) return
+        noteVideoDcDelivery()
+        try {
+          liveWorker.postMessage(
+            {
+              type: 'chunk',
+              bytes: ev.data,
+              sentAt: performance.timeOrigin + performance.now(),
+              peerGen: swap.activeGen,
+            },
+            [ev.data],
+          )
+        } catch (err) {
+          console.warn('[rc] standby handover worker post failed', err)
+        }
+      }
+      for (const buf of recent) {
+        try {
+          liveWorker.postMessage(
+            {
+              type: 'chunk',
+              bytes: buf,
+              sentAt: performance.timeOrigin + performance.now(),
+              peerGen: swap.activeGen,
+            },
+            [buf],
+          )
+        } catch { /* ignore */ }
+      }
+      pushClockOffset()
+    } else if (sessionDcTransport === null && s.videoTrack) {
+      if (webcodecsActive.value) stopWebCodecsPath()
+      remoteStream.value = new MediaStream([s.videoTrack])
+      hasMedia.value = true
+    }
+    if (remoteAudioStream.value) {
+      for (const t of remoteAudioStream.value.getTracks()) {
+        try { t.stop() } catch { /* ignore */ }
+      }
+      remoteAudioStream.value = null
+    }
+    if (s.audioTrack) {
+      remoteAudioStream.value = new MediaStream([s.audioTrack])
+    }
+
+    if (channels.control.readyState === 'open') {
+      sendQualityPreference()
+      sendResolutionPreference()
+      sendPriorityPreference()
+      sendFrameRatePreference()
+      requestKeyframe()
+    }
+
+    workerDecodeStalled = false
+    stallTicks = 0
+    deadTicks = 0
+    degraded.value = null
+    recoveryLadder.reset()
+    recoveryTier.value = 0
+
+    // Detach and close old peer AFTER standby ownership has swapped cleanly.
+    closePeerAndChannels(oldPc, oldChannels)
+    if (oldSessionId && oldSessionId !== swap.activeSessionId && ws.status === 'connected') {
+      try {
+        ws.sendRaw({
+          t: 'rc:terminate',
+          session_id: oldSessionId,
+          reason: 'standby_handover_complete',
+        })
+      } catch { /* ignore */ }
+    }
+    return true
+  }
+
+  function startStandbyHandover(): boolean {
+    if (standbySession) return true
+    if (
+      phase.value !== 'connected'
+      || !lastConnectArgs
+      || externalMode
+      || sharedMode
+      || ws.status !== 'connected'
+    ) {
+      return false
+    }
+    const req = standbyRequestTemplate
+      ? {
+          ...standbyRequestTemplate,
+        }
+      : null
+    const standbyAudio = req?.audioEnabled ?? (!sharedMode && audioEnabled.value)
+    const standbyGen = peerGuard.beginStandby(null)
+    let standbyPc: RTCPeerConnection
+    try {
+      standbyPc = new RTCPeerConnection({
+        iceServers: lastIceServers as RTCIceServer[],
+        bundlePolicy: 'max-bundle',
+      })
+    } catch {
+      peerGuard.abortStandby(standbyGen)
+      return false
+    }
+
+    standbyPc.addTransceiver('video', { direction: 'recvonly' })
+    if (standbyAudio) {
+      standbyPc.addTransceiver('audio', { direction: 'recvonly' })
+    }
+
+    const standbyChannels: Record<string, RTCDataChannel> = {
+      input: standbyPc.createDataChannel('input', { ordered: false, maxRetransmits: 0 }),
+      inputReliable: standbyPc.createDataChannel('input-reliable', { ordered: true }),
+      control: standbyPc.createDataChannel('control', { ordered: true }),
+      cursor: standbyPc.createDataChannel('cursor', { ordered: true }),
+      clipboard: standbyPc.createDataChannel('clipboard', { ordered: true }),
+      files: standbyPc.createDataChannel('files', { ordered: true }),
+    }
+    standbyChannels.clipboard.binaryType = 'arraybuffer'
+    standbyChannels.files.binaryType = 'arraybuffer'
+
+    const s: StandbyPeerState = {
+      gen: standbyGen,
+      sessionId: null,
+      pc: standbyPc,
+      channels: standbyChannels,
+      probeWorker: null,
+      pendingIce: [],
+      localIce: [],
+      remoteDescriptionSet: false,
+      answerAccepted: false,
+      offerSent: false,
+      videoTrack: null,
+      videoReceiver: null,
+      cleanupVideoProbe: null,
+      audioTrack: null,
+      recentVideoChunks: [],
+      permissions: null,
+      recordRefused: null,
+      privacyRefused: null,
+      featuresRefused: {},
+      peerAuthAsked: null,
+    }
+    standbySession = s
+    standbyHandoverActive.value = true
+
+    if (sessionDcTransport !== null) {
+      let probeWorker: Worker | null = null
+      try {
+        const isHevc = sessionDcTransport === 'data-channel-hevc'
+        probeWorker = isHevc
+          ? new Worker(new URL('../workers/rc-hevc-worker.ts', import.meta.url), { type: 'module' })
+          : new Worker(new URL('../workers/rc-vp9-444-worker.ts', import.meta.url), { type: 'module' })
+        const synthetic = new OffscreenCanvas(2, 2)
+        const probeVp9Chroma =
+          req?.chromaOverride
+          ?? (vp9Chroma.value === 'yuv420' || vp9Chroma.value === 'yuv444'
+            ? vp9Chroma.value
+            : agent?.value?.capabilities?.vp9_chroma)
+        const probeCodec = isHevc
+          ? (req?.hevcRextPick ? HEVC_REXT_CODEC_STRING : undefined)
+          : req?.preferredTransport === 'data-channel-av1'
+            ? AV1_CODEC_STRING
+            : req?.preferredTransport === 'data-channel-h264'
+              ? (req.h264DcCodec ?? H264_DC_CODEC_CANDIDATES[0])
+              : probeVp9Chroma === 'yuv420'
+                ? 'vp09.00.10.08'
+                : undefined
+        probeWorker.onmessage = (ev) => {
+          const msg = ev.data as Record<string, unknown> | undefined
+          if (!msg || typeof msg.type !== 'string') return
+          if (!peerGuard.isStandbyGeneration(standbyGen)) return
+          if (msg.type === 'first-frame') {
+            peerGuard.markStandbyFirstFrame(standbyGen)
+            maybeCommitStandby(standbyGen)
+          } else if (
+            msg.type === 'decoder-error'
+            || msg.type === 'decoder-configure-error'
+            || msg.type === 'decode-error'
+          ) {
+            abortStandbyHandover(standbyGen, 'standby_decoder_error')
+          } else if (msg.type === 'request-keyframe' && standbyChannels.control?.readyState === 'open') {
+            try { standbyChannels.control.send(JSON.stringify({ t: 'rc:keyframe' })) } catch { /* ignore */ }
+          }
+        }
+        probeWorker.postMessage(
+          {
+            type: 'init-canvas',
+            canvas: synthetic,
+            surfaceGen: 0,
+            codec: probeCodec,
+            decodePref: storedDecodePref(),
+            maxQueue: flowParams.maxQueue,
+            chunkFraming: sessionChunkFraming,
+            dcFec: sessionDcFec,
+            losslessTiles: sessionLosslessTiles,
+            frameTelemetry: sessionFrameTelemetry,
+            peerGen: standbyGen,
+          },
+          [synthetic],
+        )
+        s.probeWorker = probeWorker
+      } catch {
+        if (probeWorker) {
+          try { probeWorker.terminate() } catch { /* ignore */ }
+        }
+        abortStandbyHandover(standbyGen, 'standby_worker_failed')
+        return false
+      }
+
+      const videoDc = standbyPc.createDataChannel(
+        VP9_444_DC_LABEL,
+        videoDcOptions(sessionChunkFraming, storedUnorderedVideo()),
+      )
+      videoDc.binaryType = 'arraybuffer'
+      videoDc.onmessage = (ev) => {
+        if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+        if (!(ev.data instanceof ArrayBuffer)) return
+        if (s.recentVideoChunks.length >= 32) s.recentVideoChunks.shift()
+        s.recentVideoChunks.push(ev.data.slice(0))
+        try {
+          s.probeWorker?.postMessage(
+            {
+              type: 'chunk',
+              bytes: ev.data,
+              sentAt: performance.timeOrigin + performance.now(),
+              peerGen: standbyGen,
+            },
+            [ev.data],
+          )
+        } catch { /* ignore */ }
+      }
+      standbyChannels.videoBytes = videoDc
+    }
+
+    standbyPc.ontrack = (ev) => {
+      if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+      if (ev.track.kind === 'audio') {
+        s.audioTrack = ev.track
+        return
+      }
+      s.videoTrack = ev.track
+      s.videoReceiver = ev.receiver ?? null
+      if (sessionDcTransport === null) {
+        startStandbyRtpFrameProbe(s, standbyGen, ev.track, ev.receiver ?? null)
+      }
+    }
+
+    standbyPc.onicecandidate = (ev) => {
+      if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+      if (!ev.candidate) return
+      const cand = ev.candidate.toJSON()
+      if (!s.offerSent || !s.sessionId) {
+        s.localIce.push(cand)
+        return
+      }
+      ws.sendRaw({ t: 'rc:ice', session_id: s.sessionId, candidate: cand })
+    }
+
+    standbyPc.onconnectionstatechange = () => {
+      if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+      const state = standbyPc.connectionState
+      if (state === 'connected') {
+        peerGuard.markStandbyIceConnected(standbyGen)
+        maybeCommitStandby(standbyGen)
+      } else if (state === 'failed' || state === 'closed') {
+        abortStandbyHandover(standbyGen, 'standby_pc_failed')
+      }
+    }
+
+    const reqPayload: Record<string, unknown> = {
+      t: 'rc:session.request',
+      agent_id: req?.agentId ?? lastConnectArgs.agentId,
+      permissions: req?.permissions ?? lastConnectArgs.permissions,
+      browser_caps: req?.browserCaps ? [...req.browserCaps] : [],
+      standby: true,
+    }
+    if (sessionId.value && /^[0-9a-f]{24}$/.test(sessionId.value)) {
+      reqPayload.continues_from = sessionId.value
+    }
+    if (sessionLocalRelay && !externalMode && !sharedMode) {
+      reqPayload.local_relay = sessionLocalRelay
+    }
+    if (!externalMode && !silentMonitor && isRcInitialResolutionOptEnabled()) {
+      const initRes = initialResolutionWireField(resolution.value)
+      if (initRes) reqPayload.initial_resolution = initRes
+    }
+    if (req?.preferredTransport) {
+      reqPayload.preferred_transport = req.preferredTransport
+      if (req.preferredTransport === 'data-channel-vp9-444') {
+        if (req.chromaOverride) reqPayload.chroma_pref = req.chromaOverride
+        else if (vp9Chroma.value !== 'auto') reqPayload.chroma_pref = vp9Chroma.value
+      } else if (req.preferredTransport === 'data-channel-hevc' && req.hevcRextPick) {
+        reqPayload.chroma_pref = 'yuv444'
+      } else if (req.preferredTransport === 'data-channel-h264' && req.h264_444Pick) {
+        reqPayload.chroma_pref = 'yuv444'
+      }
+      if (sessionChunkFraming) reqPayload.chunk_framing = true
+    }
+    Object.assign(reqPayload, audioRequestFields(standbyAudio))
+    ws.sendRaw(reqPayload)
+    return true
+  }
+
+  function handleStandbySessionCreated(msg: any): boolean {
+    const s = standbySession
+    if (!s || phase.value !== 'connected') return false
+    const sid = typeof msg?.session_id === 'string' ? msg.session_id : ''
+    if (!sid || sid === sessionId.value) return false
+    if (s.sessionId) {
+      return sid === s.sessionId
+    }
+    if (lastConnectArgs?.agentId && msg.agent_id && msg.agent_id !== lastConnectArgs.agentId) {
+      return false
+    }
+    s.sessionId = sid
+    const perms = typeof msg.permissions === 'string' ? msg.permissions : null
+    s.permissions = perms
+    s.recordRefused = typeof msg.record_refused === 'string' ? msg.record_refused : null
+    s.privacyRefused = typeof msg.privacy_refused === 'string' ? msg.privacy_refused : null
+    s.featuresRefused = parseFeaturesRefused(msg.features_refused)
+    openRecordChannel(s.pc, s.channels, perms)
+    openPrivacyChannel(s.pc, s.channels, perms)
+    peerGuard.bindStandbySession(s.gen, sid)
+    return true
+  }
+
+  function handleStandbyReady(msg: any): boolean {
+    const s = standbySession
+    if (!s || !s.sessionId || msg?.session_id !== s.sessionId) return false
+    const readySid = s.sessionId
+    const standbyGen = s.gen
+    void (async () => {
+      try {
+        const offer = await s.pc.createOffer()
+        if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+        await s.pc.setLocalDescription(offer)
+        if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+        const offerFrame: Record<string, unknown> = {
+          t: 'rc:sdp.offer',
+          session_id: readySid,
+          sdp: offer.sdp,
+        }
+        const fp = peerAuthPlan ? singleFingerprint(offer.sdp ?? '') : null
+        if (peerAuthPlan && fp !== null) {
+          const nonce = newPeerAuthNonce()
+          s.peerAuthAsked = { ...peerAuthPlan, sessionId: readySid, nonce, offerFingerprint: fp }
+          offerFrame.peer_auth = await offerAsk({
+            nonce,
+            sessionId: readySid,
+            agentId: peerAuthPlan.agentId,
+            userId: peerAuthPlan.userId,
+            offerFingerprint: fp,
+            pair: peerAuthKey ? await withinMs(peerAuthKey, 1500) : null,
+          })
+        }
+        if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+        ws.sendRaw(offerFrame)
+        s.offerSent = true
+        for (const cand of s.localIce.splice(0)) {
+          ws.sendRaw({ t: 'rc:ice', session_id: readySid, candidate: cand })
+        }
+      } catch {
+        abortStandbyHandover(standbyGen, 'standby_offer_failed')
+      }
+    })()
+    return true
+  }
+
+  function handleStandbySdpAnswer(msg: any): boolean {
+    const s = standbySession
+    if (!s || !s.sessionId || msg?.session_id !== s.sessionId) return false
+    if (s.answerAccepted) return true
+    s.answerAccepted = true
+    const standbyGen = s.gen
+    void (async () => {
+      try {
+        if (s.peerAuthAsked) {
+          const asked = s.peerAuthAsked
+          s.peerAuthAsked = null
+          const pins = peerAuthPins()
+          const pinned = pins.get(asked.userId, asked.agentId)
+          const verdict = await judgePeerAuth({
+            asked,
+            sessionId: asked.sessionId,
+            agentId: asked.agentId,
+            userId: asked.userId,
+            answerFingerprint: singleFingerprint(String(msg.sdp ?? '')),
+            answerPeerAuth: msg.peer_auth,
+            pinned,
+          })
+          if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+          if (applyPeerAuthVerdict(verdict, pins, asked.userId, asked.agentId) === 'refuse') {
+            abortStandbyHandover(standbyGen, 'standby_peer_auth_refused')
+            return
+          }
+        }
+        await s.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+        if (!peerGuard.isStandbyGeneration(standbyGen) || standbySession !== s) return
+        s.remoteDescriptionSet = true
+        for (const cand of s.pendingIce.splice(0)) {
+          try { await s.pc.addIceCandidate(cand) } catch { /* ignore stale candidate */ }
+        }
+      } catch {
+        abortStandbyHandover(standbyGen, 'standby_answer_failed')
+      }
+    })()
+    return true
+  }
+
+  function handleStandbyIce(msg: any): boolean {
+    const s = standbySession
+    if (!s || !s.sessionId || msg?.session_id !== s.sessionId) return false
+    if (!msg.candidate) return true
+    const init = msg.candidate as RTCIceCandidateInit
+    if (!s.remoteDescriptionSet) {
+      s.pendingIce.push(init)
+      return true
+    }
+    void s.pc.addIceCandidate(init).catch(() => { /* ignore stale candidate */ })
+    return true
+  }
+
+  function handleStandbyEndOrError(msg: any): boolean {
+    const s = standbySession
+    if (!s || !s.sessionId || msg?.session_id !== s.sessionId) return false
+    abortStandbyHandover(s.gen, 'signaling_error')
+    return true
+  }
+
   function installRcHandlers() {
     removeRcHandlers() // idempotent re-install (reconnect path)
     const on = (t: string, h: (msg: any) => void) => {
       rcUnsubs.push(ws.onRcMessage(t, h))
     }
     on('rc:session.created', (msg) => {
+      if (handleStandbySessionCreated(msg)) return
       // Only accept while we actually have a request in flight — a
       // late/stale create must not resurrect an abandoned attempt.
       // (2026-08-05 winhost-a wedge) ...but don't LEAK a rejected create:
@@ -9533,6 +10749,9 @@ export function useRemoteControl(
       }
       requestSent = false
       sessionId.value = msg.session_id
+      if (peerGuard.activeGen > 0) {
+        peerGuard.bindPrimarySession(peerGuard.activeGen, msg.session_id)
+      }
       // FR-130 — the server calls this session resumable (`resume_secs`): it
       // may be held. The request is answered, so nothing is left to replace.
       hold.arm(msg.session_id, holdWindowFor(msg.resume_secs, externalMode || sharedMode))
@@ -9611,6 +10830,7 @@ export function useRemoteControl(
       )
     })
     on('rc:ready', async (msg) => {
+      if (handleStandbyReady(msg)) return
       // (2026-08-05 winhost-a wedge) NEVER drop rc:ready silently: the server
       // is now in Negotiating and sends nothing further, so a dropped Ready
       // used to park the UI in 'awaiting_consent' forever. Stale-session
@@ -9740,6 +10960,7 @@ export function useRemoteControl(
       }
     })
     on('rc:sdp.answer', async (msg) => {
+      if (handleStandbySdpAnswer(msg)) return
       if (!pc) return
       if (!sessionGateAllows(msg.session_id, sessionId.value)) return
       // Accept at most ONE answer per PeerConnection/offer so an overlapping
@@ -9852,6 +11073,7 @@ export function useRemoteControl(
       }
     })
     on('rc:ice', async (msg) => {
+      if (handleStandbyIce(msg)) return
       if (!pc || !msg.candidate) return
       if (!sessionGateAllows(msg.session_id, sessionId.value)) return
       const init = msg.candidate as RTCIceCandidateInit
@@ -9935,6 +11157,7 @@ export function useRemoteControl(
       if (s) onHoldEnd(s)
     })
     on('rc:terminate', (msg) => {
+      if (handleStandbyEndOrError(msg)) return
       // While the ladder timer is pending every terminate refers to a
       // session we already abandoned — ignore.
       if (phase.value === 'reconnecting') return
@@ -10006,6 +11229,7 @@ export function useRemoteControl(
       teardown()
     })
     on('rc:error', (msg) => {
+      if (handleStandbyEndOrError(msg)) return
       // PR-1 rehome: handled BEFORE the reconnecting-guard below. A
       // mid-ladder `agent_on_other_pod` is the live signal that our
       // socket keys to the wrong pod, not stale fallout from an
@@ -10384,19 +11608,34 @@ export function useRemoteControl(
   function notifyFilesChannelClosed(closedCh: RTCDataChannel): void {
     if (notifiedClosedFilesChannels.has(closedCh)) return
     // Ignore late async close events from channels already superseded by a
-    // newer open files channel (teardown already notified the retiring DC).
+    // newer open files channel (teardown/handover already notified the retiring DC).
     if (channels.files && channels.files !== closedCh) return
     notifiedClosedFilesChannels.add(closedCh)
     activeDownloadId = null
     for (const [id, w] of Array.from(pendingResumePromises.entries())) {
+      if (w.channel && w.channel !== closedCh) continue
       clearTimeout(w.timer)
       pendingResumePromises.delete(id)
       w.reject(new Error('files channel closed mid-resume'))
+    }
+    for (const [id, w] of Array.from(pendingProbePromises.entries())) {
+      if (w.channel && w.channel !== closedCh) continue
+      clearTimeout(w.timer)
+      pendingProbePromises.delete(id)
+      w.reject(new Error('files channel closed during probe'))
+    }
+    for (const [reqId, w] of Array.from(pendingDirRequests.entries())) {
+      if (w.channel && w.channel !== closedCh) continue
+      clearTimeout(w.timer)
+      pendingDirRequests.delete(reqId)
+      w.reject(new Error('files channel closed during directory listing'))
     }
     const errMsg = 'files channel closed'
     for (const id of Array.from(filesRegistry.keys())) {
       const entry = filesRegistry.get(id)
       if (!entry || entry.status === 'settled' || entry.status === 'finalizing') continue
+      if (entry.channel && entry.channel !== closedCh) continue
+      entry.channel = undefined
       const rowId = entry.transferRowId || id
       if (entry.kind === 'upload' && supportsResume.value) {
         entry.status = 'pending-resume'
@@ -10482,6 +11721,24 @@ export function useRemoteControl(
   )
 
   function teardown() {
+    abortStandbyHandover(undefined, 'teardown')
+    recoveryLadder.reset()
+    recoveryTier.value = 0
+    peerGuard.reset()
+    activePeerGen.value = 0
+    standbyHandoverActive.value = false
+    standbyRequestTemplate = null
+    activeFilesChannel = null
+    bindFilesChannel = null
+    bindClipboardChannel = null
+    workerDecodeStalled = false
+    lastUserInputSentAtMs = 0
+    lastControlOrCursorInboundMs = 0
+    sessionChunkFraming = false
+    sessionDcFec = false
+    sessionLosslessTiles = false
+    sessionFrameTelemetry = false
+    sessionCursorClip = false
     // FR-130 — whatever ends the session ends its hold, and the session is no
     // longer one to hold.
     endHold('teardown')
@@ -10565,6 +11822,7 @@ export function useRemoteControl(
     mediaWaiting.value = null
     inputReach.value = null
     idleEndsAt.value = null
+    hostCursorClipped.value = false
     dcDecoderCodec.value = null
     remoteLayout.value = null
     localClipboardBridge.value = null
@@ -10883,180 +12141,14 @@ export function useRemoteControl(
       bundlePolicy: 'max-bundle',
     })
     attemptPc = pc
+    const peerGen = peerGuard.setPrimary(null)
+    activePeerGen.value = peerGen
     // e2e hook (FR-61): the live PC, so specs can assert framesDecoded via
     // getStats() instead of settling for currentTime heuristics — the hook
     // remote-session-smoke.spec.ts documents wishing it had.
     ;(window as unknown as Record<string, unknown>).__meshharbor_remote_pc = pc
 
-    pc.ontrack = (ev) => {
-      // Opt-in host audio arrives on its own m=audio section. Route it
-      // to a SEPARATE stream + sink so it never clobbers `remoteStream`
-      // (bound to the <video> element) and never rides through the
-      // muted <video> / DataChannel-canvas video path. The view binds
-      // `remoteAudioStream` to a hidden <audio autoplay> element; if
-      // the browser blocks autoplay-with-sound we flip
-      // `audioAutoplayBlocked` so the view can offer a one-click unmute.
-      // Return early — none of the video/WebCodecs plumbing below
-      // applies to an audio track.
-      if (ev.track.kind === 'audio') {
-        remoteAudioStream.value = new MediaStream([ev.track])
-        // Do NOT flip `hasMedia` on an audio track: restart recovery uses
-        // `hasMedia` to hold the frozen pre-restart frame until replacement
-        // VIDEO actually paints.
-        return
-      }
-      // Replace rather than append. addTrack accumulates across ICE
-      // restarts / renegotiations, leaving dead tracks attached to the
-      // MediaStream; the <video> element would render the wrong one.
-      // Current agent doesn't renegotiate, but if it ever does this
-      // would regress silently — replacement is idempotent for the
-      // single-track case we have today.
-      remoteStream.value = new MediaStream([ev.track])
-      hasMedia.value = true
-      // Try the WebCodecs bypass first when the user opted in AND the
-      // browser supports it. If the canvas hasn't mounted yet (common
-      // — ontrack fires in 'negotiating' while the canvas is gated on
-      // 'connected'), stash the receiver; the watcher on
-      // webcodecsCanvasEl below picks it up as soon as the canvas
-      // mounts.
-      // DC sessions: the video track is a dormant placeholder (frames ride
-      // the data channel into the DC worker — already WebCodecs); skip the
-      // RTP-track transform machinery SILENTLY so its 'webcodecs path
-      // skipped' warnings stop crying wolf. Rare legacy combo (explicit DC
-      // pick vs an old agent that silently falls back to RTP) renders via
-      // <video> — video still plays, only the canvas bypass is skipped.
-      const wantsWebCodecs =
-        sessionDcTransport == null
-        && renderPath.value === 'webcodecs'
-        && webcodecsSupported.value
-        && ev.track.kind === 'video'
-      if (wantsWebCodecs) {
-        // Hint the default receiver path toward low-latency so the
-        // brief window before the transform lands doesn't buffer.
-        try {
-          const receiver = ev.receiver as RTCRtpReceiver & {
-            jitterBufferTarget?: number | null
-            playoutDelayHint?: number | null
-          }
-          receiver.jitterBufferTarget = 0
-          receiver.playoutDelayHint = 0
-        } catch { /* best-effort */ }
-        // Install the transform EAGERLY — canvas is attached later
-        // when it mounts. This gets Chrome's RTP pipeline routing
-        // frames to our worker from the first packet; waiting for
-        // the canvas mount (phase === 'connected') meant the default
-        // decoder locked in first on some Chrome builds and the
-        // transform stopped receiving anything.
-        if (installWebCodecsTransform(ev.receiver)) {
-          return
-        }
-        // Install failed (no RTCRtpScriptTransform, worker throw,
-        // etc.) — fall through to classic <video> path.
-      }
-      // Tell the browser we care about latency, not playback smoothness.
-      // Chromium enforces a soft ~80 ms floor regardless, but asking
-      // for zero still shaves ~30-50 ms off the previous 50 ms setting
-      // because the jitter-buffer overhead is both the floor AND the
-      // requested target. See
-      // https://www.w3.org/TR/webrtc-extensions/#dom-rtcrtpreceiver-jitterbuffertarget
-      try {
-        const receiver = ev.receiver as RTCRtpReceiver & {
-          jitterBufferTarget?: number | null
-          playoutDelayHint?: number | null
-        }
-        receiver.jitterBufferTarget = 0
-        // Firefox + non-standard Chromium hint — belt-and-braces with
-        // jitterBufferTarget. Same intent: "decode + display as fast
-        // as possible; I'd rather see stutter than lag."
-        receiver.playoutDelayHint = 0
-      } catch {
-        // Best-effort — browser will use its own adaptive default.
-      }
-      // contentHint tells the compositor this is motion (not detail),
-      // which switches Chrome's <video> internal smoothing off and
-      // discourages re-buffering on minor frame timing irregularity.
-      try {
-        (ev.track as MediaStreamTrack & { contentHint?: string }).contentHint = 'motion'
-      } catch {
-        /* ignore */
-      }
-    }
-
-    pc.onicecandidate = (ev) => {
-      if (!sessionId.value) return
-      // FR-130 — nothing to trickle to while the session is held: no pod
-      // routes it until the rejoin is answered, and the error a pod would
-      // answer with is no news about this peer.
-      if (hold.holding()) return
-      // Note: null candidate signals end-of-gather — skip it.
-      if (!ev.candidate) return
-      localIceOutbox.onCandidate(sessionId.value, ev.candidate.toJSON())
-    }
-
-    pc.onconnectionstatechange = () => {
-      // Snapshot the state up front: failWith() below nulls `pc` as part
-      // of teardown, so re-reading `pc.connectionState` on the next branch
-      // would throw TypeError.
-      const state = pc?.connectionState
-      if (!state) return
-      if (state === 'connected') {
-        markConnect('pc_connected')
-        phase.value = 'connected'
-        // FR-141 — clear `continuesFromId` once the new peer is connected so it
-        // is never re-sent, while keeping `restartingDevice` visible until the
-        // first frame actually paints (`notePaint` / `hasMedia`) so the viewer
-        // never flashes a blank black stage between ICE connected and first paint.
-        continuesFromId = null
-        continuesUntilMs = 0
-        // FR-130 — a resumable session that goes live while this page's socket
-        // is down is held from here: its return asks for it back.
-        if (ws.status !== 'connected') hold.socketDown()
-        // FR-93 P5j — a session that connects is a computer that woke.
-        if (isKeptSleepNotice(mediaWaiting.value, Date.now())) mediaWaiting.value = null
-        // Stand down the pending retry timer, but KEEP the attempt counters:
-        // reaching `connected` is not proof the session works. A pair with no
-        // usable ICE candidate connects every time and then sits in dead air
-        // until the media watchdog kills it, so resetting here made the ladder
-        // restart at 250 ms forever (winhost-a: 388 sessions/24 h). The media
-        // watchdog clears both counters the moment a frame actually arrives,
-        // which still gives a long-lived session that drops at hour 5 its
-        // 250 ms first retry — that session had media.
-        cancelReconnect({ keepAttempts: true })
-        // A recovered ICE flap lands back here — stand down the
-        // sustained-'disconnected' fuse and the negotiation timeout,
-        // and start watching media progress.
-        clearPcDisconnectedTimer()
-        clearSignalingTimeout()
-        startMediaWatchdog()
-      } else if (state === 'disconnected') {
-        // Transient ICE flaps recover on their own within ~1-2 s; a
-        // host that jumped onto a VPN never does. Arm a one-shot
-        // fuse instead of ignoring the state outright (the pre-S3
-        // behaviour, which left the viewer frozen at "connected"
-        // until the much slower media watchdog / agent timeout).
-        if (pcDisconnectedTimer === null) {
-          pcDisconnectedTimer = setTimeout(() => {
-            pcDisconnectedTimer = null
-            if (pc?.connectionState === 'disconnected') {
-              console.warn('[rc] peer sat in \'disconnected\' past grace — re-creating session')
-              scheduleReconnect()
-            }
-          }, RC_PC_DISCONNECTED_GRACE_MS)
-        }
-      } else if (state === 'failed') {
-        // M3 hand-off / desktop transition / network blip. Replace
-        // the previous immediate-failWith with the auto-reconnect
-        // ladder so the operator doesn't have to F5 + reconnect
-        // every time the host briefly goes dark.
-        scheduleReconnect()
-      } else if (state === 'closed' && phase.value !== 'error' && phase.value !== 'closed' && phase.value !== 'reconnecting') {
-        // Clean up the data channels + stream too; otherwise they leak
-        // when the PC closes without a prior disconnect() (e.g. the
-        // server-side session terminates first).
-        phase.value = 'closed'
-        teardown()
-      }
-    }
+    attachPrimaryPcListeners(pc, peerGen)
 
     // Declare we want to *receive* video from the agent. Without this line
     // the offer has no m=video section, so the agent's answer can't include
@@ -11102,45 +12194,36 @@ export function useRemoteControl(
     // explicit binaryType some browsers deliver Blobs (the files DC
     // defends both, the video DCs pin arraybuffer — same here).
     channels.clipboard.binaryType = 'arraybuffer'
-    channels.clipboard.onopen = () => {
-      if (clipboardAutoSyncEnabled.value) {
-        // v2.2 — probe the local bridge FIRST (it decides whether we
-        // ask the remote for native events), then subscribe + start
-        // the local→remote triggers. The probe is a ~1.5 s loopback
-        // fetch; subscribing after it means the `native` event opt-in
-        // reflects real availability. Re-fires on the fresh DC after a
-        // reconnect.
-        void probeLocalClipboardBridge().finally(() => {
-          if (channels.clipboard?.readyState !== 'open') return
-          sendClipboardSubscription(true)
-          startClipboardSyncTriggers()
-          void syncLocalClipboardToRemote('connect')
-        })
+    let sharedClipboardOnMessage: ((ev: MessageEvent) => void) | null = null
+    bindClipboardChannel = (clipCh: RTCDataChannel) => {
+      clipCh.onopen = () => {
+        if (channels.clipboard !== clipCh) return
+        if (clipboardAutoSyncEnabled.value) {
+          void probeLocalClipboardBridge().finally(() => {
+            if (channels.clipboard !== clipCh || clipCh.readyState !== 'open') return
+            sendClipboardSubscription(true)
+            startClipboardSyncTriggers()
+            void syncLocalClipboardToRemote('connect')
+          })
+        }
       }
+      clipCh.onclose = () => {
+        if (channels.clipboard !== clipCh) return
+        stopClipboardSyncTriggers()
+      }
+      clipCh.onmessage = (ev) => sharedClipboardOnMessage?.(ev)
     }
-    channels.clipboard.onclose = () => {
-      stopClipboardSyncTriggers()
-    }
+    bindClipboardChannel(channels.clipboard)
     channels.files = pc.createDataChannel('files', { ordered: true })
     channels.files.binaryType = 'arraybuffer'
     // FR-85 P3c — NOT the `record` channel: no grant has been seen yet (the
     // session request goes out below). `rc:session.created` opens it
     // (`openRecordChannel`).
 
-    // Persistent listener on the `files` DC. Demuxes every control
-    // message by id and dispatches to the registry entry that owns
-    // the transfer. Single attach point: replaces the per-call
-    // addEventListener pattern from 0.2.x. See `filesRegistry` doc
-    // comment for the lifecycle contract.
-    //
-    // String frames are JSON control messages (files:offer, eof,
-    // complete, error, progress, accepted, dir-list, dir-error).
-    // Binary frames are download chunks routed to the
-    // `activeDownloadId`'s registry entry per the demux contract
-    // (one active outgoing transfer at a time).
-    const filesCh = channels.files
-    channels.files.onmessage = (ev) => {
-      if (channels.files !== filesCh) return
+    // Persistent listener on the `files` DC.
+    activeFilesChannel = channels.files
+    const onFilesMessage = (ev: MessageEvent) => {
+      if (channels.files !== activeFilesChannel) return
       if (typeof ev.data !== 'string') {
         // Binary frame — route to the active download's writable
         // or Blob accumulator. If no active download, drop (would
@@ -11601,9 +12684,18 @@ export function useRemoteControl(
           })
       }
     }
-    channels.files.onclose = () => {
-      notifyFilesChannelClosed(filesCh)
+    bindFilesChannel = (fCh: RTCDataChannel) => {
+      fCh.onmessage = (ev) => {
+        if (channels.files !== fCh || activeFilesChannel !== fCh) return
+        onFilesMessage(ev)
+      }
+      fCh.onclose = () => {
+        if (activeFilesChannel === fCh) {
+          notifyFilesChannelClosed(fCh)
+        }
+      }
     }
+    bindFilesChannel(channels.files)
 
     // Subscribe to the clipboard DC. Agent -> browser messages are
     // `clipboard:content` (single-envelope reply to a read),
@@ -11663,7 +12755,7 @@ export function useRemoteControl(
       }
       applyRemoteClipboard(content)
     }
-    channels.clipboard.onmessage = (ev) => {
+    sharedClipboardOnMessage = (ev) => {
       if (typeof ev.data !== 'string') {
         // v2 — binary frame for the announced inbound rich stream.
         if (!inboundClipRich) return
@@ -11914,329 +13006,23 @@ export function useRemoteControl(
       }
     }
 
-    // Subscribe to the cursor DC. The agent pumps `cursor:pos` /
-    // `cursor:shape` / `cursor:hide` at ~30 Hz; decode shape bitmaps
-    // eagerly so the paint loop is a zero-copy `drawImage`.
-    // FR-109 P3 — a new cursor channel knows nothing yet about a hidden cursor,
-    // nor whether this host's tracker sees a pointer at all.
-    hostCursorHidden.value = false
-    hostCursorTracked = false
-    channels.cursor.onmessage = (ev) => {
-      if (typeof ev.data !== 'string') return
-      let msg: { t?: string } & Record<string, unknown>
-      try {
-        msg = JSON.parse(ev.data)
-      } catch {
-        return
-      }
-      if (msg.t === 'cursor:pos') {
-        const id = Number(msg.id)
-        const x = Number(msg.x)
-        const y = Number(msg.y)
-        if (Number.isFinite(id) && Number.isFinite(x) && Number.isFinite(y)) {
-          cursor.value = { ...cursor.value, pos: { id, x, y } }
-        }
-        hostCursorTracked = true
-        onHostCursorShown()
-      } else if (msg.t === 'cursor:peer') {
-        // P6 — another session's pointer (ghost cursor), name-tagged,
-        // normalized 0..1 per monitor, throttled agent-side to ~30 Hz.
-        const sid = typeof msg.sid === 'string' ? msg.sid : ''
-        const x = Number(msg.x)
-        const y = Number(msg.y)
-        if (sid && Number.isFinite(x) && Number.isFinite(y)) {
-          peerCursors.value = {
-            ...peerCursors.value,
-            [sid]: {
-              name: typeof msg.name === 'string' ? msg.name : '',
-              x,
-              y,
-              mon: Number.isFinite(Number(msg.mon)) ? Number(msg.mon) : 0,
-              ts: Date.now(),
-            },
-          }
-        }
-      } else if (msg.t === 'cursor:shape') {
-        hostCursorTracked = true
-        void applyCursorShape(msg)
-      } else if (msg.t === 'cursor:hide') {
-        cursor.value = { ...cursor.value, pos: null }
-        hostCursorHidden.value = true
-      }
-    }
+    attachCursorChannelHandlers(channels.cursor, peerGen)
 
     installRcHandlers()
 
-    // Flag the first open so the input pump can start queuing. FR-16 L4:
-    // the bench probe rides this channel, so it starts and stops with it.
+    const primaryInputCh = channels.input
     channels.input.onopen = () => {
+      if (!peerGuard.acceptsGeneration(peerGen) || channels.input !== primaryInputCh) return
       inputChannelOpen.value = true
       startBench()
     }
     channels.input.onclose = () => {
+      if (!peerGuard.acceptsGeneration(peerGen) || channels.input !== primaryInputCh) return
       inputChannelOpen.value = false
       stopBench()
     }
 
-    // Re-send the restored quality preference as soon as the control
-    // channel opens — otherwise the agent would stay at its default
-    // after a page reload that had set a non-default preference.
-    channels.control.onopen = () => {
-      markConnect('dc_open')
-      sendQualityPreference()
-      sendResolutionPreference()
-      // #2638 - the display-match request the session made before this
-      // channel opened (the per-connect re-send of the stored preference).
-      const dm = heldDisplayMatch.take()
-      if (dm) sendDisplayMatch(dm.value)
-      // rc.199 — re-emit the stored Priority dial so a reloaded session
-      // restores the operator's sharpness/smoothness choice without a click.
-      sendPriorityPreference()
-      // FR-119 P1 — re-ask for the stored frame rate (agents with fps-high only).
-      sendFrameRatePreference()
-    }
-    // The control DC closing while the session still reports
-    // 'connected' means the transport died under us (SCTP teardown
-    // races pc.connectionState by seconds in Chrome). Every other
-    // exit path — disconnect(), failWith(), scheduleReconnect() —
-    // moves `phase` off 'connected' BEFORE teardown closes the
-    // channels, so this only fires on genuine mid-session death.
-    channels.control.onclose = () => {
-      if (phase.value === 'connected') {
-        console.warn('[rc] control channel closed mid-session — re-creating session')
-        scheduleReconnect()
-      }
-    }
-    // Agent → browser control messages. Recognised:
-    //   - `rc:host_locked` (boolean) — the agent flips this on/off
-    //     as `lock_state.rs` observes desktop transitions (0.2.3+).
-    //   - `rc:desktop_changed` (string name) — the SYSTEM-context
-    //     worker emits this after every `try_change_desktop`
-    //     Switched, so the viewer shows e.g. "On Winlogon" while
-    //     the operator drives the lock screen (0.3.0+).
-    // Other variants (rc:dpi-change, rc:cursor-shape) layer on the
-    // same parse-by-`t` switch. Unknown `t` values are dropped
-    // silently; older agents emitted nothing here, so backward-
-    // compat is automatic.
-    // FR-130 — the peer this channel belongs to: an `rc:ended` it says late
-    // must not end the session a redial opened since.
-    const controlPc = pc
-    channels.control.onmessage = (ev) => {
-      // rc.23 hotfix — trace every inbound control envelope to the
-      // browser console so the field can see, via DevTools, exactly
-      // which messages the agent is sending. Helps diagnose
-      // "rc:logs-fetch.reply never arrived" reports without requiring
-      // an agent log fetch (which itself depends on the round-trip
-      // working). Truncated to first 200 chars so a huge logs
-      // payload doesn't blow up the console.
-      //
-      // Uses `console.log` (not debug) intentionally — Chrome
-      // DevTools' default level filter hides `debug` and the field
-      // report 2026-05-13 was "no console logs at all" because of
-      // that filter, not because the messages were absent.
-      if (typeof ev.data === 'string') {
-        // eslint-disable-next-line no-console
-        console.log(
-          '[rc:control] inbound:',
-          ev.data.length > 200 ? ev.data.slice(0, 200) + '…' : ev.data
-        )
-        try {
-          const raw = JSON.parse(ev.data) as { t?: string; child_id?: string }
-          if (raw?.t === 'rc:file.child.register.ack') {
-            if (pendingChildRegister) {
-              clearTimeout(pendingChildRegister.timer)
-              const r = pendingChildRegister
-              pendingChildRegister = null
-              fileChildRegistered = true
-              r.resolve()
-            }
-            return
-          }
-          if (raw?.t === 'rc:file.child.prepare.ack' && typeof raw.child_id === 'string') {
-            const w = pendingChildPrepare.get(raw.child_id)
-            if (w) {
-              clearTimeout(w.timer)
-              pendingChildPrepare.delete(raw.child_id)
-              w.resolve()
-            }
-            return
-          }
-        } catch {
-          /* fall through to parseControlInbound */
-        }
-      }
-      const parsed = parseControlInbound(ev.data)
-      if (parsed?.kind === 'host_locked') {
-        hostLocked.value = parsed.locked
-        hostLockedInput.value = parsed.input
-      } else if (parsed?.kind === 'desktop_note') {
-        desktopNote.value = { code: parsed.code, text: parsed.text }
-        console.warn('[rc] host desktop:', parsed.code, parsed.text)
-      } else if (parsed?.kind === 'keep_busy') {
-        keepBusy.value = parsed.state
-      } else if (parsed?.kind === 'display_match') {
-        displayMatchState.value = parsed.state
-      } else if (parsed?.kind === 'clock_echo') {
-        // FR-1 P7 — clock probe round trip complete; fold the sample.
-        handleClockEcho(parsed.t0, parsed.agentUs)
-      } else if (parsed?.kind === 'desktop_changed') {
-        currentDesktop.value = parsed.name
-      } else if (parsed?.kind === 'layout') {
-        // rc.227 — keyboard-layout snapshot; drives the toolbar chip
-        // + the Settings picker. Old agents never send it → the ref
-        // stays null and the UI self-hides.
-        remoteLayout.value = {
-          activeHkl: parsed.activeHkl,
-          activeTag: parsed.activeTag,
-          installed: parsed.installed,
-        }
-      } else if (parsed?.kind === 'video_info') {
-        // rc.87 — the agent told us its real encoder. Drives the
-        // honest stats badge (replaces the hardcoded "VP9 4:4:4 SW").
-        videoInfo.value = parsed.info
-        console.info('[rc] video-info', parsed.info)
-        const swFps = parsed.info.sw_sustain_fps
-        if (
-          typeof swFps === 'number'
-          && swFps < SW_SUSTAIN_PICK_FLOOR_FPS
-          && liveVp9SwSustainFps === undefined
-        ) {
-          liveVp9SwSustainFps = swFps
-          // Only an AUTOMATIC software-VP9 pick moves; an explicit one is the
-          // operator's, and a hardware VP9 cell is not what was measured.
-          if (videoTransport.value === 'auto'
-            && sessionDcTransport === 'data-channel-vp9-444'
-            && parsed.info.encoder === 'libvpx'
-            && lastConnectArgs) {
-            console.warn(`[rc] this host's software VP9 delivers ${swFps} fps even at its smallest size - reconnecting on H.264`)
-            notice.value = `This device's processor cannot keep up with VP9 (${swFps} fps measured) - switching to H.264...`
-            scheduleReconnect()
-          }
-        }
-      } else if (parsed?.kind === 'media_unavailable') {
-        // FR-80 — the host cannot capture. Surfaced on the canvas, because
-        // the alternative the operator had was a black rectangle and a
-        // stall that names nothing.
-        mediaUnavailable.value = parsed.reason
-        // FR-93 P2d-2 — a wait that ended without an answer ends here: this
-        // message says why, and replaces the "waiting" notice on the canvas.
-        mediaWaiting.value = null
-        console.warn(
-          `[rc] the host cannot capture its screen (${parsed.reason.code}) — ${parsed.reason.hint}`,
-          parsed.reason.detail,
-        )
-        // FR-93 — this arrived over the control channel, so the path to the
-        // device works: earlier frameless attempts were not a network
-        // problem, and a notice saying they were must not sit over the reason.
-        deadAirStreak.value = 0
-        reconnectAttempt.value = 0
-        notice.value = null
-      } else if (parsed?.kind === 'audio_unavailable') {
-        // FR-97 P3c-1 — the host sends no sound this session, and says why.
-        // The view puts it on the audio control and says it once.
-        audioUnavailable.value = parsed.reason
-        console.warn(
-          `[rc] the host sends no sound (${parsed.reason.code}) — ${parsed.reason.hint}`,
-          parsed.reason.detail,
-        )
-      } else if (parsed?.kind === 'media_waiting') {
-        // FR-93 P2d-2 — the host is asking the person at its screen to share
-        // it. The deadline is set HERE, on this browser's clock.
-        mediaWaiting.value = {
-          for: parsed.for,
-          deadlineMs: Date.now() + parsed.waitsMs,
-          hint: parsed.hint,
-        }
-        mediaWaitingSinceMs = Date.now()
-        console.info(
-          `[rc] the host is waiting for the person at the screen (${parsed.for}), up to ${Math.round(parsed.waitsMs / 1000)} s`,
-        )
-        // Like FR-80's notice, this came over the control channel, so the
-        // path to the device works: earlier frameless attempts were not a
-        // network problem.
-        deadAirStreak.value = 0
-        reconnectAttempt.value = 0
-        notice.value = null
-      } else if (parsed?.kind === 'ended') {
-        // FR-130 / FR-141 — the session ended while the server could not tell this
-        // page, and the device said so peer to peer, on this peer's channel.
-        onDeviceEnded(parsed.reason, parsed.limit, controlPc, parsed.etaMs, parsed.toVersion)
-      } else if (parsed?.kind === 'idle') {
-        // FR-101 P4b-2b — the device's idle limit: a countdown on this
-        // browser's clock, or its withdrawal (there was activity).
-        idleEndsAt.value = parsed.endsInMs === null ? null : Date.now() + parsed.endsInMs
-      } else if (parsed?.kind === 'input_reach') {
-        // FR-93 P1 — the mouse and keyboard will not reach the whole desktop.
-        // Said on screen, because the alternative was input that went nowhere
-        // with nothing anywhere saying so.
-        inputReach.value = parsed.reach
-        console.warn(`[rc] input reaches ${parsed.reach.reach} of this desktop — ${parsed.reach.reason}`)
-      } else if (parsed?.kind === 'control_state') {
-        // P6 - arbiter state: participants rail + exclusive floor. Prune
-        // ghost cursors of sessions that left.
-        controlState.value = parsed.state
-        const live = new Set(parsed.state.participants.map((p) => p.session))
-        const next: Record<string, PeerCursor> = {}
-        for (const [sid, pc] of Object.entries(peerCursors.value)) {
-          if (live.has(sid)) next[sid] = pc
-        }
-        peerCursors.value = next
-      } else if (parsed?.kind === 'logs_fetch_reply') {
-        agentLogs.value = parsed.reply
-        agentLogsLoading.value = false
-        const resolve = pendingLogsResolver
-        pendingLogsResolver = null
-        if (resolve) resolve(parsed.reply)
-      } else if (parsed?.kind === 'logs_fetch_start') {
-        // rc.24 streamed reply: collect into the accumulator until
-        // the matching `end` envelope arrives. `path` + `truncated`
-        // are carried on `start`; lines accumulate from chunks.
-        streamingLogsAcc = {
-          ok: true,
-          path: parsed.path,
-          lines: [],
-          truncated: parsed.truncated,
-        }
-      } else if (parsed?.kind === 'logs_fetch_chunk') {
-        if (streamingLogsAcc && streamingLogsAcc.lines) {
-          streamingLogsAcc.lines.push(...parsed.lines)
-        }
-      } else if (parsed?.kind === 'logs_fetch_end') {
-        const reply = streamingLogsAcc ?? { ok: false, error: 'no start envelope' }
-        streamingLogsAcc = null
-        agentLogs.value = reply
-        agentLogsLoading.value = false
-        const resolve = pendingLogsResolver
-        pendingLogsResolver = null
-        if (resolve) resolve(reply)
-      } else if (parsed?.kind === 'apps_list_reply') {
-        // Update the reactive refs even when the agent didn't echo the id
-        // (id-null tolerance, like the streamed logs path); only the
-        // promise resolution is skipped in that case.
-        appsLoading.value = false
-        appsSupported.value = parsed.reply.supported
-        appsCoverage.value = parsed.reply.coverage ?? null
-        if (parsed.reply.ok) {
-          remoteWindows.value = parsed.reply.windows
-          launchableApps.value = parsed.reply.launchable
-          // FR-56 AC10 — `supported: false` is a REFUSAL, not a quiet desktop.
-          // Until this the arm cleared the error here and the dialog read
-          // "No windows reported" — the calm reading — for every host with no
-          // desktop to manage. The agent now says why; an agent that does not
-          // is named as such rather than papered over.
-          appsError.value = parsed.reply.supported
-            ? null
-            : (parsed.reply.unavailable?.reason ?? APPS_UNAVAILABLE_NO_REASON)
-        } else {
-          appsError.value = parsed.reply.error ?? 'apps list failed'
-        }
-        if (parsed.id) settleAppsRequest(parsed.id)?.resolve(parsed.reply)
-      } else if (parsed?.kind === 'apps_focus_reply') {
-        if (parsed.id) settleAppsRequest(parsed.id)?.resolve(parsed.reply)
-      } else if (parsed?.kind === 'apps_launch_reply') {
-        if (parsed.id) settleAppsRequest(parsed.id)?.resolve(parsed.reply)
-      }
-    }
+    attachControlChannelHandlers(channels.control, pc, peerGen)
 
     // Begin polling getStats() on a 500 ms cadence so the UI can show
     // live bitrate/fps/codec. Runs unconditionally while `pc` exists;
@@ -12554,9 +13340,18 @@ export function useRemoteControl(
     // Resolved HERE, immediately before the worker starts, because the
     // `init-canvas` below carries it — the parse side must not be armed
     // ahead of the request side.
+    const agentVideoCaps = agent?.value?.capabilities?.video ?? []
+    const agentInputCaps = agent?.value?.capabilities?.input ?? []
     sessionChunkFraming =
       preferredTransport !== null
-      && (agent?.value?.capabilities?.video ?? []).includes('chunk-framing')
+      && agentVideoCaps.includes('chunk-framing')
+    sessionDcFec =
+      sessionChunkFraming && agentVideoCaps.includes('dc-fec')
+    sessionLosslessTiles =
+      preferredTransport !== null && agentVideoCaps.includes('lossless-tiles')
+    sessionFrameTelemetry =
+      preferredTransport !== null && agentVideoCaps.includes('frame-telemetry')
+    sessionCursorClip = agentInputCaps.includes('cursor-clip')
     // FR-16 L4 — the same rule for the bench probe: on only when the agent
     // will answer it, decided before any worker is told.
     sessionBenchMode = benchSessionMode(storedBenchMode(), agent?.value?.capabilities?.video)
@@ -12601,6 +13396,35 @@ export function useRemoteControl(
       failedDcTransports.add(preferredTransport)
       preferredTransport = null
       sessionChunkFraming = false
+      sessionDcFec = false
+      sessionLosslessTiles = false
+      sessionFrameTelemetry = false
+    }
+    const browserExtensionCaps: string[] = ['ext:cursor-clip']
+    if (preferredTransport !== null) {
+      browserExtensionCaps.push('ext:dc-fec', 'ext:frame-telemetry')
+      if (typeof DecompressionStream === 'function') {
+        browserExtensionCaps.push('ext:lossless-tiles')
+      }
+    }
+    for (const extCap of browserExtensionCaps) {
+      if (!browserCaps.includes(extCap)) browserCaps.push(extCap)
+    }
+    standbyRequestTemplate = {
+      agentId,
+      permissions: silentMonitor
+        ? 'VIEW|INPUT'
+        : sharedMode
+          ? permissions
+          : withPrivacyAsked(permissions, agent?.value?.id === agentId ? agent.value.capabilities : undefined),
+      browserCaps: [...browserCaps],
+      preferredTransport,
+      chromaOverride,
+      hevcRextPick,
+      h264_444Pick,
+      h264DcCodec,
+      silentMonitor,
+      audioEnabled: sharedMode ? false : audioEnabled.value,
     }
 
     // Kick off the rc:* handshake. browser_caps lets the agent pick
@@ -13200,7 +14024,7 @@ export function useRemoteControl(
       if (shouldAutoEnterRelative({
         allowed: relativeMouseAllowed.value,
         autoOff: relativeAutoOff,
-        cursorHidden: hostCursorHidden.value,
+        cursorHidden: hostCursorHidden.value || hostCursorClipped.value,
         cursorTracked: hostCursorTracked,
         hostLocked: hostLocked.value,
         suppressed: relativeAutoSuppressed,
@@ -14090,7 +14914,7 @@ export function useRemoteControl(
         // cursor shows again, or a hidden cursor would trap them.
         if (relativeMouseAuto.value) {
           relativeMouseAuto.value = false
-          if (hostCursorHidden.value) relativeAutoSuppressed = true
+          if (hostCursorHidden.value || hostCursorClipped.value) relativeAutoSuppressed = true
         }
       }
       relativeMouse.value = locked
@@ -14391,6 +15215,7 @@ export function useRemoteControl(
     startOffset: number,
     wireId: string,
     rowId: string,
+    expectedCh: RTCDataChannel,
     fileSha256?: string,
     onEndSent?: () => void,
   ): Promise<void> {
@@ -14403,11 +15228,11 @@ export function useRemoteControl(
     while (offset < file.size) {
       if (isCancelled()) return
       const ch = channels.files
-      if (!ch || ch.readyState !== 'open') {
+      if (!ch || ch !== expectedCh || ch.readyState !== 'open') {
         throw makeChannelClosedError(file, offset)
       }
       while (ch.bufferedAmount > 4 * 1024 * 1024) {
-        if (ch.readyState !== 'open') {
+        if (channels.files !== expectedCh || ch.readyState !== 'open') {
           throw makeChannelClosedError(file, offset)
         }
         if (isCancelled()) return
@@ -14417,7 +15242,7 @@ export function useRemoteControl(
       const slice = file.slice(offset, end)
       const buf = await slice.arrayBuffer()
       const ch2 = channels.files
-      if (!ch2 || ch2.readyState !== 'open') {
+      if (!ch2 || ch2 !== expectedCh || ch2.readyState !== 'open') {
         throw makeChannelClosedError(file, offset)
       }
       if (isCancelled()) return
@@ -14431,7 +15256,7 @@ export function useRemoteControl(
     }
     if (isCancelled()) return
     const ch = channels.files
-    if (!ch || ch.readyState !== 'open') {
+    if (!ch || ch !== expectedCh || ch.readyState !== 'open') {
       throw makeChannelClosedError(file, offset)
     }
     try {
@@ -14683,12 +15508,13 @@ export function useRemoteControl(
             rejectResume(new Error('files:resumed timeout'))
           }, 30_000)
           pendingResumePromises.set(activeWireId, {
+            channel: ch,
             resolve: resolveResume,
             reject: rejectResume,
             timer,
           })
           try {
-            if (ch.readyState !== 'open') {
+            if (channels.files !== ch || ch.readyState !== 'open') {
               throw makeChannelClosedError(file, offset)
             }
             const msg: Record<string, unknown> = { t: 'files:resume', id: activeWireId, offset }
@@ -14729,9 +15555,14 @@ export function useRemoteControl(
       let endSent = false
       let fileSha256: string | undefined
 
-      const waitPostEndAckOrDrop = (): Promise<void> => {
+      const waitPostEndAckOrDrop = (expectedCh: RTCDataChannel): Promise<void> => {
         if (entry.status === 'settled') return Promise.resolve()
-        if (entry.status === 'pending-resume' || !channels.files || channels.files.readyState !== 'open') {
+        if (
+          entry.status === 'pending-resume'
+          || !channels.files
+          || channels.files !== expectedCh
+          || expectedCh.readyState !== 'open'
+        ) {
           return Promise.reject(makeChannelClosedError(file, entry.bytesAcked))
         }
         return new Promise<void>((res, rej) => {
@@ -14770,13 +15601,14 @@ export function useRemoteControl(
         }
 
         let startOffset = 0
-        const ch = channels.files
-        if (!ch || ch.readyState !== 'open') {
+        const attemptCh = channels.files
+        if (!attemptCh || attemptCh.readyState !== 'open') {
           throw makeChannelClosedError(file, entry.bytesAcked)
         }
+        entry.channel = attemptCh
 
         if (needsFreshBegin) {
-          if (!sendBegin(ch, wireId)) return
+          if (!sendBegin(attemptCh, wireId)) return
           needsFreshBegin = false
           entry.status = 'pending'
           patchTransfer(rowId, { status: 'running', bytes: 0, error: undefined })
@@ -14798,7 +15630,7 @@ export function useRemoteControl(
             throw makeChannelClosedError(file, entry.bytesAcked)
           }
           const chResume = channels.files
-          if (!chResume || chResume.readyState !== 'open') {
+          if (!chResume || chResume !== attemptCh || chResume.readyState !== 'open') {
             throw makeChannelClosedError(file, entry.bytesAcked)
           }
           let reply: ResumeReply
@@ -14822,7 +15654,7 @@ export function useRemoteControl(
               )
             }
             const liveCh = channels.files
-            if (!liveCh || liveCh.readyState !== 'open') {
+            if (!liveCh || liveCh !== attemptCh || liveCh.readyState !== 'open') {
               throw makeChannelClosedError(file, entry.bytesAcked)
             }
             // Agent rejected resume (e.g. restarted & partial missing) — fall
@@ -14844,12 +15676,12 @@ export function useRemoteControl(
               localFail(new Error('disconnected or switched remote session'))
               return
             }
-            if ((entry.status as string) !== 'pending') {
+            if ((entry.status as string) !== 'pending' || channels.files !== attemptCh) {
               throw makeChannelClosedError(file, entry.bytesAcked)
             }
             if (localPrefixSha !== reply.prefixSha256.toLowerCase()) {
               const liveCh = channels.files
-              if (!liveCh || liveCh.readyState !== 'open') {
+              if (!liveCh || liveCh !== attemptCh || liveCh.readyState !== 'open') {
                 throw makeChannelClosedError(file, entry.bytesAcked)
               }
               // Corrupt on-disk partial detected — cancel and cleanly restart from 0.
@@ -14867,12 +15699,12 @@ export function useRemoteControl(
           entry.bytesAcked = startOffset
           patchTransfer(rowId, { status: 'running', bytes: startOffset, error: undefined })
         }
-        await innerPump(file, startOffset, wireId, rowId, fileSha256, () => {
+        await innerPump(file, startOffset, wireId, rowId, attemptCh, fileSha256, () => {
           endSent = true
         })
         // Stay alive until files:complete settles the entry OR the DC drops
         // between files:end and files:complete (fixes hung upload promise).
-        await waitPostEndAckOrDrop()
+        await waitPostEndAckOrDrop(attemptCh)
       }
 
       const runResumable = async (): Promise<void> => {
@@ -15131,7 +15963,7 @@ export function useRemoteControl(
         pendingProbePromises.delete(probeId)
         reject(new Error('file size probe timed out'))
       }, 15_000)
-      pendingProbePromises.set(probeId, { resolve, reject, timer })
+      pendingProbePromises.set(probeId, { channel: ch, resolve, reject, timer })
       try {
         ch.send(JSON.stringify({ t: 'files:get', id: probeId, path, offset: 0, length: 0 }))
       } catch (e) {
@@ -15919,60 +16751,68 @@ export function useRemoteControl(
             } else {
               entry.requestedOffset = 0
             }
-            // Arm event waiter BEFORE ch.send() so synchronous or fast microtask
-            // replies (e.g. immediate files:error etag mismatch or DC drop) can
-            // never fire before wakeEvent is registered.
-            const evPromise = new Promise<{ kind: 'settled' | 'dc-closed' | 'etag-mismatch'; msg?: string }>(
-              (res) => {
-                if (isDownloadSettled() || (entry.status as string) === 'finalizing') {
-                  res({ kind: 'settled' })
-                  return
-                }
-                wakeEvent = (kind, msg) => {
-                  if (isDownloadSettled() || (entry.status as string) === 'finalizing') res({ kind: 'settled' })
-                  else res({ kind, msg })
-                }
-              },
-            )
-            let sendFailed = false
-            try {
-              ch.send(JSON.stringify(req))
-            } catch (e) {
-              sendFailed = true
-              wakeEvent = null
+            if (channels.files !== ch || ch.readyState !== 'open') {
               if (!supportsResume.value) {
-                failDownload(e instanceof Error ? e : new Error(String(e)))
+                failDownload(new Error('files channel closed'))
                 return
               }
-            }
-            if (!sendFailed) {
-              const ev = await evPromise
-              if (ev.kind === 'settled' || isDownloadSettled() || (entry.status as string) === 'finalizing') return
-              if (ev.kind === 'etag-mismatch') {
-                if (/another outgoing transfer is already active/i.test(ev.msg ?? '')) {
-                  alreadyActiveRetries += 1
-                  if (alreadyActiveRetries > 20) {
-                    failDownload(new Error(ev.msg ?? 'another outgoing transfer is already active'))
+            } else {
+              entry.channel = ch
+              // Arm event waiter BEFORE ch.send() so synchronous or fast microtask
+              // replies (e.g. immediate files:error etag mismatch or DC drop) can
+              // never fire before wakeEvent is registered.
+              const evPromise = new Promise<{ kind: 'settled' | 'dc-closed' | 'etag-mismatch'; msg?: string }>(
+                (res) => {
+                  if (isDownloadSettled() || (entry.status as string) === 'finalizing') {
+                    res({ kind: 'settled' })
                     return
                   }
-                  // Previous cancelled pump is releasing its outgoing slot on the
-                  // agent — wait briefly and retry without losing progress.
-                  await new Promise((r) => setTimeout(r, 100))
-                  if (isDownloadSettled() || (entry.status as string) === 'finalizing') return
+                  wakeEvent = (kind, msg) => {
+                    if (isDownloadSettled() || (entry.status as string) === 'finalizing') res({ kind: 'settled' })
+                    else res({ kind, msg })
+                  }
+                },
+              )
+              let sendFailed = false
+              try {
+                ch.send(JSON.stringify(req))
+              } catch (e) {
+                sendFailed = true
+                wakeEvent = null
+                if (!supportsResume.value) {
+                  failDownload(e instanceof Error ? e : new Error(String(e)))
+                  return
+                }
+              }
+              if (!sendFailed) {
+                const ev = await evPromise
+                if (ev.kind === 'settled' || isDownloadSettled() || (entry.status as string) === 'finalizing') return
+                if (ev.kind === 'etag-mismatch') {
+                  if (/another outgoing transfer is already active/i.test(ev.msg ?? '')) {
+                    alreadyActiveRetries += 1
+                    if (alreadyActiveRetries > 20) {
+                      failDownload(new Error(ev.msg ?? 'another outgoing transfer is already active'))
+                      return
+                    }
+                    // Previous cancelled pump is releasing its outgoing slot on the
+                    // agent — wait briefly and retry without losing progress.
+                    await new Promise((r) => setTimeout(r, 100))
+                    if (isDownloadSettled() || (entry.status as string) === 'finalizing') return
+                    rebindWireId()
+                    attempt += 1
+                    continue
+                  }
+                  alreadyActiveRetries = 0
+                  // Remote file changed on disk mid-download — cleanly restart from byte 0.
+                  await resetSinkToZero()
                   rebindWireId()
                   attempt += 1
                   continue
                 }
-                alreadyActiveRetries = 0
-                // Remote file changed on disk mid-download — cleanly restart from byte 0.
-                await resetSinkToZero()
-                rebindWireId()
-                attempt += 1
-                continue
-              }
-              if (!supportsResume.value) {
-                failDownload(new Error('files channel closed'))
-                return
+                if (!supportsResume.value) {
+                  failDownload(new Error('files channel closed'))
+                  return
+                }
               }
             }
           }
@@ -16203,6 +17043,7 @@ export function useRemoteControl(
                   writeError: null,
                   pendingWriteBytes: 0,
                   transferRowId: id,
+                  channel: fch,
                   skipFinalize: true,
                   onEtagMismatch: () => finish(new Error('etag mismatch')),
                   onDcClosed: () => finish(new Error('files channel closed during window')),
@@ -16212,6 +17053,9 @@ export function useRemoteControl(
                 // Do NOT bind `activeDownloadId` before `files:offer` arrives
                 // so any stray binary frames from an older transfer cannot land here.
                 try {
+                  if (channels.files !== fch || fch.readyState !== 'open') {
+                    throw new Error('files channel closed before window send')
+                  }
                   fch.send(
                     JSON.stringify({
                       t: 'files:get',
@@ -17085,35 +17929,43 @@ export function useRemoteControl(
               await writable!.truncate!(0)
               await writable!.seek!(0)
             }
-            entry.status = 'pending'
-            // Arm DC-close waiter BEFORE sending so synchronous replies/closes cannot race.
-            const dcClosedPromise = canRestartStream
-              ? new Promise<void>((res) => {
-                  if (isFolderSettled() || (entry.status as string) === 'finalizing') {
-                    res()
-                    return
-                  }
-                  wakeDcClosed = () => res()
-                })
-              : null
-            let sendFailed = false
-            try {
-              liveCh.send(JSON.stringify({ t: 'files:get-folder', id: wireId, path, format: 'zip' }))
-            } catch (e) {
-              sendFailed = true
-              wakeDcClosed = null
+            if (channels.files !== liveCh || liveCh.readyState !== 'open') {
               if (!supportsResume.value || !canRestartStream || attempt >= MAX_FOLDER_RETRIES) {
-                failFolder(e instanceof Error ? e : new Error(String(e)))
-                return
-              }
-            }
-            if (!canRestartStream) return
-            if (!sendFailed && dcClosedPromise) {
-              await dcClosedPromise
-              if (isFolderSettled() || (entry.status as string) === 'finalizing') return
-              if (!supportsResume.value || attempt >= MAX_FOLDER_RETRIES) {
                 failFolder(new Error('files channel closed'))
                 return
+              }
+            } else {
+              entry.status = 'pending'
+              entry.channel = liveCh
+              // Arm DC-close waiter BEFORE sending so synchronous replies/closes cannot race.
+              const dcClosedPromise = canRestartStream
+                ? new Promise<void>((res) => {
+                    if (isFolderSettled() || (entry.status as string) === 'finalizing') {
+                      res()
+                      return
+                    }
+                    wakeDcClosed = () => res()
+                  })
+                : null
+              let sendFailed = false
+              try {
+                liveCh.send(JSON.stringify({ t: 'files:get-folder', id: wireId, path, format: 'zip' }))
+              } catch (e) {
+                sendFailed = true
+                wakeDcClosed = null
+                if (!supportsResume.value || !canRestartStream || attempt >= MAX_FOLDER_RETRIES) {
+                  failFolder(e instanceof Error ? e : new Error(String(e)))
+                  return
+                }
+              }
+              if (!canRestartStream) return
+              if (!sendFailed && dcClosedPromise) {
+                await dcClosedPromise
+                if (isFolderSettled() || (entry.status as string) === 'finalizing') return
+                if (!supportsResume.value || attempt >= MAX_FOLDER_RETRIES) {
+                  failFolder(new Error('files channel closed'))
+                  return
+                }
               }
             }
           }
@@ -17290,7 +18142,12 @@ export function useRemoteControl(
   }
   const pendingDirRequests = new Map<
     string,
-    { resolve: (l: DirListing) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+    {
+      channel?: RTCDataChannel
+      resolve: (l: DirListing) => void
+      reject: (e: Error) => void
+      timer: ReturnType<typeof setTimeout>
+    }
   >()
   function settleDirRequest(reqId: string): {
     resolve: (l: DirListing) => void
@@ -17320,7 +18177,7 @@ export function useRemoteControl(
           reject(new Error('list_dir timed out (5 s) — host may not support remote browse'))
         }
       }, 5_000)
-      pendingDirRequests.set(reqId, { resolve, reject, timer })
+      pendingDirRequests.set(reqId, { channel: ch, resolve, reject, timer })
       try {
         ch.send(JSON.stringify({ t: 'files:dir', req_id: reqId, path }))
       } catch (e) {
@@ -17758,6 +18615,11 @@ export function useRemoteControl(
     /** P1 — per-hop pipeline diagnostics for the diag HUD
      *  (localStorage meshharbor-rc-diag-hud=1). */
     decodeDiag,
+    /** Wave 2 — cursor-clip confinement, standby handover, recovery ladder & peer generation. */
+    hostCursorClipped,
+    standbyHandoverActive,
+    recoveryTier,
+    activePeerGen,
   }
 }
 

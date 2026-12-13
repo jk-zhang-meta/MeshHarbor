@@ -313,18 +313,38 @@ enum Command {
     /// `users` GPU·h usage table, and `free` GPU picker.
     #[command(visible_alias = "gpu")]
     Nvitop(crate::nvitop::NvitopArgs),
-    /// Explain why ONE peer rides the carrier it rides: the tier ladder with
-    /// each tier's eligibility and score, and any hold-down that is
-    /// overriding the raw ranking (a demote-follow window, a server DERP pin,
-    /// a probe in flight).
+    /// Explain why a peer or service behaves as it does, or run unified
+    /// diagnostics for `--ssh` / `--cp` / `--service` / `--rc`.
     ///
-    /// Accepts a device name (or a unique part of one), an overlay IP, or a
-    /// node id — whatever you can read out of `mh peers`.
+    /// Without capability flags, preserves peer route diagnostics (tier ladder,
+    /// scores, hold-downs) and also checks whether TARGET matches a published
+    /// org service.
     Why {
-        /// Peer to explain: name / name fragment / overlay IP / node id.
-        peer: String,
+        /// Target to explain: peer name / fragment / overlay IP / node id, or published service name / FQDN / VIP.
+        #[arg(value_name = "TARGET")]
+        target: String,
+        /// Diagnose SSH connectivity, guest isolation, and grant posture toward TARGET.
+        #[arg(long, group = "why_mode")]
+        ssh: bool,
+        /// Diagnose file transfer (`mh cp`) connectivity and grant posture toward TARGET.
+        #[arg(long, group = "why_mode")]
+        cp: bool,
+        /// Diagnose published org service VIP, MagicDNS/SOCKS5, and gateway health for TARGET.
+        #[arg(long, group = "why_mode")]
+        service: bool,
+        /// Diagnose remote-control connectivity and access policy posture toward TARGET.
+        #[arg(long, group = "why_mode")]
+        rc: bool,
         #[command(flatten)]
         fmt: OutputFmt,
+    },
+    /// Publish a local loopback, Unix socket, or LAN service into the
+    /// organization's private mesh (`<name>.svc.<domain>` + VIP).
+    Expose(crate::servicecmd::ExposeArgs),
+    /// Inspect, connect to, or remove published org services.
+    Service {
+        #[command(subcommand)]
+        action: crate::servicecmd::ServiceAction,
     },
     /// Show this node's measured network capability vector (overlay v3
     /// netcheck): STUN reachability, the raw relay-band verdict the dialer
@@ -1099,7 +1119,29 @@ where
             .await
         }
         Command::Nvitop(args) => crate::nvitop::run(args).await,
-        Command::Why { peer, fmt } => localclient::why(&peer, fmt.json).await,
+        Command::Why {
+            target,
+            ssh,
+            cp,
+            service,
+            rc,
+            fmt,
+        } => {
+            let mode = if ssh {
+                Some(tunnel_core::localapi::WhyMode::Ssh)
+            } else if cp {
+                Some(tunnel_core::localapi::WhyMode::Cp)
+            } else if service {
+                Some(tunnel_core::localapi::WhyMode::Service)
+            } else if rc {
+                Some(tunnel_core::localapi::WhyMode::Rc)
+            } else {
+                None
+            };
+            localclient::why(&target, mode, fmt.json).await
+        }
+        Command::Expose(args) => crate::servicecmd::run_expose(args).await,
+        Command::Service { action } => crate::servicecmd::run_service(action).await,
         Command::Netcheck { fmt } => localclient::netcheck(fmt.json).await,
         Command::Flows { fmt } => localclient::flows(fmt.json).await,
         Command::Rename { name } => localclient::rename(&name).await,
@@ -2002,6 +2044,144 @@ mod tests {
                 assert_eq!(email.as_deref(), Some("alice@example.com"));
             }
             other => panic!("expected ShareSsh, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expose_service_and_why_flags_parse_correctly() {
+        let cli = Cli::try_parse_from(["mh", "expose", "3000", "--name", "web"]).unwrap();
+        match cli.command {
+            Command::Expose(args) => {
+                assert_eq!(args.target, "3000");
+                assert_eq!(args.name, "web");
+                assert_eq!(args.port, None);
+                assert_eq!(args.proto, crate::servicecmd::CliServiceProto::Tcp);
+                assert!(!args.json);
+            }
+            other => panic!("expected Expose, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mh",
+            "expose",
+            "unix:///var/run/app.sock",
+            "--name",
+            "sockapp",
+            "--port",
+            "8080",
+            "--proto",
+            "udp",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Expose(args) => {
+                assert_eq!(args.target, "unix:///var/run/app.sock");
+                assert_eq!(args.name, "sockapp");
+                assert_eq!(args.port, Some(8080));
+                assert_eq!(args.proto, crate::servicecmd::CliServiceProto::Udp);
+                assert!(args.json);
+            }
+            other => panic!("expected Expose, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["mh", "service", "ls", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Service {
+                action: crate::servicecmd::ServiceAction::Ls { json: true }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["mh", "service", "status", "pg", "--json"]).unwrap();
+        match cli.command {
+            Command::Service {
+                action: crate::servicecmd::ServiceAction::Status { name, json },
+            } => {
+                assert_eq!(name, "pg");
+                assert!(json);
+            }
+            other => panic!("expected Service::Status, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mh",
+            "service",
+            "connect",
+            "pg",
+            "--listen",
+            "127.0.0.1:15432",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Service {
+                action: crate::servicecmd::ServiceAction::Connect { name, listen },
+            } => {
+                assert_eq!(name, "pg");
+                assert_eq!(listen.as_deref(), Some("127.0.0.1:15432"));
+            }
+            other => panic!("expected Service::Connect, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["mh", "service", "rm", "pg", "--json"]).unwrap();
+        match cli.command {
+            Command::Service {
+                action: crate::servicecmd::ServiceAction::Rm { name, json },
+            } => {
+                assert_eq!(name, "pg");
+                assert!(json);
+            }
+            other => panic!("expected Service::Rm, got {other:?}"),
+        }
+
+        // Backward-compatible bare `mh why <peer>` and new capability flags
+        let cli = Cli::try_parse_from(["mh", "why", "devbox", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Why {
+                ref target,
+                ssh: false,
+                cp: false,
+                service: false,
+                rc: false,
+                ref fmt,
+            } if target == "devbox" && fmt.json
+        ));
+
+        for (flag, expect) in [
+            ("--ssh", (true, false, false, false)),
+            ("--cp", (false, true, false, false)),
+            ("--service", (false, false, true, false)),
+            ("--rc", (false, false, false, true)),
+        ] {
+            let cli = Cli::try_parse_from(["mh", "why", "box", flag]).unwrap();
+            match cli.command {
+                Command::Why {
+                    target,
+                    ssh,
+                    cp,
+                    service,
+                    rc,
+                    ..
+                } => {
+                    assert_eq!(target, "box");
+                    assert_eq!((ssh, cp, service, rc), expect);
+                }
+                other => panic!("expected Why, got {other:?}"),
+            }
+        }
+
+        // Capability flags must be mutually exclusive
+        for (a, b) in [
+            ("--ssh", "--cp"),
+            ("--ssh", "--service"),
+            ("--cp", "--rc"),
+            ("--service", "--rc"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["mh", "why", "box", a, b]).is_err(),
+                "{a} and {b} must conflict"
+            );
         }
     }
 }

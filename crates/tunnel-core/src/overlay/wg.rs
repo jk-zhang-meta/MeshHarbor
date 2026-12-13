@@ -1862,6 +1862,16 @@ impl WgSender {
     /// global v6 destination → the configured v6 exit.
     fn route(g: &SendState, packet: &[u8]) -> Option<[u8; 32]> {
         if let Some(dst) = Router::dst_of_ip_packet(packet) {
+            if g.scope.service_vips().contains(&dst)
+                && g.router
+                    .service_routes()
+                    .get(&dst)
+                    .is_none_or(Vec::is_empty)
+            {
+                // Sole local Service VIP hosted on this node: never encapsulate
+                // back through a remote exit or subnet router.
+                return None;
+            }
             g.router
                 .route_with_live(&dst, |pk| g.live_router_health(pk))
         } else if Router::is_global_v6_dst(packet).is_some() {
@@ -1932,7 +1942,7 @@ impl SendState {
     fn live_router_health(&self, pk: &[u8; 32]) -> super::router::RouterHealth {
         match self.peers.get(pk) {
             Some(sp) => compute_router_health(&sp.carrier, &sp.stats),
-            None => self.router.peer_health(pk),
+            None => super::router::RouterHealth::Stalled,
         }
     }
 
@@ -2979,6 +2989,12 @@ impl WgDevice {
             on_demand_idle_s = on_demand.idle_timeout.as_secs(),
             "overlay: reverse-path filtering (inbound source validation)"
         );
+        let send = WgSender::new();
+        send.0
+            .write()
+            .unwrap()
+            .router
+            .set_self_pubkey(public.to_bytes());
         (
             Self {
                 secret,
@@ -2992,7 +3008,7 @@ impl WgDevice {
                 recovery: HashMap::new(),
                 path_trial_drains: HashMap::new(),
                 pending_wake_queues: HashMap::new(),
-                send: WgSender::new(),
+                send,
                 tun_tx,
                 next_index: 1,
                 direct: None,
@@ -5933,6 +5949,26 @@ impl WgDevice {
             g.sync_peer_router_health(&co_pk);
         }
         g.router.set_peer_health(*peer_public, new_health);
+    }
+
+    /// Service Exposure — replace the Service VIP -> gateway candidate map inside
+    /// `WgDevice`'s outbound crypto-router so client packets addressed to any
+    /// published Service VIP (IPv4 or derived ULA IPv6) route through B5 sticky
+    /// HA failover to the active healthy gateway.
+    pub fn set_service_routes(&self, mut routes: HashMap<Ipv4Addr, Vec<[u8; 32]>>) {
+        let self_pk = self.public.to_bytes();
+        routes.retain(|_, gws| {
+            gws.retain(|pk| *pk != self_pk);
+            !gws.is_empty()
+        });
+        self.send.0.write().unwrap().router.set_service_routes(routes);
+    }
+
+    /// Service Exposure — install explicit active Service VIPs into `LocalScope`
+    /// so gateway `WgDevice` admits inbound packets addressed to local Service
+    /// VIPs without setting `unconstrained`.
+    pub fn set_service_vips(&self, vips: std::collections::HashSet<Ipv4Addr>) {
+        self.send.0.write().unwrap().scope.set_service_vips(vips);
     }
 
     /// B5 — whether any peer in the crypto-router currently claims `cidr`.

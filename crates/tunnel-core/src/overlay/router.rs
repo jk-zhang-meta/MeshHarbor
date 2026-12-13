@@ -21,7 +21,7 @@
 //! netmap change. A v6 destination outside the ULA (link-local/multicast OS
 //! noise, genuine internet v6) is unroutable by construction and dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// MeshHarbor's overlay IPv6 ULA — `fd72:6f6f:6d6c::/48` (`fd` + ASCII "rooml").
@@ -138,6 +138,10 @@ impl RpfMode {
 pub struct LocalScope {
     self_ip: Option<Ipv4Addr>,
     advertised: Vec<Cidr>,
+    /// Active Service VIPs served by this node when acting as a gateway.
+    /// Checked in [`Self::permits_dst`] without making the scope
+    /// `unconstrained`.
+    service_vips: HashSet<Ipv4Addr>,
     /// `true` when scope can't be represented (an advertised route we couldn't
     /// parse as a v4 CIDR — e.g. a v6 prefix), or when this node is an exit.
     /// Then EVERY destination is accepted: refusing to guess is the only safe
@@ -157,6 +161,7 @@ impl Default for LocalScope {
         Self {
             self_ip: None,
             advertised: Vec::new(),
+            service_vips: HashSet::new(),
             unconstrained: true,
         }
     }
@@ -180,8 +185,26 @@ impl LocalScope {
         Self {
             self_ip,
             advertised,
+            service_vips: HashSet::new(),
             unconstrained,
         }
+    }
+
+    /// Replace the active Service VIPs admitted by this gateway node without
+    /// relaxing the scope into `unconstrained`.
+    pub fn set_service_vips(&mut self, vips: impl IntoIterator<Item = Ipv4Addr>) {
+        self.service_vips = vips.into_iter().collect();
+    }
+
+    /// Builder helper to seed Service VIPs when constructing a [`LocalScope`].
+    pub fn with_service_vips(mut self, vips: impl IntoIterator<Item = Ipv4Addr>) -> Self {
+        self.set_service_vips(vips);
+        self
+    }
+
+    /// Active Service VIPs explicitly permitted by this gateway node.
+    pub fn service_vips(&self) -> &HashSet<Ipv4Addr> {
+        &self.service_vips
     }
 
     /// May a peer address this packet's destination through us?
@@ -199,7 +222,7 @@ impl LocalScope {
         };
         // Traffic TO us is always in scope — the overwhelmingly common case,
         // and checked first so a plain peer-to-peer node never walks the list.
-        if self.self_ip == Some(v4) {
+        if self.self_ip == Some(v4) || self.service_vips.contains(&v4) {
             return true;
         }
         self.advertised.iter().any(|c| c.contains(v4))
@@ -340,17 +363,45 @@ impl RouterHealth {
     }
 }
 
-/// Interior-mutable sticky active-owner map for HA subnets so [`Router`] stays
-/// `Clone` and [`Router::route`] / [`Router::route_with_live`] can update the
-/// sticky pin under a shared `&self` reference (`SendState` read lock).
-#[derive(Debug, Default)]
-struct ActiveSubnets(std::sync::Mutex<HashMap<Cidr, [u8; 32]>>);
+/// Interior-mutable sticky active-owner map for HA subnets and Service VIPs so
+/// [`Router`] stays `Clone` and [`Router::route`] / [`Router::route_with_live`]
+/// can update the sticky pin under a shared `&self` reference (`SendState` read lock).
+#[derive(Debug)]
+struct StickyOwners<K: Eq + std::hash::Hash>(std::sync::Mutex<HashMap<K, [u8; 32]>>);
 
-impl Clone for ActiveSubnets {
+impl<K: Eq + std::hash::Hash> Default for StickyOwners<K> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(HashMap::new()))
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Clone for StickyOwners<K> {
     fn clone(&self) -> Self {
         let map = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Self(std::sync::Mutex::new(map))
     }
+}
+
+/// Shared B5 health-aware sticky election used by both HA subnets and HA Service VIPs.
+fn elect_sticky_owner<'a, K: Eq + std::hash::Hash + Copy>(
+    key: K,
+    claimants: impl Iterator<Item = &'a [u8; 32]> + Clone,
+    sticky: &StickyOwners<K>,
+    live_health: &impl Fn(&[u8; 32]) -> RouterHealth,
+    stored_health: &impl Fn(&[u8; 32]) -> RouterHealth,
+) -> Option<[u8; 32]> {
+    let mut active = sticky.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&incumbent) = active.get(&key) {
+        if claimants.clone().any(|pk| *pk == incumbent) && live_health(&incumbent).is_healthy() {
+            return Some(incumbent);
+        }
+        active.remove(&key);
+    }
+    let winner = claimants.max_by_key(|pk| (live_health(pk), stored_health(pk), **pk))?;
+    if live_health(winner).is_healthy() {
+        active.insert(key, *winner);
+    }
+    Some(*winner)
 }
 
 /// Overlay crypto-routing table: exact-match `/32` host routes (the fast path
@@ -360,13 +411,19 @@ impl Clone for ActiveSubnets {
 pub struct Router {
     by_ip: HashMap<Ipv4Addr, [u8; 32]>,
     subnets: Vec<(Cidr, [u8; 32])>,
+    /// M2 Service Exposure — Service VIP → candidate gateway WireGuard pubkeys.
+    /// Reuses B5 sticky health-aware gateway selection so TCP connections stay
+    /// pinned to one healthy gateway and fail over cleanly if it stalls.
+    service_routes: HashMap<Ipv4Addr, Vec<[u8; 32]>>,
     /// B5 — per-peer health state for Subnet-Router HA active/standby selection.
     peer_health: HashMap<[u8; 32], RouterHealth>,
     /// B5 — sticky active router pubkey per CIDR. Once a healthy router is
     /// elected for a CIDR, it remains the active owner until it becomes
     /// unhealthy (`Stalled` / `Unproven`) or withdraws the CIDR, preventing
     /// stateful NAT/TCP flows from flapping when a secondary router connects.
-    active_subnets: ActiveSubnets,
+    active_subnets: StickyOwners<Cidr>,
+    /// M2 — sticky active gateway pubkey per Service VIP.
+    active_services: StickyOwners<Ipv4Addr>,
     /// P5 exit-node (S3b) — when set, the pubkey of the peer that carries this
     /// node's GLOBAL IPv6 egress. Any global-unicast v6 destination (that isn't
     /// an overlay-internal derived ULA) encapsulates to it. `None` (default) =
@@ -374,11 +431,25 @@ pub struct Router {
     /// stance. A single Option rather than a v6 subnet table because P5 is
     /// single-exit / all-global-v6-to-one-peer.
     v6_exit: Option<[u8; 32]>,
+    /// Optional local node WireGuard pubkey. When set, never returned as a
+    /// remote Service VIP gateway candidate (prevents self-encapsulation).
+    self_pubkey: Option<[u8; 32]>,
 }
 
 impl Router {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record this node's own WireGuard pubkey so `service_routes` never
+    /// resolves a Service VIP back to self.
+    pub fn set_self_pubkey(&mut self, pubkey: [u8; 32]) {
+        self.self_pubkey = Some(pubkey);
+        self.service_routes.retain(|_, gws| {
+            gws.retain(|pk| *pk != pubkey);
+            !gws.is_empty()
+        });
+        self.reconcile_active_services();
     }
 
     /// Install / replace the host route for `ip` → `pubkey`.
@@ -405,7 +476,16 @@ impl Router {
         if self.peer_has_ha_subnet(&pubkey) {
             self.reconcile_active_subnets();
         }
+        if self.peer_has_ha_service(&pubkey) {
+            self.reconcile_active_services();
+        }
         true
+    }
+
+    fn peer_has_ha_service(&self, pubkey: &[u8; 32]) -> bool {
+        self.service_routes
+            .values()
+            .any(|gws| gws.len() >= 2 && gws.contains(pubkey))
     }
 
     /// B5 — whether `pubkey` claims at least one CIDR that is also claimed by
@@ -486,34 +566,108 @@ impl Router {
         match count {
             0 => None,
             1 => first.filter(|pk| live_health(pk).is_healthy()),
-            _ => {
-                let mut active = self
-                    .active_subnets
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(&incumbent) = active.get(cidr) {
-                    if self
-                        .subnets
-                        .iter()
-                        .any(|(c, pk)| c == cidr && *pk == incumbent)
-                        && live_health(&incumbent).is_healthy()
-                    {
-                        return Some(incumbent);
-                    }
-                    active.remove(cidr);
-                }
-                let (_, winner) = self
-                    .subnets
+            _ => elect_sticky_owner(
+                *cidr,
+                self.subnets
                     .iter()
                     .filter(|(c, _)| c == cidr)
-                    .max_by_key(|(_, pk)| (live_health(pk), self.peer_health(pk), *pk))?;
-                if live_health(winner).is_healthy() {
-                    active.insert(*cidr, *winner);
-                    Some(*winner)
-                } else {
-                    None
+                    .map(|(_, pk)| pk),
+                &self.active_subnets,
+                &live_health,
+                &|pk| self.peer_health(pk),
+            )
+            .filter(|pk| live_health(pk).is_healthy()),
+        }
+    }
+
+    /// Replace the Service VIP → gateway pubkeys table, preserving sticky HA
+    /// gateway ownership across 1→2 gateway additions and evicting stale pins.
+    pub fn set_service_routes(&mut self, mut routes: HashMap<Ipv4Addr, Vec<[u8; 32]>>) {
+        if let Some(self_pk) = self.self_pubkey {
+            routes.retain(|_, gws| {
+                gws.retain(|pk| *pk != self_pk);
+                !gws.is_empty()
+            });
+        }
+        {
+            let mut active = self
+                .active_services
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (vip, new_gws) in &routes {
+                if new_gws.len() >= 2
+                    && let Some(prev_gws) = self.service_routes.get(vip)
+                    && prev_gws.len() == 1
+                    && new_gws.contains(&prev_gws[0])
+                    && self.peer_health(&prev_gws[0]).is_healthy()
+                {
+                    active.entry(*vip).or_insert(prev_gws[0]);
                 }
+            }
+        }
+        self.service_routes = routes;
+        self.reconcile_active_services();
+    }
+
+    /// Current Service VIP → candidate gateway pubkeys table.
+    pub fn service_routes(&self) -> &HashMap<Ipv4Addr, Vec<[u8; 32]>> {
+        &self.service_routes
+    }
+
+    /// Active healthy sticky gateway for `vip`, evaluated against stored `peer_health`.
+    pub fn active_service_gateway(&self, vip: &Ipv4Addr) -> Option<[u8; 32]> {
+        self.active_service_gateway_with_live(vip, |pk| self.peer_health(pk))
+    }
+
+    /// Active healthy sticky gateway for `vip`, evaluated against a live health oracle.
+    pub fn active_service_gateway_with_live(
+        &self,
+        vip: &Ipv4Addr,
+        live_health: impl Fn(&[u8; 32]) -> RouterHealth,
+    ) -> Option<[u8; 32]> {
+        let gws = self.service_routes.get(vip)?;
+        match gws.len() {
+            0 => None,
+            1 => Some(gws[0]).filter(|pk| live_health(pk).is_healthy()),
+            _ => elect_sticky_owner(
+                *vip,
+                gws.iter(),
+                &self.active_services,
+                &live_health,
+                &|pk| self.peer_health(pk),
+            )
+            .filter(|pk| live_health(pk).is_healthy()),
+        }
+    }
+
+    fn reconcile_active_services(&mut self) {
+        let mut active = self
+            .active_services
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.retain(|vip, owner| {
+            self.service_routes
+                .get(vip)
+                .is_some_and(|gws| gws.len() >= 2 && gws.contains(owner))
+                && self
+                    .peer_health
+                    .get(owner)
+                    .copied()
+                    .unwrap_or_default()
+                    .is_healthy()
+        });
+        for (vip, gws) in &self.service_routes {
+            if gws.len() < 2 || active.contains_key(vip) {
+                continue;
+            }
+            if let Some(best_pk) = gws
+                .iter()
+                .max_by_key(|pk| (self.peer_health(pk), **pk))
+                && self.peer_health(best_pk).is_healthy()
+            {
+                active.insert(*vip, *best_pk);
             }
         }
     }
@@ -646,12 +800,16 @@ impl Router {
     /// that address with no self-heal until the process restarted.
     pub fn remove_by_pubkey(&mut self, pubkey: &[u8; 32]) -> bool {
         let had_ha = self.peer_has_ha_subnet(pubkey);
+        let had_ha_svc = self.peer_has_ha_service(pubkey);
         let before = self.by_ip.len() + self.subnets.len();
         self.by_ip.retain(|_, pk| pk != pubkey);
         self.subnets.retain(|(_, pk)| pk != pubkey);
         self.peer_health.remove(pubkey);
         if had_ha {
             self.reconcile_active_subnets();
+        }
+        if had_ha_svc {
+            self.reconcile_active_services();
         }
         before != self.by_ip.len() + self.subnets.len()
     }
@@ -693,6 +851,24 @@ impl Router {
         if let Some(pk) = self.by_ip.get(ip) {
             return Some(*pk);
         }
+        if let Some(gws) = self.service_routes.get(ip) {
+            let mut remote_iter = gws
+                .iter()
+                .filter(|pk| self.self_pubkey.is_none_or(|me| **pk != me));
+            if let Some(first) = remote_iter.next() {
+                if remote_iter.next().is_none() {
+                    return Some(*first);
+                }
+                return elect_sticky_owner(
+                    *ip,
+                    gws.iter()
+                        .filter(|pk| self.self_pubkey.is_none_or(|me| **pk != me)),
+                    &self.active_services,
+                    &live_health,
+                    &|pk| self.peer_health(pk),
+                );
+            }
+        }
         let best_cidr = self
             .subnets
             .iter()
@@ -714,32 +890,16 @@ impl Router {
         if !multiple_claimants {
             return first_claimant;
         }
-        let mut active = self
-            .active_subnets
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(&incumbent) = active.get(&best_cidr) {
-            if self
-                .subnets
+        elect_sticky_owner(
+            best_cidr,
+            self.subnets
                 .iter()
-                .any(|(c, pk)| *c == best_cidr && *pk == incumbent)
-                && live_health(&incumbent).is_healthy()
-            {
-                return Some(incumbent);
-            }
-            active.remove(&best_cidr);
-        }
-        let (_, winner) = self
-            .subnets
-            .iter()
-            .filter(|(c, _)| *c == best_cidr)
-            .max_by_key(|(_, pk)| (live_health(pk), self.peer_health(pk), *pk))?;
-        let winner_live = live_health(winner);
-        if winner_live.is_healthy() {
-            active.insert(best_cidr, *winner);
-        }
-        Some(*winner)
+                .filter(|(c, _)| *c == best_cidr)
+                .map(|(_, pk)| pk),
+            &self.active_subnets,
+            &live_health,
+            &|pk| self.peer_health(pk),
+        )
     }
 
     /// FR-139 — strict exact `/32` peer-source verification for the overlay
@@ -777,6 +937,15 @@ impl Router {
         if let Some(v4) = v4 {
             if let Some(pk) = self.by_ip.get(&v4) {
                 return if pk == from {
+                    RpfVerdict::Allow
+                } else {
+                    RpfVerdict::Deny(RpfDeny::OtherPeer)
+                };
+            }
+            if let Some(gws) = self.service_routes.get(&v4)
+                && !gws.is_empty()
+            {
+                return if gws.iter().any(|pk| pk == from) {
                     RpfVerdict::Allow
                 } else {
                     RpfVerdict::Deny(RpfDeny::OtherPeer)
@@ -1473,5 +1642,103 @@ mod tests {
         assert_eq!(RpfMode::parse(Some("maybe")), RpfMode::Warn);
         assert_eq!(RpfMode::default(), RpfMode::Warn);
         assert_eq!(RpfMode::Enforce.as_str(), "enforce");
+    }
+
+    #[test]
+    fn service_vip_routes_sticky_ha_failover_and_rpf() {
+        let gw1 = [1u8; 32];
+        let gw2 = [2u8; 32];
+        let intruder = [9u8; 32];
+        let vip = Ipv4Addr::new(100, 64, 250, 1);
+
+        let mut r = Router::new();
+        r.upsert(Ipv4Addr::new(100, 64, 0, 10), gw1);
+        r.upsert(Ipv4Addr::new(100, 64, 0, 11), gw2);
+        r.upsert(Ipv4Addr::new(100, 64, 0, 99), intruder);
+        r.set_peer_health(gw1, RouterHealth::HealthyDirect);
+        r.set_peer_health(gw2, RouterHealth::HealthyDirect);
+
+        let mut routes = HashMap::new();
+        routes.insert(vip, vec![gw1]);
+        r.set_service_routes(routes);
+        assert_eq!(r.route(&vip), Some(gw1));
+        assert_eq!(r.active_service_gateway(&vip), Some(gw1));
+
+        // Adding gw2 (even with higher pubkey tie-breaker) does NOT preempt
+        // healthy sticky gw1.
+        let mut ha_routes = HashMap::new();
+        ha_routes.insert(vip, vec![gw1, gw2]);
+        r.set_service_routes(ha_routes);
+        assert_eq!(r.route(&vip), Some(gw1));
+        assert_eq!(r.active_service_gateway(&vip), Some(gw1));
+
+        // If gw1 stalls via live health oracle, traffic fails over cleanly to gw2.
+        let mut live = HashMap::new();
+        live.insert(gw1, RouterHealth::Stalled);
+        live.insert(gw2, RouterHealth::HealthyRelay);
+        assert_eq!(
+            r.route_with_live(&vip, |pk| *live.get(pk).unwrap_or(&RouterHealth::Unproven)),
+            Some(gw2)
+        );
+        // Once gw2 is pinned as sticky active, gw1 recovering does NOT flap back.
+        live.insert(gw1, RouterHealth::HealthyDirect);
+        assert_eq!(
+            r.route_with_live(&vip, |pk| *live.get(pk).unwrap_or(&RouterHealth::Unproven)),
+            Some(gw2)
+        );
+
+        // RPF allows return packets from any candidate gateway for `vip`, both v4 and derived v6,
+        // while rejecting an unrelated peer spoofing `vip`.
+        assert_eq!(r.rpf_check(&gw1, IpAddr::V4(vip)), RpfVerdict::Allow);
+        assert_eq!(r.rpf_check(&gw2, IpAddr::V4(vip)), RpfVerdict::Allow);
+        assert_eq!(
+            r.rpf_check(&gw2, IpAddr::V6(derive_overlay_v6(vip))),
+            RpfVerdict::Allow
+        );
+        assert_eq!(
+            r.rpf_check(&intruder, IpAddr::V4(vip)),
+            RpfVerdict::Deny(RpfDeny::OtherPeer)
+        );
+    }
+
+    #[test]
+    fn scope_with_service_vips_permits_vip_without_unconstrained() {
+        let vip = Ipv4Addr::new(100, 64, 250, 2);
+        let mut s = LocalScope::new(ip4("100.64.0.7"), &[]);
+        assert!(!s.is_unconstrained());
+        assert!(!s.permits_dst(Some(vip)));
+
+        s.set_service_vips([vip]);
+        assert!(!s.is_unconstrained());
+        assert!(s.permits_dst(Some(vip)));
+        assert!(s.permits_dst(embedded_v4_of_overlay_v6(derive_overlay_v6(vip))));
+        assert!(!s.permits_dst(ip4("100.64.250.3")));
+    }
+
+    #[test]
+    fn service_routes_exclude_self_pubkey() {
+        let self_pk = [0xffu8; 32];
+        let remote_pk = [0x11u8; 32];
+        let vip_sole = Ipv4Addr::new(100, 64, 250, 10);
+        let vip_ha = Ipv4Addr::new(100, 64, 250, 11);
+
+        let mut r = Router::new();
+        r.set_self_pubkey(self_pk);
+        r.set_peer_health(remote_pk, RouterHealth::HealthyDirect);
+        r.set_service_routes(HashMap::from([
+            (vip_sole, vec![self_pk]),
+            (vip_ha, vec![self_pk, remote_pk]),
+        ]));
+
+        assert_eq!(
+            r.route(&vip_sole),
+            None,
+            "sole local gateway must not resolve to self pubkey"
+        );
+        assert_eq!(
+            r.route(&vip_ha),
+            Some(remote_pk),
+            "HA service with self + remote must resolve to remote gateway"
+        );
     }
 }

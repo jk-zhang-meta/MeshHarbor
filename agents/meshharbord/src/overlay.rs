@@ -40,6 +40,10 @@ use tunnel_core::overlay::tun::TunIo;
 
 use crate::config::AgentConfig;
 
+#[cfg(feature = "overlay-netstack")]
+#[path = "overlay_service_proxy.rs"]
+mod overlay_service_proxy;
+
 /// Canonical Layer 1 local relay-demotion persistence path:
 /// `<config_dir>/overlay/relay-demote-<tenant_id>.json`.
 fn relay_demotion_path(
@@ -679,6 +683,43 @@ impl OverlayEventTx {
                         })
                     }
                 }
+                OverlayEvent::ServiceMap { revision, services } => {
+                    let max_queued_rev = st
+                        .buf
+                        .iter()
+                        .filter_map(|q| match q {
+                            QueuedOverlayEvent::Reliable {
+                                evt: OverlayEvent::ServiceMap { revision: r, .. },
+                                ..
+                            } => Some(*r),
+                            _ => None,
+                        })
+                        .max();
+                    if revision != 0 && max_queued_rev.is_some_and(|max_r| revision < max_r) {
+                        // Never overwrite a newer queued ServiceMap snapshot with a delayed
+                        // older revision.
+                        None
+                    } else {
+                        // Supersede any queued older-or-equal ServiceMap snapshot so the
+                        // latest authoritative directory never overflows reliable cap.
+                        let mut idx = 0;
+                        while idx < st.buf.len() {
+                            if matches!(
+                                &st.buf[idx],
+                                QueuedOverlayEvent::Reliable {
+                                    evt: OverlayEvent::ServiceMap { .. },
+                                    ..
+                                }
+                            ) {
+                                st.buf.remove(idx);
+                                st.reliable = st.reliable.saturating_sub(1);
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        Some(OverlayEvent::ServiceMap { revision, services })
+                    }
+                }
                 other => Some(other),
             };
 
@@ -894,6 +935,31 @@ impl OverlayEventTx {
         self.inner.notify.notify_one();
         Ok(())
     }
+
+    /// Push an updated `rc:overlay.service_map` directory snapshot directly to
+    /// the running overlay runtime (authoritative reliable delivery).
+    pub fn push_service_map(
+        &self,
+        revision: u64,
+        services: Vec<signaling::NetmapService>,
+    ) -> bool {
+        self.send_reliable(OverlayEvent::ServiceMap { revision, services })
+            .is_ok()
+    }
+}
+
+/// Push a Service Exposure map snapshot to a tenant's persistent runtime slot.
+pub fn push_service_map(
+    tenant_id: &str,
+    revision: u64,
+    services: Vec<signaling::NetmapService>,
+) -> bool {
+    let tx = RUNTIME_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(tenant_id)
+        .map(|slot| slot.evt_tx.clone());
+    tx.is_some_and(|evt_tx| evt_tx.push_service_map(revision, services))
 }
 
 struct RuntimeSlot {
@@ -1336,6 +1402,10 @@ pub async fn maybe_start(
         .with_relay_listener_readiness(crate::relay_server::readiness());
     if let Some(demote_path) = relay_demotion_path(config_path, &org_key) {
         rt = rt.with_relay_demotion_path(demote_path);
+    }
+    #[cfg(feature = "overlay-netstack")]
+    {
+        rt = rt.with_service_proxy_sink(Some(overlay_service_proxy::service_proxy_sink()));
     }
     // FIELD: endpoints are advertised lazily — the relay coordinator
     // trickles each relayed address post-allocation — so join carries none.
@@ -2456,6 +2526,9 @@ fn classify_intercept(
             upserts,
             removes,
         },
+        ServerMsg::OverlayServiceMap { revision, services } => {
+            return InterceptOutcome::MustDeliver(OverlayEvent::ServiceMap { revision, services });
+        }
         // FR-47 — the server could not complete our join and said why.
         //
         // When `reason.is_retryable()` (`StoreUnavailable`, e.g. concurrent
@@ -4387,5 +4460,89 @@ mod org_relay_discovery_dispatch_tests {
                 "/var/lib/meshharbor/overlay/relay-demote-default.json"
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn service_map_coalescing_retains_higher_revision() {
+        let (tx, mut rx) = overlay_event_channel(2);
+        // Occupy `mpsc(1)` + pump's in-flight send so `ServiceMap` events coalesce inside `st.buf`.
+        for i in 0..2 {
+            tx.try_send(OverlayEvent::SelfName {
+                node_id: bson::oid::ObjectId::new(),
+                revision: i.to_string(),
+                name: format!("stall-{i}"),
+            })
+            .unwrap();
+        }
+        tokio::task::yield_now().await;
+
+        let make_svc = |name: &str, rev: u64| signaling::NetmapService {
+            service_id: bson::oid::ObjectId::new(),
+            name: name.to_string(),
+            vip_v4: "100.64.250.11".to_string(),
+            listen_port: 443,
+            proto: signaling::ServiceProto::Tcp,
+            endpoints: vec![],
+            allowed_source_ips: vec![],
+            revision: rev,
+        };
+
+        // 1. Queue rev 11 first, then a delayed rev 10 arrives — rev 11 MUST win!
+        tx.send_reliable(OverlayEvent::ServiceMap {
+            revision: 11,
+            services: vec![make_svc("v11", 11)],
+        })
+        .unwrap();
+        tx.send_reliable(OverlayEvent::ServiceMap {
+            revision: 10,
+            services: vec![make_svc("v10", 10)],
+        })
+        .unwrap();
+        assert_eq!(tx.inner.state.lock().unwrap().reliable, 1);
+
+        drop(tx);
+        let mut delivered = Vec::new();
+        while let Some(evt) = rx.recv().await {
+            if let OverlayEvent::ServiceMap { revision, services } = evt {
+                delivered.push((revision, services));
+            }
+        }
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, 11);
+        assert_eq!(delivered[0].1.len(), 1);
+        assert_eq!(delivered[0].1[0].name, "v11");
+
+        // 2. Also verify ascending rev 10 -> rev 12 coalesces upward to rev 12.
+        let (tx2, mut rx2) = overlay_event_channel(2);
+        for i in 0..2 {
+            tx2.try_send(OverlayEvent::SelfName {
+                node_id: bson::oid::ObjectId::new(),
+                revision: i.to_string(),
+                name: format!("stall2-{i}"),
+            })
+            .unwrap();
+        }
+        tokio::task::yield_now().await;
+        tx2.send_reliable(OverlayEvent::ServiceMap {
+            revision: 10,
+            services: vec![make_svc("v10", 10)],
+        })
+        .unwrap();
+        tx2.send_reliable(OverlayEvent::ServiceMap {
+            revision: 12,
+            services: vec![make_svc("v12", 12)],
+        })
+        .unwrap();
+        assert_eq!(tx2.inner.state.lock().unwrap().reliable, 1);
+        drop(tx2);
+        let mut delivered2 = Vec::new();
+        while let Some(evt) = rx2.recv().await {
+            if let OverlayEvent::ServiceMap { revision, services } = evt {
+                delivered2.push((revision, services));
+            }
+        }
+        assert_eq!(delivered2.len(), 1);
+        assert_eq!(delivered2[0].0, 12);
+        assert_eq!(delivered2[0].1[0].name, "v12");
     }
 }

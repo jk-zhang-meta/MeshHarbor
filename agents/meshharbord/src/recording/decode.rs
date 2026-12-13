@@ -130,6 +130,8 @@ fn bgra_frame(width: u32, height: u32, data: Vec<u8>) -> Frame {
         monitor: 0,
         damage: Damage::Unknown,
         source: None,
+        move_rects: Vec::new(),
+        gpu_surface: None,
     }
 }
 

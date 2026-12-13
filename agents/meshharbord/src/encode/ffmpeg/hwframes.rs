@@ -447,6 +447,55 @@ mod real {
             }
             Ok(hw)
         }
+
+        /// Query the underlying `AVHWDeviceType` bound to this frames pool.
+        pub(crate) fn device_type(&self) -> Option<ff::AVHWDeviceType> {
+            // SAFETY: `self.buf` holds a valid initialized `AVHWFramesContext`.
+            unsafe {
+                if self.buf.is_null() {
+                    return None;
+                }
+                let frames_ctx = (*self.buf).data as *const ff::AVHWFramesContext;
+                if frames_ctx.is_null() || (*frames_ctx).device_ctx.is_null() {
+                    return None;
+                }
+                Some((*(*frames_ctx).device_ctx).type_)
+            }
+        }
+
+        /// Attempt zero-copy GPU surface import when `surface` matches this pool's
+        /// `AVHWDeviceType` and dimensions; returns `None` on mismatch or unsupported
+        /// surface format so the caller falls back seamlessly to CPU upload.
+        pub(crate) fn try_import_gpu_surface(
+            &self,
+            surface: crate::capture::GpuSurfaceHandle,
+            encoder_name: &str,
+            width: u32,
+            height: u32,
+            pts: i64,
+            force_keyframe: bool,
+        ) -> Option<frame::Video> {
+            let pool_type = self.device_type()?;
+            if encoder_hw_device_type(encoder_name) != Some(pool_type)
+                || !surface_matches_hw_type(surface, pool_type)
+            {
+                return None;
+            }
+            // Pool dimensions must match the encoder's frame dimensions cleanly.
+            // SAFETY: `self.buf` was verified non-null above.
+            let (pool_w, pool_h) = unsafe {
+                let ctx = (*self.buf).data as *const ff::AVHWFramesContext;
+                ((*ctx).width as u32, (*ctx).height as u32)
+            };
+            if pool_w != width || pool_h != height {
+                return None;
+            }
+            let _ = (pts, force_keyframe);
+            // Cross-adapter / explicit external-texture zero-copy requires a shared
+            // device binding with matching adapter LUID / DRM modifier. Return `None`
+            // until adapter-pinned pool wrapping is enabled, falling back cleanly to CPU upload.
+            None
+        }
     }
 
     impl Drop for Frames {
@@ -498,12 +547,176 @@ mod stub {
         pub(crate) fn upload(&self, _sw: &frame::Video) -> Result<frame::Video> {
             Err(anyhow!("hardware frames are Linux/Windows-only"))
         }
+        pub(crate) fn device_type(&self) -> Option<ff::AVHWDeviceType> {
+            None
+        }
+        pub(crate) fn try_import_gpu_surface(
+            &self,
+            _surface: crate::capture::GpuSurfaceHandle,
+            _encoder_name: &str,
+            _width: u32,
+            _height: u32,
+            _pts: i64,
+            _force_keyframe: bool,
+        ) -> Option<frame::Video> {
+            None
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 #[allow(unused_imports)]
 pub(crate) use stub::{Device, Frames, open_on_some_device};
+
+/// Expected `AVHWDeviceType` for a given FFmpeg encoder backend when importing
+/// external capture surfaces (`GpuSurfaceHandle`).
+pub(crate) fn encoder_hw_device_type(encoder_name: &str) -> Option<ff::AVHWDeviceType> {
+    if encoder_name.ends_with("_vaapi") {
+        Some(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI)
+    } else if encoder_name.ends_with("_d3d12va") {
+        Some(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA)
+    } else if encoder_name.ends_with("_vulkan") {
+        Some(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN)
+    } else if encoder_name.ends_with("_videotoolbox") {
+        Some(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX)
+    } else if cfg!(target_os = "windows")
+        && (encoder_name.contains("nvenc")
+            || encoder_name.contains("qsv")
+            || encoder_name.contains("amf"))
+    {
+        Some(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA)
+    } else {
+        None
+    }
+}
+
+/// Whether `surface` carries a non-null native handle compatible with `hw_type`.
+pub(crate) fn surface_matches_hw_type(
+    surface: crate::capture::GpuSurfaceHandle,
+    hw_type: ff::AVHWDeviceType,
+) -> bool {
+    match surface {
+        crate::capture::GpuSurfaceHandle::D3D11SharedHandle(handle) => {
+            handle != 0
+                && matches!(
+                    hw_type,
+                    ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+                        | ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA
+                )
+        }
+        crate::capture::GpuSurfaceHandle::CvPixelBuffer(ptr) => {
+            ptr != 0 && hw_type == ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX
+        }
+        crate::capture::GpuSurfaceHandle::DmaBuf { fd, .. } => {
+            fd >= 0
+                && matches!(
+                    hw_type,
+                    ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI
+                        | ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN
+                )
+        }
+        crate::capture::GpuSurfaceHandle::None => false,
+    }
+}
+
+/// Zero-copy GPU surface import hook for encoders without a pool-bound `hw_frames_ctx`
+/// (macOS VideoToolbox `CVPixelBuffer`, or Windows D3D11VA `D3D11SharedHandle` when supported).
+///
+/// Returns `None` whenever the surface is absent, null, or belongs to a mismatched
+/// device/adapter type so the caller transparently falls back to CPU conversion + upload.
+pub(crate) fn try_import_standalone_gpu_surface(
+    encoder_name: &str,
+    surface: crate::capture::GpuSurfaceHandle,
+    width: u32,
+    height: u32,
+    pts: i64,
+    force_keyframe: bool,
+) -> Option<frame::Video> {
+    let hw_type = encoder_hw_device_type(encoder_name)?;
+    if !surface_matches_hw_type(surface, hw_type) {
+        return None;
+    }
+
+    #[cfg(target_os = "macos")]
+    if let crate::capture::GpuSurfaceHandle::CvPixelBuffer(ptr) = surface
+        && hw_type == ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX
+    {
+        return import_videotoolbox_cv_pixel_buffer(ptr, width, height, pts, force_keyframe);
+    }
+
+    #[cfg(target_os = "windows")]
+    if let crate::capture::GpuSurfaceHandle::D3D11SharedHandle(_handle) = surface
+        && hw_type == ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+    {
+        // Windows DXGI shared HANDLE zero-copy requires matching D3D11 adapter
+        // LUID and encoder `AV_PIX_FMT_D3D11` context binding. Fall back cleanly
+        // to CPU `par_convert` when no D3D11 `hw_frames_ctx` is attached.
+        let _ = (width, height, pts, force_keyframe);
+        return None;
+    }
+
+    let _ = (width, height, pts, force_keyframe);
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn import_videotoolbox_cv_pixel_buffer(
+    ptr: usize,
+    width: u32,
+    height: u32,
+    pts: i64,
+    force_keyframe: bool,
+) -> Option<frame::Video> {
+    use std::ffi::c_void;
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferRetain(pixelBuffer: *mut c_void) -> *mut c_void;
+        fn CVPixelBufferRelease(pixelBuffer: *mut c_void);
+    }
+
+    unsafe extern "C" fn release_cv_pixel_buffer(opaque: *mut c_void, _data: *mut u8) {
+        if !opaque.is_null() {
+            unsafe { CVPixelBufferRelease(opaque) };
+        }
+    }
+
+    let cv_ptr = ptr as *mut c_void;
+    if cv_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller passes a valid `CVPixelBufferRef` whose retain count we bump
+    // and pair with `av_buffer_create`'s release destructor on frame teardown.
+    unsafe {
+        let retained = CVPixelBufferRetain(cv_ptr);
+        if retained.is_null() {
+            return None;
+        }
+        let buf_ref = ff::av_buffer_create(
+            retained as *mut u8,
+            std::mem::size_of::<*mut c_void>(),
+            Some(release_cv_pixel_buffer),
+            retained,
+            0,
+        );
+        if buf_ref.is_null() {
+            CVPixelBufferRelease(retained);
+            return None;
+        }
+        let mut av = frame::Video::empty();
+        let raw = av.as_mut_ptr();
+        (*raw).format = ff::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as std::os::raw::c_int;
+        (*raw).width = width as i32;
+        (*raw).height = height as i32;
+        (*raw).pts = pts;
+        if force_keyframe {
+            av.set_kind(ffmpeg_next::util::picture::Type::I);
+        }
+        (*raw).data[3] = retained as *mut u8;
+        (*raw).buf[0] = buf_ref;
+        Some(av)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -595,5 +808,47 @@ mod tests {
         assert_eq!(HwKind::Vaapi.pin_key(), "VAAPI_DEVICE");
         assert_eq!(HwKind::D3d12.pin_key(), "D3D12_ADAPTER");
         assert_eq!(HwKind::Vulkan.pin_key(), "VULKAN_DEVICE");
+    }
+
+    #[test]
+    fn gpu_surface_matching_guards_adapter_and_device_type() {
+        use crate::capture::GpuSurfaceHandle;
+
+        assert_eq!(
+            encoder_hw_device_type("hevc_vaapi"),
+            Some(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI)
+        );
+        assert_eq!(
+            encoder_hw_device_type("h264_videotoolbox"),
+            Some(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX)
+        );
+        assert!(surface_matches_hw_type(
+            GpuSurfaceHandle::DmaBuf {
+                fd: 7,
+                stride: 1920 * 4,
+                fourcc: 0x3432_5241,
+            },
+            ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI
+        ));
+        // Null/zero handle or mismatched device type fails closed for CPU fallback.
+        assert!(!surface_matches_hw_type(
+            GpuSurfaceHandle::D3D11SharedHandle(0),
+            ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+        ));
+        assert!(!surface_matches_hw_type(
+            GpuSurfaceHandle::CvPixelBuffer(1234),
+            ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI
+        ));
+        assert!(
+            try_import_standalone_gpu_surface(
+                "hevc_vaapi",
+                GpuSurfaceHandle::D3D11SharedHandle(99),
+                1920,
+                1080,
+                0,
+                false
+            )
+            .is_none()
+        );
     }
 }

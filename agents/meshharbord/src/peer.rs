@@ -463,6 +463,51 @@ pub(crate) fn is_silent_monitor(session_id: bson::oid::ObjectId) -> bool {
         .unwrap_or(false)
 }
 
+/// Optional frontier wire capabilities negotiated per session via
+/// `rc:session.request.browser_caps` ∩ `AgentCaps`. Default keeps pre-wave
+/// wire behavior byte-for-byte intact for legacy controllers and unit harnesses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionWireCaps {
+    pub lossless_tiles: bool,
+    pub dc_fec: bool,
+    pub frame_telemetry: bool,
+    pub cursor_clip: bool,
+}
+
+impl SessionWireCaps {
+    pub fn is_empty(&self) -> bool {
+        !self.lossless_tiles && !self.dc_fec && !self.frame_telemetry && !self.cursor_clip
+    }
+}
+
+#[derive(Clone)]
+struct DcWireContext {
+    wire_caps: SessionWireCaps,
+    qos_budget: Arc<crate::qos_budget::QosBudget>,
+    #[cfg_attr(
+        not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+        allow(dead_code)
+    )]
+    last_input_seq: Arc<std::sync::atomic::AtomicU32>,
+    last_input_at_us: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl DcWireContext {
+    fn new(
+        wire_caps: SessionWireCaps,
+        qos_budget: Arc<crate::qos_budget::QosBudget>,
+        last_input_seq: Arc<std::sync::atomic::AtomicU32>,
+        last_input_at_us: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        Self {
+            wire_caps,
+            qos_budget,
+            last_input_seq,
+            last_input_at_us,
+        }
+    }
+}
+
 impl AgentPeer {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -575,6 +620,52 @@ impl AgentPeer {
         carrier_ready_tx: mpsc::Sender<bson::oid::ObjectId>,
         silent_monitor: bool,
         tenant_id: String,
+    ) -> Result<Self> {
+        Self::new_with_opts(
+            session_id,
+            ice_servers,
+            outbound,
+            encoder_preference,
+            chosen_codec,
+            track_codec,
+            negotiated_transport,
+            chroma_pref,
+            chunk_framing,
+            audio_enabled,
+            permissions,
+            controller_name,
+            input_mode,
+            rc_overlay,
+            rc_sessions,
+            carrier_ready_tx,
+            silent_monitor,
+            tenant_id,
+            SessionWireCaps::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_opts(
+        session_id: bson::oid::ObjectId,
+        ice_servers: &[IceServer],
+        outbound: mpsc::Sender<ClientMsg>,
+        encoder_preference: encode::EncoderPreference,
+        chosen_codec: String,
+        track_codec: String,
+        negotiated_transport: Option<String>,
+        chroma_pref: Option<String>,
+        chunk_framing: bool,
+        #[cfg_attr(not(feature = "audio"), allow(unused_variables))] audio_enabled: bool,
+        permissions: meshharbor_remote_control::permissions::Permissions,
+        controller_name: String,
+        input_mode: Option<String>,
+        rc_overlay: crate::rc_overlay::RcOverlay,
+        rc_sessions: crate::rc_sessions::RcSessionRegistry,
+        carrier_ready_tx: mpsc::Sender<bson::oid::ObjectId>,
+        silent_monitor: bool,
+        tenant_id: String,
+        wire_caps: SessionWireCaps,
     ) -> Result<Self> {
         let mut engine = MediaEngine::default();
         engine
@@ -837,6 +928,15 @@ impl AgentPeer {
         // IDRs spike bandwidth → more loss → more PLI → collapse. Cap
         // keyframe responses to at most one per MIN_KEYFRAME_GAP.
         let peer_created_at = std::time::Instant::now();
+        let last_input_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let last_input_at_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let qos_budget = Arc::new(crate::qos_budget::QosBudget::default());
+        let dc_wire_ctx = DcWireContext::new(
+            wire_caps,
+            qos_budget.clone(),
+            last_input_seq.clone(),
+            last_input_at_us.clone(),
+        );
         let keyframe_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let connected_keyframe_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let keyframe_wake = Arc::new(tokio::sync::Notify::new());
@@ -1506,6 +1606,11 @@ impl AgentPeer {
             let control_stash = control_dc_for_callback.clone();
             let cursor_stash = cursor_dc_for_callback.clone();
             let lock_state_rx_for_input = lock_state_rx_for_dc.clone();
+            let last_input_seq_for_dc = last_input_seq.clone();
+            let last_input_at_us_for_dc = last_input_at_us.clone();
+            let qos_for_input = qos_budget.clone();
+            let input_epoch = peer_created_at;
+            let cursor_clip_cap = wire_caps.cursor_clip;
             #[cfg(feature = "recording")]
             let record_ctx = record_ctx_for_callback.clone();
             let privacy_ctx = privacy_ctx_for_callback.clone();
@@ -1529,9 +1634,15 @@ impl AgentPeer {
                         );
                         attach_log_only(dc, session_id);
                     }
-                    "input" | "input-reliable" => {
-                        attach_input_handler(dc, lock_state_rx_for_input, session_id)
-                    }
+                    "input" | "input-reliable" => attach_input_handler(
+                        dc,
+                        lock_state_rx_for_input,
+                        session_id,
+                        last_input_seq_for_dc,
+                        last_input_at_us_for_dc,
+                        input_epoch,
+                        qos_for_input,
+                    ),
                     "control" => {
                         // Stash a clone for the lock-state emitter
                         // BEFORE handing the DC to the inbound handler.
@@ -1597,6 +1708,7 @@ impl AgentPeer {
                             native_dims_for_dc,
                             encoded_dims_for_dc,
                             session_end,
+                            cursor_clip_cap,
                         );
                     }
                     #[cfg(feature = "clipboard")]
@@ -1991,6 +2103,7 @@ impl AgentPeer {
             rc_sessions,
             connected_keyframe_pending,
             keyframe_wake,
+            dc_wire_ctx,
         ));
 
         // FR-93 P5h — told when this computer goes to sleep.
@@ -3312,6 +3425,7 @@ async fn media_pump(
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
     connected_keyframe_pending: Arc<std::sync::atomic::AtomicBool>,
     keyframe_wake: Arc<tokio::sync::Notify>,
+    wire_ctx: DcWireContext,
 ) {
     // `pc` is consumed only by the VP9-444 DC pump's per-session transport
     // detection (feature-gated); keep the signalling-only / non-vp9 build
@@ -3329,6 +3443,8 @@ async fn media_pump(
     // the DC pumps own; the webrtc-track path has no chunks to frame.
     #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
     let _ = chunk_framing;
+    #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+    let _ = &wire_ctx;
     // Tracks the lock-state value seen on the previous loop iteration
     // so we can request an encoder keyframe on each transition. The
     // browser decoder otherwise has to wait for the next periodic
@@ -3389,6 +3505,7 @@ async fn media_pump(
                     false,
                     chunk_framing,
                     rc_sessions,
+                    wire_ctx,
                 )
                 .await;
             }
@@ -3433,6 +3550,7 @@ async fn media_pump(
                     matches!(chroma_pref.as_deref(), Some("yuv444")),
                     chunk_framing,
                     rc_sessions,
+                    wire_ctx,
                 )
                 .await;
             }
@@ -3474,6 +3592,7 @@ async fn media_pump(
                     matches!(chroma_pref.as_deref(), Some("yuv444")),
                     chunk_framing,
                     rc_sessions,
+                    wire_ctx,
                 )
                 .await;
             }
@@ -3559,6 +3678,7 @@ async fn media_pump(
                         wants_444,
                         chunk_framing,
                         rc_sessions,
+                        wire_ctx,
                     )
                     .await;
                 }
@@ -3586,6 +3706,7 @@ async fn media_pump(
                 priority,
                 chunk_framing,
                 rc_sessions,
+                wire_ctx,
             )
             .await;
         }
@@ -4861,19 +4982,225 @@ pub(crate) fn chunk_framed(
     out
 }
 
+pub(crate) const FLAG_KEYFRAME: u8 = 0x01;
+pub(crate) const FLAG_LOSSLESS_TILES: u8 = 0x02;
+pub(crate) const FLAG_TELEMETRY_TRAILER: u8 = 0x04;
+pub(crate) const TELEMETRY_TRAILER_BYTES: usize = 12;
+pub(crate) const TELEMETRY_MAGIC: u32 = 0x4D48_5431; // "MHT1" LE
+
 /// `dead_code` allowance is for builds without the `vp9-444` feature
 /// where the function has no caller — the tests still exercise it
 /// under either feature flag setting.
 #[allow(dead_code)]
 pub(crate) fn frame_video_bytes(payload: &[u8], is_keyframe: bool, timestamp_us: u64) -> Vec<u8> {
+    let flags = if is_keyframe { FLAG_KEYFRAME } else { 0x00 };
+    frame_video_bytes_with_flags(payload, flags, timestamp_us)
+}
+
+#[allow(dead_code)]
+pub(crate) fn frame_video_bytes_with_flags(
+    payload: &[u8],
+    flags: u8,
+    timestamp_us: u64,
+) -> Vec<u8> {
     const HEADER_BYTES: usize = 13;
     let mut out = Vec::with_capacity(HEADER_BYTES + payload.len());
     let size = payload.len() as u32;
     out.extend_from_slice(&size.to_le_bytes());
-    out.push(if is_keyframe { 0x01 } else { 0x00 });
+    out.push(flags);
     out.extend_from_slice(&timestamp_us.to_le_bytes());
     out.extend_from_slice(payload);
     out
+}
+
+/// Variant of [`frame_video_bytes`] appending the 12-byte `FLAG_TELEMETRY_TRAILER`
+/// `[host_encode_us: u32 LE, last_input_seq: u32 LE, magic: 0x4D485431u32 LE]`
+/// inside the declared payload length (`payload.len() + 12`).
+#[allow(dead_code)]
+pub(crate) fn frame_video_bytes_with_telemetry(
+    payload: &[u8],
+    is_keyframe: bool,
+    timestamp_us: u64,
+    host_encode_us: u32,
+    last_input_seq: u32,
+) -> Vec<u8> {
+    const HEADER_BYTES: usize = 13;
+    let flags = (if is_keyframe { FLAG_KEYFRAME } else { 0x00 }) | FLAG_TELEMETRY_TRAILER;
+    let total_payload = payload.len() + TELEMETRY_TRAILER_BYTES;
+    let mut out = Vec::with_capacity(HEADER_BYTES + total_payload);
+    out.extend_from_slice(&(total_payload as u32).to_le_bytes());
+    out.push(flags);
+    out.extend_from_slice(&timestamp_us.to_le_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&host_encode_us.to_le_bytes());
+    out.extend_from_slice(&last_input_seq.to_le_bytes());
+    out.extend_from_slice(&TELEMETRY_MAGIC.to_le_bytes());
+    out
+}
+
+#[allow(dead_code)]
+async fn send_video_bytes_dc_frame(
+    dc: &Arc<RTCDataChannel>,
+    wire: &bytes::Bytes,
+    frame_seq: u32,
+    chunk_framing: bool,
+    dc_fec: bool,
+    task_session: bson::oid::ObjectId,
+    pump_label: &str,
+    send_errors: &std::sync::atomic::AtomicU64,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const SCTP_CHUNK_SIZE: usize = 16 * 1024;
+    const FEC_MAX_CHUNK_DATA: usize = SCTP_CHUNK_SIZE - 16;
+
+    if chunk_framing && dc_fec && !dc.ordered() {
+        let chunks = crate::dc_fec::encode_fec_chunks(frame_seq, wire, FEC_MAX_CHUNK_DATA);
+        let total_chunks = chunks.len();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            if let Some(delay) = crate::dc_fec::pace_chunk_delay(idx, total_chunks) {
+                tokio::time::sleep(delay).await;
+            }
+            if let Err(e) = dc.send(&bytes::Bytes::from(chunk)).await {
+                let n = send_errors.fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    session = %task_session,
+                    %e,
+                    send_errors = n,
+                    pump = pump_label,
+                    "DC send task: FEC chunk send failed"
+                );
+                return false;
+            }
+        }
+        return true;
+    }
+
+    let total = wire.len();
+    let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
+    let mut off = 0usize;
+    let mut chunk_idx: u16 = 0;
+    while off < total {
+        let end = (off + SCTP_CHUNK_SIZE).min(total);
+        let res = if chunk_framing {
+            let framed = chunk_framed(frame_seq, chunk_idx, chunk_count, &wire.slice(off..end));
+            dc.send(&bytes::Bytes::from(framed)).await
+        } else {
+            dc.send(&wire.slice(off..end)).await
+        };
+        chunk_idx = chunk_idx.saturating_add(1);
+        if let Err(e) = res {
+            let n = send_errors.fetch_add(1, Relaxed) + 1;
+            tracing::warn!(
+                session = %task_session,
+                %e,
+                send_errors = n,
+                pump = pump_label,
+                "DC send task: DC send failed"
+            );
+            return false;
+        }
+        off = end;
+    }
+    true
+}
+
+#[allow(dead_code)]
+fn sync_input_motion_into_refiner(
+    refiner: &mut crate::lossless_tiles::TileRefiner,
+    wire_ctx: &DcWireContext,
+    last_seen_input_at_us: &mut u64,
+    now: std::time::Instant,
+) {
+    let cur = wire_ctx
+        .last_input_at_us
+        .load(std::sync::atomic::Ordering::Acquire);
+    if cur != *last_seen_input_at_us {
+        *last_seen_input_at_us = cur;
+        refiner.on_motion_or_input(now);
+    }
+}
+
+#[allow(dead_code)]
+fn feed_lossless_tile_refiner(
+    refiner: &mut Option<crate::lossless_tiles::TileRefiner>,
+    frame: &crate::capture::Frame,
+    is_major_motion: bool,
+    wire_ctx: &DcWireContext,
+    last_seen_input_at_us: &mut u64,
+    now: std::time::Instant,
+) {
+    let Some(refiner) = refiner.as_mut() else {
+        return;
+    };
+    sync_input_motion_into_refiner(refiner, wire_ctx, last_seen_input_at_us, now);
+    if frame.pixel_format == crate::capture::PixelFormat::Bgra {
+        refiner.observe_bgra(
+            &frame.data,
+            frame.width as usize,
+            frame.height as usize,
+            frame.stride as usize,
+            is_major_motion,
+            now,
+        );
+    }
+}
+
+#[allow(dead_code)]
+fn drain_lossless_tile_acks(
+    refiner: &mut Option<crate::lossless_tiles::TileRefiner>,
+    ack_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(crate::lossless_tiles::TileCommit, bool)>,
+) {
+    let Some(refiner) = refiner.as_mut() else {
+        while ack_rx.try_recv().is_ok() {}
+        return;
+    };
+    while let Ok((commit, committed)) = ack_rx.try_recv() {
+        if committed {
+            refiner.commit_batch(&commit);
+        } else {
+            refiner.rollback_batch(&commit);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn try_build_lossless_tile_frame(
+    refiner: &mut Option<crate::lossless_tiles::TileRefiner>,
+    wire_ctx: &DcWireContext,
+    last_seen_input_at_us: &mut u64,
+    base_video_seq: u32,
+    queue_empty: bool,
+    now: std::time::Instant,
+) -> Option<(bytes::Bytes, crate::lossless_tiles::TileCommit)> {
+    if !wire_ctx.wire_caps.lossless_tiles || !queue_empty || base_video_seq == 0 {
+        return None;
+    }
+    let refiner = refiner.as_mut()?;
+    sync_input_motion_into_refiner(refiner, wire_ctx, last_seen_input_at_us, now);
+    if !wire_ctx.qos_budget.has_opportunistic_headroom_at(now) {
+        return None;
+    }
+    let staged = refiner.poll_staged_refinement(
+        base_video_seq,
+        crate::lossless_tiles::DEFAULT_MAX_BYTES_PER_TICK,
+        now,
+    )?;
+    if !wire_ctx.qos_budget.try_acquire_at(
+        crate::qos_budget::Priority::OpportunisticRefine,
+        staged.payload.len(),
+        now,
+    ) {
+        refiner.rollback_batch(&staged.commit);
+        return None;
+    }
+    Some((
+        bytes::Bytes::from(frame_video_bytes_with_flags(
+            &staged.payload,
+            FLAG_LOSSLESS_TILES,
+            agent_epoch_us(),
+        )),
+        staged.commit,
+    ))
 }
 
 /// P5 — VP9 chroma resolution shared by the session dispatcher (pipeline
@@ -4931,6 +5258,7 @@ async fn run_ffmpeg_dc_session(
     chunk_framing: bool,
     // FR-93 P6c — see `media_pump`.
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
+    wire_ctx: DcWireContext,
 ) {
     // P7 — chroma-discriminated hard-profile label (HEVC only; every other
     // codec ignores the flag).
@@ -4981,6 +5309,7 @@ async fn run_ffmpeg_dc_session(
             chroma444,
             chunk_framing,
             rc_sessions,
+            wire_ctx,
         )
         .await;
     }
@@ -5013,6 +5342,7 @@ async fn run_vp9_444_dc_session(
     chunk_framing: bool,
     // FR-93 P6c — see `media_pump`.
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
+    wire_ctx: DcWireContext,
 ) {
     loop {
         let sink = crate::media_share::FollowerSink {
@@ -5061,6 +5391,7 @@ async fn run_vp9_444_dc_session(
             priority,
             chunk_framing,
             rc_sessions,
+            wire_ctx,
         )
         .await;
     }
@@ -5118,6 +5449,7 @@ async fn media_pump_vp9_444_dc(
     chunk_framing: bool,
     // FR-93 P6c — see `media_pump`.
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
+    wire_ctx: DcWireContext,
 ) {
     // See `media_pump`: tracks lock-state transitions so we can
     // request a keyframe on the lock/unlock boundary.
@@ -5426,7 +5758,12 @@ async fn media_pump_vp9_444_dc(
         // Input rides a SEPARATE DC, so a deeper video queue adds no input lag.
         8
     };
-    let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(send_depth);
+    let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<(
+        bytes::Bytes,
+        Option<crate::lossless_tiles::TileCommit>,
+    )>(send_depth);
+    let (tile_ack_tx, mut tile_ack_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(crate::lossless_tiles::TileCommit, bool)>();
     // P8c — the rate governor owns this pump's AIMD (rc.171 — driven off
     // SEND-CHANNEL OCCUPANCY at the capacity gate, the real webrtc-rs
     // backpressure signal; `dc.buffered_amount()` stays low under SCTP flow
@@ -5444,6 +5781,12 @@ async fn media_pump_vp9_444_dc(
         None,
         std::time::Instant::now(),
     );
+    let mut tile_refiner = wire_ctx
+        .wire_caps
+        .lossless_tiles
+        .then(crate::lossless_tiles::TileRefiner::new);
+    let mut last_seen_input_at_us = 0u64;
+    let last_video_frame_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
     {
         let video_bytes_dc = video_bytes_dc.clone();
         let frames_sent = frames_sent.clone();
@@ -5451,9 +5794,12 @@ async fn media_pump_vp9_444_dc(
         let send_errors = send_errors.clone();
         let task_session = session_id;
         let goodput_sink = governor.goodput_sink();
+        let last_video_frame_seq = last_video_frame_seq.clone();
+        let dc_fec = wire_ctx.wire_caps.dc_fec;
+        let qos_budget = wire_ctx.qos_budget.clone();
+        let tile_ack_tx = tile_ack_tx.clone();
         tokio::spawn(async move {
             use std::sync::atomic::Ordering::Relaxed;
-            const SCTP_CHUNK_SIZE: usize = 16 * 1024;
             // FR-17 — see the ffmpeg pump: the sequence lives in the send
             // task because that is what puts messages on the wire.
             let mut frame_seq: u32 = 0;
@@ -5463,42 +5809,38 @@ async fn media_pump_vp9_444_dc(
             // (`encode::goodput`).
             while let Some(first) = send_rx.recv().await {
                 let mut next = Some(first);
-                while let Some(wire) = next.take() {
+                while let Some((wire, tile_commit)) = next.take() {
+                    let mut tile_committed = false;
                     if let Some(dc) = video_bytes_dc.lock().await.clone() {
                         let total = wire.len();
                         let ser_start = std::time::Instant::now();
-                        let mut off = 0usize;
-                        let mut ok = true;
-                        let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
-                        let mut chunk_idx: u16 = 0;
                         frame_seq = frame_seq.wrapping_add(1);
-                        while off < total {
-                            let end = (off + SCTP_CHUNK_SIZE).min(total);
-                            let res = if chunk_framing {
-                                let framed = chunk_framed(
-                                    frame_seq,
-                                    chunk_idx,
-                                    chunk_count,
-                                    &wire.slice(off..end),
-                                );
-                                dc.send(&bytes::Bytes::from(framed)).await
-                            } else {
-                                dc.send(&wire.slice(off..end)).await
-                            };
-                            chunk_idx = chunk_idx.saturating_add(1);
-                            if let Err(e) = res {
-                                let n = send_errors.fetch_add(1, Relaxed) + 1;
-                                tracing::warn!(session = %task_session, %e, send_errors = n, "VP9-444 DC send task: DC send failed");
-                                ok = false;
-                                break;
-                            }
-                            off = end;
-                        }
+                        let is_tile_frame = (wire.get(4).copied().unwrap_or(0) & FLAG_LOSSLESS_TILES) != 0;
+                        let ok = send_video_bytes_dc_frame(
+                            &dc,
+                            &wire,
+                            frame_seq,
+                            chunk_framing,
+                            dc_fec,
+                            task_session,
+                            "VP9-444",
+                            &send_errors,
+                        )
+                        .await;
                         if ok {
+                            tile_committed = true;
+                            if !is_tile_frame {
+                                last_video_frame_seq
+                                    .store(frame_seq, std::sync::atomic::Ordering::Release);
+                                qos_budget.record_realtime_send(total);
+                            }
                             frames_sent.fetch_add(1, Relaxed);
                             bytes_written.fetch_add(total as u64, Relaxed);
                             goodput_sink.record(total as u64, ser_start.elapsed());
                         }
+                    }
+                    if let Some(commit) = tile_commit {
+                        let _ = tile_ack_tx.send((commit, tile_committed));
                     }
                     next = send_rx.try_recv().ok();
                 }
@@ -5639,6 +5981,10 @@ async fn media_pump_vp9_444_dc(
             warn!(%session_id, "VP9-444 DC pump: send task gone — exiting pump");
             return;
         }
+        wire_ctx.qos_budget.set_realtime_queue_depth(
+            send_depth.saturating_sub(send_tx.capacity()),
+            send_depth,
+        );
         if send_tx.capacity() == 0 || pipeline.followers_congested() {
             frames_skipped_backpressure += 1;
             // Adaptive bitrate (rc.171) — a FULL send channel is the real DC
@@ -5678,9 +6024,13 @@ async fn media_pump_vp9_444_dc(
             pace_due = None;
         }
 
+        drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
+
         // A local first, so `capturer`'s borrow ends before the idle arm asks
         // it what it waits for (FR-93 P3e).
         let next_frame = capturer.next_frame().await;
+        let mut is_real_frame = false;
+        let mut is_major_motion = false;
         let frame: std::sync::Arc<crate::capture::Frame> = match next_frame {
             Ok(Some(f)) => {
                 frames_captured += 1;
@@ -5693,6 +6043,11 @@ async fn media_pump_vp9_444_dc(
                 crate::session_idle::note_frame(&arc);
                 // Motion continues — the settle gate counts the episode.
                 settle_kf.note_real_frame();
+                is_real_frame = true;
+                is_major_motion = arc
+                    .damage
+                    .area_permille(arc.width as u64 * arc.height as u64)
+                    .is_some_and(|pm| pm >= 400);
                 arc
             }
             Ok(None) => {
@@ -5743,6 +6098,28 @@ async fn media_pump_vp9_444_dc(
                         continue;
                     }
                 } else {
+                    drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
+                    if let Some(dc) = video_bytes_dc.lock().await.as_ref()
+                        && dc.ready_state()
+                            == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                        && let Some((tile_wire, tile_commit)) = try_build_lossless_tile_frame(
+                            &mut tile_refiner,
+                            &wire_ctx,
+                            &mut last_seen_input_at_us,
+                            last_video_frame_seq.load(std::sync::atomic::Ordering::Acquire),
+                            send_tx.capacity() == send_depth && !pipeline.followers_congested(),
+                            std::time::Instant::now(),
+                        )
+                    {
+                        if let Err(err) = send_tx.try_send((tile_wire, Some(tile_commit))) {
+                            let (_, commit) = err.into_inner();
+                            if let (Some(refiner), Some(commit)) =
+                                (tile_refiner.as_mut(), commit.as_ref())
+                            {
+                                refiner.rollback_batch(commit);
+                            }
+                        }
+                    }
                     tokio::time::sleep(frame_duration_floor / 2).await;
                     continue;
                 }
@@ -5898,6 +6275,16 @@ async fn media_pump_vp9_444_dc(
             // same dims and we'll handle the rebuild then. Safer than
             // shrinking the buffer in-place and risking off-by-one.
             continue;
+        }
+        if is_real_frame {
+            feed_lossless_tile_refiner(
+                &mut tile_refiner,
+                &frame,
+                is_major_motion,
+                &wire_ctx,
+                &mut last_seen_input_at_us,
+                last_capture_at,
+            );
         }
 
         if encoder_dims != Some((w, h)) {
@@ -6164,7 +6551,9 @@ async fn media_pump_vp9_444_dc(
                 return;
             }
         };
-        encode_us += encode_start.elapsed().as_micros() as u64;
+        let encode_elapsed_us = encode_start.elapsed().as_micros();
+        encode_us += encode_elapsed_us as u64;
+        let host_encode_us = encode_elapsed_us.min(u32::MAX as u128) as u32;
         encode_ops += 1;
         frames_encoded += packets.len() as u64;
 
@@ -6353,7 +6742,19 @@ async fn media_pump_vp9_444_dc(
             // browser maps this onto its own clock via the rc:clock probe.
             // Stamped at framing, so send-queue wait is inside the age.
             let ts_us = agent_epoch_us();
-            let wire = bytes::Bytes::from(frame_video_bytes(&p.data, p.is_keyframe, ts_us));
+            let wire = if wire_ctx.wire_caps.frame_telemetry && pipeline.follower_count() == 0 {
+                bytes::Bytes::from(frame_video_bytes_with_telemetry(
+                    &p.data,
+                    p.is_keyframe,
+                    ts_us,
+                    host_encode_us,
+                    wire_ctx
+                        .last_input_seq
+                        .load(std::sync::atomic::Ordering::Acquire),
+                ))
+            } else {
+                bytes::Bytes::from(frame_video_bytes(&p.data, p.is_keyframe, ts_us))
+            };
             // P5 — fan out to the shared pipeline's followers first.
             pipeline.fan_out(
                 &wire,
@@ -6361,7 +6762,7 @@ async fn media_pump_vp9_444_dc(
                 native_dims_packed,
                 encoded_dims_packed,
             );
-            match send_tx.try_send(wire) {
+            match send_tx.try_send((wire, None)) {
                 Ok(()) => {
                     // A key frame that actually entered the send queue
                     // answers any pending forced-keyframe request (the
@@ -7548,6 +7949,7 @@ async fn media_pump_ffmpeg_dc(
     chunk_framing: bool,
     // FR-93 P6c — see `media_pump`.
     rc_sessions: crate::rc_sessions::RcSessionRegistry,
+    wire_ctx: DcWireContext,
 ) {
     use crate::encode::VideoEncoder;
 
@@ -8069,8 +8471,14 @@ async fn media_pump_ffmpeg_dc(
     // behind pre-rebuild deltas (see `send_epoch`). 2026-08-26 — items also
     // carry their ENQUEUE instant so the send task can report queue-wait
     // (the transport-added latency a viewer actually feels) per heartbeat.
-    let (send_tx, mut send_rx) =
-        tokio::sync::mpsc::channel::<(u64, std::time::Instant, bytes::Bytes)>(ffmpeg_send_depth);
+    let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<(
+        u64,
+        std::time::Instant,
+        bytes::Bytes,
+        Option<crate::lossless_tiles::TileCommit>,
+    )>(ffmpeg_send_depth);
+    let (tile_ack_tx, mut tile_ack_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(crate::lossless_tiles::TileCommit, bool)>();
     // Byte-budget gate (field 2026-08-21, winhost-a/corplap — extended to
     // DIRECT 2026-08-26, neo16↔Rozalina): the channel's FRAME-count bound
     // bounds nothing in BYTES — four native motion frames are ~0.5-1 MB
@@ -8292,6 +8700,12 @@ async fn media_pump_ffmpeg_dc(
     let mut swap_wanted: Option<u32> = None;
     let mut last_swap_at = crate::clock::instant_before(Duration::from_secs(60));
     const SWAP_MIN_INTERVAL: Duration = Duration::from_secs(3);
+    let mut tile_refiner = wire_ctx
+        .wire_caps
+        .lossless_tiles
+        .then(crate::lossless_tiles::TileRefiner::new);
+    let mut last_seen_input_at_us = 0u64;
+    let last_video_frame_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
     {
         let video_bytes_dc = video_bytes_dc.clone();
         let frames_sent = frames_sent.clone();
@@ -8309,9 +8723,12 @@ async fn media_pump_ffmpeg_dc(
         let in_opener_grace = in_opener_grace.clone();
         let task_session = session_id;
         let goodput_sink = governor.goodput_sink();
+        let last_video_frame_seq = last_video_frame_seq.clone();
+        let dc_fec = wire_ctx.wire_caps.dc_fec;
+        let qos_budget = wire_ctx.qos_budget.clone();
+        let tile_ack_tx = tile_ack_tx.clone();
         tokio::spawn(async move {
             use std::sync::atomic::Ordering::Relaxed;
-            const SCTP_CHUNK_SIZE: usize = 16 * 1024;
             // FR-17 — monotonic per-frame sequence for the framing prefix.
             // Lives in the SEND TASK because that is what actually puts
             // messages on the wire: a counter kept in the pump would drift
@@ -8328,7 +8745,7 @@ async fn media_pump_ffmpeg_dc(
             // (see `encode::goodput`).
             while let Some(first) = send_rx.recv().await {
                 let mut next = Some(first);
-                while let Some((epoch, enqueued_at, wire)) = next.take() {
+                while let Some((epoch, enqueued_at, wire, tile_commit)) = next.take() {
                     let total = wire.len();
                     // rc.445 — a frame from a PREVIOUS encoder epoch is stale
                     // motion the rebuild obsoleted; drop it so the fresh IDR
@@ -8338,6 +8755,7 @@ async fn media_pump_ffmpeg_dc(
                     // open-check uses. None means it closed under us (the pump's
                     // open-guard re-requests a keyframe on its side); the frame
                     // is dropped but must still leave the in-flight ledger below.
+                    let mut tile_committed = false;
                     if !stale && let Some(dc) = video_bytes_dc.lock().await.clone() {
                         let ser_start = std::time::Instant::now();
                         // FR-74 P1b — publish the head frame's enqueue instant
@@ -8349,45 +8767,27 @@ async fn media_pump_ffmpeg_dc(
                                 + 1,
                             Relaxed,
                         );
-                        let mut off = 0usize;
-                        let mut ok = true;
-                        // Ceiling division, floored at one: a zero-length frame
-                        // still counts as one message so the receiver sees a
-                        // complete frame rather than an empty set it can never
-                        // satisfy.
-                        let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
-                        let mut chunk_idx: u16 = 0;
                         frame_seq = frame_seq.wrapping_add(1);
-                        while off < total {
-                            let end = (off + SCTP_CHUNK_SIZE).min(total);
-                            // `wire.slice` is zero-copy (shares the Bytes
-                            // buffer); FR-17 framing costs one small copy per
-                            // message — 8 bytes on 16 KiB, 0.05 % — and only
-                            // when the controller negotiated it.
-                            let res = if chunk_framing {
-                                let framed = chunk_framed(
-                                    frame_seq,
-                                    chunk_idx,
-                                    chunk_count,
-                                    &wire.slice(off..end),
-                                );
-                                dc.send(&bytes::Bytes::from(framed)).await
-                            } else {
-                                dc.send(&wire.slice(off..end)).await
-                            };
-                            chunk_idx = chunk_idx.saturating_add(1);
-                            if let Err(e) = res {
-                                let n = send_errors.fetch_add(1, Relaxed) + 1;
-                                tracing::warn!(
-                                    session = %task_session, %e, send_errors = n,
-                                    "FFmpeg DC pump send task: DC send failed"
-                                );
-                                ok = false;
-                                break;
-                            }
-                            off = end;
-                        }
+                        let is_tile_frame =
+                            (wire.get(4).copied().unwrap_or(0) & FLAG_LOSSLESS_TILES) != 0;
+                        let ok = send_video_bytes_dc_frame(
+                            &dc,
+                            &wire,
+                            frame_seq,
+                            chunk_framing,
+                            dc_fec,
+                            task_session,
+                            "FFmpeg",
+                            &send_errors,
+                        )
+                        .await;
                         if ok {
+                            tile_committed = true;
+                            if !is_tile_frame {
+                                last_video_frame_seq
+                                    .store(frame_seq, std::sync::atomic::Ordering::Release);
+                                qos_budget.record_realtime_send(total);
+                            }
                             frames_sent.fetch_add(1, Relaxed);
                             bytes_written.fetch_add(total as u64, Relaxed);
                             // Only a frame that reached the wire measures the
@@ -8408,6 +8808,9 @@ async fn media_pump_ffmpeg_dc(
                                 opener_bytes.fetch_add(total as u64, Relaxed);
                             }
                         }
+                    }
+                    if let Some(commit) = tile_commit {
+                        let _ = tile_ack_tx.send((commit, tile_committed));
                     }
                     // FR-74 P1b — nothing is on the wire between frames.
                     send_head_enqueued_us.store(0, Relaxed);
@@ -9022,7 +9425,7 @@ async fn media_pump_ffmpeg_dc(
                     slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
                     refined: idle_refine.refined(),
                     refined_cap: plan_knobs.refined_cap,
-                    soft_cap: governor.auto_res_cap(),
+                    soft_cap: governor.effective_auto_res_cap(),
                 },
             };
             plan_shadow.produce(&inputs, &plan_knobs);
@@ -9266,6 +9669,10 @@ async fn media_pump_ffmpeg_dc(
         // Option<Frame>>`, not Iterator::next — matches the pattern
         // used by `media_pump_vp9_444_dc` at line ~1741.
         let capture_start = std::time::Instant::now();
+        wire_ctx.qos_budget.set_realtime_queue_depth(
+            ffmpeg_send_depth.saturating_sub(send_tx.capacity()),
+            ffmpeg_send_depth,
+        );
         let next = capturer.next_frame().await;
         capture_us += capture_start.elapsed().as_micros() as u64;
         // P7c — set on the real-capture arm; the idle-refine BYTES leg is
@@ -9273,6 +9680,7 @@ async fn media_pump_ffmpeg_dc(
         // for keepalive re-encodes. P8a — `area_judged` marks a frame the
         // AREA leg already judged at capture time (tracked damage over the
         // floor); the bytes leg skips those (one note per frame).
+        drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
         let mut is_real_frame = false;
         let mut area_judged = false;
         // Did EITHER significance leg count this frame as motion? A real
@@ -9422,7 +9830,7 @@ async fn media_pump_ffmpeg_dc(
                                 slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
                                 refined: idle_refine.refined(),
                                 refined_cap: crate::encode::idle_refine_cap_long_edge(),
-                                soft_cap: governor.auto_res_cap(),
+                                soft_cap: governor.effective_auto_res_cap(),
                             });
                         // FR-59 P8 — never while the slow-link profile is
                         // in force: a lift to native IS the mid-session
@@ -9449,6 +9857,41 @@ async fn media_pump_ffmpeg_dc(
                     }
                     f.clone()
                 } else {
+                    drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
+                    if let Some(dc) = video_bytes_dc.lock().await.as_ref()
+                        && dc.ready_state()
+                            == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                        && let Some((tile_wire, tile_commit)) = try_build_lossless_tile_frame(
+                            &mut tile_refiner,
+                            &wire_ctx,
+                            &mut last_seen_input_at_us,
+                            last_video_frame_seq.load(std::sync::atomic::Ordering::Acquire),
+                            send_tx.capacity() == ffmpeg_send_depth
+                                && !pipeline.followers_congested(),
+                            std::time::Instant::now(),
+                        )
+                    {
+                        let wire_len = tile_wire.len();
+                        match send_tx.try_send((
+                            send_epoch.load(std::sync::atomic::Ordering::Relaxed),
+                            std::time::Instant::now(),
+                            tile_wire,
+                            Some(tile_commit),
+                        )) {
+                            Ok(()) => {
+                                inflight_bytes
+                                    .fetch_add(wire_len, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(err) => {
+                                let (_, _, _, commit) = err.into_inner();
+                                if let (Some(refiner), Some(commit)) =
+                                    (tile_refiner.as_mut(), commit.as_ref())
+                                {
+                                    refiner.rollback_batch(commit);
+                                }
+                            }
+                        }
+                    }
                     // rc.99 — pace empty polls with a short sleep before
                     // retrying. rc.93 removed the top-of-loop floor (correctly
                     // — it capped the Some-rate) AND made this `continue`
@@ -9549,7 +9992,7 @@ async fn media_pump_ffmpeg_dc(
             slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
             refined: idle_refine.refined(),
             refined_cap: crate::encode::idle_refine_cap_long_edge(),
-            soft_cap: governor.auto_res_cap(),
+            soft_cap: governor.effective_auto_res_cap(),
         });
         let plan_target = dims_plan.effective_target;
         // FR-70 M3a — the geometry, against the plan: the dims this frame's
@@ -9914,6 +10357,17 @@ async fn media_pump_ffmpeg_dc(
                 state.pause();
             }
             continue;
+        }
+        if is_real_frame {
+            drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
+            feed_lossless_tile_refiner(
+                &mut tile_refiner,
+                &frame,
+                frame_significant,
+                &wire_ctx,
+                &mut last_seen_input_at_us,
+                last_capture_at,
+            );
         }
         if need_rebuild {
             let cq_bias = rate.cq_bias;
@@ -10780,11 +11234,20 @@ async fn media_pump_ffmpeg_dc(
             // FR-1 P7 — process-epoch stamp, same clock as the ffmpeg pump
             // and the rc:clock echo (was: the capture backend's own epoch,
             // which the browser had no way to relate to anything).
-            let wire = bytes::Bytes::from(frame_video_bytes(
-                &pkt.data,
-                pkt.is_keyframe,
-                agent_epoch_us(),
-            ));
+            let ts_us = agent_epoch_us();
+            let wire = if wire_ctx.wire_caps.frame_telemetry && pipeline.follower_count() == 0 {
+                bytes::Bytes::from(frame_video_bytes_with_telemetry(
+                    &pkt.data,
+                    pkt.is_keyframe,
+                    ts_us,
+                    frame_encode_us.min(u32::MAX as u64) as u32,
+                    wire_ctx
+                        .last_input_seq
+                        .load(std::sync::atomic::Ordering::Acquire),
+                ))
+            } else {
+                bytes::Bytes::from(frame_video_bytes(&pkt.data, pkt.is_keyframe, ts_us))
+            };
             // P5 — fan the framed packet out to the shared pipeline's
             // followers first (their sync gates + queues are independent of
             // the owner's), then queue it for the owner's own DC.
@@ -10799,6 +11262,7 @@ async fn media_pump_ffmpeg_dc(
                 send_epoch.load(std::sync::atomic::Ordering::Relaxed),
                 std::time::Instant::now(),
                 wire,
+                None,
             )) {
                 Ok(()) => {
                     // Byte-budget ledger (constrained gate): counted on entry,
@@ -10952,11 +11416,26 @@ async fn media_pump_ffmpeg_dc(
             // capture thread's own readback, per frame over this window (0.0
             // when the window had none, like `avg_encode_ms`). The readback runs
             // off the pump's clock on WGC, so `avg_capture_ms` never contained it.
-            let [avg_convert_ms, avg_upload_ms, avg_submit_ms, avg_drain_ms] = rate_stats
-                .stage
-                .window_ms_since(&stage_base)
-                .unwrap_or([0.0; 4]);
+            let stage_window = rate_stats.stage.window_ms_since(&stage_base);
+            let [avg_convert_ms, avg_upload_ms, avg_submit_ms, avg_drain_ms] =
+                stage_window.unwrap_or([0.0; 4]);
             stage_base = rate_stats.stage;
+            if let Some(overuse) =
+                governor.observe_stage_overuse(stage_window, target_fps, std::time::Instant::now())
+                && overuse.changed
+            {
+                info!(
+                    %session_id,
+                    codec_label,
+                    encode_ms = overuse.encode_ms,
+                    budget_ms = overuse.budget_ms,
+                    overused = overuse.overused,
+                    fps_cap = ?overuse.fps_cap,
+                    cap_long_edge = ?overuse.cap_long_edge,
+                    bitrate_scale = overuse.bitrate_scale,
+                    "FFmpeg DC pump: encode stage overuse state changed"
+                );
+            }
             let avg_readback_ms = match capturer.readback_totals() {
                 Some(now) => {
                     let ms = capture::readback_window_ms(now, readback_base);
@@ -11228,6 +11707,20 @@ fn ffmpeg_target_fps(constrained: bool) -> u32 {
 ///
 /// Unparseable payloads are dropped with a debug log — we don't want a
 /// flood of warnings if the controller sends an unknown event type.
+fn parse_input_seq(text: &str) -> Option<u32> {
+    if !text.contains("\"seq\"") {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct SeqEnvelope {
+        #[serde(default)]
+        seq: Option<u32>,
+    }
+    serde_json::from_str::<SeqEnvelope>(text)
+        .ok()
+        .and_then(|e| e.seq)
+}
+
 fn attach_input_handler(
     dc: Arc<RTCDataChannel>,
     lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
@@ -11235,6 +11728,10 @@ fn attach_input_handler(
     // session (single fenced injection worker replaces the pre-P6
     // injector-per-session).
     session_id: bson::oid::ObjectId,
+    last_input_seq: Arc<std::sync::atomic::AtomicU32>,
+    last_input_at_us: Arc<std::sync::atomic::AtomicU64>,
+    input_epoch: std::time::Instant,
+    qos_budget: Arc<crate::qos_budget::QosBudget>,
 ) {
     // rc.57 — reset the per-process `to_pixels` diagnostic counter so
     // the FIRST 50 input events of THIS session land at INFO level
@@ -11273,6 +11770,9 @@ fn attach_input_handler(
     dc.on_message(Box::new(move |msg| {
         let lock_state_rx = lock_state_rx.clone();
         let suppressed_count = suppressed_count.clone();
+        let last_input_seq = last_input_seq.clone();
+        let last_input_at_us = last_input_at_us.clone();
+        let qos_budget = qos_budget.clone();
         Box::pin(async move {
             let Ok(text) = std::str::from_utf8(&msg.data) else {
                 debug!("input: non-utf8 payload dropped");
@@ -11284,6 +11784,7 @@ fn attach_input_handler(
             if crate::capture::synthetic_backend::probe::accept_json(text) {
                 return;
             }
+            let input_seq = parse_input_seq(text);
             let parsed: input::InputMsg = match serde_json::from_str(text) {
                 Ok(v) => v,
                 Err(e) => {
@@ -11291,6 +11792,17 @@ fn attach_input_handler(
                     return;
                 }
             };
+            if let Some(seq) = input_seq {
+                last_input_seq.store(seq, std::sync::atomic::Ordering::Release);
+            }
+            let now = std::time::Instant::now();
+            let input_stamp = now
+                .saturating_duration_since(input_epoch)
+                .as_micros()
+                .min(u64::MAX as u128 - 1) as u64
+                + 1;
+            last_input_at_us.store(input_stamp, std::sync::atomic::Ordering::Release);
+            qos_budget.note_input_at(now);
             // FR-101 P4b-2 — the controller is here, whether or not what it
             // sent is injected (the lock below may suppress it).
             crate::session_telemetry::counters(session_id).note_input_seen();
@@ -12598,6 +13110,49 @@ fn attach_control_handler(
 /// bitmaps by HCURSOR handle so repeated polls at the same shape only
 /// send position updates — on a static cursor the bitmap pays for
 /// itself once per shape change (arrow → I-beam → hand → etc.).
+#[allow(dead_code)]
+fn is_clip_rect_confined(clip: (i32, i32, i32, i32), desktop: (i32, i32, i32, i32)) -> bool {
+    let (cl, ct, cr, cb) = clip;
+    let (dl, dt, dr, db) = desktop;
+    if dr <= dl || db <= dt || cr <= cl || cb <= ct {
+        return false;
+    }
+    (cl > dl + 2) || (ct > dt + 2) || (cr < dr - 2) || (cb < db - 2)
+}
+
+fn host_cursor_confined() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClipCursor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let ok = unsafe { GetClipCursor(&mut rc) };
+        if ok == 0 {
+            return false;
+        }
+        let dl = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let dt = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let dw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let dh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        return is_clip_rect_confined(
+            (rc.left, rc.top, rc.right, rc.bottom),
+            (dl, dt, dl.saturating_add(dw), dt.saturating_add(dh)),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 fn attach_cursor_handler(
     dc: Arc<RTCDataChannel>,
     session_id: bson::oid::ObjectId,
@@ -12613,6 +13168,7 @@ fn attach_cursor_handler(
     // Ends the poller when the session does, whatever state the channel is
     // left in ([`AgentPeer::session_end`]).
     session_end: tokio_util::sync::CancellationToken,
+    cursor_clip: bool,
 ) -> JoinHandle<()> {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -12651,6 +13207,7 @@ fn attach_cursor_handler(
         // Emit cursor:hide once when the cursor disappears so the
         // browser can clear its overlay; don't keep re-emitting.
         let mut last_hidden = false;
+        let mut last_confined = false;
         loop {
             tokio::select! {
                 _ = session_end.cancelled() => return,
@@ -12671,6 +13228,22 @@ fn attach_cursor_handler(
             // wait for `Open` (found in review; Windows with a pointer).
             if state == webrtc::data_channel::data_channel_state::RTCDataChannelState::Connecting {
                 continue;
+            }
+            if cursor_clip {
+                let confined = host_cursor_confined();
+                if confined != last_confined {
+                    last_confined = confined;
+                    let clip_msg = serde_json::json!({
+                        "t": "cursor:clip",
+                        "confined": confined,
+                    });
+                    if let Ok(s) = serde_json::to_string(&clip_msg)
+                        && dc.send_text(s).await.is_err()
+                    {
+                        debug!(%session_id, "cursor DC closed sending cursor:clip — stopping pump");
+                        return;
+                    }
+                }
             }
             match tracker.poll() {
                 Some(tick) => {
@@ -16072,9 +16645,9 @@ async fn audio_pump(
         }
     };
 
-    // 20 ms per Opus frame (960 samples/ch @ 48 kHz). Fixed cadence —
-    // the browser's jitter buffer relies on this.
-    const FRAME_DURATION: Duration = Duration::from_millis(20);
+    // 10 ms per LowDelay Opus frame (480 samples/ch @ 48 kHz). Fixed cadence —
+    // matches `audio::opus_encode::OpusEncoder` (`FRAME_DURATION`).
+    const FRAME_DURATION: Duration = crate::audio::opus_encode::FRAME_DURATION;
 
     let mut frames_captured: u64 = 0;
     let mut packets_sent: u64 = 0;
@@ -17714,7 +18287,10 @@ mod tests {
 #[cfg(test)]
 mod video_bytes_wire_tests {
     use super::{
-        CHUNK_HEADER_BYTES, agent_epoch_us, chunk_framed, clock_echo_json, frame_video_bytes,
+        CHUNK_HEADER_BYTES, FLAG_KEYFRAME, FLAG_LOSSLESS_TILES, FLAG_TELEMETRY_TRAILER,
+        TELEMETRY_MAGIC, TELEMETRY_TRAILER_BYTES, agent_epoch_us, chunk_framed, clock_echo_json,
+        frame_video_bytes, frame_video_bytes_with_flags, frame_video_bytes_with_telemetry,
+        host_cursor_confined, is_clip_rect_confined, parse_input_seq,
     };
 
     /// Lock the exact byte layout that `rc-vp9-444-worker.ts`'s
@@ -17849,6 +18425,49 @@ mod video_bytes_wire_tests {
         let a = agent_epoch_us();
         let b = agent_epoch_us();
         assert!(b >= a, "process-epoch clock must never run backwards");
+    }
+
+    #[test]
+    fn telemetry_trailer_and_lossless_tile_flag_wire_layout() {
+        let payload = b"hevc_idr_nal";
+        let out = frame_video_bytes_with_telemetry(payload, true, 0x0102_0304, 1_450, 987);
+        assert_eq!(out.len(), 13 + payload.len() + TELEMETRY_TRAILER_BYTES);
+        assert_eq!(
+            u32::from_le_bytes(out[0..4].try_into().unwrap()) as usize,
+            payload.len() + TELEMETRY_TRAILER_BYTES
+        );
+        assert_eq!(out[4], FLAG_KEYFRAME | FLAG_TELEMETRY_TRAILER);
+        assert_eq!(&out[13..13 + payload.len()], payload);
+        let trailer = &out[out.len() - 12..];
+        assert_eq!(u32::from_le_bytes(trailer[0..4].try_into().unwrap()), 1_450);
+        assert_eq!(u32::from_le_bytes(trailer[4..8].try_into().unwrap()), 987);
+        assert_eq!(
+            u32::from_le_bytes(trailer[8..12].try_into().unwrap()),
+            TELEMETRY_MAGIC
+        );
+
+        let tile_frame = frame_video_bytes_with_flags(&[1, 2, 3], FLAG_LOSSLESS_TILES, 55);
+        assert_eq!(tile_frame[4], FLAG_LOSSLESS_TILES);
+        assert_eq!(&tile_frame[13..], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn input_seq_parsing_and_cursor_confinement_helpers() {
+        assert_eq!(
+            parse_input_seq(r#"{"t":"move","x":0.5,"y":0.5,"seq":42}"#),
+            Some(42)
+        );
+        assert_eq!(parse_input_seq(r#"{"t":"move","x":0.5,"y":0.5}"#), None);
+
+        assert!(!is_clip_rect_confined(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1080)
+        ));
+        assert!(is_clip_rect_confined(
+            (100, 100, 900, 700),
+            (0, 0, 1920, 1080)
+        ));
+        assert!(!host_cursor_confined() || cfg!(target_os = "windows"));
     }
 }
 
@@ -18899,6 +19518,7 @@ mod session_end_tests {
             dims.clone(),
             dims,
             CancellationToken::new(),
+            false,
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!poller.is_finished(), "the poller ended on its own");
@@ -18924,6 +19544,7 @@ mod session_end_tests {
             dims.clone(),
             dims,
             end.clone(),
+            false,
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!poller.is_finished(), "the poller ended on its own");

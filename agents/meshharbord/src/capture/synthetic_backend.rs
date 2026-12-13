@@ -462,6 +462,8 @@ impl ScreenCapture for SyntheticCapture {
                 h: self.height,
             }]),
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         };
         self.counter += 1;
         Ok(Some(frame))

@@ -39,7 +39,11 @@ import {
   normalizeCtxMode,
   normalizeIntKnob,
   round1,
+  stripTelemetryTrailer,
   DEFAULT_MAX_DECODE_QUEUE,
+  FLAG_KEYFRAME,
+  FLAG_LOSSLESS_TILES,
+  FLAG_TELEMETRY_TRAILER,
   type CtxMode,
 } from './rc-hop-stats'
 import {
@@ -55,6 +59,14 @@ import {
   createChunkFraming,
   stripChunkPrefix,
 } from './rc-chunk-framing'
+import {
+  compositeLosslessTiles2d,
+  createLosslessTileOverlay,
+  decodeLosslessTileBatch,
+  parseLosslessTileBatch,
+  type DecodedLosslessTile,
+} from './rc-lossless-tiles'
+import { createFramePacer, resolveWorkerRaf } from './rc-frame-pacer'
 import { createBenchSampler } from './rc-bench-sampler'
 import { createDecodeRecovery } from './rc-decode-recovery'
 import {
@@ -88,6 +100,14 @@ type InitCanvasMessage = {
    *  `AgentCaps.video`). Absent/false keeps the pre-FR-17 bare byte
    *  stream, which is what every agent below 0.4.14 still sends. */
   chunkFraming?: boolean
+  /** Wave 2 — negotiated `dc-fec`, `lossless-tiles`, `frame-telemetry` caps. */
+  dcFec?: boolean
+  losslessTiles?: boolean
+  frameTelemetry?: boolean
+  /** Wave 2 — active peer generation for handover rejection. */
+  peerGen?: number
+  /** Wave 2 — bounded pacer depth (1..2, default 2). */
+  pacerMaxQueue?: number
   /** Optional codec override. Production uses VP9 profile 1
    *  (vp09.01.10.08, 4:4:4 8-bit) — the default below — but the
    *  e2e harness lacks a 4:4:4 *encoder* in current Chromium
@@ -124,6 +144,17 @@ type ChunkMessage = {
   /** P1 — main-thread epoch timestamp (timeOrigin + now) stamped at the DC
    *  `onmessage` → measures the main→worker forwarding hop. */
   sentAt?: number
+  /** Wave 2 — peer generation stamp for stale-handover chunk rejection. */
+  peerGen?: number
+}
+type ResetDecoderMessage = {
+  type: 'reset-decoder'
+  codec?: string
+  peerGen?: number
+  chunkFraming?: boolean
+  dcFec?: boolean
+  losslessTiles?: boolean
+  frameTelemetry?: boolean
 }
 /** P7 — the canvas element's CSS box + devicePixelRatio (composable
  *  ResizeObserver). Drives the FSR sizing policy; until the first report
@@ -141,6 +172,7 @@ type CloseMessage = { type: 'close' }
 type IncomingMessage =
   | InitCanvasMessage
   | ChunkMessage
+  | ResetDecoderMessage
   | ViewportMessage
   | RenderModeMessage
   | ClockOffsetMessage
@@ -149,7 +181,6 @@ type IncomingMessage =
   | CloseMessage
 
 const HEADER_BYTES = 13
-const FLAG_KEYFRAME = 0x01
 /** Default codec — VP9 profile 1 (4:4:4 8-bit). Browsers' WebCodecs
  *  decoders use libvpx and accept this without quibble. Tests can
  *  override via the `codec` field on `init-canvas`. */
@@ -309,9 +340,19 @@ const pendingDecodeAt = new Map<number, number>()
 // arrival→paint time. The agent subtracts the rest.
 const arrivalStats = new HopStats()
 const viewerStats = new HopStats()
+const hostEncodeStats = new HopStats()
 const pendingArrivalUs = new Map<number, number>()
+const pendingVideoSeq = new Map<number, number>()
+let lastHostEncodeUs: number | null = null
+let lastInputSeq: number | null = null
+let losslessTilesApplied = 0
+let fallbackVideoSeq = 0
+let lastPaintedVideoSeq: number | null = null
+let lastRenderedW = 0
+let lastRenderedH = 0
+let activePeerGen = 0
 
-// P7 — FSR sharpening state (mirrors rc-hevc-worker; see rc-fsr-render.ts).
+// P7 + Wave 2 — Direct WebGL2 Swapchain + FSR1 + Lossless Tile Overlay.
 const MAX_FSR_REBUILDS = 3
 let sharpenMode: SharpenMode = 'auto'
 let sharpness = DEFAULT_RCAS_SHARPNESS
@@ -319,13 +360,116 @@ let viewport: { cssW: number; cssH: number; dpr: number } | null = null
 let fsr: FsrRenderer | null = null
 let fsrUnavailable = false
 let fsrRebuilds = 0
+let webglBound = false
+let webglContextLost = false
+let webglUnrecoverable = false
+let listenersCanvas: OffscreenCanvas | null = null
+let detachCanvasListeners: (() => void) | null = null
 let lastRenderPass: RenderPass = 'blit'
 
-function reportFsrFallback(reason: string): void {
+/** Wave 2 — lossless tile overlay state & invalidation tracker. */
+const tileOverlay = createLosslessTileOverlay()
+
+interface PacedVideoEntry {
+  frame: VideoFrame
+  close(): void
+  width: number
+  height: number
+  wireTsUs: number
+  arrivedUs: number | undefined
+  videoSeq: number | undefined
+}
+
+let framePacer = createFramePacer<PacedVideoEntry>({
+  ...resolveWorkerRaf(),
+  onPaint: (entry) => handlePacedPaint(entry),
+})
+
+function markWebglUnrecoverable(reason: string): void {
+  webglUnrecoverable = true
   fsrUnavailable = true
   fsr?.dispose()
   fsr = null
+  workerScope.postMessage({
+    type: 'render-fallback',
+    reason,
+    unrecoverable: true,
+    surfaceGen,
+  })
+}
+
+function reportFsrFallback(reason: string): void {
+  if (webglBound) {
+    // Per HTML spec a WebGL-bound OffscreenCanvas cannot switch to a 2D context.
+    markWebglUnrecoverable(reason)
+    return
+  }
+  fsrUnavailable = true
+  fsr?.dispose()
+  fsr = null
+  if (canvas && !ctx) {
+    ctx = canvas.getContext('2d', ctxOptionsFor(ctxMode))
+  }
   workerScope.postMessage({ type: 'render-fallback', reason })
+}
+
+function attachCanvasContextListeners(targetCanvas: OffscreenCanvas): void {
+  if (listenersCanvas === targetCanvas) return
+  detachCanvasListeners?.()
+  detachCanvasListeners = null
+  listenersCanvas = null
+  if (typeof targetCanvas.addEventListener !== 'function') return
+  const onLost = (ev: Event) => {
+    if (canvas !== targetCanvas) return
+    if (typeof ev.preventDefault === 'function') ev.preventDefault()
+    webglContextLost = true
+    webglUnrecoverable = false
+    fsr?.dispose()
+    fsr = null
+    workerScope.postMessage({ type: 'webgl-context-lost', surfaceGen })
+  }
+  const onRestored = () => {
+    if (canvas !== targetCanvas) return
+    webglContextLost = false
+    const rebuilt = FsrRenderer.create(targetCanvas)
+    if (rebuilt) {
+      fsr = rebuilt
+      fsrUnavailable = false
+      fsrRebuilds = 0
+      webglBound = true
+      webglUnrecoverable = false
+      workerScope.postMessage({ type: 'webgl-context-restored', surfaceGen })
+    } else {
+      markWebglUnrecoverable('webgl-restore-failed')
+    }
+  }
+  targetCanvas.addEventListener('webglcontextlost', onLost)
+  targetCanvas.addEventListener('webglcontextrestored', onRestored)
+  listenersCanvas = targetCanvas
+  detachCanvasListeners = () => {
+    targetCanvas.removeEventListener?.('webglcontextlost', onLost)
+    targetCanvas.removeEventListener?.('webglcontextrestored', onRestored)
+    if (listenersCanvas === targetCanvas) listenersCanvas = null
+  }
+}
+
+function ensureFsrRenderer(): boolean {
+  if (!canvas || webglContextLost || webglUnrecoverable) return false
+  if (fsr && !fsrUnavailable) return true
+  if (fsrUnavailable || ctx) return false
+  fsr = FsrRenderer.create(canvas)
+  if (fsr) {
+    webglBound = true
+    fsrRebuilds = 0
+    attachCanvasContextListeners(canvas)
+    return true
+  }
+  if (webglBound) {
+    markWebglUnrecoverable('gl-context-lost')
+  } else {
+    reportFsrFallback('webgl2-unavailable')
+  }
+  return false
 }
 
 function maybeEmitStats(): void {
@@ -348,21 +492,20 @@ function maybeEmitStats(): void {
     bytesReceivedTotal: statsBytesTotal,
     decodeQueueSize: decoder?.decodeQueueSize ?? 0,
     framesDroppedBacklog,
-    // FR-17 - the framing counters, surfaced rather than left
-    // internal: a rising `chunkStragglers` with steady fps is the
-    // unordered transport WORKING (late chunks discarded without
-    // harming the frames after them), while a rising `chunkGaps`
-    // is real loss costing an IDR each. Told apart only if both
-    // are readable - FR-18 shipped a counter nothing read and its
-    // acceptance criterion became unmeasurable.
     chunkGaps: framingState.gaps,
     chunkStragglers: framingState.stragglers,
+    fecRecovered: framingState.fecRecovered,
+    pacerDropped: framePacer.dropped,
+    losslessTilesApplied,
     paint: paintStats.snapshotAndReset(),
     // FR-1 P7 — end-to-end frame age; null until the clock probe lands.
     age: clockOffsetUs !== null ? ageStats.snapshotAndReset() : null,
     // FR-70 M0 — the split (see the hevc worker).
     arrival: clockOffsetUs !== null ? arrivalStats.snapshotAndReset() : null,
     viewer: viewerStats.snapshotAndReset(),
+    hostEncode: hostEncodeStats.snapshotAndReset(),
+    hostEncodeUs: lastHostEncodeUs,
+    lastInputSeq,
     // FR-59 P3 — window queue growth in ms (null = fewer than two frames
     // arrived, which is no-signal rather than a stable queue).
     queueMs: queueDrift.snapshotAndReset(),
@@ -370,6 +513,7 @@ function maybeEmitStats(): void {
     decode: decodeStats.snapshotAndReset(),
     outGapMaxMs: round1(outGapMaxMs),
     ctxMode,
+    swapchain: fsr && !fsrUnavailable ? 'webgl2-direct' : '2d',
     // P7 — the active render path + actual backing size, for the stats
     // pill ("· FSR") and the diag HUD (`fsr@2048x1280`).
     render: lastRenderPass === 'easu-rcas' ? 'fsr' : lastRenderPass === 'rcas' ? 'rcas' : '2d',
@@ -396,6 +540,7 @@ const assembler = {
   pendingPayloadSize: 0,
   pendingFlags: 0,
   pendingTimestampUs: 0n,
+  pendingFrameSeq: null as number | null,
 }
 
 /** FR-17 — reset the byte assembler after a chunk gap. Its header/size
@@ -405,20 +550,45 @@ function resetAssembler(): void {
   assembler.headerHave = 0
   assembler.payloadBuf = null
   assembler.payloadHave = 0
+  assembler.pendingFrameSeq = null
 }
 
 /** FR-17 — per-session, set by `init-canvas`. Default false so an agent
  *  that never advertised `chunk-framing` (or a viewer that didn't ask)
  *  keeps the pre-FR-17 bare byte stream exactly. */
 let chunkFraming = false
+let dcFec = false
+let losslessTiles = false
+let frameTelemetry = false
 const framingState = createChunkFraming()
+
+function resetForHandoverOrTier2(msg: ResetDecoderMessage): void {
+  if (typeof msg.peerGen === 'number') activePeerGen = msg.peerGen
+  if (typeof msg.chunkFraming === 'boolean') chunkFraming = msg.chunkFraming
+  if (typeof msg.dcFec === 'boolean') dcFec = msg.dcFec
+  if (typeof msg.losslessTiles === 'boolean') losslessTiles = msg.losslessTiles
+  if (typeof msg.frameTelemetry === 'boolean') frameTelemetry = msg.frameTelemetry
+  if (typeof msg.codec === 'string' && msg.codec.length > 0) activeCodec = msg.codec
+  framePacer.clear()
+  tileOverlay.reset()
+  resetAssembler()
+  framingState.partials.clear()
+  framingState.lastSeq = null
+  framingState.resyncing = false
+  lastPaintedVideoSeq = null
+  pendingVideoSeq.clear()
+  rebuildDecoder()
+}
 
 workerScope.onmessage = (e) => {
   const msg = e.data
   if (!msg) return
   if (msg.type === 'init-canvas') {
     if (typeof msg.chunkFraming === 'boolean') chunkFraming = msg.chunkFraming
-    canvas = msg.canvas
+    if (typeof msg.dcFec === 'boolean') dcFec = msg.dcFec
+    if (typeof msg.losslessTiles === 'boolean') losslessTiles = msg.losslessTiles
+    if (typeof msg.frameTelemetry === 'boolean') frameTelemetry = msg.frameTelemetry
+    if (typeof msg.peerGen === 'number') activePeerGen = msg.peerGen
     surfaceGen = typeof msg.surfaceGen === 'number' ? msg.surfaceGen : 1
     // P1 — ctx mode sticks across the idempotent visible-canvas re-init
     // (the watcher's second init-canvas omits it).
@@ -427,6 +597,14 @@ workerScope.onmessage = (e) => {
     if (msg.maxQueue !== undefined) {
       maxDecodeQueue = normalizeIntKnob(msg.maxQueue, DEFAULT_MAX_DECODE_QUEUE, 1, 60)
     }
+    if (typeof msg.pacerMaxQueue === 'number') {
+      framePacer.clear()
+      framePacer = createFramePacer<PacedVideoEntry>({
+        ...resolveWorkerRaf(),
+        maxQueue: msg.pacerMaxQueue,
+        onPaint: (entry) => handlePacedPaint(entry),
+      })
+    }
     // P7 — FSR knobs stick across the idempotent visible re-init like ctxMode.
     if (msg.sharpen !== undefined) sharpenMode = normalizeSharpenMode(msg.sharpen)
     if (msg.sharpness !== undefined) sharpness = normalizeSharpness(msg.sharpness)
@@ -434,7 +612,46 @@ workerScope.onmessage = (e) => {
     // FR-131 P2 — sticky across the visible-canvas re-init, which omits it.
     if (typeof msg.decodeRecover === 'boolean') decodeRecovery.setEnabled(msg.decodeRecover)
     if (typeof msg.unorderedVideo === 'boolean') decodeRecovery.setUnorderedChannel(msg.unorderedVideo)
-    ctx = canvas.getContext('2d', ctxOptionsFor(ctxMode))
+    if (canvas !== msg.canvas) {
+      detachCanvasListeners?.()
+      detachCanvasListeners = null
+      fsr?.dispose()
+      fsr = null
+      ctx = null
+      fsrUnavailable = false
+      fsrRebuilds = 0
+      webglBound = false
+      webglContextLost = false
+      webglUnrecoverable = false
+      lastRenderPass = 'blit'
+      lastPaintedVideoSeq = null
+      lastRenderedW = 0
+      lastRenderedH = 0
+      tileOverlay.reset()
+      canvas = msg.canvas
+      // Wave 2 — bind WebGL2 directly to the transferred OffscreenCanvas
+      // (zero-blit swapchain); fall back cleanly to 2D if unavailable.
+      fsr = FsrRenderer.create(canvas)
+      if (fsr) {
+        webglBound = true
+        attachCanvasContextListeners(canvas)
+      } else {
+        fsrUnavailable = true
+        ctx = canvas.getContext('2d', ctxOptionsFor(ctxMode))
+        if (!ctx) {
+          attachCanvasContextListeners(canvas)
+        }
+        if (surfaceGen > 0 && sharpenMode !== 'off') {
+          workerScope.postMessage({ type: 'render-fallback', reason: 'webgl2-unavailable' })
+        }
+      }
+    } else if (!fsr && !ctx && canvas) {
+      if (!webglBound) {
+        ctx = canvas.getContext('2d', ctxOptionsFor(ctxMode))
+      } else if (!webglContextLost && !webglUnrecoverable) {
+        ensureFsrRenderer()
+      }
+    }
     if (typeof msg.codec === 'string' && msg.codec.length > 0) {
       activeCodec = msg.codec
     }
@@ -446,6 +663,8 @@ workerScope.onmessage = (e) => {
       decodePref = msg.decodePref
     }
     initDecoder()
+  } else if (msg.type === 'reset-decoder') {
+    resetForHandoverOrTier2(msg)
   } else if (msg.type === 'viewport') {
     // P7 — cache the element box; the sizing policy runs per paint.
     viewport = { cssW: msg.cssW, cssH: msg.cssH, dpr: msg.dpr }
@@ -457,6 +676,9 @@ workerScope.onmessage = (e) => {
     if (msg.sharpen !== undefined) sharpenMode = normalizeSharpenMode(msg.sharpen)
     if (msg.sharpness !== undefined) sharpness = normalizeSharpness(msg.sharpness)
   } else if (msg.type === 'chunk') {
+    if (typeof msg.peerGen === 'number' && msg.peerGen !== activePeerGen) {
+      return
+    }
     framesReceived++
     if (typeof msg.sentAt === 'number') fwdStats.add(epochNowMs() - msg.sentAt)
     const u8 = new Uint8Array(msg.bytes)
@@ -464,13 +686,10 @@ workerScope.onmessage = (e) => {
     statsBytesTotal += u8.byteLength
     noteChunkForStallCheck()
     // FR-17 — when the session negotiated framing, every message carries
-    // an 8-byte prefix and a gap in it means the frame under assembly can
-    // never complete. Feeding its surviving chunks to `consumeBytes`
-    // would splice two frames into one bitstream, which the decoder
-    // reports as corruption rather than loss, so the assembler is reset
-    // and a fresh IDR requested instead.
+    // an 8-byte prefix (with optional Wave 2 parity FEC) and a gap in it
+    // means the frame under assembly can never complete.
     if (chunkFraming) {
-      const { payload, gap } = stripChunkPrefix(framingState, u8)
+      const { payload, gap, frameSeq } = stripChunkPrefix(framingState, u8, dcFec)
       if (gap) {
         resetAssembler()
         const payloadIsKeyframe =
@@ -490,9 +709,9 @@ workerScope.onmessage = (e) => {
           gaps: framingState.gaps,
         })
       }
-      if (payload) consumeBytes(payload)
+      if (payload) consumeBytes(payload, frameSeq ?? null)
     } else {
-      consumeBytes(u8)
+      consumeBytes(u8, null)
     }
     maybeEmitStats()
   } else if (msg.type === PAINT_GAP_MARK) {
@@ -516,8 +735,10 @@ function rebuildDecoder(): void {
   sawKeyframe = false
   framesSkippedAwaitingKey = 0
   // The failed decoder's submissions will never come out.
+  framePacer.clear()
   pendingDecodeAt.clear()
   pendingArrivalUs.clear()
+  pendingVideoSeq.clear()
   initDecoder()
   // Ask for the key frame at once, past `requestKeyframeResync`'s debounce:
   // rebuilds are few (a budget of DECODE_RECOVER_MAX_ATTEMPTS), and early in a
@@ -553,38 +774,16 @@ function initDecoder() {
         decodeStats.add(performance.now() - submittedAt)
         pendingDecodeAt.delete(frame.timestamp)
       }
-      // Snapshot dims BEFORE paintFrame — it calls frame.close() in a
+      // Snapshot dims BEFORE pacer/paintFrame — paint calls frame.close() in a
       // finally block, after which displayWidth/displayHeight return 0.
       const w = frame.displayWidth
       const h = frame.displayHeight
       statsLastWidth = w
       statsLastHeight = h
-      // FR-1 P7 — capture the wire timestamp BEFORE paintFrame closes the
+      // FR-1 P7 — capture the wire timestamp BEFORE pacer/paint closes the
       // frame (a closed VideoFrame reports 0).
       const wireTsUs = frame.timestamp
-      // FR-16 L4 — a clone for the probe read, taken before paint closes
-      // `frame`; null unless a bench probe is outstanding.
-      const benchClone = bench.take(frame)
-      const paintT0 = performance.now()
-      const drew = paintFrame(frame, w, h)
-      const paintDone = performance.now()
-      paintStats.add(paintDone - paintT0)
-      const isVisibleSurface = drew && surfaceGen > 0
-      if (isVisibleSurface) visibleFramesDecoded++
-      // FR-130 — the first frame painted after a held session's cut.
-      const gapClosed = isVisibleSurface ? paintGap.painted(paintDone) : null
-      if (gapClosed) workerScope.postMessage({ type: PAINT_GAP_CLOSED, gapMs: gapClosed.gapMs })
-      if (benchClone) bench.settle(benchClone, epochNowMs())
-      // FR-131 P2 — this paint ends an outage, if one is open.
-      const recovered = decodeRecovery.onOutput(performance.now())
-      if (recovered) {
-        workerScope.postMessage({ type: 'decode-recovered', ms: Math.round(recovered.ms), attempts: recovered.attempts })
-      }
-      // Age at paint on the agent's clock (mapped via the rc:clock probe).
-      const arrivalUs = epochNowUs()
-      if (clockOffsetUs !== null) {
-        ageStats.add(frameAgeMs(wireTsUs, clockOffsetUs, arrivalUs))
-      }
+      const nowEpochUs = epochNowUs()
       // FR-70 M0 — the same age at ARRIVAL, and the local arrival→paint time.
       const arrivedUs = pendingArrivalUs.get(wireTsUs)
       if (arrivedUs !== undefined) {
@@ -592,41 +791,29 @@ function initDecoder() {
         if (clockOffsetUs !== null) {
           arrivalStats.add(frameAgeMs(wireTsUs, clockOffsetUs, arrivedUs))
         }
-        viewerStats.add((arrivalUs - arrivedUs) / 1000)
       }
       // FR-59 P3 — compute transit drift from complete-frame INGRESS (`arrivedUs`),
-      // not post-paint `arrivalUs`, so local decoder/GPU delay is never
+      // not post-paint `nowEpochUs`, so local decoder/GPU delay is never
       // misreported to the host congestion controller as network queuing.
-      queueDrift.add(wireTsUs, arrivedUs ?? arrivalUs)
-      // rc.187 — report dims on frame 1, on every size change, AND on the first
-      // paint to a newly attached visible surface generation.
-      if (
-        w !== lastPostedW
-        || h !== lastPostedH
-        || (isVisibleSurface && surfaceGen !== lastPostedVisibleGen)
-      ) {
-        lastPostedW = w
-        lastPostedH = h
-        if (isVisibleSurface) lastPostedVisibleGen = surfaceGen
-        workerScope.postMessage({
-          type: 'first-frame',
-          width: w,
-          height: h,
-          surfaceGen,
-          surfaceVisible: isVisibleSurface,
-        })
+      queueDrift.add(wireTsUs, arrivedUs ?? nowEpochUs)
+      const videoSeq = pendingVideoSeq.get(wireTsUs)
+      if (videoSeq !== undefined) pendingVideoSeq.delete(wireTsUs)
+
+      // FR-131 P2 — decoder output ends an outage, if one is open.
+      const recovered = decodeRecovery.onOutput(performance.now())
+      if (recovered) {
+        workerScope.postMessage({ type: 'decode-recovered', ms: Math.round(recovered.ms), attempts: recovered.attempts })
       }
-      if (perFrameMsg && framesDecoded > 1) {
-        workerScope.postMessage({
-          type: 'frame-decoded',
-          count: framesDecoded,
-          surfaceGen,
-          surfaceVisible: isVisibleSurface,
-        })
-      }
-      // Emit on every output too so dims update promptly during
-      // resolution changes (rc:resolution / DPI flip / monitor swap).
-      maybeEmitStats()
+
+      framePacer.enqueue({
+        frame,
+        close: () => frame.close(),
+        width: w,
+        height: h,
+        wireTsUs,
+        arrivedUs,
+        videoSeq,
+      })
     },
     error: (err) => {
       onDecoderFailure('decoder-error', err)
@@ -672,7 +859,64 @@ function initDecoder() {
   }
 }
 
-function consumeBytes(bytes: Uint8Array): void {
+function handlePacedPaint(entry: PacedVideoEntry): void {
+  const { frame, width: w, height: h, wireTsUs, arrivedUs, videoSeq } = entry
+  const tiles = videoSeq !== undefined ? tileOverlay.consumeTilesForFrame(videoSeq) : null
+  const benchClone = bench.take(frame)
+  const paintT0 = performance.now()
+  const drew = paintFrame(frame, w, h, tiles)
+  const paintDone = performance.now()
+  paintStats.add(paintDone - paintT0)
+  if (drew) {
+    if (videoSeq !== undefined) lastPaintedVideoSeq = videoSeq
+    lastRenderedW = w
+    lastRenderedH = h
+    if (tiles && tiles.length > 0) losslessTilesApplied += tiles.length
+  }
+  const isVisibleSurface = drew && surfaceGen > 0
+  if (isVisibleSurface) visibleFramesDecoded++
+  const gapClosed = isVisibleSurface ? paintGap.painted(paintDone) : null
+  if (gapClosed) workerScope.postMessage({ type: PAINT_GAP_CLOSED, gapMs: gapClosed.gapMs })
+  if (benchClone) bench.settle(benchClone, epochNowMs())
+
+  const paintedEpochUs = epochNowUs()
+  if (clockOffsetUs !== null) {
+    ageStats.add(frameAgeMs(wireTsUs, clockOffsetUs, paintedEpochUs))
+  }
+  if (arrivedUs !== undefined) {
+    viewerStats.add((paintedEpochUs - arrivedUs) / 1000)
+  }
+
+  // rc.187 — report dims on frame 1, on every size change, AND on the first
+  // paint to a newly attached visible surface generation.
+  if (
+    w !== lastPostedW
+    || h !== lastPostedH
+    || (isVisibleSurface && surfaceGen !== lastPostedVisibleGen)
+  ) {
+    lastPostedW = w
+    lastPostedH = h
+    if (isVisibleSurface) lastPostedVisibleGen = surfaceGen
+    workerScope.postMessage({
+      type: 'first-frame',
+      width: w,
+      height: h,
+      surfaceGen,
+      surfaceVisible: isVisibleSurface,
+    })
+  }
+  if (perFrameMsg && framesDecoded > 1) {
+    workerScope.postMessage({
+      type: 'frame-decoded',
+      count: framesDecoded,
+      surfaceGen,
+      surfaceVisible: isVisibleSurface,
+    })
+  }
+  maybeEmitStats()
+}
+
+function consumeBytes(bytes: Uint8Array, frameSeq: number | null): void {
   let cursor = 0
   while (cursor < bytes.length) {
     if (assembler.payloadBuf === null) {
@@ -713,6 +957,7 @@ function consumeBytes(bytes: Uint8Array): void {
         assembler.pendingPayloadSize = size
         assembler.pendingFlags = flags
         assembler.pendingTimestampUs = ts_us
+        assembler.pendingFrameSeq = frameSeq
       }
     } else {
       // Filling payload.
@@ -730,16 +975,82 @@ function consumeBytes(bytes: Uint8Array): void {
         assembler.headerHave = 0
         assembler.payloadBuf = null
         assembler.payloadHave = 0
+        assembler.pendingFrameSeq = null
       }
     }
   }
 }
 
+function handleLosslessTilesFrame(payload: Uint8Array): void {
+  let batch
+  try {
+    batch = parseLosslessTileBatch(payload)
+  } catch (err) {
+    workerScope.postMessage({
+      type: 'frame-rejected',
+      reason: 'invalid-lossless-tiles',
+      error: extractErrorMessage(err),
+    })
+    return
+  }
+  if (!tileOverlay.isValidForBaseSeq(batch.baseFrameSeq)) {
+    return
+  }
+  const gen = activePeerGen
+  void decodeLosslessTileBatch(batch)
+    .then((decodedTiles) => {
+      if (gen !== activePeerGen) return
+      if (!tileOverlay.isValidForBaseSeq(batch.baseFrameSeq)) return
+      if (!tileOverlay.commitDecodedBatch(batch.baseFrameSeq, decodedTiles)) return
+      if (lastPaintedVideoSeq === batch.baseFrameSeq) {
+        const readyTiles = tileOverlay.consumeTilesForFrame(batch.baseFrameSeq)
+        if (readyTiles && readyTiles.length > 0 && compositeLosslessTiles(readyTiles)) {
+          losslessTilesApplied += readyTiles.length
+        }
+      }
+    })
+    .catch((err) => {
+      workerScope.postMessage({
+        type: 'frame-rejected',
+        reason: 'lossless-tile-decode-error',
+        error: extractErrorMessage(err),
+      })
+    })
+}
+
 function emitFrame(): void {
+  const rawPayload = assembler.payloadBuf
+  if (!rawPayload) return
+  const flags = assembler.pendingFlags
+  let payload = rawPayload
+
+  if (frameTelemetry && (flags & FLAG_TELEMETRY_TRAILER) !== 0) {
+    const stripped = stripTelemetryTrailer(flags, rawPayload)
+    if (!stripped.valid) {
+      workerScope.postMessage({
+        type: 'frame-rejected',
+        reason: 'invalid-telemetry-trailer',
+      })
+      return
+    }
+    payload = stripped.videoPayload
+    if (stripped.telemetry) {
+      hostEncodeStats.add(stripped.telemetry.hostEncodeUs / 1000)
+      lastHostEncodeUs = stripped.telemetry.hostEncodeUs
+      lastInputSeq = stripped.telemetry.lastInputSeq
+    }
+  }
+
+  if (losslessTiles && (flags & FLAG_LOSSLESS_TILES) !== 0) {
+    handleLosslessTilesFrame(payload)
+    return
+  }
+
   if (!decoder || !configured) return
-  const payload = assembler.payloadBuf
-  if (!payload) return
-  const isKey = (assembler.pendingFlags & FLAG_KEYFRAME) !== 0
+  const seq = assembler.pendingFrameSeq ?? ++fallbackVideoSeq
+  tileOverlay.onVideoFrameArrived(seq)
+
+  const isKey = (flags & FLAG_KEYFRAME) !== 0
   // rc.103 — gate on the first keyframe (see `sawKeyframe` note above).
   if (!shouldDecodeFrame(sawKeyframe, isKey)) {
     framesSkippedAwaitingKey++
@@ -798,21 +1109,73 @@ function emitFrame(): void {
     // FR-70 M0 — and the frame's arrival (its last chunk is in hand here).
     if (pendingArrivalUs.size > 240) pendingArrivalUs.clear()
     pendingArrivalUs.set(ts, epochNowUs())
+    if (pendingVideoSeq.size > 240) pendingVideoSeq.clear()
+    pendingVideoSeq.set(ts, seq)
     decoder.decode(chunk)
   } catch (err) {
     onDecoderFailure('decode-error', err)
   }
 }
 
-function paintFrame(frame: VideoFrame, w: number, h: number): boolean {
-  if (!canvas || !ctx) {
+function compositeLosslessTiles(tiles: readonly DecodedLosslessTile[]): boolean {
+  if (!canvas || webglContextLost || webglUnrecoverable || lastRenderedW <= 0 || lastRenderedH <= 0) {
+    return false
+  }
+  ensureFsrRenderer()
+  if (fsr && !fsrUnavailable) {
+    const target = computeRenderTarget(
+      lastRenderedW,
+      lastRenderedH,
+      viewport?.cssW ?? 0,
+      viewport?.cssH ?? 0,
+      viewport?.dpr ?? 1,
+      sharpenMode,
+    )
+    if (fsr.applyTiles(tiles, target.w, target.h, target.pass, sharpness)) {
+      lastRenderPass = target.pass
+      return true
+    }
+    if (fsr.lost) {
+      webglContextLost = true
+      fsr.dispose()
+      fsr = null
+      return false
+    }
+    fsr.dispose()
+    fsr = null
+    fsrRebuilds++
+    if (fsrRebuilds > MAX_FSR_REBUILDS) {
+      reportFsrFallback('gl-context-lost')
+    } else {
+      fsr = FsrRenderer.create(canvas)
+    }
+    return false
+  }
+  if (ctx) {
+    compositeLosslessTiles2d(ctx, lastRenderedW, lastRenderedH, tiles)
+    return true
+  }
+  return false
+}
+
+function paintFrame(
+  frame: VideoFrame,
+  w: number,
+  h: number,
+  tiles: readonly DecodedLosslessTile[] | null = null,
+): boolean {
+  if (!canvas || webglContextLost || webglUnrecoverable) {
     frame.close()
     return false
   }
   try {
-    // P7 — FSR sharpening upscale (mirrors rc-hevc-worker; see
-    // rc-fsr-render.ts). `blit` is the pre-P7 path, byte-identical; any GL
-    // failure falls back to it the SAME frame.
+    // Rebuild FsrRenderer BEFORE checking `!fsr && !ctx` so a restored WebGL
+    // context never stalls in a permanent no-op render guard.
+    ensureFsrRenderer()
+    if (!fsr && !ctx) {
+      return false
+    }
+    // P7 + Wave 2 — Direct WebGL2 Swapchain + FSR1 + lossless tile overlay.
     const target = computeRenderTarget(
       w,
       h,
@@ -821,35 +1184,63 @@ function paintFrame(frame: VideoFrame, w: number, h: number): boolean {
       viewport?.dpr ?? 1,
       fsrUnavailable ? 'off' : sharpenMode,
     )
-    let painted = false
-    if (target.pass !== 'blit') {
-      if (!fsr && !fsrUnavailable) {
-        fsr = FsrRenderer.create()
-        if (!fsr) reportFsrFallback('webgl2-unavailable')
+    if (fsr && !fsrUnavailable) {
+      const rendered = fsr.render(
+        frame,
+        w,
+        h,
+        target.w,
+        target.h,
+        target.pass,
+        sharpness,
+        tiles ?? undefined,
+      )
+      if (rendered) {
+        lastRenderPass = target.pass
+        return true
       }
-      if (fsr) {
-        const src = fsr.render(frame, w, h, target.w, target.h, target.pass, sharpness)
-        if (src) {
-          if (canvas.width !== target.w) canvas.width = target.w
-          if (canvas.height !== target.h) canvas.height = target.h
-          ctx.drawImage(src, 0, 0, target.w, target.h)
-          lastRenderPass = target.pass
-          painted = true
-        } else {
-          fsr.dispose()
-          fsr = null
-          fsrRebuilds++
-          if (fsrRebuilds > MAX_FSR_REBUILDS) reportFsrFallback('gl-context-lost')
+      if (fsr.lost) {
+        webglContextLost = true
+        fsr.dispose()
+        fsr = null
+        return false
+      }
+      fsr.dispose()
+      fsr = null
+      fsrRebuilds++
+      if (fsrRebuilds > MAX_FSR_REBUILDS) {
+        reportFsrFallback('gl-context-lost')
+      } else {
+        fsr = FsrRenderer.create(canvas)
+        if (fsr) {
+          const retried = fsr.render(
+            frame,
+            w,
+            h,
+            target.w,
+            target.h,
+            target.pass,
+            sharpness,
+            tiles ?? undefined,
+          )
+          if (retried) {
+            lastRenderPass = target.pass
+            return true
+          }
         }
       }
     }
-    if (!painted) {
+    if (ctx) {
       if (canvas.width !== w) canvas.width = w
       if (canvas.height !== h) canvas.height = h
-      ctx.drawImage(frame, 0, 0)
+      ctx.drawImage(frame, 0, 0, w, h)
+      if (tiles && tiles.length > 0) {
+        compositeLosslessTiles2d(ctx, w, h, tiles)
+      }
       lastRenderPass = 'blit'
+      return true
     }
-    return true
+    return false
   } catch {
     /* canvas lost mid-teardown */
     return false
@@ -859,6 +1250,8 @@ function paintFrame(frame: VideoFrame, w: number, h: number): boolean {
 }
 
 function teardown(): void {
+  framePacer.clear()
+  tileOverlay.reset()
   try {
     decoder?.close()
   } catch {
@@ -875,6 +1268,13 @@ function teardown(): void {
   lastPostedVisibleGen = -1
   lastPostedW = 0
   lastPostedH = 0
+  lastRenderedW = 0
+  lastRenderedH = 0
+  lastPaintedVideoSeq = null
+  fallbackVideoSeq = 0
+  losslessTilesApplied = 0
+  lastHostEncodeUs = null
+  lastInputSeq = null
   // rc.103 — re-arm the leading-delta gate for the next decoder.
   sawKeyframe = false
   framesSkippedAwaitingKey = 0
@@ -882,26 +1282,35 @@ function teardown(): void {
   // P1 — drop the hop-instrumentation state with the session.
   pendingDecodeAt.clear()
   pendingArrivalUs.clear()
+  pendingVideoSeq.clear()
   paintStats.snapshotAndReset()
   fwdStats.snapshotAndReset()
   decodeStats.snapshotAndReset()
   ageStats.snapshotAndReset()
   arrivalStats.snapshotAndReset()
   viewerStats.snapshotAndReset()
+  hostEncodeStats.snapshotAndReset()
   queueDrift.snapshotAndReset()
   queueDrift.reset()
   clockOffsetUs = null
   outGapMaxMs = 0
   // P7 — release the GL renderer; a fresh session re-creates lazily.
+  detachCanvasListeners?.()
+  detachCanvasListeners = null
+  listenersCanvas = null
   fsr?.dispose()
   fsr = null
   fsrUnavailable = false
   fsrRebuilds = 0
+  webglBound = false
+  webglContextLost = false
+  webglUnrecoverable = false
   lastRenderPass = 'blit'
   viewport = null
   assembler.headerHave = 0
   assembler.payloadBuf = null
   assembler.payloadHave = 0
+  assembler.pendingFrameSeq = null
   paintGap.reset()
 }
 

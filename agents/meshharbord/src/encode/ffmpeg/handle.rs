@@ -35,6 +35,12 @@ impl EncoderOps for FfmpegEncoder {
     fn request_keyframe(&mut self) {
         crate::encode::VideoEncoder::request_keyframe(self)
     }
+    fn set_roi_hints(&mut self, rects: &[crate::capture::DirtyRect], frame_dims: (u32, u32)) {
+        crate::encode::VideoEncoder::set_roi_hints(self, rects, frame_dims)
+    }
+    fn request_reference_invalidation(&mut self, lost_frame_seq: u64) {
+        FfmpegEncoder::request_reference_invalidation_seq(self, lost_frame_seq)
+    }
     fn adopt_rebuilt(&mut self, rebuilt: RebuiltEncoder) -> bool {
         FfmpegEncoder::adopt_rebuilt(self, rebuilt)
     }

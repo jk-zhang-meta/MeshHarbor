@@ -118,6 +118,12 @@ pub struct Frame {
     /// class this field exists to kill (a cursor that lands wrong exactly
     /// and only when GPU scale engages).
     pub source: Option<(u32, u32)>,
+    /// Preserved screen-region move vectors (e.g. `DXGI_OUTDUPL_MOVE_RECT`
+    /// during window drags or scroll), in this frame's coordinate space.
+    pub move_rects: Vec<MoveRect>,
+    /// Optional GPU-resident zero-copy surface handle matching this frame.
+    /// `None` (or `GpuSurfaceHandle::None`) means CPU `data` only.
+    pub gpu_surface: Option<GpuSurfaceHandle>,
 }
 
 impl Frame {
@@ -126,6 +132,76 @@ impl Frame {
     pub fn native_dims(&self) -> (u32, u32) {
         self.source.unwrap_or((self.width, self.height))
     }
+
+    /// True when the capture backend attached one or more move rects.
+    pub fn has_move_rects(&self) -> bool {
+        !self.move_rects.is_empty()
+    }
+
+    /// Returns the active GPU surface handle if present and non-`None`.
+    pub fn active_gpu_surface(&self) -> Option<GpuSurfaceHandle> {
+        self.gpu_surface.filter(|s| s.is_present())
+    }
+
+    /// View this frame's payload as either CPU bytes or a GPU surface
+    /// backed by CPU fallback bytes.
+    pub fn payload(&self) -> FramePayload<'_> {
+        match self.active_gpu_surface() {
+            Some(surface) => FramePayload::GpuSurface {
+                surface,
+                fallback_cpu: &self.data,
+            },
+            None => FramePayload::Cpu(&self.data),
+        }
+    }
+}
+
+/// Alias matching encoder/ROI terminology for damaged frame regions.
+pub type DamageRect = DirtyRect;
+
+/// Preserved OS move-rect hint (e.g. `DXGI_OUTDUPL_MOVE_RECT` scroll/drag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveRect {
+    pub src_x: i32,
+    pub src_y: i32,
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Cross-platform zero-copy GPU surface descriptor attached to a `Frame`.
+///
+/// The handle is non-owning unless explicitly retained by the importing backend;
+/// `Frame.data` remains valid as the universal CPU fallback for `virtual_desktop`
+/// and software encoders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuSurfaceHandle {
+    #[default]
+    None,
+    D3D11SharedHandle(usize),
+    CvPixelBuffer(usize),
+    DmaBuf {
+        fd: i32,
+        stride: u32,
+        fourcc: u32,
+    },
+}
+
+impl GpuSurfaceHandle {
+    pub fn is_present(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Borrowed view of a `Frame`'s pixel backing (CPU bytes or GPU zero-copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePayload<'a> {
+    Cpu(&'a [u8]),
+    GpuSurface {
+        surface: GpuSurfaceHandle,
+        fallback_cpu: &'a [u8],
+    },
 }
 
 /// What the capture backend can say about WHICH pixels changed in this
@@ -564,6 +640,78 @@ pub(crate) fn scale_damage(
         })
         .collect();
     Damage::Tracked(out)
+}
+
+/// Clip a raw DXGI move rect (`SourcePoint` + `DestinationRect`) to `[0, w) x [0, h)`,
+/// preserving both the destination `DirtyRect` and the aligned `MoveRect`.
+pub fn clip_dxgi_move_rect(
+    src_x: i32,
+    src_y: i32,
+    dst_left: i32,
+    dst_top: i32,
+    dst_right: i32,
+    dst_bottom: i32,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(DirtyRect, MoveRect)> {
+    let x0 = (dst_left.max(0) as u32).min(frame_w);
+    let y0 = (dst_top.max(0) as u32).min(frame_h);
+    let x1 = (dst_right.max(0) as u32).min(frame_w);
+    let y1 = (dst_bottom.max(0) as u32).min(frame_h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let dx = x0 as i32 - dst_left;
+    let dy = y0 as i32 - dst_top;
+    let dirty = DirtyRect { x: x0, y: y0, w, h };
+    let mv = MoveRect {
+        src_x: src_x.saturating_add(dx),
+        src_y: src_y.saturating_add(dy),
+        dst_x: x0 as i32,
+        dst_y: y0 as i32,
+        width: w,
+        height: h,
+    };
+    Some((dirty, mv))
+}
+
+/// Re-project `move_rects` through a downscale using per-edge floor/ceil
+/// consistent with [`scale_damage`].
+pub(crate) fn scale_move_rects(
+    moves: &[MoveRect],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<MoveRect> {
+    if moves.is_empty() || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    let rx = dst_w as f64 / src_w as f64;
+    let ry = dst_h as f64 / src_h as f64;
+    moves
+        .iter()
+        .filter_map(|m| {
+            let dx0 = ((m.dst_x.max(0) as f64 * rx).floor() as u32).min(dst_w);
+            let dy0 = ((m.dst_y.max(0) as f64 * ry).floor() as u32).min(dst_h);
+            let dx1 = (((m.dst_x.saturating_add(m.width as i32)).max(0) as f64 * rx).ceil()
+                as u32)
+                .min(dst_w);
+            let dy1 = (((m.dst_y.saturating_add(m.height as i32)).max(0) as f64 * ry).ceil()
+                as u32)
+                .min(dst_h);
+            (dx1 > dx0 && dy1 > dy0).then_some(MoveRect {
+                src_x: (m.src_x as f64 * rx).round() as i32,
+                src_y: (m.src_y as f64 * ry).round() as i32,
+                dst_x: dx0 as i32,
+                dst_y: dy0 as i32,
+                width: dx1 - dx0,
+                height: dy1 - dy0,
+            })
+        })
+        .collect()
 }
 
 /// FR-80 — why a capture backend produced nothing, when the answer is
@@ -3581,6 +3729,8 @@ mod frame_tests {
             monitor: 0,
             damage: Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         };
         assert_eq!(f.native_dims(), (1024, 640), "no source = own dims");
         f.source = Some((1920, 1200));
@@ -4680,5 +4830,88 @@ mod xwayland_probe_tests {
         // Scrap then reports its own connection error, which is the truth.
         assert_eq!(x_server_query(":4242", |_, _| true), None);
         assert!(!x_server_is_xwayland(":4242"));
+    }
+}
+
+#[cfg(test)]
+mod move_rect_and_surface_tests {
+    use super::{
+        Damage, DirtyRect, Frame, FramePayload, GpuSurfaceHandle, MoveRect, PixelFormat,
+        clip_dxgi_move_rect, scale_move_rects,
+    };
+
+    #[test]
+    fn move_rects_clipping_scaling_and_gpu_surface_payload() {
+        let raw = MoveRect {
+            src_x: 100,
+            src_y: 80,
+            dst_x: 100,
+            dst_y: 40,
+            width: 800,
+            height: 600,
+        };
+        let (dirty, clipped) =
+            clip_dxgi_move_rect(100, 80, 100, 40, 900, 640, 1920, 1080).unwrap();
+        assert_eq!(
+            dirty,
+            DirtyRect {
+                x: 100,
+                y: 40,
+                w: 800,
+                h: 600,
+            }
+        );
+        assert_eq!(clipped, raw);
+
+        // Scaling maps move coordinates and dimensions into the resampled target box cleanly.
+        let scaled = scale_move_rects(&[clipped], 1920, 1080, 960, 540);
+        assert_eq!(
+            scaled,
+            vec![MoveRect {
+                src_x: 50,
+                src_y: 40,
+                dst_x: 50,
+                dst_y: 20,
+                width: 400,
+                height: 300,
+            }]
+        );
+
+        let frame = Frame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            pixel_format: PixelFormat::Bgra,
+            data: Vec::new(),
+            monotonic_us: 1,
+            monitor: 0,
+            damage: Damage::Tracked(vec![DirtyRect {
+                x: 100,
+                y: 40,
+                w: 800,
+                h: 600,
+            }]),
+            source: None,
+            move_rects: vec![clipped],
+            gpu_surface: Some(GpuSurfaceHandle::D3D11SharedHandle(0x1234_5678)),
+        };
+        assert!(frame.has_move_rects());
+        assert_eq!(
+            frame.active_gpu_surface(),
+            Some(GpuSurfaceHandle::D3D11SharedHandle(0x1234_5678))
+        );
+        assert_eq!(
+            frame.payload(),
+            FramePayload::GpuSurface {
+                surface: GpuSurfaceHandle::D3D11SharedHandle(0x1234_5678),
+                fallback_cpu: &[],
+            }
+        );
+
+        // `GpuSurfaceHandle::None` reports no active GPU surface so encoder falls back to CPU path.
+        let mut fallback = frame;
+        fallback.gpu_surface = Some(GpuSurfaceHandle::None);
+        assert_eq!(fallback.active_gpu_surface(), None);
+        assert_eq!(fallback.payload(), FramePayload::Cpu(&[]));
     }
 }

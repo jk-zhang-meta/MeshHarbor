@@ -42,9 +42,9 @@ use meshharbor_remote_control::signaling::ServerMsg;
 use meshharbor_services::dao::{
     key_rotation_audit::KeyRotationAuditDao, overlay_network::OverlayNetworkDao,
     overlay_node::OverlayNodeDao, overlay_policy::OverlayPolicyDao,
-    peer_relay_audit::PeerRelayAuditDao, ssh_activity::SshActivityDao, ssh_audit::SshAuditDao,
-    ssh_pending::SshPendingDao, tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao,
-    tunnel_policy::TunnelPolicyDao,
+    overlay_service::OverlayServiceDao, peer_relay_audit::PeerRelayAuditDao,
+    ssh_activity::SshActivityDao, ssh_audit::SshAuditDao, ssh_pending::SshPendingDao,
+    tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao, tunnel_policy::TunnelPolicyDao,
 };
 use std::collections::HashSet;
 use tokio::sync::mpsc;
@@ -66,6 +66,7 @@ pub mod org_relay;
 pub mod overlay;
 pub mod path_quality;
 pub mod relay_allowance;
+pub mod service_registry;
 pub mod shared_ssh;
 pub mod ssh_grant_acks;
 pub mod tunnel;
@@ -82,6 +83,7 @@ pub mod routes {
     pub mod overlay_route;
     pub mod peer_relay;
     pub mod server_link;
+    pub mod service;
     pub mod temporary;
     pub mod tunnel;
 }
@@ -121,6 +123,7 @@ pub struct NetworkState {
     /// Overlay L3 ACL. Read on every netmap event (join / leave / admin edit),
     /// not per flow — the overlay data plane never touches the server.
     pub overlay_policies: Arc<OverlayPolicyDao>,
+    pub overlay_services: Arc<OverlayServiceDao>,
     /// Connection-lifetime WS outbound channels for **tunnel-client**
     /// overlay nodes, keyed by `tunnel_client_id` (agent nodes are reached
     /// via the Hub's `send_to_agent`). Used by the overlay broker to fan
@@ -339,6 +342,7 @@ impl Module for NetworkState {
             ),
             overlay_nodes: Arc::new(OverlayNodeDao::new(db)),
             overlay_policies: Arc::new(OverlayPolicyDao::new(db)),
+            overlay_services: Arc::new(OverlayServiceDao::new(db)),
             overlay_nodes_by_id: Arc::new(DashMap::new()),
             tunnel_client_cancels: Arc::new(DashMap::new()),
             tunnel_overlay_locks: Arc::new(DashMap::new()),
@@ -750,6 +754,22 @@ impl Module for NetworkState {
             .nest("/tenant/{tenant_id}/ssh-settings", ssh_settings)
             .nest("/tunnel-client", public_tunnel)
             .nest("/agent", agent_service_ssh)
+            .route(
+                "/agent/self/services",
+                get(routes::service::list_self).post(routes::service::expose_self),
+            )
+            .route(
+                "/agent/self/services/{name}",
+                get(routes::service::get_self).delete(routes::service::delete_self),
+            )
+            .route(
+                "/overlay/services",
+                get(routes::service::list_admin).post(routes::service::expose_admin),
+            )
+            .route(
+                "/overlay/services/{name}",
+                get(routes::service::get_admin).delete(routes::service::delete_admin),
+            )
             // The block registry is GLOBAL, so reclaiming from it is a
             // platform operation, not a tenant one. Dry-run by default.
             .route(
@@ -1084,6 +1104,14 @@ impl Module for NetworkState {
                 indexes: vec![
                     index_unique(bson::doc! { "grant_id": 1 }),
                     index_ttl(bson::doc! { "expires_at": 1 }, 0),
+                ],
+            },
+            IndexSet {
+                collection: "overlay_services",
+                pre_ops: Vec::new(),
+                indexes: vec![
+                    index_unique(bson::doc! { "tenant_id": 1, "name": 1 }),
+                    index(bson::doc! { "tenant_id": 1, "vip_v4": 1 }),
                 ],
             },
         ]

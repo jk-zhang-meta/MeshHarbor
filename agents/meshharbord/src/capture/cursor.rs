@@ -30,11 +30,164 @@
 //! its hotspot, since neither has a handle that names a shape.
 
 use crate::capture::CursorInfo;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// FR-98 C4 — the cursor poller's period unless `MESHHARBORD_CURSOR_POLL_MS`
 /// says otherwise: 8 ms, 125 Hz (rc.38).
 pub const DEFAULT_POLL: Duration = Duration::from_millis(8);
+
+/// Debounce window for rapid cursor-shape transitions (e.g. hover/resize
+/// flicker) when driven by Windows `OBJID_CURSOR` WinEvents or adaptive polls.
+pub const CURSOR_SHAPE_DEBOUNCE: Duration = Duration::from_millis(18);
+
+/// Watchdog poll ceiling on Windows when `SetWinEventHook(OBJID_CURSOR)` is
+/// active (WinEvent wakes the loop immediately on shape/visibility changes).
+pub const EVENT_WATCHDOG_POLL: Duration = Duration::from_millis(250);
+
+/// Adaptive slower fallback poll when stationary and WinEvent hook is unavailable.
+pub const FALLBACK_ADAPTIVE_IDLE_POLL: Duration = Duration::from_millis(32);
+
+/// Adaptive fast poll while pointer motion or shape debounce is active.
+pub const FALLBACK_ADAPTIVE_ACTIVE_POLL: Duration = Duration::from_millis(8);
+
+/// Host OS cursor confinement state (from `GetClipCursor` vs virtual desktop
+/// bounds on Windows). Edge transitions allow `peer.rs` to push `cursor:clip`
+/// so browser PointerLock auto-engages in FPS/VM sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CursorConfinement {
+    pub confined: bool,
+}
+
+/// Pure helper checking whether a `GetClipCursor` rect `[l, t, r, b]` is
+/// strictly nested inside the virtual desktop bounds `[vl, vt, vr, vb]`.
+pub fn is_rect_confined(clip: [i32; 4], desktop: [i32; 4]) -> bool {
+    if clip[2] <= clip[0] || clip[3] <= clip[1] {
+        return false;
+    }
+    if desktop[2] <= desktop[0] || desktop[3] <= desktop[1] {
+        return false;
+    }
+    clip[0] > desktop[0] || clip[1] > desktop[1] || clip[2] < desktop[2] || clip[3] < desktop[3]
+}
+
+/// Query current OS cursor confinement state (`GetClipCursor` on Windows;
+/// always `confined: false` on macOS/Linux).
+pub fn is_cursor_confined() -> CursorConfinement {
+    #[cfg(target_os = "windows")]
+    {
+        windows_events::query_confinement()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        CursorConfinement { confined: false }
+    }
+}
+
+/// Edge-transition tracker for [`CursorConfinement`]. Emits `Some(state)` only
+/// when confinement flips (starts assumed `false` so an already-confined
+/// session emits `true` immediately, while an unconfined desktop emits nothing).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CursorConfinementTracker {
+    confined: bool,
+}
+
+impl CursorConfinementTracker {
+    pub fn new() -> Self {
+        Self { confined: false }
+    }
+
+    pub fn current(&self) -> CursorConfinement {
+        CursorConfinement {
+            confined: self.confined,
+        }
+    }
+
+    pub fn update(&mut self, next: CursorConfinement) -> Option<CursorConfinement> {
+        if next.confined == self.confined {
+            None
+        } else {
+            self.confined = next.confined;
+            Some(next)
+        }
+    }
+}
+
+/// 18 ms cursor-shape debouncer: emits the first shape transition immediately
+/// and coalesces sub-18 ms flicker bursts until the debounce deadline settles.
+#[derive(Debug, Clone)]
+pub struct CursorShapeDebouncer {
+    debounce: Duration,
+    last_emitted: Option<(u64, Instant)>,
+    pending: Option<(u64, Instant)>,
+}
+
+impl CursorShapeDebouncer {
+    pub fn new(debounce: Duration) -> Self {
+        Self {
+            debounce,
+            last_emitted: None,
+            pending: None,
+        }
+    }
+
+    /// Observe `shape_id` at `now`. Returns `Some(id)` when a new shape should
+    /// be extracted/advertised, or `None` when unchanged or inside the debounce
+    /// cooldown.
+    pub fn observe(&mut self, shape_id: u64, now: Instant) -> Option<u64> {
+        let Some((last_id, last_at)) = self.last_emitted else {
+            self.last_emitted = Some((shape_id, now));
+            self.pending = None;
+            return Some(shape_id);
+        };
+        if shape_id == last_id {
+            self.pending = None;
+            return None;
+        }
+        if now.saturating_duration_since(last_at) >= self.debounce {
+            self.last_emitted = Some((shape_id, now));
+            self.pending = None;
+            return Some(shape_id);
+        }
+        let first_seen = match self.pending {
+            Some((_, seen_at)) => seen_at,
+            None => now,
+        };
+        if now.saturating_duration_since(first_seen) >= self.debounce {
+            self.last_emitted = Some((shape_id, now));
+            self.pending = None;
+            return Some(shape_id);
+        }
+        self.pending = Some((shape_id, first_seen));
+        None
+    }
+
+    /// Flush a pending debounced shape if its 18 ms deadline has elapsed.
+    pub fn flush_if_due(&mut self, now: Instant) -> Option<u64> {
+        let (shape_id, seen_at) = self.pending?;
+        if now.saturating_duration_since(seen_at) >= self.debounce {
+            self.last_emitted = Some((shape_id, now));
+            self.pending = None;
+            Some(shape_id)
+        } else {
+            None
+        }
+    }
+
+    /// Next wake deadline if a shape change is currently being debounced.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending.map(|(_, seen_at)| seen_at + self.debounce)
+    }
+
+    pub fn last_emitted_shape(&self) -> Option<u64> {
+        self.last_emitted.map(|(id, _)| id)
+    }
+}
+
+impl Default for CursorShapeDebouncer {
+    fn default() -> Self {
+        Self::new(CURSOR_SHAPE_DEBOUNCE)
+    }
+}
 
 /// The poller's period from `MESHHARBORD_CURSOR_POLL_MS`, read once per
 /// session. Clamped to 2–50 ms: below 2 the poll and its data-channel send
@@ -95,24 +248,48 @@ pub struct CursorTracker {
     /// the field but never read it. Allowed dead.
     #[allow(dead_code)]
     last_advertised_shape: Option<u64>,
+    #[allow(dead_code)]
+    shape_debouncer: CursorShapeDebouncer,
+    confinement: CursorConfinementTracker,
+    #[allow(dead_code)]
+    wake_seq: u64,
+    #[allow(dead_code)]
+    last_pos: Option<(i32, i32)>,
+    #[allow(dead_code)]
+    last_motion_at: Option<Instant>,
 }
 
 impl CursorTracker {
     pub fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        windows_events::ensure_hook();
         Self {
             #[cfg(all(target_os = "windows", feature = "mf-encoder"))]
             inner: windows_impl::WindowsCursorTracker::new(),
             last_advertised_shape: None,
+            shape_debouncer: CursorShapeDebouncer::default(),
+            confinement: CursorConfinementTracker::new(),
+            #[cfg(target_os = "windows")]
+            wake_seq: windows_events::current_seq(),
+            #[cfg(not(target_os = "windows"))]
+            wake_seq: 0,
+            last_pos: None,
+            last_motion_at: None,
         }
     }
 
-    /// Non-blocking poll. Called at the capture cadence (30 Hz today).
-    /// Cheap — the Windows implementation is two user32 syscalls per
-    /// frame plus a GetDIBits when the shape changes.
+    /// Non-blocking poll. Called at the capture cadence (or woken by Windows
+    /// `SetWinEventHook(OBJID_CURSOR)`). Cheap — skips bitmap extraction during
+    /// rapid <18 ms shape flicker via `CursorShapeDebouncer`.
     pub fn poll(&mut self) -> Option<CursorTick> {
         #[cfg(all(target_os = "windows", feature = "mf-encoder"))]
         {
-            let raw = self.inner.poll()?;
+            let now = Instant::now();
+            let raw = self.inner.poll_debounced(&mut self.shape_debouncer, now)?;
+            if self.last_pos != Some((raw.x, raw.y)) {
+                self.last_pos = Some((raw.x, raw.y));
+                self.last_motion_at = Some(now);
+            }
             let new_shape = self.last_advertised_shape != Some(raw.shape_id);
             let shape = if new_shape { raw.shape.clone() } else { None };
             if shape.is_some() {
@@ -179,11 +356,247 @@ impl CursorTracker {
             shape: raw.shape,
         })
     }
+
+    /// Poll host cursor confinement (`GetClipCursor` on Windows); returns `Some`
+    /// only on state transitions so `peer.rs` can push `cursor:clip` edges.
+    pub fn poll_confinement(&mut self) -> Option<CursorConfinement> {
+        self.confinement.update(is_cursor_confined())
+    }
+
+    /// Current cached confinement state.
+    pub fn confinement(&self) -> CursorConfinement {
+        self.confinement.current()
+    }
+
+    /// Recommended wait timeout before the next cursor check, honoring any
+    /// pending 18 ms shape-debounce deadline and using event-driven backoff on
+    /// Windows when `SetWinEventHook` is active.
+    pub fn recommended_wait(&self, now: Instant) -> Duration {
+        let base = self.adaptive_poll_interval(now);
+        match self.shape_debouncer.deadline() {
+            Some(deadline) => deadline.saturating_duration_since(now).min(base),
+            None => base,
+        }
+    }
+
+    /// Adaptive poll period: 250 ms watchdog when Windows `SetWinEventHook`
+    /// is active (unless pointer moved in the last 100 ms), or 8..32 ms when
+    /// running on adaptive poll fallback.
+    pub fn adaptive_poll_interval(&self, now: Instant) -> Duration {
+        let recently_active = self
+            .last_motion_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(100));
+        if recently_active || self.shape_debouncer.deadline().is_some() {
+            return FALLBACK_ADAPTIVE_ACTIVE_POLL;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if windows_events::hook_active() {
+                return EVENT_WATCHDOG_POLL;
+            }
+        }
+        FALLBACK_ADAPTIVE_IDLE_POLL
+    }
+
+    /// Block up to `recommended_wait` or until a Windows `OBJID_CURSOR` event
+    /// wakes the tracker. Returns `true` when woken early by an OS event.
+    pub fn wait_for_event(&mut self) -> bool {
+        let wait = self.recommended_wait(Instant::now());
+        #[cfg(target_os = "windows")]
+        {
+            windows_events::wait_event(&mut self.wake_seq, wait)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            false
+        }
+    }
+
+    /// Whether the event-driven `SetWinEventHook(OBJID_CURSOR)` listener is
+    /// active in this process.
+    pub fn is_event_hook_active(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            windows_events::hook_active()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
 }
 
 impl Default for CursorTracker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_events {
+    use super::{CursorConfinement, is_rect_confined};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex, Once};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetClipCursor, GetMessageW, GetSystemMetrics, MSG, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TranslateMessage,
+    };
+
+    const EVENT_OBJECT_SHOW: u32 = 0x8002;
+    const EVENT_OBJECT_HIDE: u32 = 0x8003;
+    const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
+    const OBJID_CURSOR: i32 = -9;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+    type WinEventProc = unsafe extern "system" fn(
+        hook: *mut c_void,
+        event: u32,
+        hwnd: *mut c_void,
+        id_object: i32,
+        id_child: i32,
+        event_thread: u32,
+        event_time: u32,
+    );
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWinEventHook(
+            event_min: u32,
+            event_max: u32,
+            hmod_win_event_proc: *mut c_void,
+            pfn_win_event_proc: Option<WinEventProc>,
+            id_process: u32,
+            id_thread: u32,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn UnhookWinEvent(h_win_event_hook: *mut c_void) -> i32;
+    }
+
+    static WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+    static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static INIT: Once = Once::new();
+
+    unsafe extern "system" fn cursor_win_event_proc(
+        _hook: *mut c_void,
+        _event: u32,
+        _hwnd: *mut c_void,
+        id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if id_object == OBJID_CURSOR {
+            notify_event();
+        }
+    }
+
+    pub(super) fn notify_event() {
+        let (lock, cvar) = &WAKE;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+
+    pub(super) fn current_seq() -> u64 {
+        *WAKE.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn hook_active() -> bool {
+        HOOK_ACTIVE.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wait_event(last_seq: &mut u64, timeout: Duration) -> bool {
+        let (lock, cvar) = &WAKE;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != *last_seq {
+            *last_seq = *guard;
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let (guard, _) = cvar
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard != *last_seq {
+            *last_seq = *guard;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn ensure_hook() {
+        INIT.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("rc-cursor-winevent".into())
+                .spawn(|| unsafe {
+                    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                    let vis_hook = SetWinEventHook(
+                        EVENT_OBJECT_SHOW,
+                        EVENT_OBJECT_HIDE,
+                        std::ptr::null_mut(),
+                        Some(cursor_win_event_proc),
+                        0,
+                        0,
+                        flags,
+                    );
+                    let shape_hook = SetWinEventHook(
+                        EVENT_OBJECT_NAMECHANGE,
+                        EVENT_OBJECT_NAMECHANGE,
+                        std::ptr::null_mut(),
+                        Some(cursor_win_event_proc),
+                        0,
+                        0,
+                        flags,
+                    );
+                    if vis_hook.is_null() && shape_hook.is_null() {
+                        HOOK_ACTIVE.store(false, Ordering::Release);
+                        tracing::debug!(
+                            "cursor: SetWinEventHook(OBJID_CURSOR) unavailable; using adaptive fallback poll"
+                        );
+                        return;
+                    }
+                    HOOK_ACTIVE.store(true, Ordering::Release);
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    HOOK_ACTIVE.store(false, Ordering::Release);
+                    if !vis_hook.is_null() {
+                        UnhookWinEvent(vis_hook);
+                    }
+                    if !shape_hook.is_null() {
+                        UnhookWinEvent(shape_hook);
+                    }
+                });
+        });
+    }
+
+    pub(super) fn query_confinement() -> CursorConfinement {
+        unsafe {
+            let mut clip: RECT = std::mem::zeroed();
+            if GetClipCursor(&mut clip) == 0 {
+                return CursorConfinement { confined: false };
+            }
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let confined = is_rect_confined(
+                [clip.left, clip.top, clip.right, clip.bottom],
+                [vx, vy, vx.saturating_add(vw), vy.saturating_add(vh)],
+            );
+            CursorConfinement { confined }
+        }
     }
 }
 
@@ -249,6 +662,21 @@ mod windows_impl {
         }
 
         pub(super) fn poll(&mut self) -> Option<RawCursorTick> {
+            self.poll_inner(None)
+        }
+
+        pub(super) fn poll_debounced(
+            &mut self,
+            debouncer: &mut super::CursorShapeDebouncer,
+            now: std::time::Instant,
+        ) -> Option<RawCursorTick> {
+            self.poll_inner(Some((debouncer, now)))
+        }
+
+        fn poll_inner(
+            &mut self,
+            debouncer: Option<(&mut super::CursorShapeDebouncer, std::time::Instant)>,
+        ) -> Option<RawCursorTick> {
             unsafe {
                 let mut ci = CURSORINFO {
                     cbSize: size_of::<CURSORINFO>() as u32,
@@ -264,34 +692,45 @@ mod windows_impl {
                 if (ci.flags.0 & CURSOR_SHOWING.0) == 0 || ci.hCursor.is_invalid() {
                     return None;
                 }
-                let shape_id = handle_to_id(ci.hCursor);
+                let raw_shape_id = handle_to_id(ci.hCursor);
+                let shape_id = match debouncer {
+                    Some((deb, now)) => match deb.observe(raw_shape_id, now) {
+                        Some(emit_id) => emit_id,
+                        None => deb.last_emitted_shape().unwrap_or(raw_shape_id),
+                    },
+                    None => raw_shape_id,
+                };
                 // Classify the live cursor against the stock set so the
                 // browser can render the viewer's real OS cursor for
                 // standard shapes (I-beam, arrow, hand, resize, …). The
                 // hint is cached with the shape (same HCURSOR → same
                 // type) and set even on the fallback, so a stock cursor
                 // GetDIBits can't decode still renders natively.
-                let css = self.classify(ci.hCursor);
                 let shape = if let Some(cached) = self.shapes.get(&shape_id) {
                     Some(cached.clone())
-                } else if let Some(mut info) = extract_shape(ci.hCursor) {
-                    info.css = css;
-                    self.shapes.insert(shape_id, info.clone());
-                    Some(info)
+                } else if shape_id == raw_shape_id {
+                    let css = self.classify(ci.hCursor);
+                    if let Some(mut info) = extract_shape(ci.hCursor) {
+                        info.css = css;
+                        self.shapes.insert(shape_id, info.clone());
+                        Some(info)
+                    } else {
+                        // extract_shape failed for this HCURSOR (unusual mask
+                        // bitmaps, custom app cursors, or bitmaps GetDIBits
+                        // can't decode). Without a shape the browser hides
+                        // the canvas overlay and the controller sees the
+                        // cursor "disappear". Fall back to a hardcoded
+                        // black-outline arrow so the position indicator is
+                        // always visible — better UX than a vanishing
+                        // cursor. Cache under this shape_id so we don't
+                        // rebuild the fallback on every poll.
+                        let mut fallback = synthetic_arrow();
+                        fallback.css = css;
+                        self.shapes.insert(shape_id, fallback.clone());
+                        Some(fallback)
+                    }
                 } else {
-                    // extract_shape failed for this HCURSOR (unusual mask
-                    // bitmaps, custom app cursors, or bitmaps GetDIBits
-                    // can't decode). Without a shape the browser hides
-                    // the canvas overlay and the controller sees the
-                    // cursor "disappear". Fall back to a hardcoded
-                    // black-outline arrow so the position indicator is
-                    // always visible — better UX than a vanishing
-                    // cursor. Cache under this shape_id so we don't
-                    // rebuild the fallback on every poll.
-                    let mut fallback = synthetic_arrow();
-                    fallback.css = css;
-                    self.shapes.insert(shape_id, fallback.clone());
-                    Some(fallback)
+                    None
                 };
                 Some(RawCursorTick {
                     x: ci.ptScreenPos.x,
@@ -779,5 +1218,100 @@ mod windows_impl {
             // the browser uses the streamed bitmap.
             assert_eq!(tracker.classify(HCURSOR(std::ptr::null_mut())), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod frontier_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cursor_confinement_edge_transitions_and_rect_geometry() {
+        assert!(!is_rect_confined([0, 0, 1920, 1080], [0, 0, 1920, 1080]));
+        assert!(is_rect_confined([400, 300, 1520, 900], [0, 0, 1920, 1080]));
+        // Negative origin / multi-monitor desktop must also compare accurately
+        // (`[-1920, 0, 1920, 1080]` is a 3840×1080 dual-monitor virtual desktop `[l, t, r, b]`).
+        assert!(!is_rect_confined(
+            [-1920, 0, 1920, 1080],
+            [-1920, 0, 1920, 1080]
+        ));
+        assert!(is_rect_confined(
+            [-900, 100, 900, 900],
+            [-1920, 0, 1920, 1080]
+        ));
+
+        let mut tracker = CursorConfinementTracker::new();
+        assert!(!tracker.current().confined);
+        assert_eq!(
+            tracker.update(CursorConfinement { confined: false }),
+            None,
+            "unchanged initial state emits no edge"
+        );
+        assert_eq!(
+            tracker.update(CursorConfinement { confined: true }),
+            Some(CursorConfinement { confined: true }),
+            "entering confinement emits transition"
+        );
+        assert_eq!(
+            tracker.update(CursorConfinement { confined: true }),
+            None,
+            "steady confined emits no duplicate"
+        );
+        assert_eq!(
+            tracker.update(CursorConfinement { confined: false }),
+            Some(CursorConfinement { confined: false }),
+            "releasing confinement emits transition"
+        );
+    }
+
+    #[test]
+    fn cursor_shape_debouncer_coalesces_18ms_flaps() {
+        let t0 = Instant::now();
+        let mut debouncer = CursorShapeDebouncer::new(CURSOR_SHAPE_DEBOUNCE);
+        assert_eq!(debouncer.deadline(), None);
+
+        // First seen shape emits immediately.
+        assert_eq!(debouncer.observe(101, t0), Some(101));
+        assert_eq!(debouncer.deadline(), None);
+
+        // Rapid shape flaps within 18 ms coalesce silently until settled.
+        assert_eq!(debouncer.observe(102, t0 + Duration::from_millis(5)), None);
+        assert!(debouncer.deadline().is_some());
+        assert_eq!(debouncer.observe(103, t0 + Duration::from_millis(12)), None);
+        assert_eq!(debouncer.flush_if_due(t0 + Duration::from_millis(20)), None);
+
+        // Once 18 ms elapses from first suppressed transition, latest settled shape flushes.
+        assert_eq!(
+            debouncer.flush_if_due(t0 + Duration::from_millis(23)),
+            Some(103)
+        );
+        assert_eq!(debouncer.last_emitted_shape(), Some(103));
+        assert_eq!(debouncer.deadline(), None);
+    }
+
+    #[test]
+    fn adaptive_wait_uses_slow_watchdog_when_hook_active_and_backs_off_when_idle() {
+        let t0 = Instant::now();
+        let mut tracker = CursorTracker::new();
+
+        // Motion tightens poll interval to 8 ms active rate, then relaxes once idle.
+        tracker.last_motion_at = Some(t0);
+        assert_eq!(
+            tracker.adaptive_poll_interval(t0 + Duration::from_millis(20)),
+            FALLBACK_ADAPTIVE_ACTIVE_POLL
+        );
+        let idle_at = t0 + Duration::from_secs(1);
+        let expected_idle = if tracker.is_event_hook_active() {
+            EVENT_WATCHDOG_POLL
+        } else {
+            FALLBACK_ADAPTIVE_IDLE_POLL
+        };
+        assert_eq!(tracker.adaptive_poll_interval(idle_at), expected_idle);
+
+        // Pending 18 ms debounce shortens recommended_wait cleanly to remaining deadline.
+        tracker.shape_debouncer.observe(1, t0);
+        tracker.shape_debouncer.observe(2, t0 + Duration::from_millis(2));
+        assert!(tracker.recommended_wait(t0 + Duration::from_millis(2)) <= CURSOR_SHAPE_DEBOUNCE);
     }
 }

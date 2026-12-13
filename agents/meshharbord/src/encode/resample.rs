@@ -997,6 +997,15 @@ pub(crate) fn apply_target_resolution(
         // already backend-scaled keeps its original source; a native
         // frame records its own pre-scale dims.
         source: Some(frame.native_dims()),
+        move_rects: crate::capture::scale_move_rects(
+            &frame.move_rects,
+            frame.width,
+            frame.height,
+            tw,
+            th,
+        ),
+        // CPU resample produced a fresh CPU buffer — no GPU surface applies.
+        gpu_surface: None,
     })
 }
 
@@ -1107,6 +1116,8 @@ mod tests {
             monitor: 0,
             damage: Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         });
         let mut rs = Resampler::new();
         for target in [

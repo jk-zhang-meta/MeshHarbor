@@ -3591,6 +3591,7 @@ mod tests {
             keepable: true,
             silent_monitor: false,
             tenant_id: String::new(),
+            wire_caps: crate::peer::SessionWireCaps::default(),
         }
     }
 

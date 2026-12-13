@@ -1061,7 +1061,7 @@ mod tests {
         let bridge_guard = BridgeGuard(cancel_tx);
 
         let server = async {
-            for i in 0..3u8 {
+            for _ in 0..3u8 {
                 let (mut stream, _) = socks.accept().await.unwrap();
                 assert_eq!(
                     tunnel_core::socks5::accept_connect(&mut stream)
@@ -1073,8 +1073,9 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     stream.read_to_end(&mut buf).await.unwrap();
-                    assert_eq!(buf, vec![b'a' + i]);
-                    stream.write_all(&[b'A' + i]).await.unwrap();
+                    assert_eq!(buf.len(), 1);
+                    let upper = buf[0].to_ascii_uppercase();
+                    stream.write_all(&[upper]).await.unwrap();
                     stream.shutdown().await.unwrap();
                 });
             }

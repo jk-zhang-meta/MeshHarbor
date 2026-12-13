@@ -246,6 +246,99 @@ pub(crate) fn produce(inputs: &PlanInputs, knobs: &PlanKnobs, prev: Option<&Plan
     Plan { epoch, ..fields }
 }
 
+/// Inputs for the unified QoE decision combining bitrate, FPS, resolution ladder,
+/// wall-time `ENCODE_OVERUSE`, and still-frame QP convergence polish.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QoePlanInputs<'a> {
+    pub plan: &'a PlanInputs,
+    pub stage_window_ms: Option<[f64; 4]>,
+    pub now: std::time::Instant,
+    pub last_encoded_qp: Option<u8>,
+    pub screen_still: bool,
+}
+
+/// Unified QoE decision emitted once per control pass.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct QoeDecision {
+    pub plan: Plan,
+    pub encode_ms: Option<f64>,
+    pub encode_overuse: bool,
+    pub overuse_fps_cap: Option<u32>,
+    pub overuse_res_cap: Option<u32>,
+    pub bitrate_scale: f32,
+    pub still_polish_due: bool,
+}
+
+/// Combine `RateGovernor` (`ENCODE_OVERUSE` hysteresis), `StillPolishState` (QP convergence),
+/// and `plan::produce` into a single unified QoE decision (bitrate, FPS, resolution, polish).
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn decide_qoe(
+    gov: &mut super::governor::RateGovernor,
+    polish: &mut policy::StillPolishState,
+    inputs: &QoePlanInputs<'_>,
+    knobs: &PlanKnobs,
+    prev: Option<&Plan>,
+) -> QoeDecision {
+    let overuse = gov.observe_stage_overuse(
+        inputs.stage_window_ms,
+        inputs.plan.target_fps,
+        inputs.now,
+    );
+    let encode_ms = overuse.map(|d| d.encode_ms);
+    let encode_overuse = overuse.is_some_and(|d| d.overused);
+
+    let merged_soft_cap = match (inputs.plan.dims.soft_cap, gov.effective_auto_res_cap()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let merged_fps_cap = match (inputs.plan.paced_fps, gov.overuse_fps_cap()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let bitrate_scale = gov.overuse_bitrate_scale();
+    let scaled_target_bps = if inputs.plan.target_bps > 0 {
+        (((inputs.plan.target_bps as f64) * (bitrate_scale as f64)).round() as u32)
+            .max(super::MIN_BITRATE_BPS)
+    } else {
+        0
+    };
+
+    let mut effective_inputs = *inputs.plan;
+    effective_inputs.dims.soft_cap = merged_soft_cap;
+    effective_inputs.paced_fps = merged_fps_cap;
+    effective_inputs.target_bps = scaled_target_bps;
+
+    let mut plan = produce(&effective_inputs, knobs, prev);
+    // Preserve `ENCODE_OVERUSE` bitrate scaling when `produce()`'s nearest-rung
+    // ladder snapped the scaled target back up to the unscaled ceiling.
+    if bitrate_scale < 1.0 && inputs.plan.target_bps > 0 && plan.bitrate_bps > scaled_target_bps {
+        plan.bitrate_bps = scaled_target_bps;
+        plan.epoch = match prev {
+            Some(p) if p.same_fields(&plan) => p.epoch,
+            Some(p) => p.epoch + 1,
+            None => 1,
+        };
+    }
+    let still_polish_due = if inputs.screen_still {
+        polish.wants_polish_frame(inputs.now)
+    } else {
+        polish.on_motion_frame(inputs.last_encoded_qp, inputs.now);
+        false
+    };
+
+    QoeDecision {
+        plan,
+        encode_ms,
+        encode_overuse,
+        overuse_fps_cap: gov.overuse_fps_cap(),
+        overuse_res_cap: gov.overuse_res_cap(),
+        bitrate_scale,
+        still_polish_due,
+    }
+}
+
 /// The controller's target on the ladder the encoder applies; 0 stays 0.
 fn ladder(bps: u32) -> u32 {
     if bps == 0 {
@@ -1267,5 +1360,73 @@ mod tests {
             rate_profile::hrd_pct_for("hevc_qsv", k.direct_hrd_pct),
             k.direct_hrd_pct
         );
+    }
+
+    #[test]
+    fn unified_qoe_combines_encode_overuse_resolution_fps_bitrate_and_still_polish() {
+        use super::super::governor::{GovernorFlags, RateGovernor};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut gov = RateGovernor::new(30, 12, GovernorFlags::default(), 0, None, t0);
+        let mut polish = policy::StillPolishState::for_encoder("hevc_nvenc");
+        let knobs = knobs();
+        let base_inputs = PlanInputs {
+            constrained: false,
+            target_fps: 60,
+            paced_fps: None,
+            pipe_bps: None,
+            ceiling_reference_bps: 12_000_000,
+            hrd_pct: 100,
+            target_bps: 8_000_000,
+            dims: dims(2560, 1440),
+        };
+
+        // 2 consecutive overuse windows trigger FPS reduction + scaled target rate without panic.
+        let _ = decide_qoe(
+            &mut gov,
+            &mut polish,
+            &QoePlanInputs {
+                plan: &base_inputs,
+                stage_window_ms: Some([8.0, 2.0, 4.0, 2.0]),
+                now: t0,
+                last_encoded_qp: Some(26),
+                screen_still: false,
+            },
+            &knobs,
+            None,
+        );
+        let d2 = decide_qoe(
+            &mut gov,
+            &mut polish,
+            &QoePlanInputs {
+                plan: &base_inputs,
+                stage_window_ms: Some([8.0, 2.0, 4.0, 2.5]),
+                now: t0 + Duration::from_secs(1),
+                last_encoded_qp: Some(26),
+                screen_still: false,
+            },
+            &knobs,
+            None,
+        );
+        assert!(d2.encode_overuse);
+        assert_eq!(d2.plan.fps, 45);
+        assert!(d2.plan.bitrate_bps < 8_000_000);
+
+        // Once motion stops after QP=26 (>18), quiet still polish frame becomes due after gap.
+        let still = decide_qoe(
+            &mut gov,
+            &mut polish,
+            &QoePlanInputs {
+                plan: &base_inputs,
+                stage_window_ms: None,
+                now: t0 + Duration::from_secs(1) + policy::STILL_POLISH_GAP,
+                last_encoded_qp: Some(26),
+                screen_still: true,
+            },
+            &knobs,
+            Some(&d2.plan),
+        );
+        assert!(still.still_polish_due);
     }
 }

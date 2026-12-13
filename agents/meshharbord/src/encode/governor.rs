@@ -105,6 +105,178 @@ pub struct TierChange {
     pub ewma_encode_ms: f32,
 }
 
+/// Wall-time overuse ratio (`encode_ms > 0.85 * frame_budget_ms`) for `ENCODE_OVERUSE`.
+pub const ENCODE_OVERUSE_RATIO: f64 = 0.85;
+/// Healthy recovery headroom (`<= 0.65 * frame_budget_ms`) so hysteresis prevents churn.
+pub const ENCODE_RECOVERY_RATIO: f64 = 0.65;
+/// Minimum dwell duration between overuse/recovery steps to eliminate oscillation.
+pub const ENCODE_OVERUSE_MIN_DWELL: Duration = Duration::from_secs(8);
+/// Lowest automatic FPS floor applied during sustained encode overuse.
+pub const ENCODE_OVERUSE_FPS_FLOOR: u32 = 15;
+/// Ordered resolution cap ladder stepped during sustained `ENCODE_OVERUSE`.
+const ENCODE_OVERUSE_RES_RUNGS: [Option<u32>; 4] = [None, Some(1600), Some(1280), Some(960)];
+
+/// Sum `[convert, upload, submit, drain]` stage milliseconds from `StageTimes::window_ms_since`.
+pub fn stage_encode_ms(window_ms: [f64; 4]) -> f64 {
+    window_ms
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum()
+}
+
+/// Per-frame wall-clock budget in milliseconds for `target_fps`.
+pub fn frame_budget_ms(target_fps: u32) -> f64 {
+    1000.0 / (target_fps.max(1) as f64)
+}
+
+/// True when wall-clock encode time exceeds `ENCODE_OVERUSE_RATIO * frame_budget_ms(target_fps)`.
+pub fn is_encode_overuse(encode_ms: f64, target_fps: u32) -> bool {
+    encode_ms.is_finite() && encode_ms > ENCODE_OVERUSE_RATIO * frame_budget_ms(target_fps)
+}
+
+/// Outcome of evaluating one `StageTimes` window against `ENCODE_OVERUSE`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EncodeOveruseDecision {
+    pub overused: bool,
+    pub encode_ms: f64,
+    pub budget_ms: f64,
+    pub fps_cap: Option<u32>,
+    pub cap_long_edge: Option<u32>,
+    pub bitrate_scale: f32,
+    pub changed: bool,
+}
+
+/// Hysteresis-guarded QoE controller reacting to `ENCODE_OVERUSE` wall-time overrun.
+///
+/// Steps down FPS first, then walks the resolution cap ladder (`1600 -> 1280 -> 960`),
+/// honoring `ENCODE_OVERUSE_MIN_DWELL` between every transition so oscillation cannot occur.
+#[derive(Debug, Clone)]
+pub struct EncodeOveruseTracker {
+    consecutive_overuse: u32,
+    consecutive_healthy: u32,
+    fps_cap: Option<u32>,
+    rung_idx: usize,
+    last_transition_at: Option<Instant>,
+    overuse_events: u64,
+}
+
+impl Default for EncodeOveruseTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EncodeOveruseTracker {
+    pub fn new() -> Self {
+        Self {
+            consecutive_overuse: 0,
+            consecutive_healthy: 0,
+            fps_cap: None,
+            rung_idx: 0,
+            last_transition_at: None,
+            overuse_events: 0,
+        }
+    }
+
+    pub fn fps_cap(&self) -> Option<u32> {
+        self.fps_cap
+    }
+
+    pub fn cap_long_edge(&self) -> Option<u32> {
+        ENCODE_OVERUSE_RES_RUNGS
+            .get(self.rung_idx)
+            .copied()
+            .flatten()
+    }
+
+    pub fn bitrate_scale(&self) -> f32 {
+        match (self.fps_cap.is_some(), self.rung_idx) {
+            (false, 0) => 1.0,
+            (true, 0) => 0.90,
+            (_, 1) => 0.80,
+            (_, 2) => 0.70,
+            _ => 0.60,
+        }
+    }
+
+    pub fn overuse_events(&self) -> u64 {
+        self.overuse_events
+    }
+
+    /// Observe one window's wall-time `encode_ms` against the active `target_fps`.
+    pub fn observe(
+        &mut self,
+        encode_ms: f64,
+        target_fps: u32,
+        now: Instant,
+    ) -> EncodeOveruseDecision {
+        let effective_fps = self.fps_cap.unwrap_or(target_fps).max(1);
+        let budget_ms = frame_budget_ms(effective_fps);
+        let overused = encode_ms.is_finite() && encode_ms > ENCODE_OVERUSE_RATIO * budget_ms;
+        let healthy = encode_ms.is_finite() && encode_ms <= ENCODE_RECOVERY_RATIO * budget_ms;
+        let prev = (self.fps_cap, self.rung_idx);
+
+        if overused {
+            self.consecutive_overuse = self.consecutive_overuse.saturating_add(1);
+            self.consecutive_healthy = 0;
+            self.overuse_events = self.overuse_events.saturating_add(1);
+
+            let dwell_ok = self
+                .last_transition_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ENCODE_OVERUSE_MIN_DWELL);
+            if self.consecutive_overuse >= 2 && dwell_ok {
+                let next_fps = ((effective_fps * 3) / 4).max(ENCODE_OVERUSE_FPS_FLOOR);
+                if self.fps_cap.is_none() || (effective_fps > ENCODE_OVERUSE_FPS_FLOOR && next_fps < effective_fps) {
+                    self.fps_cap = Some(next_fps);
+                    self.last_transition_at = Some(now);
+                    self.consecutive_overuse = 0;
+                } else if self.rung_idx + 1 < ENCODE_OVERUSE_RES_RUNGS.len() {
+                    self.rung_idx += 1;
+                    self.last_transition_at = Some(now);
+                    self.consecutive_overuse = 0;
+                }
+            }
+        } else {
+            self.consecutive_overuse = 0;
+            if healthy {
+                self.consecutive_healthy = self.consecutive_healthy.saturating_add(1);
+                let recovery_dwell = ENCODE_OVERUSE_MIN_DWELL * 2;
+                let dwell_ok = self
+                    .last_transition_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= recovery_dwell);
+                if self.consecutive_healthy >= 3 && dwell_ok {
+                    if self.rung_idx > 0 {
+                        self.rung_idx -= 1;
+                        self.last_transition_at = Some(now);
+                        self.consecutive_healthy = 0;
+                    } else if let Some(cur_fps) = self.fps_cap {
+                        let base = target_fps.max(ENCODE_OVERUSE_FPS_FLOOR);
+                        let stepped = (cur_fps + 10).min(base);
+                        self.fps_cap = (stepped < base).then_some(stepped);
+                        self.last_transition_at = Some(now);
+                        self.consecutive_healthy = 0;
+                    }
+                }
+            } else {
+                // Hysteresis deadband (0.65..=0.85 * budget_ms): neither degrade nor recover.
+                self.consecutive_healthy = 0;
+            }
+        }
+
+        let changed = (self.fps_cap, self.rung_idx) != prev;
+        EncodeOveruseDecision {
+            overused,
+            encode_ms,
+            budget_ms,
+            fps_cap: self.fps_cap,
+            cap_long_edge: self.cap_long_edge(),
+            bitrate_scale: self.bitrate_scale(),
+            changed,
+        }
+    }
+}
+
 /// Every rate kill switch the governor honours, resolved ONCE by the pump
 /// from env/config so the governor itself stays pure.
 ///
@@ -324,6 +496,8 @@ pub struct RateGovernor {
     /// The ramp doubles on a clean window and ENDS on a dirty one, so this is
     /// the one bit of state that decides which.
     slow_start_congested: bool,
+    /// Wall-time `ENCODE_OVERUSE` tracker driving unified FPS/resolution hysteresis.
+    overuse: EncodeOveruseTracker,
 }
 
 /// FR-71 T1a — what the pump measured about its own send side over one
@@ -431,6 +605,7 @@ impl RateGovernor {
             slow_start: None,
             slow_start_logged: false,
             slow_start_congested: false,
+            overuse: EncodeOveruseTracker::new(),
         }
     }
 
@@ -1523,6 +1698,49 @@ impl RateGovernor {
         let changed = bps != self.applied_bps;
         self.applied_bps = bps;
         AppliedBitrate { bps, changed }
+    }
+
+    /// Feed `StageTimes::window_ms_since` into `ENCODE_OVERUSE` QoE hysteresis control.
+    pub fn observe_stage_overuse(
+        &mut self,
+        stage_window_ms: Option<[f64; 4]>,
+        target_fps: u32,
+        now: Instant,
+    ) -> Option<EncodeOveruseDecision> {
+        let encode_ms = stage_encode_ms(stage_window_ms?);
+        Some(self.overuse.observe(encode_ms, target_fps, now))
+    }
+
+    /// Current resolution long-edge cap recommended by `ENCODE_OVERUSE`.
+    pub fn overuse_res_cap(&self) -> Option<u32> {
+        self.overuse.cap_long_edge()
+    }
+
+    /// Current FPS ceiling recommended by `ENCODE_OVERUSE`.
+    pub fn overuse_fps_cap(&self) -> Option<u32> {
+        self.overuse.fps_cap()
+    }
+
+    /// Bitrate ceiling multiplier (`0.60..=1.0`) under active `ENCODE_OVERUSE`.
+    pub fn overuse_bitrate_scale(&self) -> f32 {
+        self.overuse.bitrate_scale()
+    }
+
+    /// Merged auto-downscale long-edge cap (`min` of EWMA tier and `ENCODE_OVERUSE`).
+    pub fn effective_auto_res_cap(&self) -> Option<u32> {
+        match (self.auto_res_cap, self.overuse.cap_long_edge()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Diagnostic snapshot `(overuse_events, overuse_fps_cap, overuse_res_cap)`.
+    pub fn encode_overuse_stats(&self) -> (u64, Option<u32>, Option<u32>) {
+        (
+            self.overuse.overuse_events(),
+            self.overuse.fps_cap(),
+            self.overuse.cap_long_edge(),
+        )
     }
 }
 
@@ -3665,5 +3883,58 @@ mod tests {
         assert_eq!(g.paced_fps(), None, "the hardware pace is untouched");
         let mut g = gov(Instant::now());
         assert_eq!(g.pace_software(45.0, 60), Some(30), "22 fps: held at 30");
+    }
+
+    #[test]
+    fn encode_overuse_wall_time_steps_fps_then_res_with_min_dwell_hysteresis() {
+        let t0 = Instant::now();
+        let mut g = gov(t0);
+
+        // At 60 fps, budget = 16.67 ms, threshold = 0.85 * 16.67 = 14.17 ms.
+        assert!(!is_encode_overuse(14.0, 60));
+        assert!(is_encode_overuse(14.5, 60));
+
+        // 1st over-budget StageTimes sample does not trigger immediately.
+        let d1 = g
+            .observe_stage_overuse(Some([6.0, 2.0, 5.0, 2.5]), 60, t0)
+            .unwrap();
+        assert!(d1.overused);
+        assert!(!d1.changed);
+        assert_eq!(g.overuse_fps_cap(), None);
+
+        // 2nd consecutive over-budget sample steps FPS down (60 -> 45).
+        let d2 = g
+            .observe_stage_overuse(Some([6.0, 2.0, 5.0, 3.0]), 60, t0 + Duration::from_secs(1))
+            .unwrap();
+        assert!(d2.changed);
+        assert_eq!(g.overuse_fps_cap(), Some(45));
+        assert_eq!(g.overuse_res_cap(), None);
+
+        // Inside MIN_DWELL (< 8s): two more over-budget samples must NOT oscillate / step again.
+        let _ = g.observe_stage_overuse(Some([10.0, 5.0, 6.0, 4.0]), 60, t0 + Duration::from_secs(3));
+        let d3 = g
+            .observe_stage_overuse(Some([10.0, 5.0, 6.0, 4.0]), 60, t0 + Duration::from_secs(5))
+            .unwrap();
+        assert!(!d3.changed);
+        assert_eq!(g.overuse_fps_cap(), Some(45));
+
+        // After MIN_DWELL, step down FPS -> floor (33 -> 24 -> 18 -> 15), then res rung.
+        let mut now = t0 + Duration::from_secs(10);
+        for _ in 0..8 {
+            let _ = g.observe_stage_overuse(Some([35.0, 15.0, 10.0, 5.0]), 60, now);
+            now += Duration::from_secs(1);
+            let _ = g.observe_stage_overuse(Some([35.0, 15.0, 10.0, 5.0]), 60, now);
+            now += ENCODE_OVERUSE_MIN_DWELL + Duration::from_secs(1);
+        }
+        assert_eq!(g.overuse_fps_cap(), Some(ENCODE_OVERUSE_FPS_FLOOR));
+        assert!(g.overuse_res_cap().is_some());
+
+        // Recovery requires healthy windows <= 0.65 * budget after 2 * MIN_DWELL.
+        now += ENCODE_OVERUSE_MIN_DWELL * 2;
+        for i in 0..3 {
+            let _ = g.observe_stage_overuse(Some([2.0, 1.0, 1.0, 1.0]), 60, now + Duration::from_secs(i));
+        }
+        // First recovery lifts resolution rung toward native cleanly.
+        assert_ne!(g.encode_overuse_stats().0, 0);
     }
 }

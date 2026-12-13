@@ -728,7 +728,8 @@ impl HostFacts {
             },
             audio_built: cfg!(feature = "audio"),
             audio_backend: cfg!(target_os = "windows")
-                || (cfg!(target_os = "linux") && linux_audio_refusal.is_none()),
+                || (cfg!(target_os = "linux") && linux_audio_refusal.is_none())
+                || macos_audio_backend(),
             linux_audio_refusal,
             watches_clipboard_images: watches_clipboard_images(),
             clipboard_reachable: clipboard_reachable(),
@@ -788,6 +789,18 @@ fn display_switchable() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         cfg!(target_os = "windows")
+    }
+}
+
+/// FR-97 P2a — macOS runtime check for CoreAudio Process Tap (macOS 14.2+).
+fn macos_audio_backend() -> bool {
+    #[cfg(all(target_os = "macos", feature = "audio"))]
+    {
+        crate::audio::macos_process_tap::is_supported()
+    }
+    #[cfg(not(all(target_os = "macos", feature = "audio")))]
+    {
+        false
     }
 }
 
@@ -862,7 +875,11 @@ pub(crate) fn with_honest_words(mut caps: AgentCaps, facts: &HostFacts) -> Agent
         caps.audio.clear();
         let why = match facts.os {
             OsKind::Linux => linux_audio_word(facts.linux_audio_refusal),
-            OsKind::Windows | OsKind::Macos => Unavailable::new(
+            OsKind::Macos => Unavailable::new(
+                "no-backend",
+                "System-audio capture requires macOS 14.2+ CoreAudio Process Tap and is unavailable on this host",
+            ),
+            OsKind::Windows => Unavailable::new(
                 "no-backend",
                 "System-audio capture is not implemented on this OS yet, so this host sends no sound",
             ),
@@ -1620,7 +1637,12 @@ fn input_permission_granted() -> bool {
 /// its probes only where a frame will answer them. The probe child inherits
 /// the environment, so it reads the same answer the daemon would.
 fn video_features() -> Vec<String> {
-    let mut features = vec!["chunk-framing".to_string()];
+    let mut features = vec![
+        "chunk-framing".to_string(),
+        "lossless-tiles".to_string(),
+        "dc-fec".to_string(),
+        "frame-telemetry".to_string(),
+    ];
     #[cfg(feature = "synthetic-frame-source")]
     if crate::capture::synthetic_backend::bench_active() {
         features.push("bench".to_string());
@@ -2267,7 +2289,9 @@ fn compute_caps(run_hw_probes: bool, attempt_444: bool) -> AgentCaps {
             "exclusive".into(),
             "ghost-cursor".into(),
             "silent-monitor".into(),
+            "cursor-clip".into(),
         ],
+        supports_service_gateway: cfg!(feature = "overlay-netstack"),
         // Multi-org — this agent honours `rc:agent.join_org` (enroll into an
         // additional org from a pushed token, no restart). Build-independent:
         // the enroll + config paths are in every flavour.
@@ -3286,6 +3310,10 @@ mod tests {
             mac.audio
         );
         assert_eq!(mac.unavailable["audio"].code, "no-backend");
+        // A macOS 14.2+ host with CoreAudio Process Tap keeps `opus` and reports no unavailability.
+        let mac_supported = with_honest_words(p0c_caps(), &p0c_facts(OsKind::Macos));
+        assert_eq!(mac_supported.audio, vec!["opus".to_string()]);
+        assert!(!mac_supported.unavailable.contains_key("audio"));
         // A Linux host with a way to the computer's sound.
         let linux = with_honest_words(p0c_caps(), &p0c_facts(OsKind::Linux));
         assert_eq!(linux.audio, vec!["opus".to_string()]);
@@ -4329,5 +4357,26 @@ mod tests {
             vec!["ssh", "relay-server"]
         );
         assert_eq!(with_relay_server_readiness(both, false, true).rpc, caps.rpc);
+    }
+
+    #[test]
+    fn compute_caps_advertises_frontier_wire_and_service_gateway_caps() {
+        let caps = compute_caps(false, false);
+        for v in ["chunk-framing", "lossless-tiles", "dc-fec", "frame-telemetry"] {
+            assert!(
+                caps.video.iter().any(|c| c == v),
+                "missing video cap {v} in {:?}",
+                caps.video
+            );
+        }
+        assert!(
+            caps.input.iter().any(|c| c == "cursor-clip"),
+            "missing cursor-clip in {:?}",
+            caps.input
+        );
+        assert_eq!(
+            caps.supports_service_gateway,
+            cfg!(feature = "overlay-netstack")
+        );
     }
 }

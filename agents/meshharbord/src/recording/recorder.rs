@@ -1087,6 +1087,8 @@ mod tests {
             monitor: 0,
             damage: crate::capture::Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         };
         let ptr = f.data.as_ptr();
         let e = even(f);

@@ -542,6 +542,8 @@ fn read_frame(r: &mut impl std::io::Read) -> Result<Option<Frame>> {
         damage: Damage::Unknown,
         // Never scaled here: the compositor delivers what it negotiated.
         source: None,
+        move_rects: Vec::new(),
+        gpu_surface: None,
     }))
 }
 

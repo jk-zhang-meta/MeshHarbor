@@ -58,8 +58,11 @@ pub struct DnsConfig {
     pub upstream: SocketAddr,
     /// name → overlay IP.
     pub names: NameMap,
-    /// Answer `AAAA` for known nodes with their derived overlay IPv6. `false`
-    /// (the `MESHHARBORD_DNS_AAAA=0` escape hatch) answers NODATA instead.
+    /// service label → Service VIP IPv4 (served at `<svc>.svc.<magic_domain>`,
+    /// `<svc>.svc`, and bare `<svc>` when no peer name collides).
+    pub services: NameMap,
+    /// Answer `AAAA` for known nodes/services with their derived overlay IPv6.
+    /// `false` (the `MESHHARBORD_DNS_AAAA=0` escape hatch) answers NODATA instead.
     pub answer_aaaa: bool,
 }
 
@@ -190,6 +193,22 @@ struct Question {
     qend: usize,
 }
 
+fn answer_overlay_ip(
+    query: &[u8],
+    qend: usize,
+    qtype: u16,
+    ip: Ipv4Addr,
+    answer_aaaa: bool,
+) -> Vec<u8> {
+    if qtype == 1 {
+        build_a(query, qend, ip)
+    } else if answer_aaaa {
+        build_aaaa(query, qend, derive_overlay_v6(ip))
+    } else {
+        build_status(query, qend, 0) // AAAA off → NODATA
+    }
+}
+
 /// Decide the reply for one raw query.
 async fn build_response(query: &[u8], cfg: &DnsConfig) -> Option<Vec<u8>> {
     let q = parse_question(query)?;
@@ -224,27 +243,58 @@ async fn build_response(query: &[u8], cfg: &DnsConfig) -> Option<Vec<u8>> {
                     _ => build_status(query, q.qend, 0), // NODATA for anything else
                 });
             }
+            if let Some(svc_name) = label
+                .strip_suffix(".svc")
+                .filter(|s| !s.is_empty() && !s.contains('.'))
+            {
+                let services = cfg.services.read().await;
+                return Some(match services.get(svc_name) {
+                    Some(ip) => answer_overlay_ip(query, q.qend, q.qtype, *ip, cfg.answer_aaaa),
+                    None => build_status(query, q.qend, 3), // NXDOMAIN
+                });
+            }
             let names = cfg.names.read().await;
             return Some(match names.get(label) {
-                Some(ip) if q.qtype == 1 => build_a(query, q.qend, *ip),
-                Some(ip) if cfg.answer_aaaa => build_aaaa(query, q.qend, derive_overlay_v6(*ip)),
-                Some(_) => build_status(query, q.qend, 0), // AAAA off → NODATA
-                None => build_status(query, q.qend, 3),    // NXDOMAIN
+                Some(ip) => answer_overlay_ip(query, q.qend, q.qtype, *ip, cfg.answer_aaaa),
+                None => build_status(query, q.qend, 3), // NXDOMAIN
             });
         }
 
-        // Bare single label (search-domain style): answer only if it's a known
-        // node; otherwise fall through to upstream (might be a real LAN host).
+        // Local `.svc` zone: `<svc>.svc` (without domain suffix) is also
+        // authoritative for exposed overlay services.
+        if let Some(svc_name) = q
+            .qname
+            .strip_suffix(".svc")
+            .filter(|s| !s.is_empty() && !s.contains('.'))
+        {
+            let services = cfg.services.read().await;
+            return Some(match services.get(svc_name) {
+                Some(ip) => answer_overlay_ip(query, q.qend, q.qtype, *ip, cfg.answer_aaaa),
+                None => build_status(query, q.qend, 3), // NXDOMAIN
+            });
+        }
+
+        // Bare single label (search-domain style): answer peer first (peer name
+        // takes precedence on collision), then service VIP if no peer matches;
+        // otherwise fall through to upstream (might be a real LAN host).
         if !q.qname.contains('.') && !q.qname.is_empty() {
-            let names = cfg.names.read().await;
-            if let Some(ip) = names.get(&q.qname) {
-                return Some(if q.qtype == 1 {
-                    build_a(query, q.qend, *ip)
-                } else if cfg.answer_aaaa {
-                    build_aaaa(query, q.qend, derive_overlay_v6(*ip))
-                } else {
-                    build_status(query, q.qend, 0) // AAAA off → NODATA
-                });
+            if let Some(ip) = cfg.names.read().await.get(&q.qname).copied() {
+                return Some(answer_overlay_ip(
+                    query,
+                    q.qend,
+                    q.qtype,
+                    ip,
+                    cfg.answer_aaaa,
+                ));
+            }
+            if let Some(ip) = cfg.services.read().await.get(&q.qname).copied() {
+                return Some(answer_overlay_ip(
+                    query,
+                    q.qend,
+                    q.qtype,
+                    ip,
+                    cfg.answer_aaaa,
+                ));
             }
         }
     }
@@ -1093,6 +1143,7 @@ mod tests {
             magic_domain: "myorg.meshharbor.net".into(),
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(map)),
+            services: Arc::new(RwLock::new(HashMap::new())),
             answer_aaaa: true,
         };
 
@@ -1118,6 +1169,7 @@ mod tests {
             magic_domain: "myorg.meshharbor.net".into(),
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(map)),
+            services: Arc::new(RwLock::new(HashMap::new())),
             answer_aaaa: true,
         };
 
@@ -1167,10 +1219,71 @@ mod tests {
             magic_domain: "myorg.meshharbor.net".into(),
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(map)),
+            services: Arc::new(RwLock::new(HashMap::new())),
             answer_aaaa: true,
         };
         let resp = build_response(&query_for("devbox", 1), &cfg).await.unwrap();
         assert_eq!(&resp[resp.len() - 4..], &[100, 64, 0, 9]);
+    }
+
+    #[tokio::test]
+    async fn service_records_resolve_a_aaaa_and_avoid_peer_collision() {
+        let mut peers = HashMap::new();
+        peers.insert("pg".to_string(), Ipv4Addr::new(100, 64, 0, 20));
+        let mut services = HashMap::new();
+        services.insert("pg".to_string(), Ipv4Addr::new(100, 64, 250, 10));
+        services.insert("redis".to_string(), Ipv4Addr::new(100, 64, 250, 11));
+        let mut cfg = DnsConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            magic_domain: "myorg.meshharbor.net".into(),
+            upstream: "127.0.0.1:0".parse().unwrap(),
+            names: Arc::new(RwLock::new(peers)),
+            services: Arc::new(RwLock::new(services)),
+            answer_aaaa: true,
+        };
+
+        // `<svc>.svc.<magic_domain>` resolves A and AAAA (derived ULA v6).
+        let svc_a = build_response(&query_for("pg.svc.myorg.meshharbor.net", 1), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([svc_a[6], svc_a[7]]), 1);
+        assert_eq!(&svc_a[svc_a.len() - 4..], &[100, 64, 250, 10]);
+
+        let svc_aaaa = build_response(&query_for("pg.svc.myorg.meshharbor.net", 28), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(
+            &svc_aaaa[svc_aaaa.len() - 16..],
+            &derive_overlay_v6(Ipv4Addr::new(100, 64, 250, 10)).octets()
+        );
+
+        // `<svc>.svc` resolves without the domain suffix.
+        let local_svc = build_response(&query_for("redis.svc", 1), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(&local_svc[local_svc.len() - 4..], &[100, 64, 250, 11]);
+
+        // Missing `.svc` record stays authoritative NXDOMAIN.
+        let miss = build_response(&query_for("missing.svc.myorg.meshharbor.net", 1), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(miss[3] & 0x0F, 3);
+
+        // Bare `<svc>` resolves when no peer name collides (`redis`),
+        // while peer takes precedence when `pg` collides (`pg` -> 100.64.0.20).
+        let bare_redis = build_response(&query_for("redis", 1), &cfg).await.unwrap();
+        assert_eq!(&bare_redis[bare_redis.len() - 4..], &[100, 64, 250, 11]);
+
+        let bare_pg = build_response(&query_for("pg", 1), &cfg).await.unwrap();
+        assert_eq!(&bare_pg[bare_pg.len() - 4..], &[100, 64, 0, 20]);
+
+        // Respects `answer_aaaa = false` -> NODATA.
+        cfg.answer_aaaa = false;
+        let aaaa_off = build_response(&query_for("redis.svc.myorg.meshharbor.net", 28), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(aaaa_off[3] & 0x0F, 0);
+        assert_eq!(u16::from_be_bytes([aaaa_off[6], aaaa_off[7]]), 0);
     }
 
     /// #2213 — the field case. Clients ask and close their port before the
@@ -1190,6 +1303,7 @@ mod tests {
             magic_domain: "myorg.meshharbor.net".into(),
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(HashMap::new())),
+            services: Arc::new(RwLock::new(HashMap::new())),
             answer_aaaa: true,
         };
         let (tx, mut rx) = tokio::sync::watch::channel(false);
@@ -1245,6 +1359,7 @@ mod tests {
             magic_domain: "myorg.meshharbor.net".into(),
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(HashMap::new())),
+            services: Arc::new(RwLock::new(HashMap::new())),
             answer_aaaa: true,
         };
 

@@ -62,6 +62,12 @@
  *  `peer.rs::CHUNK_HEADER_BYTES` by tests on both sides. */
 export const CHUNK_HEADER_BYTES = 8
 
+/** High bit on `chunk_count` signals app-layer parity FEC (`chunk_idx === dataCount`
+ *  carries the byte-wise XOR of all `dataCount` zero-padded `[actual_len: u16 LE | bytes]`
+ *  blocks, and every data chunk carries `[actual_len: u16 LE | bytes]`). */
+export const FEC_FLAG = 0x8000
+export const CHUNK_COUNT_MASK = 0x7fff
+
 /** How many partially-assembled frames may be held at once. Two is the
  *  reordering depth a 16 KiB-chunked stream actually needs (a frame and
  *  its successor overlapping); three leaves one spare so a brief burst
@@ -70,12 +76,24 @@ export const MAX_PARTIAL_FRAMES = 3
 
 /** One frame being assembled out of order. */
 interface PartialFrame {
-  /** Payloads by `chunk_idx`; `null` for a slot not yet arrived. */
+  /** Raw wire `chunk_count` u16 (including `FEC_FLAG` if present) so a
+   *  mid-frame flag/count collision on the same `seq` is detected. */
+  rawCount: number
+  /** Whether app-layer XOR parity FEC is active for this frame. */
+  fec: boolean
+  /** Number of data chunks in this frame (`rawCount & 0x7FFF`). */
+  dataCount: number
+  /** Data chunk payloads by `chunk_idx` (for FEC, already stripped of the
+   *  2-byte `actual_len` prefix); `null` for a slot not yet arrived. */
   slots: (Uint8Array | null)[]
-  /** How many slots are filled — cheaper than scanning, and the only
-   *  completion test. */
+  /** For FEC frames: raw `[actual_len: u16 LE | chunk_bytes]` blocks kept for
+   *  byte-wise XOR recovery when exactly one data chunk is lost. */
+  rawSlots: (Uint8Array | null)[] | null
+  /** For FEC frames: XOR parity block (`chunk_idx === dataCount`), or null. */
+  parity: Uint8Array | null
+  /** How many data slots are filled — cheaper than scanning. */
   filled: number
-  /** Total payload bytes held, so the emit does one allocation. */
+  /** Total payload bytes held across data slots, so the emit does one allocation. */
   bytes: number
 }
 
@@ -98,6 +116,9 @@ export interface ChunkFramingState {
    *  past. Under an unordered channel these are expected; a rising count
    *  with steady fps is the transport working, not failing. */
   stragglers: number
+  /** Cumulative frames recovered instantaneously via app-layer XOR FEC
+   *  without waiting for retransmission or requesting an IDR. */
+  fecRecovered: number
   /** True between an unclassifiable message and the next one we can
    *  place. It exists so a run of garbage is reported as ONE break: each
    *  `gap` costs a keyframe request, and an IDR is the largest frame on
@@ -112,6 +133,7 @@ export function createChunkFraming(): ChunkFramingState {
     gaps: 0,
     discarded: 0,
     stragglers: 0,
+    fecRecovered: 0,
     resyncing: false,
   }
 }
@@ -127,6 +149,10 @@ export interface ChunkFramingResult {
    *  failures — each `gap` costs a keyframe request, and an IDR is the
    *  largest frame on the thinnest pipe. */
   gap: boolean
+  /** `frame_seq` of the completed frame when `payload !== null`, else null. */
+  frameSeq?: number | null
+  /** True when the completed frame was recovered via FEC parity XOR. */
+  fecRecovered?: boolean
 }
 
 /** How far back a `frame_seq` may be and still count as a late chunk of a
@@ -185,6 +211,7 @@ function assemble(p: PartialFrame): Uint8Array {
 export function stripChunkPrefix(
   st: ChunkFramingState,
   bytes: Uint8Array,
+  fecEnabled = true,
 ): ChunkFramingResult {
   // A message too short to carry a prefix cannot be classified at all —
   // treat it as a break rather than guessing, since the alternative is
@@ -195,13 +222,28 @@ export function stripChunkPrefix(
   const view = new DataView(bytes.buffer, bytes.byteOffset, CHUNK_HEADER_BYTES)
   const seq = view.getUint32(0, true)
   const idx = view.getUint16(4, true)
-  const count = view.getUint16(6, true)
+  const rawCount = view.getUint16(6, true)
   const payload = bytes.subarray(CHUNK_HEADER_BYTES)
 
-  // `chunk_count` of zero is out of spec: the agent floors it at one so
-  // that even a zero-length frame is announced as one chunk.
-  if (count === 0 || idx >= count) {
+  const isFec = fecEnabled && (rawCount & FEC_FLAG) !== 0
+  const dataCount = isFec ? (rawCount & CHUNK_COUNT_MASK) : rawCount
+
+  // `dataCount` of zero is out of spec: the agent floors it at one so
+  // that even a zero-length frame is announced as one chunk. In FEC mode
+  // `idx === dataCount` is the XOR parity chunk; anything beyond is invalid.
+  if (dataCount === 0 || (isFec ? idx > dataCount : idx >= dataCount)) {
     return abandonAll(st)
+  }
+  if (isFec) {
+    if (payload.byteLength < 2) {
+      return abandonAll(st)
+    }
+    if (idx < dataCount) {
+      const actualLen = payload[0]! | (payload[1]! << 8)
+      if (2 + actualLen > payload.byteLength) {
+        return abandonAll(st)
+      }
+    }
   }
 
   // ⚠️ A STRAGGLER: a chunk of a frame we have already completed or
@@ -210,8 +252,12 @@ export function stripChunkPrefix(
   // chunk of an already-lost frame destroy the HEALTHY frame after it,
   // and that cascades — every dropped frame costs an IDR.
   if (!st.partials.has(seq) && isStraggler(seq, st.lastSeq)) {
-    st.stragglers++
-    return { payload: null, gap: false }
+    // Expected trailing parity packet after all `dataCount` chunks finished the
+    // frame on a clean link is redundant overhead, not an unordered straggler.
+    if (!(isFec && idx === dataCount && seq === st.lastSeq)) {
+      st.stragglers++
+    }
+    return { payload: null, gap: false, frameSeq: null, fecRecovered: false }
   }
 
   let partial = st.partials.get(seq)
@@ -226,7 +272,16 @@ export function stripChunkPrefix(
       st.partials.delete(oldest.value)
       evicted = true
     }
-    partial = { slots: new Array(count).fill(null), filled: 0, bytes: 0 }
+    partial = {
+      rawCount,
+      fec: isFec,
+      dataCount,
+      slots: new Array(dataCount).fill(null),
+      rawSlots: isFec ? new Array(dataCount).fill(null) : null,
+      parity: null,
+      filled: 0,
+      bytes: 0,
+    }
     st.partials.set(seq, partial)
     if (evicted) {
       st.gaps++
@@ -234,28 +289,41 @@ export function stripChunkPrefix(
       // report the loss and keep assembling, because dropping the new
       // frame too would turn one lost frame into two.
       placeChunk(st, partial, idx, payload)
-      const { payload: done } = finish(st, seq, partial)
-      return { payload: done, gap: true }
+      const { payload: done, fecRecovered } = finish(st, seq, partial)
+      return {
+        payload: done,
+        gap: true,
+        frameSeq: done !== null ? seq : null,
+        fecRecovered,
+      }
     }
-  } else if (partial.slots.length !== count) {
-    // The same seq announcing a different chunk_count is not a frame we
-    // can trust; two different frames are colliding on one sequence
+  } else if (partial.rawCount !== rawCount) {
+    // The same seq announcing a different chunk_count/FEC mode is not a
+    // frame we can trust; two different frames are colliding on one sequence
     // number, and guessing which is right would splice their bytes.
     st.partials.delete(seq)
     st.lastSeq = seq
     st.gaps++
-    return { payload: null, gap: true }
+    return { payload: null, gap: true, frameSeq: null, fecRecovered: false }
   }
 
-  if (partial.slots[idx] !== null) {
+  const isDup = isFec && idx === dataCount
+    ? partial.parity !== null
+    : partial.slots[idx] !== null
+  if (isDup) {
     // A duplicate slot: harmless under an unreliable channel, and not a
     // reason to touch the frame.
     st.stragglers++
-    return { payload: null, gap: false }
+    return { payload: null, gap: false, frameSeq: null, fecRecovered: false }
   }
   placeChunk(st, partial, idx, payload)
-  const { payload: done, abandoned } = finish(st, seq, partial)
-  return { payload: done, gap: abandoned }
+  const { payload: done, abandoned, fecRecovered } = finish(st, seq, partial)
+  return {
+    payload: done,
+    gap: abandoned,
+    frameSeq: done !== null ? seq : null,
+    fecRecovered,
+  }
 }
 
 function placeChunk(
@@ -267,9 +335,62 @@ function placeChunk(
   // Any message we can place ends the break episode: `resyncing` means
   // "we could not classify the last one", not "a frame was lost".
   st.resyncing = false
+  if (p.fec) {
+    if (idx === p.dataCount) {
+      p.parity = payload
+      return
+    }
+    const actualLen = payload[0]! | (payload[1]! << 8)
+    const dataSlice = payload.subarray(2, 2 + actualLen)
+    p.rawSlots![idx] = payload
+    p.slots[idx] = dataSlice
+    p.filled++
+    p.bytes += dataSlice.length
+    return
+  }
   p.slots[idx] = payload
   p.filled++
   p.bytes += payload.length
+}
+
+/** Reconstruct the single missing data chunk in an FEC frame via byte-wise
+ *  XOR of the parity block and all `dataCount - 1` received data blocks. */
+function reconstructMissingFecChunk(p: PartialFrame): boolean {
+  const parity = p.parity
+  const rawSlots = p.rawSlots
+  if (!parity || !rawSlots) return false
+  let missingIdx = -1
+  for (let i = 0; i < p.dataCount; i++) {
+    if (p.slots[i] === null) {
+      if (missingIdx !== -1) return false
+      missingIdx = i
+    }
+  }
+  if (missingIdx === -1) return false
+
+  const recon = new Uint8Array(parity.length)
+  recon.set(parity)
+  for (let i = 0; i < p.dataCount; i++) {
+    if (i === missingIdx) continue
+    const block = rawSlots[i]
+    if (!block) return false
+    for (let j = parity.length; j < block.length; j++) {
+      if (block[j] !== 0) return false
+    }
+    const n = Math.min(block.length, recon.length)
+    for (let j = 0; j < n; j++) {
+      recon[j]! ^= block[j]!
+    }
+  }
+  if (recon.length < 2) return false
+  const missingLen = recon[0]! | (recon[1]! << 8)
+  if (2 + missingLen > recon.length) return false
+
+  const recoveredSlice = recon.subarray(2, 2 + missingLen)
+  p.slots[missingIdx] = recoveredSlice
+  p.bytes += recoveredSlice.length
+  p.filled++
+  return true
 }
 
 /** Emit `seq` if it is now complete, abandoning any OLDER partials — they
@@ -280,8 +401,22 @@ function finish(
   st: ChunkFramingState,
   seq: number,
   partial: PartialFrame,
-): { payload: Uint8Array | null; abandoned: boolean } {
-  if (partial.filled < partial.slots.length) return { payload: null, abandoned: false }
+): { payload: Uint8Array | null; abandoned: boolean; fecRecovered: boolean } {
+  let fecRecovered = false
+  if (partial.filled < partial.dataCount) {
+    if (!partial.fec || partial.filled !== partial.dataCount - 1 || partial.parity === null) {
+      return { payload: null, abandoned: false, fecRecovered: false }
+    }
+    if (!reconstructMissingFecChunk(partial)) {
+      // Corrupt parity / block mismatch — abandon this frame cleanly.
+      st.partials.delete(seq)
+      st.lastSeq = seq
+      st.gaps++
+      return { payload: null, abandoned: true, fecRecovered: false }
+    }
+    st.fecRecovered++
+    fecRecovered = true
+  }
   const out = assemble(partial)
   st.partials.delete(seq)
   let abandoned = false
@@ -293,7 +428,7 @@ function finish(
     }
   }
   st.lastSeq = seq
-  return { payload: out, abandoned }
+  return { payload: out, abandoned, fecRecovered }
 }
 
 /** An unclassifiable message: nothing in flight can be trusted.
@@ -309,8 +444,8 @@ function abandonAll(st: ChunkFramingState): ChunkFramingResult {
   st.partials.clear()
   if (firstBreak) {
     st.gaps++
-    return { payload: null, gap: true }
+    return { payload: null, gap: true, frameSeq: null, fecRecovered: false }
   }
   st.discarded++
-  return { payload: null, gap: false }
+  return { payload: null, gap: false, frameSeq: null, fecRecovered: false }
 }

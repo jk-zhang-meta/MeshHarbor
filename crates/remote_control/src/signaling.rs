@@ -4615,6 +4615,80 @@ pub enum ServerMsg {
         #[serde(flatten)]
         alert: Box<crate::gpu::GpuAlertWire>,
     },
+
+    /// Private Service Publishing — authoritative snapshot of org-wide exposed
+    /// services visible to THIS permanent org node. Never sent to `temporary`
+    /// (invited/guest) nodes regardless of `OverlayAclMode`.
+    #[serde(rename = "rc:overlay.service_map")]
+    OverlayServiceMap {
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        services: Vec<NetmapService>,
+    },
+}
+
+fn default_service_enabled() -> bool {
+    true
+}
+
+/// Transport protocol for a MeshHarbor published service.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceProto {
+    Tcp,
+    Udp,
+}
+
+/// Backend target dialed by a gateway agent for a published service.
+/// Shipped ONLY to the gateway node itself — never disclosed to consumers.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServiceTargetWire {
+    Loopback {
+        port: u16,
+        /// Optional explicit loopback IP (`127.0.0.1`, `127.0.0.2`, `::1`).
+        /// Absent defaults to `127.0.0.1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind_ip: Option<String>,
+    },
+    UnixSocket { path: String },
+    Lan { host: String, port: u16 },
+}
+
+/// One gateway endpoint backing a published service VIP.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NetmapServiceEndpoint {
+    #[serde(with = "oid_hex")]
+    pub gateway_node_id: ObjectId,
+    pub gateway_wg_public_key: String,
+    pub gateway_overlay_ip: String,
+    /// Present ONLY when THIS recipient IS the gateway (`gateway_node_id == recipient`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ServiceTargetWire>,
+    #[serde(default = "default_service_enabled")]
+    pub enabled: bool,
+}
+
+/// Wire representation of one org-wide published service delivered via
+/// [`ServerMsg::OverlayServiceMap`] exclusively to permanent org nodes.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NetmapService {
+    #[serde(with = "oid_hex")]
+    pub service_id: ObjectId,
+    pub name: String,
+    pub vip_v4: String,
+    pub listen_port: u16,
+    pub proto: ServiceProto,
+    #[serde(default)]
+    pub endpoints: Vec<NetmapServiceEndpoint>,
+    /// Verified permanent non-temporary org peer overlay IPs authorized to
+    /// access this service on a gateway (fail-closed at `ServiceIntercept`).
+    /// Populated ONLY for gateway recipients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_source_ips: Vec<String>,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

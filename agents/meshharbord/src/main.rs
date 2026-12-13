@@ -8402,6 +8402,8 @@ async fn encoder_smoke_cmd(
             monitor: 0,
             damage: meshharbord::capture::Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         });
         if !bench_mode && i == 5 {
             enc.request_keyframe();
@@ -8592,6 +8594,8 @@ async fn encoder_reconfigure_sweep_cmd(
             monitor: 0,
             damage: meshharbord::capture::Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         })
     };
 

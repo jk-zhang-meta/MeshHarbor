@@ -259,6 +259,7 @@ mod tests {
             warm_relay: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
+            services: Vec::new(),
         };
         let out = s.sample(&view, (0, 0));
         assert_eq!(out.direct, 1);
@@ -300,6 +301,7 @@ mod tests {
             warm_relay: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
+            services: Vec::new(),
         };
         let out = s.sample(&view, (0, 0));
         assert_eq!(out.links.len(), 3);
@@ -341,6 +343,7 @@ mod tests {
             warm_relay: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
+            services: Vec::new(),
         };
         let out = s.sample(&view, (0, 0));
         assert_eq!(out.links.len(), 3);
@@ -386,6 +389,7 @@ mod tests {
             warm_relay: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
+            services: Vec::new(),
         };
         let out = s.sample(&view, (0, 0));
         assert_eq!(out.links[0].relay.as_deref(), Some("turn/udp"));

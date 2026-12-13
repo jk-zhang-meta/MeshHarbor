@@ -20,14 +20,12 @@
 //! back-pressure the audio device into an xrun). `next_frame` reads the
 //! receiver from the async pump task.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use tokio::sync::Notify;
 
-use super::{AudioCapture, AudioFrame};
+use super::{AudioCapture, AudioFrame, AudioRing};
 #[cfg(target_os = "windows")]
 use crate::audio_source::{AudioUnavailable, AudioUnavailableCode};
 use async_trait::async_trait;
@@ -37,85 +35,6 @@ use async_trait::async_trait;
 /// out a scheduling hiccup without unbounded memory growth. On overflow
 /// we drop the OLDEST queued frame so latency stays capped.
 const CHANNEL_DEPTH: usize = 64;
-
-#[derive(Default)]
-struct RingState {
-    frames: VecDeque<AudioFrame>,
-    error: Option<String>,
-    closed: bool,
-}
-
-struct AudioRing {
-    capacity: usize,
-    state: Mutex<RingState>,
-    notify: Notify,
-}
-
-impl AudioRing {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            state: Mutex::new(RingState {
-                frames: VecDeque::with_capacity(capacity.max(1)),
-                error: None,
-                closed: false,
-            }),
-            notify: Notify::new(),
-        }
-    }
-
-    /// Push a frame from the RT callback, evicting the oldest queued frame
-    /// when full so end-to-end latency stays bounded to `capacity` buffers.
-    fn push_drop_oldest(&self, frame: AudioFrame) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
-            return;
-        }
-        while st.frames.len() >= self.capacity {
-            st.frames.pop_front();
-        }
-        st.frames.push_back(frame);
-        drop(st);
-        self.notify.notify_one();
-    }
-
-    /// Record a fatal stream error reported by cpal's error callback and wake
-    /// the pump so it can log/reopen instead of hanging silently forever.
-    fn set_error(&self, err: String) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.error.is_none() {
-            st.error = Some(err);
-        }
-        drop(st);
-        self.notify.notify_waiters();
-    }
-
-    fn close(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.closed = true;
-        drop(st);
-        self.notify.notify_waiters();
-    }
-
-    async fn pop(&self) -> Result<Option<AudioFrame>> {
-        loop {
-            let notified = self.notify.notified();
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(frame) = st.frames.pop_front() {
-                    return Ok(Some(frame));
-                }
-                if let Some(err) = st.error.take() {
-                    return Err(anyhow!("cpal audio stream error: {err}"));
-                }
-                if st.closed {
-                    return Ok(None);
-                }
-            }
-            notified.await;
-        }
-    }
-}
 
 /// Live cpal loopback capture. Holds the `Stream` (dropping it stops
 /// capture) and the shared drop-oldest RT→async ring.

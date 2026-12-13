@@ -463,6 +463,8 @@ mod tests {
                 damage: Damage::Unknown,
                 pixel_format: crate::capture::PixelFormat::Bgra,
                 source: None,
+                move_rects: Vec::new(),
+                gpu_surface: None,
             });
             stamp_frame_markers(&mut frame, seq);
             // Convert BGRA to luma (same BT.601 approximation or B channel since marker is greyscale).

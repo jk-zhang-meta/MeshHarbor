@@ -558,6 +558,8 @@ fn capture_one_blocking(
                     // cursor pump's coordinate space, and both are wrong the
                     // moment a scaled frame claims to BE native.
                     source: native_source(native, (out_w, out_h)),
+                    move_rects: Vec::new(),
+                    gpu_surface: None,
                 }));
             }
             Err(e) if e.kind() == WouldBlock => {

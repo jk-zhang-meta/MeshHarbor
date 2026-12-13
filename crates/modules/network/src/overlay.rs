@@ -970,7 +970,7 @@ async fn handle_overlay_join(
                 .await;
                 return;
             }
-            const CREATE_ATTEMPTS: usize = 3;
+            const CREATE_ATTEMPTS: usize = 8;
             let mut created = None;
             for attempt in 1..=CREATE_ATTEMPTS {
                 // Multi-org P2a: the allocation is bounded by the network's
@@ -1033,6 +1033,33 @@ async fn handle_overlay_join(
                     .await;
                     return;
                 };
+                let existing_services = match state.overlay_services.list_for_tenant(tenant_id).await
+                {
+                    Ok(svcs) => svcs,
+                    Err(e) => {
+                        drop(tenant_join_guard.take());
+                        refuse(
+                            OverlayJoinRefusal::StoreUnavailable,
+                            format!("overlay service VIP check failed: {e}"),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                if existing_services.iter().any(|s| s.vip_v4 == ip) {
+                    warn!(%tenant_id, overlay_ip = %ip, attempt,
+                        "overlay.join: allocated address collides with live service VIP; skipping");
+                    if attempt == CREATE_ATTEMPTS {
+                        drop(tenant_join_guard.take());
+                        refuse(
+                            OverlayJoinRefusal::AddressSpaceExhausted,
+                            format!("allocated address {ip} collides with live service VIP"),
+                        )
+                        .await;
+                        return;
+                    }
+                    continue;
+                }
                 match state
                     .overlay_nodes
                     .create(NewOverlayNode {
@@ -1598,6 +1625,7 @@ async fn handle_overlay_join(
         stamp_join_netmap_delivered(state, tenant_id, &self_node, Some(connection_id)).await;
     }
     let mut needs_retry = !self_sent;
+    let has_peer_deltas = !peer_deltas.is_empty();
 
     for (peer, delta) in peer_deltas {
         if !send_to_node_checked(state, peer, delta, true).await {
@@ -1624,6 +1652,21 @@ async fn handle_overlay_join(
     // the ONLY re-delivery path a single-relay DIALER has — it never sends a
     // relay_request, so it can't pick the pin back up reactively.
     repush_forced_pairs_on_join(state, &self_node).await;
+    if self_node.temporary.is_none()
+        && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
+        && !services.is_empty()
+        && (has_peer_deltas
+            || services.iter().any(|svc| {
+                svc.backends.iter().any(|b| {
+                    self_node.id.is_some_and(|nid| b.gateway_node_id == nid)
+                        || matches!(self_node.node_ref, NodeRef::Agent { agent_id } if b.gateway_agent_id == agent_id)
+                })
+            }))
+    {
+        crate::service_registry::broadcast_service_map_for_tenant(state, tenant_id).await;
+    } else {
+        crate::service_registry::push_service_map_for_node(state, &self_node).await;
+    }
 }
 
 /// FR-139 — compute `(offline_cap_keys, offline_caps_not_before_ms,
@@ -1997,6 +2040,7 @@ async fn try_complete_join_netmap(
     });
     stamp_join_netmap_delivered(state, tenant_id, &self_node, delivered_conn.as_deref()).await;
     let mut all_peers_delivered = true;
+    let has_peer_deltas = !peer_deltas.is_empty();
     for (peer, delta) in peer_deltas {
         if !send_to_node_checked(state, peer, delta, true).await {
             all_peers_delivered = false;
@@ -2016,6 +2060,21 @@ async fn try_complete_join_netmap(
     repush_forced_pairs_on_join(state, &self_node).await;
     if lines.has_network_zones() {
         maybe_sync_serving_relay_backbone(state, &self_node, Some(&lines.network_zones)).await;
+    }
+    if self_node.temporary.is_none()
+        && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
+        && !services.is_empty()
+        && (has_peer_deltas
+            || services.iter().any(|svc| {
+                svc.backends.iter().any(|b| {
+                    self_node.id.is_some_and(|nid| b.gateway_node_id == nid)
+                        || matches!(self_node.node_ref, NodeRef::Agent { agent_id } if b.gateway_agent_id == agent_id)
+                })
+            }))
+    {
+        crate::service_registry::broadcast_service_map_for_tenant(state, tenant_id).await;
+    } else {
+        crate::service_registry::push_service_map_for_node(state, &self_node).await;
     }
     true
 }
@@ -2426,8 +2485,10 @@ pub fn revoke_agent_admission(state: &NetworkState, agent_id: ObjectId) {
         .map(|entry| entry.value().clone())
         .collect();
     invalidate_agent_freshness(agent_id);
+    let mut affected_tenants = std::collections::HashSet::new();
     for node in victims {
         let Some(id) = node.id else { continue };
+        affected_tenants.insert(node.tenant_id);
         invalidate_current_node(node.tenant_id, &node.machine_id);
         state.admission_nodes.remove(&id);
         let msg = ServerMsg::OverlayNetmapDelta {
@@ -2467,6 +2528,16 @@ pub fn revoke_agent_admission(state: &NetworkState, agent_id: ObjectId) {
                 cancel.notify_one();
             }
         }
+    }
+    if !affected_tenants.is_empty()
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let st = state.clone();
+        handle.spawn(async move {
+            for tenant_id in affected_tenants {
+                crate::service_registry::broadcast_service_map_for_tenant(&st, tenant_id).await;
+            }
+        });
     }
 }
 
@@ -3845,6 +3916,8 @@ pub async fn release_overlay_node(
         }),
     )
     .await;
+    crate::service_registry::broadcast_service_map_for_tenant_local(state, before.tenant_id)
+        .await;
 
     // Drop any DERP registration this node holds. Already inert (it is keyed by
     // pubkey and no peer carries this node's key any more, and `handle_derp_socket`
@@ -3940,6 +4013,7 @@ pub async fn apply_removes_ctrl(state: &NetworkState, ctrl: &serde_json::Value) 
         )
         .await;
     }
+    crate::service_registry::broadcast_service_map_for_tenant_local(state, tid).await;
     debug!(%tid, %node_id, peers = peers.len(),
         "overlay: removes re-fanned from another pod's removal");
 }
@@ -4267,6 +4341,7 @@ async fn refresh_access_projection(
             == revision,
         "access authority generation changed during propagation"
     );
+    crate::service_registry::broadcast_service_map_for_tenant_local(state, tenant_id).await;
     Ok(revision)
 }
 
@@ -4563,6 +4638,7 @@ pub async fn refan_tenant_authority_local(state: &NetworkState, tenant_id: Objec
             crate::org_relay::recheck_zones(state, identity_id, reason).await;
         }
     }
+    crate::service_registry::broadcast_service_map_for_tenant_local(state, tenant_id).await;
 }
 
 /// B3 — bump `OverlayNetwork.auth_revision` (when `bump_revision` is true and
@@ -4666,7 +4742,9 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
         .get("reason")
         .and_then(|v| v.as_str())
         .unwrap_or("policy_sync");
-    if reason == "agent_access_changed" {
+    if reason == "service_map_updated" {
+        crate::service_registry::broadcast_service_map_for_tenant_local(state, tid).await;
+    } else if reason == "agent_access_changed" {
         if let Err(error) = refresh_access_projection(state, tid, auth_revision).await {
             warn!(%tid, %error, "capability policy sync failed on receiving pod; scheduling persistent catch-up retry");
             // Keep one deduplicated background catch-up loop per tenant until
@@ -5580,7 +5658,7 @@ fn lookup_agent_fresh_if_current(agent_id: &ObjectId, ttl: std::time::Duration) 
 /// per backing device kind plus 1 fresh `member_role_ids` read per distinct
 /// owner — ZERO cross-request caching, so revoked roles can never leak across
 /// devices or outlive a single fan-out.
-async fn resolve_peer_sources_batch(
+pub(crate) async fn resolve_peer_sources_batch(
     state: &NetworkState,
     tenant_id: ObjectId,
     nodes: &[OverlayNode],
@@ -5802,6 +5880,7 @@ pub async fn enforce_node_key_revocation_or_expiry(state: &NetworkState, node: &
         }),
     )
     .await;
+    crate::service_registry::broadcast_service_map_for_tenant_local(state, node.tenant_id).await;
 }
 
 /// B4 — Ensure an agent node whose key expired or was revoked has an active
@@ -7767,6 +7846,7 @@ async fn repush_node_full_netmap(
         },
     )
     .await;
+    crate::service_registry::push_service_map_for_node(state, self_node).await;
 }
 
 /// Push an updated full `OverlayNetmap` to a live agent node when its own

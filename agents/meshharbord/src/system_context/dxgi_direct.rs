@@ -90,7 +90,7 @@ use windows::core::Interface;
 
 use super::dxgi_dup::{BackendBail, DxgiCapture, DxgiFrame};
 use crate::capture::d3d11_scale::BgraScaler;
-use crate::capture::{Damage, DirtyRect};
+use crate::capture::{Damage, DirtyRect, MoveRect, clip_dxgi_move_rect, scale_move_rects};
 use crate::fp16;
 
 /// Phase B — kill switch for the GPU scale-before-readback path.
@@ -302,17 +302,23 @@ impl DxgiDirectBackend {
     /// to the staging dims. Any anomaly (metadata call failure, zero
     /// metadata on an image-carrying frame, buffer weirdness) degrades
     /// to a FULL-FRAME rect — motion-true, never an under-report.
-    fn read_damage(&mut self, frame_info: &DXGI_OUTDUPL_FRAME_INFO) -> Damage {
+    ///
+    /// Preserves `DXGI_OUTDUPL_MOVE_RECT` entries in `move_rects` alongside
+    /// `Damage::Tracked` (both destination dirty rects and move vectors).
+    fn read_damage_and_moves(&mut self, frame_info: &DXGI_OUTDUPL_FRAME_INFO) -> (Damage, Vec<MoveRect>) {
         if !self.rects_trustworthy {
-            return Damage::Unknown;
+            return (Damage::Unknown, Vec::new());
         }
         let full = || {
-            Damage::Tracked(vec![DirtyRect {
-                x: 0,
-                y: 0,
-                w: self.width,
-                h: self.height,
-            }])
+            (
+                Damage::Tracked(vec![DirtyRect {
+                    x: 0,
+                    y: 0,
+                    w: self.width,
+                    h: self.height,
+                }]),
+                Vec::new(),
+            )
         };
         let total = frame_info.TotalMetadataBufferSize as usize;
         if total == 0 {
@@ -365,6 +371,7 @@ impl DxgiDirectBackend {
         let n_moves = (moves_bytes as usize) / MOVE_SZ;
         let n_dirty = (dirty_bytes as usize) / DIRTY_SZ;
         let mut out = Vec::with_capacity(n_moves + n_dirty);
+        let mut moves = Vec::with_capacity(n_moves);
         let clip = |r: &RECT| -> Option<DirtyRect> {
             let x = r.left.max(0) as u32;
             let y = r.top.max(0) as u32;
@@ -380,8 +387,18 @@ impl DxgiDirectBackend {
             })
         };
         for m in &self.meta_moves[..n_moves] {
-            if let Some(r) = clip(&m.DestinationRect) {
-                out.push(r);
+            if let Some((dirty, mv)) = clip_dxgi_move_rect(
+                m.SourcePoint.x,
+                m.SourcePoint.y,
+                m.DestinationRect.left,
+                m.DestinationRect.top,
+                m.DestinationRect.right,
+                m.DestinationRect.bottom,
+                self.width,
+                self.height,
+            ) {
+                out.push(dirty);
+                moves.push(mv);
             }
         }
         for d in &self.meta_dirty[..n_dirty] {
@@ -394,7 +411,7 @@ impl DxgiDirectBackend {
             // frame rather than under-report.
             return full();
         }
-        Damage::Tracked(out)
+        (Damage::Tracked(out), moves)
     }
 
     /// Ensure `self.staging` is a STAGING texture matching the acquired
@@ -520,6 +537,7 @@ impl DxgiDirectBackend {
                 // still held — same flow as the native path.
                 damage: Damage::Unknown,
                 source: Some((self.width, self.height)),
+                move_rects: Vec::new(),
             }),
             Err(e) => {
                 tracing::warn!(
@@ -627,6 +645,7 @@ impl DxgiDirectBackend {
             stride: stride as u32,
             damage: Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
         })
     }
 }
@@ -693,7 +712,9 @@ impl DxgiCapture for DxgiDirectBackend {
         // metadata read MUST happen while the frame is still held.
         let mut result = self.read_acquired(resource);
         if let Ok(f) = result.as_mut() {
-            f.damage = self.read_damage(&frame_info);
+            let (damage, move_rects) = self.read_damage_and_moves(&frame_info);
+            f.damage = damage;
+            f.move_rects = move_rects;
             // Phase B — a GPU-scaled frame's damage must share ITS
             // coordinate space (the codebase invariant behind
             // area_permille + ROI hints); the duplication metadata is in
@@ -701,6 +722,7 @@ impl DxgiCapture for DxgiDirectBackend {
             // floor/ceil the CPU resample uses.
             if let Some((nw, nh)) = f.source {
                 f.damage = crate::capture::scale_damage(&f.damage, nw, nh, f.width, f.height);
+                f.move_rects = scale_move_rects(&f.move_rects, nw, nh, f.width, f.height);
             }
             self.delivered_any = true;
         }

@@ -27,12 +27,12 @@
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context as _, Result, anyhow};
-use ffmpeg_next::{codec, format, frame, util};
+use ffmpeg_next::{codec, format, frame, sys as ff, util};
 
 use super::hwframes;
 
 use crate::capture::{DirtyRect, Frame, PixelFormat};
-use crate::encode::{EncodedPacket, VideoEncoder};
+use crate::encode::{EncodedPacket, RecoveryAction, RoiRegionSpec, VideoEncoder};
 use tunnel_core::env::node_env;
 
 /// rc.234 — natural-GOP interval for encoders that HONOUR runtime keyframe
@@ -254,6 +254,17 @@ type EncoderOptions = (Vec<(String, String)>, Vec<(String, String)>, String);
 ///   logging doesn't depend on `Dictionary::iter()` (whose shape has moved
 ///   across ffmpeg-next minor versions).
 ///
+/// Resolve a low-latency knob: env override wins; an explicitly EMPTY env
+/// value OMITS the knob (escape hatch for a driver that rejects it); unset
+/// → the default. Defaults are ON.
+fn lowlat_knob(suffix: &str, default: &str) -> Option<String> {
+    match node_env(suffix) {
+        Some(v) if v.trim().is_empty() => None,
+        Some(v) => Some(v.trim().to_string()),
+        None => Some(default.to_string()),
+    }
+}
+
 /// Pure — no ffmpeg API calls.
 fn encoder_options(
     name: &str,
@@ -298,17 +309,6 @@ fn encoder_options(
     let cq_s = cq.to_string();
     let preset = node_env("FFMPEG_PRESET");
     let tune = node_env("FFMPEG_TUNE");
-
-    // Resolve a low-latency knob: env override wins; an explicitly EMPTY env
-    // value OMITS the knob (escape hatch for a driver that rejects it); unset
-    // → the default. Defaults are ON.
-    let lowlat_knob = |suffix: &str, default: &str| -> Option<String> {
-        match node_env(suffix) {
-            Some(v) if v.trim().is_empty() => None,
-            Some(v) => Some(v.trim().to_string()),
-            None => Some(default.to_string()),
-        }
-    };
 
     if name.contains("nvenc") {
         // NVENC constant-quality VBR: `cq` drives quality, `maxrate`
@@ -583,6 +583,7 @@ impl std::fmt::Debug for FfmpegEncoder {
             .field("height", &self.height)
             .field("frame_count", &self.frame_count)
             .field("force_keyframe", &self.force_keyframe)
+            .field("pending_intra_refresh_wave", &self.pending_intra_refresh_wave)
             .finish()
     }
 }
@@ -693,6 +694,14 @@ pub struct FfmpegEncoder {
     /// screen (constant frame rate), and a repeated frame must not repeat a
     /// timestamp. `false` for every live encoder.
     counter_pts: bool,
+    /// Damage-driven ROI boxes coalesced for the next encoded frame.
+    pending_roi: Vec<RoiRegionSpec>,
+    /// Whether this encoder backend honors `AV_FRAME_DATA_REGIONS_OF_INTEREST`.
+    roi_supported: bool,
+    /// Non-IDR recovery wave / burst-IDR controller for `request_reference_invalidation`.
+    intra_refresh: crate::encode::IntraRefreshController,
+    /// Active non-IDR intra-refresh wave frame pending emission.
+    pending_intra_refresh_wave: bool,
 }
 
 /// FR-85 P1b — what turns an FFmpeg open into a RECORDING encoder.
@@ -1317,7 +1326,7 @@ impl FfmpegEncoder {
     fn new_vp9_qsv_probe(width: u32, height: u32, low_power: bool, gop: i32) -> Result<Self> {
         ffmpeg_next::init().context("ffmpeg_next::init failed")?;
         let cq = ffmpeg_cq();
-        let (encoder, hw) = Self::build_encoder(
+        let (encoder, hw, _intra_refresh_active) = Self::build_encoder(
             "vp9_qsv", width, height, 30, 3_000_000, cq, low_power, gop, false, false, None,
         )?;
         let plane_pixels = (width as usize) * (height as usize);
@@ -1349,6 +1358,10 @@ impl FfmpegEncoder {
             stage: StageTimes::for_new_encoder(),
             gop_override: None,
             counter_pts: false,
+            pending_roi: Vec::new(),
+            roi_supported: crate::encode::encoder_supports_roi("vp9_qsv"),
+            intra_refresh: crate::encode::IntraRefreshController::for_encoder("vp9_qsv", true),
+            pending_intra_refresh_wave: false,
         })
     }
 
@@ -1403,6 +1416,8 @@ impl FfmpegEncoder {
                 monitor: 0,
                 damage: crate::capture::Damage::Unknown,
                 source: None,
+                move_rects: Vec::new(),
+                gpu_surface: None,
             })
         };
         let mut enc = match Self::new_vp9_qsv_probe(W, H, low_power, KEYFRAME_INTERVAL) {
@@ -1563,7 +1578,7 @@ impl FfmpegEncoder {
                 constrained,
                 recording.map(|r| r.gop),
             ) {
-                Ok((encoder, hw)) => {
+                Ok((encoder, hw, intra_refresh_active)) => {
                     tracing::info!(
                         encoder = name,
                         width,
@@ -1574,8 +1589,16 @@ impl FfmpegEncoder {
                         maxrate_bps,
                         chroma444,
                         recording = recording.is_some(),
+                        intra_refresh_active,
                         "ffmpeg encoder opened (constant-quality + maxrate cap)"
                     );
+                    let mut intra_refresh = crate::encode::IntraRefreshController::for_encoder(
+                        name,
+                        recording.is_none(),
+                    );
+                    if !intra_refresh_active {
+                        intra_refresh.disable_non_idr();
+                    }
                     let plane_pixels = (width as usize) * (height as usize);
                     return Ok(Self {
                         encoder_name: name,
@@ -1617,6 +1640,10 @@ impl FfmpegEncoder {
                         stage: StageTimes::for_new_encoder(),
                         gop_override: recording.map(|r| r.gop),
                         counter_pts: recording.is_some(),
+                        pending_roi: Vec::new(),
+                        roi_supported: crate::encode::encoder_supports_roi(name),
+                        intra_refresh,
+                        pending_intra_refresh_wave: false,
                     });
                 }
                 Err(e) => {
@@ -1649,12 +1676,23 @@ impl FfmpegEncoder {
         chroma444: bool,
         constrained: bool,
         gop_override: Option<i32>,
-    ) -> Result<(codec::encoder::Video, Option<hwframes::Frames>)> {
+    ) -> Result<(codec::encoder::Video, Option<hwframes::Frames>, bool)> {
         let codec = codec::encoder::find_by_name(name)
             .ok_or_else(|| anyhow!("ffmpeg encoder not registered: {}", name))?;
 
         let (base, lowlat, opt_summary) =
             encoder_options(name, maxrate_bps, cq, qsv_low_power, chroma444, constrained);
+        let intra_refresh = if gop_override.is_none()
+            && lowlat_knob("FFMPEG_INTRA_REFRESH", "1").is_some()
+        {
+            crate::encode::cyclic_intra_refresh_options(
+                name,
+                width,
+                crate::encode::DEFAULT_INTRA_REFRESH_PERIOD,
+            )
+        } else {
+            Vec::new()
+        };
 
         // FR-77 P4 / FR-78 P1 — a `*_vaapi` / `*_d3d12va` / `*_vulkan`
         // encoder takes HARDWARE frames from a pool on one of the kind's
@@ -1668,6 +1706,7 @@ impl FfmpegEncoder {
         let open_with = |hw_frames: Option<hwframes::Frames>| -> Result<(
             codec::encoder::Video,
             Option<hwframes::Frames>,
+            bool,
         )> {
         // rc.86 — configure an unopened encoder. Factored into a closure
         // so we can rebuild it for the fallback path (open_*_with consumes
@@ -1750,7 +1789,41 @@ impl FfmpegEncoder {
         //      was rejected — a full revert to defaults would lose
         //      `forced-idr` → the NVENC black-screen IDR bug),
         //   3. plain defaults (blurry-but-working beats a black screen).
-        let opened = 'open: {
+        let (opened, intra_refresh_active) = 'open: {
+            if !intra_refresh.is_empty() {
+                let mut full_ir = dict_from_pairs(&base);
+                for (k, v) in &lowlat {
+                    full_ir.set(k.as_str(), v.as_str());
+                }
+                for (k, v) in &intra_refresh {
+                    full_ir.set(k.as_str(), v.as_str());
+                }
+                let ir_summary = intra_refresh
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let enc = configure()?;
+                match enc.open_as_with(codec, full_ir) {
+                    Ok(encoder) => {
+                        tracing::info!(
+                            encoder = name,
+                            options = %format!("{opt_summary} {ir_summary}"),
+                            "ffmpeg encoder opened with quality + low-latency + cyclic intra-refresh options"
+                        );
+                        break 'open (encoder, true);
+                    }
+                    Err(open_err) => {
+                        tracing::debug!(
+                            encoder = name,
+                            %open_err,
+                            intra_refresh = %ir_summary,
+                            "cyclic intra-refresh option tier rejected by driver — falling back to quality + low-latency"
+                        );
+                    }
+                }
+            }
+
             if !lowlat.is_empty() {
                 let mut full = dict_from_pairs(&base);
                 for (k, v) in &lowlat {
@@ -1764,7 +1837,7 @@ impl FfmpegEncoder {
                             options = opt_summary,
                             "ffmpeg encoder opened with quality + low-latency options"
                         );
-                        break 'open encoder;
+                        break 'open (encoder, false);
                     }
                     Err(open_err) => {
                         tracing::warn!(
@@ -1789,7 +1862,7 @@ impl FfmpegEncoder {
                         options = base_summary,
                         "ffmpeg encoder opened with quality options"
                     );
-                    encoder
+                    (encoder, false)
                 }
                 Err(open_err) => {
                     tracing::warn!(
@@ -1799,12 +1872,15 @@ impl FfmpegEncoder {
                         "ffmpeg open_as_with rejected the quality options — retrying with encoder defaults"
                     );
                     let enc2 = configure()?;
-                    enc2.open_as(codec)
-                        .with_context(|| format!("open_as({}) fallback failed", name))?
+                    (
+                        enc2.open_as(codec)
+                            .with_context(|| format!("open_as({}) fallback failed", name))?,
+                        false,
+                    )
                 }
             }
         };
-        Ok((opened, hw_frames))
+        Ok((opened, hw_frames, intra_refresh_active))
         };
 
         match hwframes::HwKind::of(name) {
@@ -2048,7 +2124,7 @@ impl FfmpegEncoder {
         }
     }
 
-    fn build_av_frame(&self, monotonic_us: u64) -> Result<frame::Video> {
+    fn build_av_frame(&self, pts: i64, roi_specs: &[RoiRegionSpec]) -> Result<frame::Video> {
         let format = if self.chroma444 {
             if self.packed444 {
                 format::Pixel::VUYX
@@ -2060,21 +2136,14 @@ impl FfmpegEncoder {
         };
         let mut av = frame::Video::new(format, self.width, self.height);
 
-        // FR-85 P1b — a recording encoder times frames by its own counter: it
-        // is fed the same frame again on a still screen, and a repeated frame
-        // must not repeat a timestamp. Every live encoder keeps the capture
-        // clock, exactly as before.
-        let pts = if self.counter_pts {
-            recording_pts(self.frame_count, self.fps)
-        } else {
-            live_pts(monotonic_us)
-        };
         av.set_pts(Some(pts));
 
         if self.force_keyframe || self.frame_count == 0 {
             av.set_kind(util::picture::Type::I);
             // Note: set_key_frame doesn't exist on Video in ffmpeg-next 8.x;
             // set_kind(I) is the supported way to force IDR.
+        } else if !roi_specs.is_empty() {
+            attach_roi_side_data(&mut av, roi_specs);
         }
 
         // Copy our converted planes into the AVFrame's plane buffers.
@@ -2217,6 +2286,7 @@ pub struct RebuiltEncoder {
     spec: RebuildSpec,
     inner: codec::encoder::Video,
     hw: Option<hwframes::Frames>,
+    intra_refresh_active: bool,
 }
 
 impl RebuiltEncoder {
@@ -2331,7 +2401,7 @@ impl FfmpegEncoder {
     /// with).
     pub(crate) fn open_rebuilt(spec: RebuildSpec) -> Result<RebuiltEncoder> {
         let (qsv_gop, qsv_low_power) = Self::vp9_qsv_runtime_config();
-        let (inner, hw) = Self::build_encoder(
+        let (inner, hw, intra_refresh_active) = Self::build_encoder(
             spec.name,
             spec.width,
             spec.height,
@@ -2346,7 +2416,12 @@ impl FfmpegEncoder {
             // encoder is never rebuilt this way.
             None,
         )?;
-        Ok(RebuiltEncoder { spec, inner, hw })
+        Ok(RebuiltEncoder {
+            spec,
+            inner,
+            hw,
+            intra_refresh_active,
+        })
     }
 
     /// P3 — adopt a background-opened encoder between frames. Refuses
@@ -2377,6 +2452,15 @@ impl FfmpegEncoder {
         self.maxrate_bps = spec.maxrate_bps;
         self.frame_count = 0;
         self.force_keyframe = true;
+        self.pending_roi.clear();
+        self.pending_intra_refresh_wave = false;
+        self.intra_refresh = crate::encode::IntraRefreshController::for_encoder(
+            self.encoder_name,
+            self.gop_override.is_none(),
+        );
+        if !rebuilt.intra_refresh_active {
+            self.intra_refresh.disable_non_idr();
+        }
         // FR-65 — count it. This is a real rate move, and before this line the
         // heartbeat reported none: `rate_moves` counts only the in-place write
         // and `rebuilds` only the synchronous path, so a direct QSV session
@@ -2402,17 +2486,65 @@ impl FfmpegEncoder {
 
         // FR-118 P0 — each step timed apart (`StageTimes`). A frame that fails
         // part-way is not counted: it is not a frame the stage carried.
-        let t0 = std::time::Instant::now();
-        self.convert_bgra(frame)?;
-        let av = self.build_av_frame(frame.monotonic_us)?;
-        let t1 = std::time::Instant::now();
-        // FR-77 P4 — a VAAPI encoder takes the pool's hardware frame, not the
-        // software one it was built from.
-        let av = match &self.hw {
-            Some(frames) => frames.upload(&av)?,
-            None => av,
+        let is_forced_key = self.force_keyframe || self.frame_count == 0;
+        let roi_specs = if self.roi_supported && !is_forced_key {
+            let queued = std::mem::take(&mut self.pending_roi);
+            if !queued.is_empty() {
+                queued
+            } else if let crate::capture::Damage::Tracked(rects) = &frame.damage {
+                crate::encode::coalesce_roi_rects(rects, (self.width, self.height))
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.pending_roi.clear();
+            Vec::new()
         };
-        let t2 = std::time::Instant::now();
+        let pts = if self.counter_pts {
+            recording_pts(self.frame_count, self.fps)
+        } else {
+            live_pts(frame.monotonic_us)
+        };
+
+        let t0 = std::time::Instant::now();
+        let imported_gpu = frame.active_gpu_surface().and_then(|surface| match &self.hw {
+            Some(frames) => frames.try_import_gpu_surface(
+                surface,
+                self.encoder_name,
+                self.width,
+                self.height,
+                pts,
+                is_forced_key,
+            ),
+            None => hwframes::try_import_standalone_gpu_surface(
+                self.encoder_name,
+                surface,
+                self.width,
+                self.height,
+                pts,
+                is_forced_key,
+            ),
+        });
+
+        let (av, t1, t2) = if let Some(mut gpu_av) = imported_gpu {
+            if !roi_specs.is_empty() && !is_forced_key {
+                attach_roi_side_data(&mut gpu_av, &roi_specs);
+            }
+            let imported_at = std::time::Instant::now();
+            (gpu_av, t0, imported_at)
+        } else {
+            self.convert_bgra(frame)?;
+            let av = self.build_av_frame(pts, &roi_specs)?;
+            let t1 = std::time::Instant::now();
+            // FR-77 P4 — a VAAPI encoder takes the pool's hardware frame, not the
+            // software one it was built from.
+            let av = match &self.hw {
+                Some(frames) => frames.upload(&av)?,
+                None => av,
+            };
+            let t2 = std::time::Instant::now();
+            (av, t1, t2)
+        };
         self.encoder
             .send_frame(&av)
             .map_err(|e| anyhow!("ffmpeg send_frame failed: {}", e))?;
@@ -2423,6 +2555,9 @@ impl FfmpegEncoder {
 
         let packets = self.drain_packets()?;
         let t4 = std::time::Instant::now();
+        let any_key = packets.iter().any(|p| p.is_keyframe);
+        self.intra_refresh.on_frame_encoded(any_key);
+        self.pending_intra_refresh_wave = self.intra_refresh.wave_remaining() > 0;
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
         self.stage.frames += 1;
         self.stage.convert_us += us(t0, t1);
@@ -2430,6 +2565,101 @@ impl FfmpegEncoder {
         self.stage.submit_us += us(t2, t3);
         self.stage.drain_us += us(t3, t4);
         Ok(packets)
+    }
+
+    /// Process a NACK / lost-frame notification: trigger a non-IDR intra-refresh
+    /// wave when cyclic intra-refresh / LTR recovery is active, escalating to a full
+    /// IDR keyframe only on consecutive loss bursts or unsupported encoders.
+    pub(crate) fn request_reference_invalidation_seq(&mut self, lost_frame_seq: u64) {
+        if lost_frame_seq == 0 || !self.intra_refresh.supports_non_idr() {
+            let _ = self
+                .intra_refresh
+                .on_reference_invalidation(lost_frame_seq, std::time::Instant::now());
+            self.force_keyframe = true;
+            self.pending_intra_refresh_wave = false;
+            tracing::debug!(
+                encoder = self.encoder_name,
+                lost_frame_seq,
+                supports_non_idr = self.intra_refresh.supports_non_idr(),
+                "reference invalidation forced full IDR (unknown seq or intra-refresh inactive)"
+            );
+            return;
+        }
+        match self
+            .intra_refresh
+            .on_reference_invalidation(lost_frame_seq, std::time::Instant::now())
+        {
+            RecoveryAction::NonIdrWave { frames, .. } => {
+                self.pending_intra_refresh_wave = true;
+                tracing::debug!(
+                    encoder = self.encoder_name,
+                    lost_frame_seq,
+                    wave_frames = frames,
+                    "reference invalidation handled via non-IDR intra-refresh wave"
+                );
+            }
+            RecoveryAction::AlreadyRecovering => {
+                tracing::debug!(
+                    encoder = self.encoder_name,
+                    lost_frame_seq,
+                    "reference invalidation absorbed by active intra-refresh cooldown"
+                );
+            }
+            RecoveryAction::FullIdr => {
+                self.force_keyframe = true;
+                self.pending_intra_refresh_wave = false;
+                tracing::debug!(
+                    encoder = self.encoder_name,
+                    lost_frame_seq,
+                    "reference invalidation escalated to full IDR"
+                );
+            }
+        }
+    }
+}
+
+/// Attach `AV_FRAME_DATA_REGIONS_OF_INTEREST` side data to `av`.
+///
+/// `roi` MUST be ordered foreground-first (`-6/51`) and full-frame background-last (`+6/51`).
+fn attach_roi_side_data(av: &mut frame::Video, roi: &[RoiRegionSpec]) {
+    if roi.is_empty() {
+        return;
+    }
+    let count = roi.len().min(crate::encode::ROI_MAX_RECTS);
+    let elem_size = std::mem::size_of::<ff::AVRegionOfInterest>();
+    let total_bytes = count.saturating_mul(elem_size);
+    if total_bytes == 0 {
+        return;
+    }
+    // SAFETY: `av` holds a valid initialized `AVFrame` owned exclusively by `&mut av`.
+    unsafe {
+        ff::av_frame_remove_side_data(
+            av.as_mut_ptr(),
+            ff::AVFrameSideDataType::AV_FRAME_DATA_REGIONS_OF_INTEREST,
+        );
+        let sd = ff::av_frame_new_side_data(
+            av.as_mut_ptr(),
+            ff::AVFrameSideDataType::AV_FRAME_DATA_REGIONS_OF_INTEREST,
+            total_bytes as _,
+        );
+        if sd.is_null() || (*sd).data.is_null() {
+            return;
+        }
+        let dst = (*sd).data as *mut ff::AVRegionOfInterest;
+        for (idx, spec) in roi.iter().take(count).enumerate() {
+            let entry = ff::AVRegionOfInterest {
+                self_size: elem_size as _,
+                top: spec.top,
+                bottom: spec.bottom,
+                left: spec.left,
+                right: spec.right,
+                qoffset: ff::AVRational {
+                    num: spec.qoffset_num,
+                    den: spec.qoffset_den,
+                },
+            };
+            std::ptr::write_unaligned(dst.add(idx), entry);
+        }
     }
 }
 
@@ -2570,12 +2800,21 @@ impl VideoEncoder for FfmpegEncoder {
                     self.constrained,
                     self.gop_override,
                 ) {
-                    Ok((enc, hw)) => {
+                    Ok((enc, hw, intra_refresh_active)) => {
                         self.encoder = enc;
                         self.hw = hw;
                         self.maxrate_bps = target;
                         self.frame_count = 0;
                         self.force_keyframe = true;
+                        self.pending_roi.clear();
+                        self.pending_intra_refresh_wave = false;
+                        self.intra_refresh = crate::encode::IntraRefreshController::for_encoder(
+                            self.encoder_name,
+                            self.gop_override.is_none(),
+                        );
+                        if !intra_refresh_active {
+                            self.intra_refresh.disable_non_idr();
+                        }
                         self.rebuilds += 1;
                         tracing::info!(
                             encoder = self.encoder_name,
@@ -2596,9 +2835,16 @@ impl VideoEncoder for FfmpegEncoder {
         }
     }
 
-    fn set_roi_hints(&mut self, _rects: &[DirtyRect], _frame_dims: (u32, u32)) {
-        // NVENC ROI maps + AMF QP maps land in rc.75+ alongside other
-        // codec-specific tuning. Default no-op for rc.72.
+    fn request_reference_invalidation(&mut self, lost_frame_number: u32) {
+        self.request_reference_invalidation_seq(lost_frame_number as u64);
+    }
+
+    fn set_roi_hints(&mut self, rects: &[DirtyRect], frame_dims: (u32, u32)) {
+        if self.roi_supported {
+            self.pending_roi = crate::encode::coalesce_roi_rects(rects, frame_dims);
+        } else {
+            self.pending_roi.clear();
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -3435,5 +3681,23 @@ mod tests {
             assert_eq!(FfmpegEncoder::static_name(name), Some(name));
         }
         assert!(HwKind::of("hevc_nvenc").is_none() && HwKind::of("vp9_qsv").is_none());
+    }
+
+    #[test]
+    fn cyclic_intra_refresh_options_are_configured_for_supported_low_latency_codecs() {
+        for name in [
+            "h264_nvenc",
+            "hevc_nvenc",
+            "h264_qsv",
+            "hevc_qsv",
+            "h264_amf",
+            "libx264",
+            "libx265",
+        ] {
+            let ir = crate::encode::cyclic_intra_refresh_options(name, 1920, 30);
+            assert!(!ir.is_empty(), "expected intra-refresh options for {name}");
+        }
+        assert!(crate::encode::encoder_supports_roi("hevc_nvenc"));
+        assert!(crate::encode::encoder_supports_roi("libx264"));
     }
 }

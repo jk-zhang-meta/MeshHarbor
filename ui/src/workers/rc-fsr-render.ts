@@ -1,30 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 /// <reference lib="webworker" />
-// P7 (Parsec-class plan, 2026-08-20) — FSR sharpening upscale for the DC
-// video workers.
+// P7 (Parsec-class plan, 2026-08-20) + Wave 2 Zero-Blit Direct Swapchain —
+// WebGL2 direct swapchain + optional FSR1 (EASU + RCAS) + lossless tile
+// `texSubImage2D` compositing inside the decode worker.
 //
-// WHY: the agent's resolution rungs (Priority=Smoother caps the encode at a
-// 1024 long edge; Balanced relays cap at 1280) ship genuinely fewer pixels,
-// and the viewer's only upscale back to the window was CSS bilinear
-// (`width/height:100%` + `image-rendering: high-quality`) — remote text at
-// 1024×640 on a ~2.5× window reads as mush. This module adds the
-// Moonlight-proven fix: AMD FidelityFX Super Resolution 1.0 (EASU edge-
-// adaptive upscale + RCAS contrast-adaptive sharpen) as WebGL2 fragment
-// passes, run INSIDE the worker between decode and the visible canvas.
-//
-// Architecture — indirect rendering: the renderer owns a private scratch
-// OffscreenCanvas + WebGL2 context; each frame is uploaded with
-// texImage2D(VideoFrame) (YUV→RGB stays on-GPU in Chrome), EASU→RCAS render
-// into the scratch backbuffer, and the worker finishes with a plain
-// `ctx.drawImage(renderer.canvas, …)` onto the EXISTING 2D visible canvas.
-// A canvas is locked to its first context type forever, so putting GL on
-// the visible canvas would force a main-thread re-mount on every toggle or
-// context loss; indirect keeps 'off' and every failure mode byte-identical
-// to the shipping 2D path, at the cost of one GPU blit (measured by the
-// existing `paint` HopStats).
-//
-// FSR1 runs on perceptual (gamma) RGBA8 by design — no sRGB/linear plumbing.
+// Wave 2 architecture — direct swapchain binding: when WebGL2 is available,
+// `FsrRenderer.create(canvas)` binds directly to the transferred visible
+// `OffscreenCanvas`, eliminating the extra 2D `OffscreenCanvas` intermediate
+// and `ctx.drawImage()` blit. Decoded `VideoFrame` uploads via `texImage2D`
+// (on-GPU YUV→RGB), lossless 64×64 RGBA tiles patch in via `texSubImage2D`,
+// and a single GPU draw pass (`blit`, `rcas`, or `easu-rcas`) presents to
+// the visible swapchain. If WebGL2 is unavailable on the host/browser, callers
+// fall back cleanly to the legacy 2D canvas path.
+
+import type { DecodedLosslessTile } from './rc-lossless-tiles'
 //
 // ─────────────────────────────────────────────────────────────────────────
 // Portions of this file are a GLSL port of AMD FidelityFX Super Resolution
@@ -368,6 +358,20 @@ void main() {
 }
 `
 
+// Direct 1:1 / passthrough present blit with Y-flip so the swapchain canvas
+// renders directly in WebGL2 without an intermediate 2D OffscreenCanvas blit.
+const BLIT_FRAG_SRC = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform ivec2 uOutSize;
+out vec4 oColor;
+
+void main() {
+  vec2 uv = vec2(gl_FragCoord.x / float(uOutSize.x), 1.0 - gl_FragCoord.y / float(uOutSize.y));
+  oColor = texture(uSrc, uv);
+}
+`
+
 function compileProgram(
   gl: WebGL2RenderingContext,
   vertSrc: string,
@@ -387,9 +391,17 @@ function compileProgram(
   }
   const vs = compile(gl.VERTEX_SHADER, vertSrc)
   const fs = compile(gl.FRAGMENT_SHADER, fragSrc)
-  if (!vs || !fs) return null
+  if (!vs || !fs) {
+    if (vs) gl.deleteShader(vs)
+    if (fs) gl.deleteShader(fs)
+    return null
+  }
   const prog = gl.createProgram()
-  if (!prog) return null
+  if (!prog) {
+    gl.deleteShader(vs)
+    gl.deleteShader(fs)
+    return null
+  }
   gl.attachShader(prog, vs)
   gl.attachShader(prog, fs)
   gl.linkProgram(prog)
@@ -430,17 +442,27 @@ interface RcasUniforms {
   rcasCon: WebGLUniformLocation | null
 }
 
+interface BlitUniforms {
+  src: WebGLUniformLocation | null
+  outSize: WebGLUniformLocation | null
+}
+
 /**
- * The WebGL2 FSR renderer. `create()` returns null when WebGL2 or the
- * shaders are unavailable — callers fall back to the 2D path. `render()`
- * returns the scratch canvas to drawImage from, or null on a lost context
- * (fall back for THAT frame; the pipeline lazily rebuilds on restore).
+ * The WebGL2 direct swapchain + FSR1 renderer.
+ *
+ * `FsrRenderer.create(targetCanvas)` binds directly to the transferred
+ * `<canvas>` when `targetCanvas` is passed (zero-blit direct WebGL2 swapchain),
+ * or creates a scratch `OffscreenCanvas` if omitted. Returns null when WebGL2
+ * or shader compilation is unavailable so callers fall back cleanly to 2D.
  */
 export class FsrRenderer {
   readonly canvas: OffscreenCanvas
+  readonly directSwapchain: boolean
   private readonly gl: WebGL2RenderingContext
+  private readonly progBlit: WebGLProgram
   private readonly progEasu: WebGLProgram
   private readonly progRcas: WebGLProgram
+  private readonly uBlit: BlitUniforms
   private readonly uEasu: EasuUniforms
   private readonly uRcas: RcasUniforms
   private readonly srcTex: WebGLTexture
@@ -454,7 +476,9 @@ export class FsrRenderer {
 
   private constructor(
     canvas: OffscreenCanvas,
+    directSwapchain: boolean,
     gl: WebGL2RenderingContext,
+    progBlit: WebGLProgram,
     progEasu: WebGLProgram,
     progRcas: WebGLProgram,
     srcTex: WebGLTexture,
@@ -462,12 +486,18 @@ export class FsrRenderer {
     fbo: WebGLFramebuffer,
   ) {
     this.canvas = canvas
+    this.directSwapchain = directSwapchain
     this.gl = gl
+    this.progBlit = progBlit
     this.progEasu = progEasu
     this.progRcas = progRcas
     this.srcTex = srcTex
     this.fboTex = fboTex
     this.fbo = fbo
+    this.uBlit = {
+      src: gl.getUniformLocation(progBlit, 'uSrc'),
+      outSize: gl.getUniformLocation(progBlit, 'uOutSize'),
+    }
     this.uEasu = {
       src: gl.getUniformLocation(progEasu, 'uSrc'),
       con0: gl.getUniformLocation(progEasu, 'uCon0'),
@@ -482,65 +512,152 @@ export class FsrRenderer {
     }
   }
 
-  static create(): FsrRenderer | null {
+  static create(targetCanvas?: OffscreenCanvas): FsrRenderer | null {
+    const directSwapchain = targetCanvas !== undefined
     let canvas: OffscreenCanvas
+    if (targetCanvas) {
+      canvas = targetCanvas
+    } else {
+      try {
+        canvas = new OffscreenCanvas(2, 2)
+      } catch {
+        return null
+      }
+    }
+    let gl: WebGL2RenderingContext | null = null
     try {
-      canvas = new OffscreenCanvas(2, 2)
+      gl = canvas.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+      }) as WebGL2RenderingContext | null
     } catch {
       return null
     }
-    const gl = canvas.getContext('webgl2', {
-      alpha: false,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      preserveDrawingBuffer: false,
-    }) as WebGL2RenderingContext | null
-    if (!gl) return null
+    if (
+      !gl
+      || typeof gl.createShader !== 'function'
+      || typeof gl.createTexture !== 'function'
+      || typeof gl.texSubImage2D !== 'function'
+      || (typeof gl.isContextLost === 'function' && gl.isContextLost())
+    ) {
+      return null
+    }
+    const progBlit = compileProgram(gl, VERT_SRC, BLIT_FRAG_SRC)
     const progEasu = compileProgram(gl, VERT_SRC, EASU_FRAG_SRC)
     const progRcas = compileProgram(gl, VERT_SRC, RCAS_FRAG_SRC)
     const srcTex = makeTexture(gl)
     const fboTex = makeTexture(gl)
     const fbo = gl.createFramebuffer()
-    if (!progEasu || !progRcas || !srcTex || !fboTex || !fbo) return null
-    return new FsrRenderer(canvas, gl, progEasu, progRcas, srcTex, fboTex, fbo)
+    if (!progBlit || !progEasu || !progRcas || !srcTex || !fboTex || !fbo) {
+      if (typeof gl.isContextLost !== 'function' || !gl.isContextLost()) {
+        if (progBlit) gl.deleteProgram(progBlit)
+        if (progEasu) gl.deleteProgram(progEasu)
+        if (progRcas) gl.deleteProgram(progRcas)
+        if (srcTex) gl.deleteTexture(srcTex)
+        if (fboTex) gl.deleteTexture(fboTex)
+        if (fbo) gl.deleteFramebuffer(fbo)
+      }
+      return null
+    }
+    return new FsrRenderer(
+      canvas,
+      directSwapchain,
+      gl,
+      progBlit,
+      progEasu,
+      progRcas,
+      srcTex,
+      fboTex,
+      fbo,
+    )
   }
 
   get lost(): boolean {
-    return this.gl.isContextLost()
+    return typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()
+  }
+
+  get srcWidth(): number {
+    return this.srcW
+  }
+
+  get srcHeight(): number {
+    return this.srcH
   }
 
   /**
-   * Run `pass` over `frame` and return the scratch canvas (sized tw×th) to
-   * drawImage from — or null if the GL context is lost.
+   * Upload `frame` (or reuse `srcTex` when `frame === null`), optionally patch
+   * lossless 64×64 RGBA tiles via `texSubImage2D`, and render `pass` directly
+   * to `this.canvas` in a single GPU pass (or EASU+RCAS when upscaling).
    */
   render(
-    frame: VideoFrame,
+    frame: VideoFrame | null,
     decodedW: number,
     decodedH: number,
     tw: number,
     th: number,
-    pass: Exclude<RenderPass, 'blit'>,
+    pass: RenderPass,
     sharpness: number,
+    tiles?: readonly DecodedLosslessTile[],
   ): OffscreenCanvas | null {
     const gl = this.gl
-    if (gl.isContextLost()) return null
-    if (this.canvas.width !== tw) this.canvas.width = tw
-    if (this.canvas.height !== th) this.canvas.height = th
+    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return null
+    if (decodedW <= 0 || decodedH <= 0 || tw <= 0 || th <= 0) return null
 
-    // Upload the frame (Chrome keeps the YUV→RGB conversion on-GPU).
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
-    try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, frame)
-    } catch {
-      // A detached/closed frame or an upload path failure — this frame
-      // falls back to the 2D path; the worker decides about permanence.
-      return null
+    if (frame !== null) {
+      if (this.canvas.width !== tw) this.canvas.width = tw
+      if (this.canvas.height !== th) this.canvas.height = th
+
+      // Upload the frame (Chrome keeps the YUV→RGB conversion on-GPU).
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+      try {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, frame)
+      } catch {
+        // A detached/closed frame or an upload path failure — fall back to 2D.
+        return null
+      }
+      const srcChanged = this.srcW !== decodedW || this.srcH !== decodedH
+      this.srcW = decodedW
+      this.srcH = decodedH
+      if (srcChanged) this.easuConsDirty = true
+    } else {
+      if (this.srcW !== decodedW || this.srcH !== decodedH) return null
+      if (this.canvas.width !== tw) this.canvas.width = tw
+      if (this.canvas.height !== th) this.canvas.height = th
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
     }
-    const srcChanged = this.srcW !== decodedW || this.srcH !== decodedH
-    this.srcW = decodedW
-    this.srcH = decodedH
+
+    // Patch any lossless 64×64 still-tile refinements into `srcTex` before the
+    // present pass so video + lossless tiles composite in ONE GPU pass.
+    if (tiles && tiles.length > 0) {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+      for (const tile of tiles) {
+        if (
+          tile.w > 0
+          && tile.h > 0
+          && tile.x + tile.w <= decodedW
+          && tile.y + tile.h <= decodedH
+          && tile.rgba.byteLength === tile.w * tile.h * 4
+        ) {
+          gl.texSubImage2D(
+            gl.TEXTURE_2D,
+            0,
+            tile.x,
+            tile.y,
+            tile.w,
+            tile.h,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            tile.rgba,
+          )
+        }
+      }
+    }
 
     if (pass === 'easu-rcas') {
       // Pass 1 — EASU into the FBO texture at target size.
@@ -550,8 +667,8 @@ export class FsrRenderer {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, tw, th, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
         this.fboW = tw
         this.fboH = th
+        this.easuConsDirty = true
       }
-      if (srcChanged || fboChanged) this.easuConsDirty = true
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo)
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.fboTex, 0)
       gl.viewport(0, 0, tw, th)
@@ -567,7 +684,7 @@ export class FsrRenderer {
         this.easuConsDirty = false
       }
       gl.drawArrays(gl.TRIANGLES, 0, 3)
-      // Pass 2 — RCAS from the FBO to the backbuffer (present flip inside).
+      // Pass 2 — RCAS from the FBO to the swapchain backbuffer (present flip inside).
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
       gl.viewport(0, 0, tw, th)
       gl.useProgram(this.progRcas)
@@ -576,8 +693,8 @@ export class FsrRenderer {
       gl.uniform2i(this.uRcas.size, tw, th)
       gl.uniform1f(this.uRcas.rcasCon, Math.pow(2, -sharpness))
       gl.drawArrays(gl.TRIANGLES, 0, 3)
-    } else {
-      // RCAS-only at decoded size, straight to the backbuffer.
+    } else if (pass === 'rcas') {
+      // RCAS-only at decoded size, straight to the swapchain backbuffer.
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
       gl.viewport(0, 0, tw, th)
       gl.useProgram(this.progRcas)
@@ -586,17 +703,44 @@ export class FsrRenderer {
       gl.uniform2i(this.uRcas.size, tw, th)
       gl.uniform1f(this.uRcas.rcasCon, Math.pow(2, -sharpness))
       gl.drawArrays(gl.TRIANGLES, 0, 3)
+    } else {
+      // Direct 1:1 passthrough blit straight to the swapchain backbuffer.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      gl.viewport(0, 0, tw, th)
+      gl.useProgram(this.progBlit)
+      gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
+      gl.uniform1i(this.uBlit.src, 0)
+      gl.uniform2i(this.uBlit.outSize, tw, th)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
     }
-    if (gl.isContextLost()) return null
+    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return null
     return this.canvas
+  }
+
+  /** Re-composite lossless tiles over the already-uploaded base frame texture. */
+  applyTiles(
+    tiles: readonly DecodedLosslessTile[],
+    tw: number,
+    th: number,
+    pass: RenderPass,
+    sharpness: number,
+  ): boolean {
+    if (this.srcW <= 0 || this.srcH <= 0) return false
+    return this.render(null, this.srcW, this.srcH, tw, th, pass, sharpness, tiles) !== null
   }
 
   dispose(): void {
     const gl = this.gl
-    gl.deleteTexture(this.srcTex)
-    gl.deleteTexture(this.fboTex)
-    gl.deleteFramebuffer(this.fbo)
-    gl.deleteProgram(this.progEasu)
-    gl.deleteProgram(this.progRcas)
+    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return
+    try {
+      gl.deleteTexture(this.srcTex)
+      gl.deleteTexture(this.fboTex)
+      gl.deleteFramebuffer(this.fbo)
+      gl.deleteProgram(this.progBlit)
+      gl.deleteProgram(this.progEasu)
+      gl.deleteProgram(this.progRcas)
+    } catch {
+      /* ignore teardown errors on lost/mock GL contexts */
+    }
   }
 }

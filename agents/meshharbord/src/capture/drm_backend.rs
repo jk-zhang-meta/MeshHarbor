@@ -1323,6 +1323,8 @@ fn grab(
         // Pre-downscale dims, so the pump can still reason about the real
         // screen size; `None` when we delivered native.
         source: scaled.source,
+        move_rects: Vec::new(),
+        gpu_surface: None,
     })))
 }
 

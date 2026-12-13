@@ -169,6 +169,8 @@ pub struct DxgiFrame {
     /// Phase B — native dims when the backend GPU-scaled before the
     /// readback; `None` = the frame is native-sized.
     pub source: Option<(u32, u32)>,
+    /// Preserved `DXGI_OUTDUPL_MOVE_RECT` entries alongside `damage`.
+    pub move_rects: Vec<crate::capture::MoveRect>,
 }
 
 /// Uniform interface over the two DXGI Desktop Duplication backends —
@@ -276,6 +278,7 @@ impl DxgiDupBackend {
                     stride,
                     damage: crate::capture::Damage::Unknown,
                     source: None,
+                    move_rects: Vec::new(),
                 })
             }
             Err(e) => Err(BackendBail::from_io(e)),

@@ -624,6 +624,8 @@ mod tests {
             monitor: 0,
             damage: crate::capture::Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         }
     }
 
@@ -849,6 +851,8 @@ mod rcfix_tests {
             monitor: 0,
             damage: crate::capture::Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         });
         let mut enc = Openh264Encoder::new(w, h).expect("encoder");
         let idr = enc.encode(f.clone()).await.expect("encode");

@@ -93,6 +93,8 @@ pub fn produce(width: u32, height: u32, monotonic_us: u64, monitor: u8) -> Arc<F
         damage: crate::capture::Damage::Tracked(Vec::new()),
         // The overlay is painted at the requested dims — they ARE native.
         source: None,
+        move_rects: Vec::new(),
+        gpu_surface: None,
     })
 }
 

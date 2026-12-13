@@ -483,10 +483,17 @@ pub struct SessionParams {
     /// registry entry, lock_on_end, tell_the_screen, and register silent arbiter.
     #[serde(default, skip_serializing_if = "is_false")]
     pub silent_monitor: bool,
-    /// 0.5.0 — Originating enrollment's tenant ID so delegated peers on a GUI
+    /// Originating enrollment's tenant ID so delegated peers on a GUI
     /// worker enforce the exact same multi-tenant arbiter boundary as the daemon.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tenant_id: String,
+    /// Negotiated per-session frontier wire capabilities (`browser_caps ∩ AgentCaps`),
+    /// defaulted to all-false for older daemons/controllers.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer::SessionWireCaps::is_empty"
+    )]
+    pub wire_caps: crate::peer::SessionWireCaps,
 }
 
 /// FR-85 P1e-mac — what a delegated session's `record` channel needs, carried
@@ -2591,6 +2598,7 @@ mod params_tests {
             keepable: false,
             silent_monitor: false,
             tenant_id: String::new(),
+            wire_caps: crate::peer::SessionWireCaps::default(),
         };
         let wire = serde_json::to_string(&DelegateFrame::SessionParams(Box::new(params)))
             .expect("serialises");
@@ -2637,6 +2645,7 @@ mod params_tests {
             keepable: false,
             silent_monitor: false,
             tenant_id: String::new(),
+            wire_caps: crate::peer::SessionWireCaps::default(),
         };
         let track = serde_json::to_string(&p).unwrap();
         p.transport = Some("data-channel-h264".into());
@@ -2668,6 +2677,7 @@ mod params_tests {
             keepable: false,
             silent_monitor: false,
             tenant_id: String::new(),
+            wire_caps: crate::peer::SessionWireCaps::default(),
         }
     }
 
@@ -3004,6 +3014,7 @@ mod shared_lease_delegation_tests {
                 keepable: false,
                 silent_monitor: false,
             tenant_id: String::new(),
+            wire_caps: crate::peer::SessionWireCaps::default(),
             }))
         };
         assert!(!host.send_params(params()));
@@ -3080,6 +3091,7 @@ mod shared_lease_params_scope_regressions {
             keepable: false,
             silent_monitor: false,
             tenant_id: String::new(),
+            wire_caps: crate::peer::SessionWireCaps::default(),
         };
         let raw = serde_json::to_string(&DelegateFrame::SessionParams(Box::new(params))).unwrap();
         let DelegateFrame::SessionParams(p) = serde_json::from_str(&raw).unwrap() else {
@@ -3229,17 +3241,27 @@ mod p2b_delegation_tests {
             keepable: true,
             silent_monitor: false,
             tenant_id: String::new(),
+            wire_caps: crate::peer::SessionWireCaps {
+                lossless_tiles: true,
+                dc_fec: true,
+                frame_telemetry: true,
+                cursor_clip: true,
+            },
         };
         let wire = serde_json::to_value(&p).unwrap();
         assert_eq!(wire["keepable"], json!(true));
         let back: SessionParams = serde_json::from_value(wire).unwrap();
         assert!(back.keepable);
+        assert_eq!(back.wire_caps, p.wire_caps);
 
         p.keepable = false;
+        p.wire_caps = crate::peer::SessionWireCaps::default();
         let wire = serde_json::to_value(&p).unwrap();
         assert!(wire.get("keepable").is_none(), "false stays off the wire");
+        assert!(wire.get("wire_caps").is_none(), "empty wire_caps stays off the wire");
         let older: SessionParams = serde_json::from_value(wire).unwrap();
         assert!(!older.keepable);
+        assert_eq!(older.wire_caps, crate::peer::SessionWireCaps::default());
     }
 
     #[tokio::test]

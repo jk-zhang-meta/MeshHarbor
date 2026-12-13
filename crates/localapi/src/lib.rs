@@ -1807,6 +1807,208 @@ pub enum Request {
     ProfileDelete {
         profile_id: String,
     },
+    /// Publish or update an org-internal service VIP backed by this device
+    /// (`POST /api/agent/self/services`).
+    ServiceExpose {
+        name: String,
+        #[serde(default = "default_service_proto")]
+        proto: String,
+        listen_port: u16,
+        target_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_path: Option<String>,
+    },
+    /// List org-internal published services visible to this device
+    /// (`GET /api/agent/self/services`, falling back to live `OverlayView.services`
+    /// when offline).
+    ServiceList,
+    /// Inspect one published service's gateway endpoints
+    /// (`GET /api/agent/self/services/{name}`).
+    ServiceStatus {
+        name: String,
+    },
+    /// Unpublish an org-internal service and release its VIP
+    /// (`DELETE /api/agent/self/services/{name}`).
+    ServiceRemove {
+        name: String,
+    },
+    /// Unified diagnostics across peer, SSH, CP, service, and remote-control targets.
+    WhyDiag {
+        target: String,
+        #[serde(default)]
+        mode: WhyMode,
+    },
+}
+
+fn default_service_proto() -> String {
+    "tcp".to_string()
+}
+
+/// Capability focus for unified diagnostics ([`Request::WhyDiag`]).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WhyMode {
+    #[default]
+    Auto,
+    Ssh,
+    Cp,
+    Service,
+    Rc,
+}
+
+/// Check verdict in [`WhyDiagCheck`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WhyCheckState {
+    Pass,
+    Warn,
+    Fail,
+    Skip,
+}
+
+/// One structured diagnostic row inside [`WhyDiagReport`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WhyDiagCheck {
+    /// Stable area key: `"identity"` | `"resolution"` | `"policy"` | `"transport"`.
+    pub area: String,
+    /// Human-readable label for the check.
+    pub label: String,
+    pub state: WhyCheckState,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Structured unified diagnostic answer returned by [`Request::WhyDiag`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WhyDiagReport {
+    pub target: String,
+    pub mode: WhyMode,
+    /// Overall status: `"ok"` | `"degraded"` | `"blocked"`.
+    pub status: String,
+    /// Device identity: `"permanent"` | `"guest_temporary"` | `"unassigned"`.
+    pub identity_kind: String,
+    pub node_id: String,
+    pub device_name: String,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_socks5_port: Option<u16>,
+    #[serde(default)]
+    pub is_temporary_guest: bool,
+    /// Target classification: `"peer"` | `"service"` | `"self"` | `"unresolved"`.
+    pub target_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_fqdn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_summary: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<WhyDiagCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_reason: Option<String>,
+    #[serde(default)]
+    pub hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_service: Option<ServiceView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_connection: Option<ConnectionType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay_server: Option<String>,
+}
+
+/// One gateway endpoint row returned by [`Request::ServiceStatus`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ServiceEndpointStatus {
+    pub gateway_node_id: String,
+    #[serde(default)]
+    pub gateway_name: String,
+    #[serde(default)]
+    pub gateway_overlay_ip: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub online: bool,
+}
+
+/// Input arguments for [`Client::service_expose`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ServiceExposeParams {
+    pub name: String,
+    pub proto: String,
+    pub listen_port: u16,
+    pub target_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+}
+
+/// Answer returned by [`Client::service_expose`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ServiceExposedInfo {
+    pub service_id: String,
+    pub name: String,
+    pub fqdn: String,
+    pub vip_v4: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vip_v6: Option<String>,
+    pub listen_port: u16,
+    pub proto: String,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Answer returned by [`Client::service_list`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServiceListInfo {
+    pub services: Vec<ServiceView>,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+/// Answer returned by [`Client::service_status`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ServiceStatusInfo {
+    pub service_id: String,
+    pub name: String,
+    pub fqdn: String,
+    pub vip_v4: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vip_v6: Option<String>,
+    pub listen_port: u16,
+    pub proto: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub endpoints: Vec<ServiceEndpointStatus>,
+}
+
+/// Answer returned by [`Client::service_remove`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRemovedInfo {
+    pub name: String,
+    pub removed: bool,
 }
 
 /// Answer to [`Request::SignOutPersonal`].
@@ -2423,6 +2625,47 @@ pub enum Response {
         #[serde(default)]
         generation: u64,
     },
+    /// Answer to [`Request::ServiceExpose`].
+    ServiceExposed {
+        service_id: String,
+        name: String,
+        fqdn: String,
+        vip_v4: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vip_v6: Option<String>,
+        listen_port: u16,
+        proto: String,
+        #[serde(default)]
+        revision: u64,
+    },
+    /// Answer to [`Request::ServiceList`].
+    ServiceList {
+        services: Vec<ServiceView>,
+        #[serde(default)]
+        cached: bool,
+    },
+    /// Answer to [`Request::ServiceStatus`].
+    ServiceStatus {
+        service_id: String,
+        name: String,
+        fqdn: String,
+        vip_v4: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vip_v6: Option<String>,
+        listen_port: u16,
+        proto: String,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        endpoints: Vec<ServiceEndpointStatus>,
+    },
+    /// Answer to [`Request::ServiceRemove`].
+    ServiceRemoved {
+        name: String,
+        removed: bool,
+    },
+    /// Answer to [`Request::WhyDiag`].
+    WhyDiag(WhyDiagReport),
 }
 
 /// FR-85 — options for a LOCAL recording. The microphone and system audio are
@@ -3155,6 +3398,27 @@ fn sid_is_service_account(sid: windows_sys::Win32::Security::PSID) -> bool {
 /// `overlay_ip` + [`Response::Peers`]. Kept here (not under the overlay
 /// feature) so a daemon compiled WITHOUT `overlay-l3` can still hold an empty
 /// `Default` one and answer `peers` with `[]`.
+/// Published org service summary carried in [`OverlayView::services`] for
+/// Netstack SOCKS5 hostname resolution and LocalAPI inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceView {
+    pub service_id: String,
+    pub name: String,
+    pub fqdn: String,
+    pub vip_v4: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vip_v6: Option<String>,
+    pub listen_port: u16,
+    pub proto: String,
+    pub healthy: bool,
+    #[serde(default)]
+    pub gateway_count: usize,
+    #[serde(default)]
+    pub is_local_gateway: bool,
+    #[serde(default)]
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OverlayView {
     pub path_trials: Option<PathTrialStatus>,
@@ -3201,6 +3465,9 @@ pub struct OverlayView {
     /// #32 — see [`NodeStatus::derp_inbound_drops`]. Filled by the overlay
     /// runtime on every view publish; the daemon copies it verbatim.
     pub derp_inbound_drops: Option<(u64, u64)>,
+    /// Published org services visible to this permanent org node (always empty
+    /// for temporary/invited guest nodes).
+    pub services: Vec<ServiceView>,
 }
 
 /// Read-only snapshot the daemon provides to [`handle`]. The daemon's impl
@@ -3661,6 +3928,52 @@ pub trait LocalApiState: Send + Sync {
                 .into(),
         }
     }
+    /// Publish/update an org-internal service (`POST /api/agent/self/services`).
+    #[allow(clippy::too_many_arguments)]
+    async fn service_expose(
+        &self,
+        _name: &str,
+        _proto: &str,
+        _listen_port: u16,
+        _target_kind: &str,
+        _target_host: Option<&str>,
+        _target_port: Option<u16>,
+        _target_path: Option<&str>,
+    ) -> Response {
+        Response::Error {
+            message: "exposing org services is not supported on this daemon".into(),
+        }
+    }
+    /// List published org services (`GET /api/agent/self/services`, falling back
+    /// to live `OverlayView.services` when offline).
+    async fn service_list(&self) -> Response {
+        Response::ServiceList {
+            services: Vec::new(),
+            cached: false,
+        }
+    }
+    /// Inspect one published org service's gateway endpoints
+    /// (`GET /api/agent/self/services/{name}`).
+    async fn service_status(&self, _name: &str) -> Response {
+        Response::Error {
+            message: "inspecting service status is not supported on this daemon".into(),
+        }
+    }
+    /// Unpublish an org service and release its VIP
+    /// (`DELETE /api/agent/self/services/{name}`).
+    async fn service_remove(&self, _name: &str) -> Response {
+        Response::Error {
+            message: "removing org services is not supported on this daemon".into(),
+        }
+    }
+    /// Run unified diagnostics for a peer, service, SSH, CP, or RC target.
+    async fn why_diag(&self, target: &str, mode: WhyMode) -> Response {
+        Response::Error {
+            message: format!(
+                "unified diagnostics for {target:?} ({mode:?}) are not supported on this daemon"
+            ),
+        }
+    }
 }
 
 /// FR-85 — the refusal a non-console caller gets for a recording verb.
@@ -3808,7 +4121,12 @@ pub fn person_may(req: &Request) -> bool {
         | Request::EncoderCaps
         | Request::ProfileList
         | Request::ProfileSwitch { .. }
-        | Request::ProfileDelete { .. } => true,
+        | Request::ProfileDelete { .. }
+        // Read-only service discovery and unified diagnostics (`mh service ls`,
+        // `mh service status`, `mh service connect`, `mh why --ssh|--cp|--service|--rc`).
+        | Request::ServiceList
+        | Request::ServiceStatus { .. }
+        | Request::WhyDiag { .. } => true,
         Request::Flows
         | Request::Ping { .. }
         | Request::CreateForward { .. }
@@ -3838,7 +4156,9 @@ pub fn person_may(req: &Request) -> bool {
         | Request::AccessReady { .. }
         | Request::CloseAccess { .. }
         | Request::RestartDaemon { .. }
-        | Request::JoinInvite { .. } => false,
+        | Request::JoinInvite { .. }
+        | Request::ServiceExpose { .. }
+        | Request::ServiceRemove { .. } => false,
     }
 }
 
@@ -3866,6 +4186,10 @@ pub fn person_view(resp: Response) -> Response {
             summary.denied.clear();
             summary.encoder_preference = None;
             Response::EncoderCaps(summary)
+        }
+        Response::WhyDiag(mut report) => {
+            report.peer_relay_server = None;
+            Response::WhyDiag(report)
         }
         other => other,
     }
@@ -3983,7 +4307,12 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::EditInviteFeatures { .. }
         | Request::ProfileList
         | Request::ProfileSwitch { .. }
-        | Request::ProfileDelete { .. } => Response::Error {
+        | Request::ProfileDelete { .. }
+        | Request::ServiceExpose { .. }
+        | Request::ServiceList
+        | Request::ServiceStatus { .. }
+        | Request::ServiceRemove { .. }
+        | Request::WhyDiag { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
     }
@@ -4408,6 +4737,31 @@ where
                 Ok(Request::ProfileDelete { profile_id }) => {
                     state.profile_delete(&profile_id).await
                 }
+                Ok(Request::ServiceExpose {
+                    name,
+                    proto,
+                    listen_port,
+                    target_kind,
+                    target_host,
+                    target_port,
+                    target_path,
+                }) => {
+                    state
+                        .service_expose(
+                            &name,
+                            &proto,
+                            listen_port,
+                            &target_kind,
+                            target_host.as_deref(),
+                            target_port,
+                            target_path.as_deref(),
+                        )
+                        .await
+                }
+                Ok(Request::ServiceList) => state.service_list().await,
+                Ok(Request::ServiceStatus { name }) => state.service_status(&name).await,
+                Ok(Request::ServiceRemove { name }) => state.service_remove(&name).await,
+                Ok(Request::WhyDiag { target, mode }) => state.why_diag(&target, mode).await,
                 Ok(req) => handle(&req, state),
                 Err(e) => Response::Error {
                     message: format!("bad request: {e}"),
@@ -6336,6 +6690,110 @@ impl Client {
     pub async fn apply_update(&mut self) -> std::io::Result<UpdateStatusInfo> {
         match self.request(&Request::ApplyUpdate).await? {
             Response::UpdateStatus(info) => Ok(*info),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Publish or update an org-internal service VIP backed by this device.
+    pub async fn service_expose(
+        &mut self,
+        params: ServiceExposeParams,
+    ) -> std::io::Result<ServiceExposedInfo> {
+        let req = Request::ServiceExpose {
+            name: params.name,
+            proto: params.proto,
+            listen_port: params.listen_port,
+            target_kind: params.target_kind,
+            target_host: params.target_host,
+            target_port: params.target_port,
+            target_path: params.target_path,
+        };
+        match self.request(&req).await? {
+            Response::ServiceExposed {
+                service_id,
+                name,
+                fqdn,
+                vip_v4,
+                vip_v6,
+                listen_port,
+                proto,
+                revision,
+            } => Ok(ServiceExposedInfo {
+                service_id,
+                name,
+                fqdn,
+                vip_v4,
+                vip_v6,
+                listen_port,
+                proto,
+                revision,
+            }),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// List org-internal published services visible to this device.
+    pub async fn service_list(&mut self) -> std::io::Result<ServiceListInfo> {
+        match self.request(&Request::ServiceList).await? {
+            Response::ServiceList { services, cached } => Ok(ServiceListInfo { services, cached }),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Inspect one published service's gateway endpoints.
+    pub async fn service_status(&mut self, name: &str) -> std::io::Result<ServiceStatusInfo> {
+        let req = Request::ServiceStatus {
+            name: name.to_string(),
+        };
+        match self.request(&req).await? {
+            Response::ServiceStatus {
+                service_id,
+                name,
+                fqdn,
+                vip_v4,
+                vip_v6,
+                listen_port,
+                proto,
+                revision,
+                endpoints,
+            } => Ok(ServiceStatusInfo {
+                service_id,
+                name,
+                fqdn,
+                vip_v4,
+                vip_v6,
+                listen_port,
+                proto,
+                revision,
+                endpoints,
+            }),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Unpublish an org-internal service and release its VIP.
+    pub async fn service_remove(&mut self, name: &str) -> std::io::Result<ServiceRemovedInfo> {
+        let req = Request::ServiceRemove {
+            name: name.to_string(),
+        };
+        match self.request(&req).await? {
+            Response::ServiceRemoved { name, removed } => Ok(ServiceRemovedInfo { name, removed }),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Run unified diagnostics for a peer, service, SSH, CP, or RC target.
+    pub async fn why_diag(
+        &mut self,
+        target: &str,
+        mode: WhyMode,
+    ) -> std::io::Result<WhyDiagReport> {
+        let req = Request::WhyDiag {
+            target: target.to_string(),
+            mode,
+        };
+        match self.request(&req).await? {
+            Response::WhyDiag(report) => Ok(report),
             other => Err(unexpected_response(other)),
         }
     }
@@ -11110,5 +11568,255 @@ mod personal_system_status_tests {
 
         drop(client);
         srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_and_why_diag_wire_roundtrip_and_person_socket_gating() {
+        struct ServiceAndWhyMock;
+        #[async_trait::async_trait]
+        impl LocalApiState for ServiceAndWhyMock {
+            fn status(&self) -> NodeStatus {
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "n1",
+                    "name": "devbox",
+                    "version": "0.6.2",
+                    "mode": "service",
+                    "connected": true
+                }))
+                .unwrap()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            async fn service_expose(
+                &self,
+                name: &str,
+                proto: &str,
+                listen_port: u16,
+                target_kind: &str,
+                target_host: Option<&str>,
+                target_port: Option<u16>,
+                target_path: Option<&str>,
+            ) -> Response {
+                assert_eq!(target_kind, "lan");
+                assert_eq!(target_host, Some("192.168.10.25"));
+                assert_eq!(target_port, Some(5432));
+                assert_eq!(target_path, None);
+                Response::ServiceExposed {
+                    service_id: "svc-1".into(),
+                    name: name.into(),
+                    fqdn: format!("{name}.svc.acme.meshharbor.net"),
+                    vip_v4: "100.127.0.1".into(),
+                    vip_v6: Some("fd72:6f6f:6d6c::7f00:1".into()),
+                    listen_port,
+                    proto: proto.into(),
+                    revision: 3,
+                }
+            }
+            async fn service_list(&self) -> Response {
+                Response::ServiceList {
+                    services: vec![ServiceView {
+                        service_id: "svc-1".into(),
+                        name: "pg".into(),
+                        fqdn: "pg.svc.acme.meshharbor.net".into(),
+                        vip_v4: "100.127.0.1".into(),
+                        vip_v6: None,
+                        listen_port: 5432,
+                        proto: "tcp".into(),
+                        healthy: true,
+                        gateway_count: 1,
+                        is_local_gateway: true,
+                        revision: 3,
+                    }],
+                    cached: true,
+                }
+            }
+            async fn service_status(&self, name: &str) -> Response {
+                Response::ServiceStatus {
+                    service_id: "svc-1".into(),
+                    name: name.into(),
+                    fqdn: format!("{name}.svc.acme.meshharbor.net"),
+                    vip_v4: "100.127.0.1".into(),
+                    vip_v6: None,
+                    listen_port: 5432,
+                    proto: "tcp".into(),
+                    revision: 3,
+                    endpoints: vec![ServiceEndpointStatus {
+                        gateway_node_id: "n1".into(),
+                        gateway_name: "devbox".into(),
+                        gateway_overlay_ip: "100.64.0.2".into(),
+                        enabled: true,
+                        online: true,
+                    }],
+                }
+            }
+            async fn service_remove(&self, name: &str) -> Response {
+                Response::ServiceRemoved {
+                    name: name.into(),
+                    removed: true,
+                }
+            }
+            async fn why_diag(&self, target: &str, mode: WhyMode) -> Response {
+                Response::WhyDiag(WhyDiagReport {
+                    target: target.into(),
+                    mode,
+                    status: "ok".into(),
+                    identity_kind: "permanent".into(),
+                    node_id: "n1".into(),
+                    device_name: "devbox".into(),
+                    connected: true,
+                    overlay_ip: Some("100.64.0.2".into()),
+                    overlay_mode: Some("netstack".into()),
+                    overlay_socks5_port: Some(1089),
+                    is_temporary_guest: false,
+                    target_kind: "peer".into(),
+                    resolved_name: Some("winhost-a".into()),
+                    resolved_ip: Some("100.64.0.1".into()),
+                    resolved_fqdn: Some("winhost-a.acme.meshharbor.net".into()),
+                    dns_summary: Some("MagicDNS active".into()),
+                    policy_summary: Some("Permanent org device".into()),
+                    transport_summary: Some("relay:turn (12 ms)".into()),
+                    checks: vec![WhyDiagCheck {
+                        area: "identity".into(),
+                        label: "Device Identity".into(),
+                        state: WhyCheckState::Pass,
+                        summary: "Permanent org device".into(),
+                        detail: None,
+                    }],
+                    blocking_reason: None,
+                    hints: vec![],
+                    matched_service: None,
+                    peer_connection: Some(ConnectionType::Relay),
+                    peer_rtt_ms: Some(12),
+                    peer_relay_kind: Some("turn".into()),
+                    peer_relay_server: Some("turn.example:3478".into()),
+                })
+            }
+        }
+
+        // Wire JSON roundtrip of every request & response variant + defaults.
+        for mode in [
+            WhyMode::Auto,
+            WhyMode::Ssh,
+            WhyMode::Cp,
+            WhyMode::Service,
+            WhyMode::Rc,
+        ] {
+            let req = Request::WhyDiag {
+                target: "pg".into(),
+                mode,
+            };
+            let wire = serde_json::to_string(&req).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), req);
+        }
+        let minimal_expose: Request = serde_json::from_str(
+            r#"{"t":"service_expose","d":{"name":"web","listen_port":3000,"target_kind":"loopback","target_port":3000}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            minimal_expose,
+            Request::ServiceExpose { ref proto, .. } if proto == "tcp"
+        ));
+
+        // person_may policy check: read-only allowed, mutating denied.
+        assert!(person_may(&Request::ServiceList));
+        assert!(person_may(&Request::ServiceStatus { name: "pg".into() }));
+        assert!(person_may(&Request::WhyDiag {
+            target: "pg".into(),
+            mode: WhyMode::Service,
+        }));
+        assert!(!person_may(&minimal_expose));
+        assert!(!person_may(&Request::ServiceRemove { name: "pg".into() }));
+
+        // Scope::Full serves all 5 verbs and preserves peer_relay_server.
+        let full_state = std::sync::Arc::new(ServiceAndWhyMock);
+        let (c_full, s_full) = tokio::io::duplex(32 * 1024);
+        let f_srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_full,
+                &*full_state,
+                ClientPeer {
+                    uid: Some(0),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Full,
+            )
+            .await
+        });
+        let mut f_client: LocalApiClient = Client::new(Box::new(c_full));
+        let exposed = f_client
+            .service_expose(ServiceExposeParams {
+                name: "pg".into(),
+                proto: "tcp".into(),
+                listen_port: 5432,
+                target_kind: "lan".into(),
+                target_host: Some("192.168.10.25".into()),
+                target_port: Some(5432),
+                target_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(exposed.vip_v4, "100.127.0.1");
+        assert_eq!(exposed.revision, 3);
+        let listed = f_client.service_list().await.unwrap();
+        assert!(listed.cached);
+        assert_eq!(listed.services.len(), 1);
+        let status = f_client.service_status("pg").await.unwrap();
+        assert_eq!(status.endpoints.len(), 1);
+        assert!(status.endpoints[0].online);
+        let diag_full = f_client.why_diag("winhost-a", WhyMode::Ssh).await.unwrap();
+        assert_eq!(
+            diag_full.peer_relay_server.as_deref(),
+            Some("turn.example:3478")
+        );
+        let removed = f_client.service_remove("pg").await.unwrap();
+        assert!(removed.removed);
+        drop(f_client);
+        f_srv.await.unwrap().unwrap();
+
+        // Scope::Person allows ServiceList, ServiceStatus, WhyDiag (redacting
+        // peer_relay_server), and refuses ServiceExpose / ServiceRemove.
+        let person_state = std::sync::Arc::new(ServiceAndWhyMock);
+        let (c_person, s_person) = tokio::io::duplex(32 * 1024);
+        let p_srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_person,
+                &*person_state,
+                ClientPeer {
+                    uid: Some(1000),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Person,
+            )
+            .await
+        });
+        let mut p_client: LocalApiClient = Client::new(Box::new(c_person));
+        assert_eq!(p_client.service_list().await.unwrap().services.len(), 1);
+        assert_eq!(p_client.service_status("pg").await.unwrap().name, "pg");
+        let diag_person = p_client.why_diag("winhost-a", WhyMode::Rc).await.unwrap();
+        assert_eq!(diag_person.peer_relay_server, None);
+        let expose_err = p_client
+            .service_expose(ServiceExposeParams {
+                name: "pg".into(),
+                proto: "tcp".into(),
+                listen_port: 5432,
+                target_kind: "loopback".into(),
+                target_host: None,
+                target_port: Some(5432),
+                target_path: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            expose_err.to_string().contains("person-at-the-device"),
+            "{expose_err}"
+        );
+        let rm_err = p_client.service_remove("pg").await.unwrap_err();
+        assert!(rm_err.to_string().contains("person-at-the-device"), "{rm_err}");
+        drop(p_client);
+        p_srv.await.unwrap().unwrap();
     }
 }

@@ -946,6 +946,8 @@ fn dxgi_to_frame(f: DxgiFrame, start: Instant) -> Frame {
         // Unknown through the same field.
         damage: f.damage,
         source: f.source,
+        move_rects: f.move_rects,
+        gpu_surface: None,
     }
 }
 
@@ -962,6 +964,8 @@ fn gdi_to_frame(f: GdiFrame, start: Instant) -> Frame {
         // EVERY poll, so "a frame arrived" isn't motion evidence either.
         damage: crate::capture::Damage::Unknown,
         source: None,
+        move_rects: Vec::new(),
+        gpu_surface: None,
     }
 }
 

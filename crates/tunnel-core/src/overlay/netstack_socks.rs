@@ -69,6 +69,10 @@ const UDP_RELAY_BUF: usize = 64 * 1024 + 512;
 /// 4. the first DNS label, so a MagicDNS FQDN (`"devbox.myorg.meshharbor.net"`)
 ///    resolves to the same peer as its bare label.
 ///
+/// 5. **Service domain (`<svc>.svc.<magic_domain>`, `<svc>.svc`, or bare `<svc>`)**
+///    when present in `view.services`, returning `vip_v4` (`.svc` names never
+///    collide with peers; bare `<svc>` yields to any peer with the same name).
+///
 /// `None` if nothing matches. Names come straight from the netmap the runtime
 /// already publishes, so this needs no DNS server and no magic-domain config.
 fn resolve_overlay_host(view: &OverlayView, host: &str) -> Option<IpAddr> {
@@ -83,9 +87,41 @@ fn resolve_overlay_host(view: &OverlayView, host: &str) -> Option<IpAddr> {
             .is_some()
             .then_some(IpAddr::V6(v6));
     }
-    let host_lc = host.to_ascii_lowercase();
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc.is_empty() {
+        return None;
+    }
+
+    // Explicit `.svc` service names (`<svc>.svc.<magic_domain>` or `<svc>.svc`)
+    // resolve exclusively against `view.services` so a colliding peer's `bare`
+    // name never hijacks `<svc>.svc.*`.
+    let parse_svc_vip = |s: &crate::localapi::ServiceView| {
+        s.vip_v4
+            .parse::<Ipv4Addr>()
+            .ok()
+            .map(IpAddr::V4)
+    };
+    if host_lc.ends_with(".svc") || host_lc.contains(".svc.") {
+        return view.services.iter().find_map(|s| {
+            if s.name.is_empty() {
+                return None;
+            }
+            let fqdn_lc = s.fqdn.trim_end_matches('.').to_ascii_lowercase();
+            let svc_lc = s.name.to_ascii_lowercase();
+            if (!fqdn_lc.is_empty() && fqdn_lc == host_lc)
+                || host_lc == format!("{svc_lc}.svc")
+                || ((fqdn_lc.is_empty() || fqdn_lc == format!("{svc_lc}.svc"))
+                    && host_lc.starts_with(&format!("{svc_lc}.svc.")))
+            {
+                parse_svc_vip(s)
+            } else {
+                None
+            }
+        });
+    }
+
     let bare = host_lc.split('.').next().unwrap_or(host_lc.as_str());
-    view.peers.iter().find_map(|p| {
+    if let Some(ip) = view.peers.iter().find_map(|p| {
         if p.name.is_empty() {
             return None;
         }
@@ -98,7 +134,22 @@ fn resolve_overlay_host(view: &OverlayView, host: &str) -> Option<IpAddr> {
         } else {
             None
         }
-    })
+    }) {
+        return Some(ip);
+    }
+
+    // Bare `<svc>` falls back to `view.services` when no peer name collides.
+    if !host_lc.contains('.') {
+        return view.services.iter().find_map(|s| {
+            if !s.name.is_empty() && s.name.eq_ignore_ascii_case(&host_lc) {
+                parse_svc_vip(s)
+            } else {
+                None
+            }
+        });
+    }
+
+    None
 }
 
 /// Serve SOCKS5 on `listener`, backed by **the current** netstack. `handles`
@@ -365,6 +416,34 @@ mod tests {
             warm_relay: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
+            services: vec![
+                crate::localapi::ServiceView {
+                    service_id: "000000000000000000000001".into(),
+                    name: "pg".into(),
+                    fqdn: "pg.svc.myorg.meshharbor.net".into(),
+                    vip_v4: "100.64.250.10".into(),
+                    vip_v6: Some("fd72:6f6f:6d6c::6440:fa0a".into()),
+                    listen_port: 5432,
+                    proto: "tcp".into(),
+                    healthy: true,
+                    gateway_count: 1,
+                    is_local_gateway: false,
+                    revision: 1,
+                },
+                crate::localapi::ServiceView {
+                    service_id: "000000000000000000000002".into(),
+                    name: "winhost-a".into(),
+                    fqdn: "winhost-a.svc.myorg.meshharbor.net".into(),
+                    vip_v4: "100.64.250.11".into(),
+                    vip_v6: None,
+                    listen_port: 8080,
+                    proto: "tcp".into(),
+                    healthy: true,
+                    gateway_count: 1,
+                    is_local_gateway: false,
+                    revision: 1,
+                },
+            ],
         };
         assert_eq!(
             resolve_overlay_host(&view, "100.64.0.9"),
@@ -377,6 +456,33 @@ mod tests {
         assert_eq!(
             resolve_overlay_host(&view, "WINHOST-A.myorg.meshharbor.net"),
             Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 4)))
+        );
+        // Service FQDN, `.svc`, and uncolliding bare `<svc>` all resolve -> vip_v4.
+        assert_eq!(
+            resolve_overlay_host(&view, "PG.SVC.MYORG.MESHHARBOR.NET"),
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 250, 10)))
+        );
+        assert_eq!(
+            resolve_overlay_host(&view, "pg.svc"),
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 250, 10)))
+        );
+        assert_eq!(
+            resolve_overlay_host(&view, "pg"),
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 250, 10)))
+        );
+        // On collision (`winhost-a` is both a peer and a service), bare resolves
+        // to the peer while `.svc` resolves explicitly to the service VIP.
+        assert_eq!(
+            resolve_overlay_host(&view, "winhost-a"),
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 4)))
+        );
+        assert_eq!(
+            resolve_overlay_host(&view, "winhost-a.svc.myorg.meshharbor.net"),
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 250, 11)))
+        );
+        assert_eq!(
+            resolve_overlay_host(&view, "winhost-a.svc"),
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 250, 11)))
         );
         // IPv4-mapped IPv6 literal → embedded overlay IPv4.
         assert_eq!(
@@ -445,6 +551,7 @@ mod tests {
             warm_relay: None,
             direct_socks: Vec::new(),
             derp_inbound_drops: None,
+            services: Vec::new(),
         });
         tokio::spawn(serve_socks5(handle_rx, view_rx, socks));
         (a, b, socks_addr, (handle_tx, view_tx))

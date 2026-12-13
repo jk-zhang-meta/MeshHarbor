@@ -75,6 +75,15 @@ pub trait EncoderOps: Send + 'static {
     fn encode_sync(&mut self, frame: &Frame) -> Result<Vec<crate::encode::EncodedPacket>>;
     fn set_bitrate(&mut self, bps: u32);
     fn request_keyframe(&mut self);
+    /// Wire damage-driven ROI rectangles onto the next encoded frame.
+    fn set_roi_hints(&mut self, rects: &[crate::capture::DirtyRect], frame_dims: (u32, u32)) {
+        let _ = (rects, frame_dims);
+    }
+    /// Request non-IDR reference invalidation / intra-refresh recovery for a lost frame sequence.
+    fn request_reference_invalidation(&mut self, lost_frame_seq: u64) {
+        let _ = lost_frame_seq;
+        self.request_keyframe();
+    }
     /// `true` = adopted (the previous encoder is gone); `false` = refused
     /// (dims/backend no longer match) and `self` is untouched.
     fn adopt_rebuilt(&mut self, rebuilt: Self::Rebuilt) -> bool;
@@ -107,6 +116,8 @@ enum Cmd<E: EncoderOps> {
     /// exact the moment the await returns.
     SetBitrate(u32, oneshot::Sender<u32>),
     RequestKeyframe(oneshot::Sender<()>),
+    SetRoiHints(Vec<crate::capture::DirtyRect>, (u32, u32), oneshot::Sender<()>),
+    RequestReferenceInvalidation(u64, oneshot::Sender<()>),
     Adopt(E::Rebuilt, oneshot::Sender<(bool, u32)>),
     RebuildSpec(u32, oneshot::Sender<Option<E::RebuildSpec>>),
     RebuildSpecAt(u32, u32, u32, u32, oneshot::Sender<Option<E::RebuildSpec>>),
@@ -229,6 +240,22 @@ impl<E: EncoderOps> EncoderThread<E> {
     pub async fn request_keyframe(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.ask(Cmd::RequestKeyframe(tx), rx).await
+    }
+
+    pub async fn set_roi_hints(
+        &self,
+        rects: &[crate::capture::DirtyRect],
+        frame_dims: (u32, u32),
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(Cmd::SetRoiHints(rects.to_vec(), frame_dims, tx), rx)
+            .await
+    }
+
+    pub async fn request_reference_invalidation(&self, lost_frame_seq: u64) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(Cmd::RequestReferenceInvalidation(lost_frame_seq, tx), rx)
+            .await
     }
 
     pub async fn adopt_rebuilt(&mut self, rebuilt: E::Rebuilt) -> Result<bool> {
@@ -354,6 +381,14 @@ fn serve<E: EncoderOps>(mut enc: E, rx: Receiver<Cmd<E>>) {
             }
             Cmd::RequestKeyframe(reply) => {
                 enc.request_keyframe();
+                let _ = reply.send(());
+            }
+            Cmd::SetRoiHints(rects, dims, reply) => {
+                enc.set_roi_hints(&rects, dims);
+                let _ = reply.send(());
+            }
+            Cmd::RequestReferenceInvalidation(lost_frame_seq, reply) => {
+                enc.request_reference_invalidation(lost_frame_seq);
                 let _ = reply.send(());
             }
             Cmd::Adopt(rebuilt, reply) => {
@@ -487,6 +522,34 @@ impl<E: EncoderOps> EncoderHandle<E> {
         }
     }
 
+    /// Forward per-frame ROI dirty rects to the active encoder (inline or worker thread).
+    pub async fn set_roi_hints(
+        &mut self,
+        rects: &[crate::capture::DirtyRect],
+        frame_dims: (u32, u32),
+    ) {
+        match self {
+            Self::Inline(e) => e.set_roi_hints(rects, frame_dims),
+            Self::Threaded(t) => {
+                if let Err(e) = t.set_roi_hints(rects, frame_dims).await {
+                    tracing::warn!(%e, "ROI hints not applied");
+                }
+            }
+        }
+    }
+
+    /// Forward `lost_frame_seq` recovery invalidation to the encoder (inline or worker thread).
+    pub async fn request_reference_invalidation(&mut self, lost_frame_seq: u64) {
+        match self {
+            Self::Inline(e) => e.request_reference_invalidation(lost_frame_seq),
+            Self::Threaded(t) => {
+                if let Err(e) = t.request_reference_invalidation(lost_frame_seq).await {
+                    tracing::warn!(%e, "reference invalidation not applied");
+                }
+            }
+        }
+    }
+
     /// `false` on a refused adoption AND on a dead thread — either way the
     /// rebuilt encoder is dropped and the current one keeps serving.
     pub async fn adopt_rebuilt(&mut self, rebuilt: E::Rebuilt) -> bool {
@@ -574,6 +637,8 @@ mod tests {
             monitor: 0,
             damage: Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         })
     }
 
@@ -623,6 +688,18 @@ mod tests {
         }
         fn request_keyframe(&mut self) {
             self.log.lock().unwrap().push("idr".into());
+        }
+        fn set_roi_hints(&mut self, rects: &[crate::capture::DirtyRect], frame_dims: (u32, u32)) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("roi:{}:{}x{}", rects.len(), frame_dims.0, frame_dims.1));
+        }
+        fn request_reference_invalidation(&mut self, lost_frame_seq: u64) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("inval:{lost_frame_seq}"));
         }
         fn adopt_rebuilt(&mut self, rebuilt: u32) -> bool {
             self.log.lock().unwrap().push(format!("adopt:{rebuilt}"));
@@ -887,5 +964,41 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(active_encoder_reapers(), 0);
+    }
+
+    #[tokio::test]
+    async fn roi_hints_and_reference_invalidation_route_through_encoder_handle() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let dropped_on = Arc::new(Mutex::new(None));
+        let rects = vec![crate::capture::DirtyRect {
+            x: 10,
+            y: 20,
+            w: 100,
+            h: 80,
+        }];
+
+        // Inline handle path.
+        let mut inline = EncoderHandle::new(fake(&log, &dropped_on), false, "roi-inline");
+        inline.set_roi_hints(&rects, (1920, 1080)).await;
+        inline.request_reference_invalidation(42).await;
+
+        // Threaded handle path.
+        let mut threaded = EncoderHandle::new(fake(&log, &dropped_on), true, "roi-thread");
+        threaded.set_roi_hints(&rects, (1280, 720)).await;
+        threaded.request_reference_invalidation(99).await;
+        threaded.encode(&frame(5)).await.unwrap();
+        drop(threaded);
+
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(
+            entries,
+            vec![
+                "roi:1:1920x1080",
+                "inval:42",
+                "roi:1:1280x720",
+                "inval:99",
+                "encode:5@rc-enc-roi-thread",
+            ]
+        );
     }
 }

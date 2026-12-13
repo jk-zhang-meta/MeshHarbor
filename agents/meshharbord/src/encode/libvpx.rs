@@ -969,6 +969,8 @@ mod tests {
             monitor: 0,
             damage: crate::capture::Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         }
     }
 
@@ -1215,6 +1217,8 @@ mod tests {
                     monitor: 0,
                     damage: crate::capture::Damage::Unknown,
                     source: None,
+                    move_rects: Vec::new(),
+                    gpu_surface: None,
                 }
             }
         }
@@ -1494,6 +1498,8 @@ mod fr112_bench {
                     monitor: 0,
                     damage: crate::capture::Damage::Unknown,
                     source: None,
+                    move_rects: Vec::new(),
+                    gpu_surface: None,
                 }
             })
             .collect()

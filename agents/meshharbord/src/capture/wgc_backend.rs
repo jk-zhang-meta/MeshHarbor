@@ -73,7 +73,10 @@ use windows::core::{IInspectable, Interface};
 
 use super::d3d11_scale::BgraScaler;
 use super::pointer::{PointerRequest, RecordedPointer};
-use super::{Damage, DirtyRect, DownscalePolicy, Frame, PixelFormat, ScreenCapture};
+use super::{
+    Damage, DirtyRect, DownscalePolicy, Frame, GpuSurfaceHandle, MoveRect, PixelFormat,
+    ScreenCapture,
+};
 
 /// Number of buffers in the frame pool. `2` is the canonical WGC
 /// default — one frame is being decoded by the OS while the other is
@@ -132,6 +135,8 @@ struct FramePayload {
     /// Phase B — native dims when the handler GPU-scaled before the
     /// readback; `None` = the payload is native-sized.
     source: Option<(u32, u32)>,
+    move_rects: Vec<MoveRect>,
+    gpu_surface: Option<GpuSurfaceHandle>,
 }
 
 /// Cap on accumulated damage rects (slot unions can grow the list). Past
@@ -627,6 +632,8 @@ fn payload_to_frame(payload: FramePayload, monitor: u8, start: Instant) -> Frame
         monitor,
         damage: payload.damage,
         source: payload.source,
+        move_rects: payload.move_rects,
+        gpu_surface: payload.gpu_surface,
     }
 }
 
@@ -888,6 +895,8 @@ fn worker_main(
                 captured_at: Instant::now(),
                 damage,
                 source,
+                move_rects: Vec::new(),
+                gpu_surface: None,
             };
             let arrived = handler_shared
                 .arrived_total
@@ -1265,6 +1274,8 @@ mod tests {
                     captured_at: Instant::now(),
                     damage: Damage::Unknown,
                     source: Some((8, 4)),
+                    move_rects: Vec::new(),
+                    gpu_surface: None,
                 })),
                 output_cap: Mutex::new(Some((4, 2))),
                 notify: Notify::new(),
@@ -1365,6 +1376,8 @@ mod tests {
                 w: 4,
                 h: 4,
             }]),
+            move_rects: Vec::new(),
+            gpu_surface: None,
         };
         for (old, new) in [
             (None, Some((1920, 1080))),

@@ -152,6 +152,8 @@ impl ScreenCapture for CounterCapture {
             monitor: 0,
             damage: Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         };
         self.n += 1;
         Ok(Some(f))

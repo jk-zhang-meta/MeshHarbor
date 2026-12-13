@@ -292,6 +292,12 @@ pub struct AgentCaps {
     /// Empty / unset = a pre-P6 agent → the P3 single-holder rule stays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input: Vec<String>,
+    /// True ONLY on agents built with `overlay-netstack` ServiceIntercept +
+    /// `rc:overlay.service_map` gateway support. Absent on pre-service or
+    /// non-netstack builds => `false`, preventing rolling upgrades from
+    /// advertising unusable gateways as healthy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_service_gateway: bool,
     /// Host permissions the OS has actually GRANTED this agent, as opposed to
     /// what it was compiled with. Recognised values:
     ///

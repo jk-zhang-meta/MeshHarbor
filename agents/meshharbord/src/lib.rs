@@ -34,6 +34,7 @@ pub mod code_signature;
 pub mod companion;
 pub mod consent;
 pub mod crash_uploader;
+pub mod dc_fec;
 pub mod delegate;
 #[cfg(unix)]
 pub mod delegate_worker;
@@ -102,6 +103,7 @@ pub mod lock_on_end;
 pub mod lock_overlay;
 pub mod lock_state;
 pub mod logs_fetch;
+pub mod lossless_tiles;
 pub mod macos_supervisor;
 pub mod mdns_resolve;
 pub mod mem_trim;
@@ -167,6 +169,7 @@ pub mod probe_target;
 /// Pseudo-terminals for MeshHarbor SSH interactive sessions (P4a, Unix only —
 /// the module gates itself, so the `cfg` here would be redundant).
 pub mod pty;
+pub mod qos_budget;
 pub mod rc_local_turn;
 /// #1882 — may a remote-desktop session use the overlay (the device's policy,
 /// default off), and the ICE filters that keep it off.

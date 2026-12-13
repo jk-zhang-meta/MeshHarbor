@@ -442,6 +442,7 @@ pub async fn renumber(
         .overlay_nodes
         .list_active_in_network(tid, network_id)
         .await?;
+    let services = state.overlay_services.list_for_tenant(tid).await?;
 
     // --- Gate 1: the fleet version floor -----------------------------------
     let floor = state.settings.overlay.block_version_floor.clone();
@@ -478,7 +479,7 @@ pub async fn renumber(
     // range the allocator WOULD hand out. The apply path re-allocates for
     // real — the two can differ if another tenant migrates in between, which
     // is why the response always echoes the cidr it actually used.
-    let plan_nodes: Vec<PlanNode> = nodes
+    let mut plan_nodes: Vec<PlanNode> = nodes
         .iter()
         .filter_map(|n| {
             Some(PlanNode {
@@ -489,6 +490,16 @@ pub async fn renumber(
             })
         })
         .collect();
+    for s in &services {
+        if let Some(id) = s.id {
+            plan_nodes.push(PlanNode {
+                id,
+                name: s.name.clone(),
+                kind: "service",
+                ip: s.vip_v4.clone(),
+            });
+        }
+    }
 
     let mut warnings = Vec::new();
     if body.dry_run {
@@ -560,12 +571,21 @@ pub async fn renumber(
     // renumber, whereas the reverse order would hand a joiner an address
     // inside a range whose live rows still sit outside it.
     for m in &plan.moves {
-        let Ok(nid) = ObjectId::parse_str(&m.node_id) else {
+        let Ok(oid) = ObjectId::parse_str(&m.node_id) else {
             continue;
         };
-        if let Err(e) = state
+        if m.kind == "service" {
+            if let Err(e) = state
+                .overlay_services
+                .update_vip_v4(tid, oid, &m.new_ip)
+                .await
+            {
+                warn!(%tid, service = %m.node_id, %e, "renumber: service VIP write failed");
+                warnings.push(format!("{}: service VIP write failed ({e})", m.name));
+            }
+        } else if let Err(e) = state
             .overlay_nodes
-            .set_overlay_ip(nid, network_id, &m.new_ip)
+            .set_overlay_ip(oid, network_id, &m.new_ip)
             .await
         {
             warn!(%tid, node = %m.node_id, %e, "renumber: node address write failed");
@@ -577,6 +597,10 @@ pub async fn renumber(
         .apply_renumber(network_id, &block.cidr, plan.next_host)
         .await?;
     crate::overlay::invalidate_tenant_overlay_caches(tid);
+    if !services.is_empty() {
+        let _ = state.overlay_networks.bump_auth_revision(tid).await;
+        crate::service_registry::broadcast_service_map_for_tenant(&state, tid).await;
+    }
     info!(
         tenant = %tid, old = %network.cidr, new = %block.cidr, nodes = plan.moves.len(),
         "overlay renumber applied"
@@ -857,6 +881,45 @@ mod tests {
         // …but a broken FLOOR must not block every migration.
         assert!(version_meets_floor("0.1.0", "not-a-version"));
     }
+
+    #[test]
+    fn renumber_preserves_and_reseats_service_vips_without_colliding_with_nodes() {
+        let svc_fit = PlanNode {
+            id: ObjectId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]),
+            name: "pg".into(),
+            kind: "service",
+            ip: "100.64.0.2".into(),
+        };
+        let svc_far = PlanNode {
+            id: ObjectId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11]),
+            name: "redis".into(),
+            kind: "service",
+            ip: "100.64.10.0".into(),
+        };
+        let node_fit = node(1, "100.64.0.1");
+        let node_far = node(2, "100.64.20.0");
+
+        let plan = plan_renumber(
+            &[node_far, svc_fit, node_fit, svc_far],
+            "100.64.0.0/10",
+            "100.65.0.0/22",
+        )
+        .expect("renumber plans with services");
+        let by_name: HashMap<&str, &NodeMove> =
+            plan.moves.iter().map(|m| (m.name.as_str(), m)).collect();
+
+        // Both ordinal 1 (node-1) and ordinal 2 (service `pg`) are preserved;
+        // compacted node-2 and service `redis` get ordinals 3 and 4 without colliding.
+        assert_eq!(by_name["node-1"].new_ip, "100.65.0.1");
+        assert!(by_name["node-1"].ordinal_preserved);
+        assert_eq!(by_name["pg"].new_ip, "100.65.0.2");
+        assert_eq!(by_name["pg"].kind, "service");
+        assert!(by_name["pg"].ordinal_preserved);
+
+        let distinct: HashSet<&str> = plan.moves.iter().map(|m| m.new_ip.as_str()).collect();
+        assert_eq!(distinct.len(), 4, "no node/service IP collision: {:?}", plan.moves);
+        assert_eq!(plan.next_host, 5, "next_host sits above all nodes and services");
+    }
 }
 
 // ── Reclaim (platform operator) ─────────────────────────────────────────
@@ -1061,7 +1124,19 @@ pub struct ReconcileHostsResponse {
     pub refused: usize,
 }
 
-/// Issued ordinals that belong to no live node and are not already pooled.
+fn collect_live_ordinals(
+    blocks: &meshharbor_remote_control::models::BlockList,
+    node_ips: &[&str],
+    service_vips: &[&str],
+) -> HashSet<u32> {
+    node_ips
+        .iter()
+        .chain(service_vips.iter())
+        .filter_map(|ip| blocks.ordinal_for_ip(ip))
+        .collect()
+}
+
+/// Issued ordinals that belong to no live node or service and are not already pooled.
 ///
 /// Pure so it can be tested: the range is half-open (`next_host` is the NEXT
 /// one to hand out, never itself issued) and host 0 is the network address,
@@ -1117,18 +1192,19 @@ pub async fn reconcile_hosts(
         .id
         .ok_or_else(|| ApiError::Internal("overlay network has no id".to_string()))?;
 
-    // Ordinals a live node holds. A node whose address does not invert under
-    // the CURRENT cidr is skipped rather than guessed at: it was leased under
-    // a since-changed range, and inventing an ordinal for it could release one
-    // that a different node legitimately holds.
+    // Ordinals a live node or service holds. An address that does not invert
+    // under the CURRENT block list is skipped rather than guessed at: it was
+    // leased under a since-changed range, and inventing an ordinal for it could
+    // release one that a different node or service legitimately holds.
     let nodes = state
         .overlay_nodes
         .list_active_in_network(tid, network_id)
         .await?;
-    let live: std::collections::HashSet<u32> = nodes
-        .iter()
-        .filter_map(|n| overlay_host(&network.cidr, &n.overlay_ip))
-        .collect();
+    let services = state.overlay_services.list_for_tenant(tid).await?;
+    let blocks = state.overlay_networks.block_list(&network).await;
+    let node_ips: Vec<&str> = nodes.iter().map(|n| n.overlay_ip.as_str()).collect();
+    let service_vips: Vec<&str> = services.iter().map(|s| s.vip_v4.as_str()).collect();
+    let live = collect_live_ordinals(&blocks, &node_ips, &service_vips);
     let pooled: std::collections::HashSet<u32> = network.free_hosts.iter().copied().collect();
 
     let orphaned = orphaned_ordinals(network.next_host, &live, &pooled);
@@ -1228,6 +1304,28 @@ mod reconcile_tests {
         let live = set(&[1, 3]);
         let pooled = set(&[2, 4]);
         assert!(orphaned_ordinals(5, &live, &pooled).is_empty());
+    }
+
+    #[test]
+    fn live_service_vips_are_preserved_and_never_reclaimed_as_orphans() {
+        let blocks = meshharbor_remote_control::models::BlockList::new([
+            "100.65.0.0/22",
+            "100.66.0.0/22",
+        ]);
+        // Node holds ordinal 1 (100.65.0.1); services hold ordinal 2 (100.65.0.2)
+        // and ordinal 1023 (100.66.0.1 in the second block).
+        let live = collect_live_ordinals(
+            &blocks,
+            &["100.65.0.1"],
+            &["100.65.0.2", "100.66.0.1"],
+        );
+        assert!(live.contains(&1));
+        assert!(live.contains(&2));
+        assert!(live.contains(&1023));
+
+        let pooled = set(&[4]);
+        let orphans = orphaned_ordinals(6, &live, &pooled);
+        assert_eq!(orphans, vec![3, 5], "live service VIP ordinal 2 must never be reclaimed");
     }
 }
 

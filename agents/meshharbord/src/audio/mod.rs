@@ -6,8 +6,8 @@
 //! the controller's `rc:session.request`). When enabled AND the agent was
 //! built with the `audio` Cargo feature, `peer.rs` adds a second
 //! sendonly WebRTC track (audio/opus, PT 111) and spawns `audio_pump`,
-//! which drives [`AudioCapture`] → [`opus_encode::OpusEncoder`] → 20 ms
-//! Opus packets → `TrackLocalStaticSample::write_sample`.
+//! which drives [`AudioCapture`] → [`opus_encode::OpusEncoder`] → 10 ms
+//! LowDelay Opus packets → `TrackLocalStaticSample::write_sample`.
 //!
 //! Capture backend ([`open_default`]):
 //!   * **Linux** — the default output's monitor through Pulse's client
@@ -16,11 +16,12 @@
 //!     host's owner names in `MESHHARBORD_AUDIO_SOURCE` wins, through cpal.
 //!     ⚠️ Never the default input, which is the microphone
 //!     ([`crate::audio_source::linux_route`]).
-//!   * **Windows** — WASAPI loopback: cpal opens the default OUTPUT
-//!     device with `build_input_stream` (cpal 0.15 special-cases an
-//!     output device driven as an input into a loopback capture).
-//!   * **macOS / everything else** — none (ScreenCaptureKit system audio
-//!     is FR-97 P2a). The hello offers no track there, so no session asks.
+//!   * **Windows** — process-excluding WASAPI loopback on Windows 10 20348+
+//!     ([`windows_process_loopback`]) to suppress voice-app echo, falling back
+//!     cleanly to standard WASAPI loopback through cpal.
+//!   * **macOS** — macOS 14.2+ CoreAudio Process Tap
+//!     ([`macos_process_tap`]), probed cleanly at runtime with actionable error
+//!     details if OS < 14.2 or permission is denied.
 //!
 //! A capture that cannot open says why: the pump sends the reason to the
 //! controller as `rc:audio-unavailable` (`peer.rs`) instead of a silent
@@ -30,13 +31,99 @@
 //! `lib.rs` `pub mod audio;` site, so default / signalling-only builds
 //! never pull in cpal or audiopus.
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use anyhow::anyhow;
 use async_trait::async_trait;
+use tokio::sync::Notify;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod cpal_backend;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_process_tap;
 pub mod opus_encode;
 #[cfg(target_os = "linux")]
 pub mod pulse;
+#[cfg(any(windows, test))]
+pub mod windows_process_loopback;
+
+#[derive(Default)]
+struct RingState {
+    frames: VecDeque<AudioFrame>,
+    error: Option<String>,
+    closed: bool,
+}
+
+/// Bounded drop-oldest ring shared between OS audio callbacks and `AudioCapture`.
+pub(super) struct AudioRing {
+    capacity: usize,
+    state: Mutex<RingState>,
+    notify: Notify,
+}
+
+#[allow(dead_code)]
+impl AudioRing {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(RingState {
+                frames: VecDeque::with_capacity(capacity.max(1)),
+                error: None,
+                closed: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(super) fn push_drop_oldest(&self, frame: AudioFrame) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return;
+        }
+        while st.frames.len() >= self.capacity {
+            st.frames.pop_front();
+        }
+        st.frames.push_back(frame);
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    pub(super) fn set_error(&self, err: String) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.error.is_none() {
+            st.error = Some(err);
+        }
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    pub(super) fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    pub(super) async fn pop(&self) -> anyhow::Result<Option<AudioFrame>> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(frame) = st.frames.pop_front() {
+                    return Ok(Some(frame));
+                }
+                if let Some(err) = st.error.take() {
+                    return Err(anyhow!("audio capture stream error: {err}"));
+                }
+                if st.closed {
+                    return Ok(None);
+                }
+            }
+            notified.await;
+        }
+    }
+}
 
 /// One buffer of interleaved PCM samples straight off the capture
 /// backend, BEFORE resample / upmix. `channels` and `sample_rate`
@@ -94,13 +181,17 @@ pub fn open_default() -> Result<Box<dyn AudioCapture>, crate::audio_source::Audi
     }
     #[cfg(target_os = "windows")]
     {
-        open_cpal()
+        windows_process_loopback::open_with_fallback(open_cpal)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_process_tap::open()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         Err(crate::audio_source::AudioUnavailable::new(
             crate::audio_source::AudioUnavailableCode::NotSupported,
-            "no system-audio capture backend on this OS (macOS ScreenCaptureKit audio is FR-97 P2a)",
+            "no system-audio capture backend on this OS",
         ))
     }
 }

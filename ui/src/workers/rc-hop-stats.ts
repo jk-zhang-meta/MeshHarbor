@@ -298,3 +298,55 @@ export class StruggleWindow {
     this.streak = 0
   }
 }
+
+// ── M2-L5 / Wave 2 frame flags + telemetry trailer ──────────────────────────
+export const FLAG_KEYFRAME = 0x01
+export const FLAG_LOSSLESS_TILES = 0x02
+export const FLAG_TELEMETRY_TRAILER = 0x04
+
+/** 12-byte trailer appended when `FLAG_TELEMETRY_TRAILER` is set:
+ *  `[host_encode_us: u32 LE, last_input_seq: u32 LE, magic: 0x4D485431u32 LE]`. */
+export const TELEMETRY_TRAILER_BYTES = 12
+export const TELEMETRY_TRAILER_MAGIC = 0x4d485431
+
+export interface FrameTelemetry {
+  hostEncodeUs: number
+  lastInputSeq: number
+}
+
+export interface StripTelemetryResult {
+  videoPayload: Uint8Array
+  telemetry: FrameTelemetry | null
+  valid: boolean
+}
+
+/**
+ * Strip the 12-byte host-encode / input-ack trailer from a `video-bytes`
+ * frame payload when `FLAG_TELEMETRY_TRAILER` is set and magic matches
+ * `0x4D485431`. Never strips bytes when the flag is absent or magic fails.
+ */
+export function stripTelemetryTrailer(
+  flags: number,
+  payload: Uint8Array,
+): StripTelemetryResult {
+  if ((flags & FLAG_TELEMETRY_TRAILER) === 0) {
+    return { videoPayload: payload, telemetry: null, valid: true }
+  }
+  if (payload.byteLength < TELEMETRY_TRAILER_BYTES) {
+    return { videoPayload: payload, telemetry: null, valid: false }
+  }
+  const off = payload.byteLength - TELEMETRY_TRAILER_BYTES
+  const view = new DataView(payload.buffer, payload.byteOffset + off, TELEMETRY_TRAILER_BYTES)
+  const hostEncodeUs = view.getUint32(0, true)
+  const lastInputSeq = view.getUint32(4, true)
+  const magic = view.getUint32(8, true)
+  if (magic !== TELEMETRY_TRAILER_MAGIC) {
+    return { videoPayload: payload, telemetry: null, valid: false }
+  }
+  return {
+    videoPayload: payload.subarray(0, off),
+    telemetry: { hostEncodeUs, lastInputSeq },
+    valid: true,
+  }
+}
+

@@ -101,6 +101,8 @@ async fn make_source(path: &Path, frames: u16) {
             monitor: 0,
             damage: Damage::Unknown,
             source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
         });
         let packets = enc.encode(f).await.unwrap();
         let key = packets.iter().any(|p| p.is_keyframe);
@@ -674,6 +676,8 @@ mod sound {
                 monitor: 0,
                 damage: Damage::Unknown,
                 source: None,
+                move_rects: Vec::new(),
+                gpu_surface: None,
             });
             let packets = enc.encode(f).await.unwrap();
             let key = packets.iter().any(|p| p.is_keyframe);

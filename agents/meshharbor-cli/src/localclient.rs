@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, anyhow, bail};
 use tunnel_core::localapi::{
     self, ConnectionType, DaemonMode, DeviceRowLite, FlowInfo, FlowKind, NodeStatus, PeerInfo,
-    RouteInfo, RouteState, TierWhy,
+    RouteInfo, RouteState, ServiceView, TierWhy, WhyCheckState, WhyDiagReport, WhyMode,
 };
 
 use crate::names::{self, NamedPeer, Need, Resolution};
@@ -669,10 +669,24 @@ fn upstream_message(e: &localapi::DirectoryError) -> String {
 /// carries only `peer=<node id>`, so an earlier search by overlay IP returned
 /// nothing and produced a confident WRONG answer. This command exists so that
 /// question costs one command on either end.
-pub async fn why(peer: &str, json: bool) -> Result<()> {
+pub async fn why(target: &str, mode: Option<WhyMode>, json: bool) -> Result<()> {
     let mut client = localapi::connect().await.map_err(daemon_err)?;
+    if let Some(diag_mode) = mode {
+        let report = client
+            .why_diag(target, diag_mode)
+            .await
+            .map_err(daemon_err)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", format_why_diag(&report));
+            print_other_daemon_hint().await;
+        }
+        return Ok(());
+    }
+
     let peers = client.peers().await.map_err(daemon_err)?;
-    let needle = peer.to_ascii_lowercase();
+    let needle = target.to_ascii_lowercase();
     // Match on name, overlay IP or node id, and accept a unique prefix of the
     // name — an operator reads the name out of `peers` and should not have to
     // retype `macbook-1-local-daemon` exactly.
@@ -680,16 +694,59 @@ pub async fn why(peer: &str, json: bool) -> Result<()> {
         .iter()
         .filter(|p| {
             p.node_id.eq_ignore_ascii_case(&needle)
-                || p.overlay_ip.as_deref() == Some(peer)
-                || p.overlay_ip6.as_deref() == Some(peer)
+                || p.overlay_ip.as_deref() == Some(target)
+                || p.overlay_ip6.as_deref() == Some(target)
                 || p.name.to_ascii_lowercase().contains(&needle)
         })
         .collect();
-    let p = match matches.as_slice() {
-        [one] => *one,
+
+    let services = client
+        .service_list()
+        .await
+        .map(|l| l.services)
+        .unwrap_or_default();
+    let matched_service = find_matching_why_service(&services, target);
+
+    match matches.as_slice() {
+        [one] => {
+            if json {
+                // Preserve exact legacy PeerInfo JSON schema for bare `mh why <peer> --json`
+                // even when a published service shares the same name.
+                println!("{}", serialize_bare_why_peer_json(*one)?);
+                return Ok(());
+            }
+            print_why(one);
+            if let Some(svc) = matched_service {
+                println!();
+                print!("{}", format_why_service_enrichment(&svc));
+            }
+            print_other_daemon_hint().await;
+            Ok(())
+        }
         [] => {
+            if let Some(svc) = matched_service {
+                match client.why_diag(target, WhyMode::Auto).await {
+                    Ok(report) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&report)?);
+                        } else {
+                            print!("{}", format_why_diag(&report));
+                            print_other_daemon_hint().await;
+                        }
+                    }
+                    Err(_) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&svc)?);
+                        } else {
+                            print!("{}", format_why_service_enrichment(&svc));
+                            print_other_daemon_hint().await;
+                        }
+                    }
+                }
+                return Ok(());
+            }
             anyhow::bail!(
-                "no peer matches {peer:?} — `mh peers` lists them by name, overlay IP and node id"
+                "no peer or service matches {target:?} — `mh peers` lists peers and `mh service ls` lists published services"
             )
         }
         many => {
@@ -708,19 +765,124 @@ pub async fn why(peer: &str, json: bool) -> Result<()> {
                 })
                 .collect();
             anyhow::bail!(
-                "{peer:?} matches {} peers — pass one of: {}",
+                "{target:?} matches {} peers — pass one of: {}",
                 many.len(),
                 rows.join(" | ")
             )
         }
-    };
-    if json {
-        println!("{}", serde_json::to_string_pretty(p)?);
-        return Ok(());
     }
-    print_why(p);
-    print_other_daemon_hint().await;
-    Ok(())
+}
+
+fn serialize_bare_why_peer_json(peer: &PeerInfo) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(peer)
+}
+
+fn find_matching_why_service(services: &[ServiceView], target: &str) -> Option<ServiceView> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    services
+        .iter()
+        .find(|s| {
+            s.name.eq_ignore_ascii_case(&low)
+                || s.fqdn.eq_ignore_ascii_case(&low)
+                || s.vip_v4 == trimmed
+                || s.vip_v6.as_deref() == Some(trimmed)
+                || s.service_id.eq_ignore_ascii_case(&low)
+        })
+        .cloned()
+}
+
+pub(crate) fn format_why_service_enrichment(svc: &ServiceView) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let state = if svc.healthy && svc.gateway_count > 0 {
+        "healthy"
+    } else if svc.gateway_count == 0 {
+        "no gateways"
+    } else {
+        "unhealthy"
+    };
+    let _ = writeln!(out, "service   {} ({state}, rev {})", svc.name, svc.revision);
+    let _ = writeln!(out, "  fqdn    {}:{}", svc.fqdn, svc.listen_port);
+    let _ = writeln!(
+        out,
+        "  vip     {} ({}/{})",
+        svc.vip_v4, svc.listen_port, svc.proto
+    );
+    let gw_note = if svc.is_local_gateway {
+        format!("{} (this host is a gateway)", svc.gateway_count)
+    } else {
+        svc.gateway_count.to_string()
+    };
+    let _ = writeln!(out, "  gw      {gw_note}");
+    out
+}
+
+pub(crate) fn format_why_diag(r: &WhyDiagReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let glyph = match r.status.as_str() {
+        "ok" => '✓',
+        "degraded" => '◐',
+        _ => '✗',
+    };
+    let mode_label = match r.mode {
+        WhyMode::Auto => "auto",
+        WhyMode::Ssh => "ssh",
+        WhyMode::Cp => "cp",
+        WhyMode::Service => "service",
+        WhyMode::Rc => "rc",
+    };
+    let _ = writeln!(
+        out,
+        "{glyph} why {} [{mode_label}] — {}",
+        r.target,
+        r.status.to_ascii_uppercase()
+    );
+    let _ = writeln!(
+        out,
+        "  device    {} ({}, identity={}, connected={})",
+        r.device_name, r.node_id, r.identity_kind, r.connected
+    );
+    if r.overlay_ip.is_some() || r.overlay_socks5_port.is_some() {
+        let ip = r.overlay_ip.as_deref().unwrap_or(DASH);
+        let socks = r
+            .overlay_socks5_port
+            .map(|p| format!("127.0.0.1:{p}"))
+            .unwrap_or_else(|| "none (TUN)".into());
+        let _ = writeln!(
+            out,
+            "  overlay   {ip} (mode={}, socks5={socks})",
+            r.overlay_mode.as_deref().unwrap_or(DASH)
+        );
+    }
+    let _ = writeln!(out);
+    for c in &r.checks {
+        let tag = match c.state {
+            WhyCheckState::Pass => "PASS",
+            WhyCheckState::Warn => "WARN",
+            WhyCheckState::Fail => "FAIL",
+            WhyCheckState::Skip => "SKIP",
+        };
+        let _ = writeln!(out, "  [{tag}] {:<18} {}", c.label, c.summary);
+        if let Some(ref detail) = c.detail {
+            let _ = writeln!(out, "         {detail}");
+        }
+    }
+    if let Some(ref reason) = r.blocking_reason {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  blocking  {reason}");
+    }
+    if !r.hints.is_empty() {
+        let _ = writeln!(out, "  next:");
+        for h in &r.hints {
+            let _ = writeln!(out, "    - {h}");
+        }
+    }
+    out
 }
 
 fn print_why(p: &PeerInfo) {
@@ -4948,5 +5110,126 @@ mod display_name_tests {
         invited_only.node_id = "682300000000000000000002".into();
         invited_only.personal_enrolled = Some(false);
         assert!(!is_standby_status(&invited_only));
+    }
+
+    #[test]
+    fn why_diag_checklist_and_service_enrichment_render_cleanly() {
+        let svc = ServiceView {
+            service_id: "svc-1".into(),
+            name: "pg".into(),
+            fqdn: "pg.svc.acme.meshharbor.net".into(),
+            vip_v4: "100.127.0.1".into(),
+            vip_v6: None,
+            listen_port: 5432,
+            proto: "tcp".into(),
+            healthy: true,
+            gateway_count: 1,
+            is_local_gateway: true,
+            revision: 2,
+        };
+        let enriched = format_why_service_enrichment(&svc);
+        assert!(enriched.contains("pg (healthy, rev 2)"), "{enriched}");
+        assert!(
+            enriched.contains("pg.svc.acme.meshharbor.net:5432"),
+            "{enriched}"
+        );
+        assert!(enriched.contains("100.127.0.1 (5432/tcp)"), "{enriched}");
+        assert!(enriched.contains("this host is a gateway"), "{enriched}");
+
+        assert_eq!(
+            find_matching_why_service(&[svc.clone()], "pg.svc.acme.meshharbor.net.").as_ref(),
+            Some(&svc)
+        );
+        assert_eq!(
+            find_matching_why_service(&[svc.clone()], "100.127.0.1").as_ref(),
+            Some(&svc)
+        );
+
+        let report = WhyDiagReport {
+            target: "pg".into(),
+            mode: WhyMode::Service,
+            status: "blocked".into(),
+            identity_kind: "guest_temporary".into(),
+            node_id: "n-guest".into(),
+            device_name: "guest-laptop".into(),
+            connected: true,
+            overlay_ip: Some("100.64.9.10".into()),
+            overlay_mode: Some("netstack".into()),
+            overlay_socks5_port: Some(1089),
+            is_temporary_guest: true,
+            target_kind: "unresolved".into(),
+            resolved_name: None,
+            resolved_ip: None,
+            resolved_fqdn: None,
+            dns_summary: Some("MagicDNS off; netstack SOCKS5 127.0.0.1:1089".into()),
+            policy_summary: Some("guest isolation blocks org Service VIPs".into()),
+            transport_summary: Some("Target unresolved — no transport path selected".into()),
+            checks: vec![
+                tunnel_core::localapi::WhyDiagCheck {
+                    area: "identity".into(),
+                    label: "Device Identity".into(),
+                    state: WhyCheckState::Fail,
+                    summary: "Temporary guest device (`guest_temporary`)".into(),
+                    detail: None,
+                },
+                tunnel_core::localapi::WhyDiagCheck {
+                    area: "policy".into(),
+                    label: "Access Policy".into(),
+                    state: WhyCheckState::Fail,
+                    summary: "guest isolation blocks org Service VIPs".into(),
+                    detail: None,
+                },
+            ],
+            blocking_reason: Some("Device Identity: Temporary guest device".into()),
+            hints: vec!["Enroll as a permanent device (`meshharbord enroll`).".into()],
+            matched_service: None,
+            peer_connection: None,
+            peer_rtt_ms: None,
+            peer_relay_kind: None,
+            peer_relay_server: None,
+        };
+        let rendered = format_why_diag(&report);
+        assert!(rendered.contains("✗ why pg [service] — BLOCKED"), "{rendered}");
+        assert!(rendered.contains("identity=guest_temporary"), "{rendered}");
+        assert!(rendered.contains("socks5=127.0.0.1:1089"), "{rendered}");
+        assert!(rendered.contains("[FAIL] Device Identity"), "{rendered}");
+        assert!(rendered.contains("blocking  Device Identity"), "{rendered}");
+        assert!(rendered.contains("meshharbord enroll"), "{rendered}");
+    }
+
+    #[test]
+    fn bare_why_json_preserves_legacy_peer_schema_even_with_same_named_service() {
+        let peer = PeerInfo {
+            node_id: "n-pg".into(),
+            name: "pg".into(),
+            org: String::new(),
+            overlay_ip: Some("100.64.0.9".into()),
+            overlay_ip6: None,
+            online: true,
+            connection: ConnectionType::Direct,
+            upgrading: false,
+            stalled: false,
+            relay_kind: None,
+            relay_transport: None,
+            relay_server: None,
+            rtt_ms: Some(4),
+            last_seen_ms: None,
+            agent_id: None,
+            relay_local: None,
+            relay_dst: None,
+            debug: None,
+            why: None,
+            probes: Vec::new(),
+        };
+        let raw = serialize_bare_why_peer_json(&peer).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["node_id"], "n-pg");
+        assert_eq!(val["name"], "pg");
+        assert_eq!(val["overlay_ip"], "100.64.0.9");
+        assert!(val.get("peer").is_none(), "must not wrap under 'peer': {raw}");
+        assert!(
+            val.get("service").is_none(),
+            "must not inject 'service' into legacy bare peer JSON: {raw}"
+        );
     }
 }

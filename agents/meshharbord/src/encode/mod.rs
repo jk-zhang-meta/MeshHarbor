@@ -1272,6 +1272,444 @@ impl VideoEncoder for NoopEncoder {
     }
 }
 
+// ── Damage-driven ROI & Cyclic Intra-Refresh ──────────────────────────────────
+
+/// Maximum number of `AVRegionOfInterest` boxes attached to a single frame.
+/// Keeps driver overhead bounded while leaving 1 slot for the background box.
+pub const ROI_MAX_RECTS: usize = 32;
+/// Foreground (damaged UI / text) QP delta numerator over `ROI_QP_DENOMINATOR` (`-6/51`).
+pub const ROI_FOREGROUND_QP_DELTA: i32 = -6;
+/// Background (unchanged desktop) QP delta numerator over `ROI_QP_DENOMINATOR` (`+6/51`).
+pub const ROI_BACKGROUND_QP_DELTA: i32 = 6;
+/// Standard FFmpeg `AVRational` denominator for ROI quantization offsets.
+pub const ROI_QP_DENOMINATOR: i32 = 51;
+/// Adjacent rects within this Manhattan gap (px) are merged eagerly before area trimming.
+const ROI_MERGE_GAP_PX: u32 = 16;
+/// Full-frame motion threshold (`>= 75%` union damage area): skip ROI side data.
+const ROI_FULL_FRAME_COVERAGE_NUM: u64 = 3;
+const ROI_FULL_FRAME_COVERAGE_DEN: u64 = 4;
+
+/// Backend-agnostic ROI box ready for `AV_FRAME_DATA_REGIONS_OF_INTEREST`.
+///
+/// Ordered foreground-first (`qoffset_num = -6`) and background-last (`qoffset_num = +6`)
+/// because FFmpeg (`nvenc`, `libx264`, `libx265`, `qsv`, `vaapi`) resolves overlapping
+/// entries with first-entry precedence (reverse-iteration overwrite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoiRegionSpec {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub qoffset_num: i32,
+    pub qoffset_den: i32,
+}
+
+#[inline]
+fn dirty_box_area(b: (u32, u32, u32, u32)) -> u64 {
+    (b.2 - b.0) as u64 * (b.3 - b.1) as u64
+}
+
+#[inline]
+fn dirty_box_union(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+#[inline]
+fn boxes_within_gap(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32), gap: u32) -> bool {
+    a.0 <= b.2.saturating_add(gap)
+        && b.0 <= a.2.saturating_add(gap)
+        && a.1 <= b.3.saturating_add(gap)
+        && b.1 <= a.3.saturating_add(gap)
+}
+
+/// Exact union area of axis-aligned `(x0, y0, x1, y1)` boxes via x-sweep.
+fn rect_union_area(boxes: &[(u32, u32, u32, u32)]) -> u64 {
+    if boxes.is_empty() {
+        return 0;
+    }
+    let mut xs: Vec<u32> = Vec::with_capacity(boxes.len() * 2);
+    for &(x0, _, x1, _) in boxes {
+        xs.push(x0);
+        xs.push(x1);
+    }
+    xs.sort_unstable();
+    xs.dedup();
+
+    let mut y_spans: Vec<(u32, u32)> = Vec::with_capacity(boxes.len());
+    let mut area: u64 = 0;
+    for pair in xs.windows(2) {
+        let (x_start, x_end) = (pair[0], pair[1]);
+        if x_start == x_end {
+            continue;
+        }
+        y_spans.clear();
+        for &(bx0, by0, bx1, by1) in boxes {
+            if bx0 <= x_start && bx1 >= x_end {
+                y_spans.push((by0, by1));
+            }
+        }
+        if y_spans.is_empty() {
+            continue;
+        }
+        y_spans.sort_unstable();
+        let mut covered_y: u64 = 0;
+        let mut cur_y0 = y_spans[0].0;
+        let mut cur_y1 = y_spans[0].1;
+        for &(y0, y1) in &y_spans[1..] {
+            if y0 <= cur_y1 {
+                cur_y1 = cur_y1.max(y1);
+            } else {
+                covered_y += (cur_y1 - cur_y0) as u64;
+                cur_y0 = y0;
+                cur_y1 = y1;
+            }
+        }
+        covered_y += (cur_y1 - cur_y0) as u64;
+        area += (x_end - x_start) as u64 * covered_y;
+    }
+    area
+}
+
+/// Coalesce dirty rectangles into bounded foreground/background `RoiRegionSpec` entries.
+///
+/// Returns an empty `Vec` on empty damage, degenerate dimensions, or full-frame motion
+/// (`>= 75%` damaged union area) so full-frame repaints/scrolls pay zero ROI overhead.
+pub fn coalesce_roi_rects(rects: &[DirtyRect], frame_dims: (u32, u32)) -> Vec<RoiRegionSpec> {
+    let (frame_w, frame_h) = frame_dims;
+    if rects.is_empty() || frame_w == 0 || frame_h == 0 {
+        return Vec::new();
+    }
+    let frame_area = frame_w as u64 * frame_h as u64;
+
+    // Step 1: clip all boxes to frame bounds and drop empty rects.
+    let mut boxes: Vec<(u32, u32, u32, u32)> = rects
+        .iter()
+        .filter_map(|r| {
+            let x0 = r.x.min(frame_w);
+            let y0 = r.y.min(frame_h);
+            let x1 = r.x.saturating_add(r.w).min(frame_w);
+            let y1 = r.y.saturating_add(r.h).min(frame_h);
+            (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+        })
+        .collect();
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+
+    // Check full-frame threshold eagerly on fast single-rect or sweep union.
+    let initial_covered = if boxes.len() <= 256 {
+        rect_union_area(&boxes)
+    } else {
+        boxes.iter().map(|b| dirty_box_area(*b)).sum::<u64>()
+    };
+    if initial_covered.saturating_mul(ROI_FULL_FRAME_COVERAGE_DEN)
+        >= frame_area.saturating_mul(ROI_FULL_FRAME_COVERAGE_NUM)
+    {
+        return Vec::new();
+    }
+
+    // Bound degenerate huge input slices before O(N^2) pairwise coalescing.
+    if boxes.len() > 256 {
+        let tile_w = (frame_w / 8).max(1);
+        let tile_h = (frame_h / 8).max(1);
+        let mut buckets: std::collections::BTreeMap<(u32, u32), (u32, u32, u32, u32)> =
+            std::collections::BTreeMap::new();
+        for b in boxes {
+            let key = (b.0 / tile_w, b.1 / tile_h);
+            buckets
+                .entry(key)
+                .and_modify(|acc| *acc = dirty_box_union(*acc, b))
+                .or_insert(b);
+        }
+        boxes = buckets.into_values().collect();
+    }
+
+    // Step 2: merge overlapping or nearby (<= 16px) rects cleanly.
+    let mut merged: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        let mut cur = b;
+        loop {
+            let Some(idx) = merged
+                .iter()
+                .position(|other| boxes_within_gap(cur, *other, ROI_MERGE_GAP_PX))
+            else {
+                break;
+            };
+            cur = dirty_box_union(cur, merged.swap_remove(idx));
+        }
+        merged.push(cur);
+    }
+
+    // Step 3: reserve 1 slot for the full-frame background ROI so total <= ROI_MAX_RECTS.
+    let max_fg = ROI_MAX_RECTS.saturating_sub(1).max(1);
+    while merged.len() > max_fg {
+        let mut best_pair = (0usize, 1usize);
+        let mut best_cost = u64::MAX;
+        let mut best_union_area = u64::MAX;
+        for i in 0..merged.len() {
+            let area_i = dirty_box_area(merged[i]);
+            for j in (i + 1)..merged.len() {
+                let u = dirty_box_union(merged[i], merged[j]);
+                let u_area = dirty_box_area(u);
+                let waste = u_area.saturating_sub(area_i.saturating_add(dirty_box_area(merged[j])));
+                if waste < best_cost || (waste == best_cost && u_area < best_union_area) {
+                    best_cost = waste;
+                    best_union_area = u_area;
+                    best_pair = (i, j);
+                }
+            }
+        }
+        let (i, j) = best_pair;
+        let b = merged.swap_remove(j);
+        merged[i] = dirty_box_union(merged[i], b);
+    }
+
+    // If coalesced regions now swallow >= 75% of the frame, drop ROI overhead.
+    if rect_union_area(&merged).saturating_mul(ROI_FULL_FRAME_COVERAGE_DEN)
+        >= frame_area.saturating_mul(ROI_FULL_FRAME_COVERAGE_NUM)
+    {
+        return Vec::new();
+    }
+
+    // Largest/highest-impact foreground boxes first, full-frame background LAST.
+    merged.sort_by(|a, b| dirty_box_area(*b).cmp(&dirty_box_area(*a)));
+    let mut specs = Vec::with_capacity(merged.len() + 1);
+    for (x0, y0, x1, y1) in merged {
+        specs.push(RoiRegionSpec {
+            left: x0 as i32,
+            top: y0 as i32,
+            right: x1 as i32,
+            bottom: y1 as i32,
+            qoffset_num: ROI_FOREGROUND_QP_DELTA,
+            qoffset_den: ROI_QP_DENOMINATOR,
+        });
+    }
+    specs.push(RoiRegionSpec {
+        left: 0,
+        top: 0,
+        right: frame_w as i32,
+        bottom: frame_h as i32,
+        qoffset_num: ROI_BACKGROUND_QP_DELTA,
+        qoffset_den: ROI_QP_DENOMINATOR,
+    });
+    specs
+}
+
+/// Whether an encoder name consumes `AV_FRAME_DATA_REGIONS_OF_INTEREST` side data.
+pub fn encoder_supports_roi(name: &str) -> bool {
+    name.contains("nvenc")
+        || name.contains("qsv")
+        || name.contains("amf")
+        || name.ends_with("_vaapi")
+        || name == "libx264"
+        || name == "libx265"
+}
+
+/// Default cyclic intra-refresh period (in frames) for low-latency streams.
+pub const DEFAULT_INTRA_REFRESH_PERIOD: u32 = 30;
+
+/// Cyclic slice intra-refresh AVOptions per FFmpeg encoder when low-latency mode is active.
+///
+/// Returned separately so `build_encoder` tries `base + lowlat + intra_refresh` first and
+/// cleanly falls back to `base + lowlat` on drivers/builds without a given private key,
+/// guaranteeing load-bearing low-latency knobs (`delay=0`, `async_depth=1`, `usage=ultralowlatency`)
+/// are never lost.
+pub fn cyclic_intra_refresh_options(
+    name: &str,
+    width: u32,
+    period_frames: u32,
+) -> Vec<(String, String)> {
+    // Only H.264 / HEVC codecs carry cyclic slice intra-refresh in this form.
+    let is_h26x =
+        name.starts_with("h264") || name.starts_with("hevc") || name == "libx264" || name == "libx265";
+    if !is_h26x {
+        return Vec::new();
+    }
+    let period = period_frames.clamp(8, 120);
+    if name.contains("nvenc") {
+        vec![
+            ("intra-refresh".into(), "1".into()),
+            ("intra_refresh_period".into(), period.to_string()),
+        ]
+    } else if name.contains("qsv") {
+        let mb_cols = width.div_ceil(16).max(8);
+        vec![
+            ("int_ref_type".into(), "vertical".into()),
+            (
+                "int_ref_cycle_size".into(),
+                period.min(mb_cols).to_string(),
+            ),
+        ]
+    } else if name.contains("amf") {
+        let mb_count = width.div_ceil(16).max(16);
+        vec![
+            ("intra-refresh".into(), "1".into()),
+            ("intra_refresh_mb".into(), mb_count.to_string()),
+        ]
+    } else if name == "libx264" {
+        vec![("intra-refresh".into(), "1".into())]
+    } else if name == "libx265" {
+        vec![("x265-params".into(), "intra-refresh=1".into())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Outcome of a packet-loss / reference invalidation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    /// Emit bounded P-frame intra-refresh wave (or NVENC LTR recovery) without an IDR spike.
+    NonIdrWave {
+        frames: u32,
+        force_intra_slice: bool,
+    },
+    /// Already inside cooldown / active refresh wave for this loss episode.
+    AlreadyRecovering,
+    /// Loss burst threshold reached or non-IDR recovery unsupported: force full IDR keyframe.
+    FullIdr,
+}
+
+/// Coordinates non-IDR loss recovery (intra-refresh wave / NVENC LTR) vs consecutive burst-IDR fallback.
+#[derive(Debug, Clone)]
+pub struct IntraRefreshController {
+    supports_non_idr: bool,
+    ltr_capable: bool,
+    wave_frames: u32,
+    cooldown: std::time::Duration,
+    burst_window: std::time::Duration,
+    burst_threshold: u32,
+    wave_remaining: u32,
+    consecutive_losses: u32,
+    last_invalidation_at: Option<std::time::Instant>,
+    last_lost_seq: Option<u64>,
+    pub non_idr_recoveries: u64,
+    pub idr_fallbacks: u64,
+}
+
+impl IntraRefreshController {
+    pub fn for_encoder(name: &str, low_latency: bool) -> Self {
+        let is_h26x = name.starts_with("h264")
+            || name.starts_with("hevc")
+            || name == "libx264"
+            || name == "libx265";
+        let supports_non_idr = low_latency
+            && is_h26x
+            && (name.contains("nvenc")
+                || name.contains("qsv")
+                || name.contains("amf")
+                || name == "libx264"
+                || name == "libx265");
+        let ltr_capable = low_latency && is_h26x && name.contains("nvenc");
+        Self {
+            supports_non_idr,
+            ltr_capable,
+            wave_frames: 8,
+            cooldown: std::time::Duration::from_millis(800),
+            burst_window: std::time::Duration::from_millis(2_500),
+            burst_threshold: 3,
+            wave_remaining: 0,
+            consecutive_losses: 0,
+            last_invalidation_at: None,
+            last_lost_seq: None,
+            non_idr_recoveries: 0,
+            idr_fallbacks: 0,
+        }
+    }
+
+    pub fn supports_non_idr(&self) -> bool {
+        self.supports_non_idr
+    }
+
+    pub fn ltr_capable(&self) -> bool {
+        self.ltr_capable
+    }
+
+    pub fn wave_remaining(&self) -> u32 {
+        self.wave_remaining
+    }
+
+    /// Disable non-IDR recovery when cyclic intra-refresh / LTR failed to activate at encoder open.
+    pub fn disable_non_idr(&mut self) {
+        self.supports_non_idr = false;
+        self.ltr_capable = false;
+        self.wave_remaining = 0;
+    }
+
+    /// Record loss at `lost_frame_seq` and decide whether to run non-IDR wave recovery or burst IDR.
+    pub fn on_reference_invalidation(
+        &mut self,
+        lost_frame_seq: u64,
+        now: std::time::Instant,
+    ) -> RecoveryAction {
+        if !self.supports_non_idr || lost_frame_seq == 0 {
+            self.wave_remaining = 0;
+            self.consecutive_losses = 0;
+            self.last_invalidation_at = Some(now);
+            self.last_lost_seq = (lost_frame_seq != 0).then_some(lost_frame_seq);
+            self.idr_fallbacks += 1;
+            return RecoveryAction::FullIdr;
+        }
+
+        // Ignore duplicate invalidations for the same lost frame sequence inside cooldown.
+        if self.last_lost_seq == Some(lost_frame_seq)
+            && let Some(prev) = self.last_invalidation_at
+            && now.saturating_duration_since(prev) < self.cooldown
+        {
+            return RecoveryAction::AlreadyRecovering;
+        }
+
+        let in_burst_window = self
+            .last_invalidation_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= self.burst_window);
+        if in_burst_window {
+            self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+        } else {
+            self.consecutive_losses = 1;
+        }
+        let in_cooldown = self
+            .last_invalidation_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < self.cooldown);
+        self.last_invalidation_at = Some(now);
+        self.last_lost_seq = Some(lost_frame_seq);
+
+        if self.consecutive_losses >= self.burst_threshold {
+            self.wave_remaining = 0;
+            self.consecutive_losses = 0;
+            self.idr_fallbacks += 1;
+            return RecoveryAction::FullIdr;
+        }
+
+        if self.wave_remaining > 0 || in_cooldown {
+            return RecoveryAction::AlreadyRecovering;
+        }
+
+        self.wave_remaining = self.wave_frames;
+        self.non_idr_recoveries += 1;
+        RecoveryAction::NonIdrWave {
+            frames: self.wave_frames,
+            force_intra_slice: !self.ltr_capable || self.consecutive_losses > 1,
+        }
+    }
+
+    /// Advance recovery state after one frame has been submitted/encoded.
+    pub fn on_frame_encoded(&mut self, was_keyframe: bool) {
+        if was_keyframe {
+            self.wave_remaining = 0;
+            self.consecutive_losses = 0;
+        } else {
+            self.wave_remaining = self.wave_remaining.saturating_sub(1);
+        }
+    }
+
+    /// Reset internal recovery counters on encoder rebuild / adoption.
+    pub fn reset(&mut self) {
+        self.wave_remaining = 0;
+        self.consecutive_losses = 0;
+        self.last_invalidation_at = None;
+        self.last_lost_seq = None;
+    }
+}
+
 /// Operator preference for encoder selection. Defaults to `Auto` which
 /// picks the fastest working backend: MF on Windows when available, else
 /// openh264, else Noop. `Hardware` forces HW first and falls back to SW;
@@ -2408,6 +2846,142 @@ mod tests {
         assert_eq!(hevc_enc.name(), "noop");
 
         caps::clear_hw_probe_failed_for_run();
+    }
+
+    #[test]
+    fn roi_coalescing_caps_at_32_orders_fg_before_bg_and_skips_full_frame() {
+        // Empty input -> no-op.
+        assert!(coalesce_roi_rects(&[], (1920, 1080)).is_empty());
+
+        // 48 disjoint small boxes must coalesce to <= 31 FG + 1 BG <= 32 total.
+        let mut rects = Vec::new();
+        for row in 0..6u32 {
+            for col in 0..8u32 {
+                rects.push(DirtyRect {
+                    x: col * 200 + 20,
+                    y: row * 150 + 20,
+                    w: 24,
+                    h: 24,
+                });
+            }
+        }
+        let specs = coalesce_roi_rects(&rects, (1920, 1080));
+        assert!(!specs.is_empty());
+        assert!(
+            specs.len() <= ROI_MAX_RECTS,
+            "ROI count {} exceeded limit {ROI_MAX_RECTS}",
+            specs.len()
+        );
+        // Foreground -6/51 entries FIRST, full-frame +6/51 background LAST.
+        for fg in &specs[..specs.len() - 1] {
+            assert_eq!(fg.qoffset_num, -6);
+            assert_eq!(fg.qoffset_den, 51);
+        }
+        let bg = specs.last().expect("background roi");
+        assert_eq!((bg.left, bg.top, bg.right, bg.bottom), (0, 0, 1920, 1080));
+        assert_eq!(bg.qoffset_num, 6);
+        assert_eq!(bg.qoffset_den, 51);
+
+        // Full-frame damage (>= 75%) -> zero-overhead no-op.
+        let full = vec![DirtyRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 900, // 83.3% > 75%
+        }];
+        assert!(
+            coalesce_roi_rects(&full, (1920, 1080)).is_empty(),
+            "full-frame damage should skip ROI"
+        );
+    }
+
+    #[test]
+    fn cyclic_intra_refresh_options_cover_low_latency_encoders() {
+        let nv = cyclic_intra_refresh_options("h264_nvenc", 1920, 30);
+        assert!(nv.iter().any(|(k, v)| k == "intra-refresh" && v == "1"));
+        assert!(nv.iter().any(|(k, v)| k == "intra_refresh_period" && v == "30"));
+
+        let qsv = cyclic_intra_refresh_options("hevc_qsv", 1920, 30);
+        assert!(qsv.iter().any(|(k, v)| k == "int_ref_type" && v == "vertical"));
+        assert!(qsv.iter().any(|(k, _)| k == "int_ref_cycle_size"));
+
+        let amf = cyclic_intra_refresh_options("h264_amf", 1920, 30);
+        assert!(amf.iter().any(|(k, _)| k == "intra_refresh_mb"));
+
+        let x264 = cyclic_intra_refresh_options("libx264", 1920, 30);
+        assert!(x264.iter().any(|(k, v)| k == "intra-refresh" && v == "1"));
+
+        let x265 = cyclic_intra_refresh_options("libx265", 1920, 30);
+        assert!(x265.iter().any(|(k, v)| k == "x265-params" && v.contains("intra-refresh=1")));
+
+        assert!(cyclic_intra_refresh_options("vp9_qsv", 1920, 30).is_empty());
+    }
+
+    #[test]
+    fn intra_refresh_controller_uses_non_idr_cooldown_before_burst_idr() {
+        let mut ctrl = IntraRefreshController::for_encoder("hevc_nvenc", true);
+        let t0 = std::time::Instant::now();
+
+        // Isolated loss triggers bounded NonIdrWave instead of 60-100KB IDR spike.
+        match ctrl.on_reference_invalidation(100, t0) {
+            RecoveryAction::NonIdrWave { frames, .. } => assert!(frames >= 4),
+            other => panic!("expected NonIdrWave, got {other:?}"),
+        }
+        assert_eq!(ctrl.non_idr_recoveries, 1);
+        assert_eq!(ctrl.idr_fallbacks, 0);
+
+        // Second loss while inside wave/cooldown does not restart IDR or wave prematurely.
+        assert_eq!(
+            ctrl.on_reference_invalidation(101, t0 + std::time::Duration::from_millis(200)),
+            RecoveryAction::AlreadyRecovering
+        );
+
+        // Third consecutive loss within burst window escalates cleanly to FullIdr.
+        assert_eq!(
+            ctrl.on_reference_invalidation(102, t0 + std::time::Duration::from_millis(500)),
+            RecoveryAction::FullIdr
+        );
+        assert_eq!(ctrl.idr_fallbacks, 1);
+        assert_eq!(ctrl.wave_remaining(), 0);
+
+        // VP9 falls back straight to FullIdr.
+        let mut vp9 = IntraRefreshController::for_encoder("vp9_qsv", true);
+        assert_eq!(vp9.on_reference_invalidation(1, t0), RecoveryAction::FullIdr);
+    }
+
+    #[test]
+    fn unknown_sequence_zero_and_inactive_intra_refresh_always_force_full_idr() {
+        let t0 = std::time::Instant::now();
+        let mut ctrl = IntraRefreshController::for_encoder("hevc_nvenc", true);
+
+        // Unknown sequence (0) must never enter non-IDR wave or cooldown suppression.
+        assert_eq!(ctrl.on_reference_invalidation(0, t0), RecoveryAction::FullIdr);
+        assert_eq!(
+            ctrl.on_reference_invalidation(0, t0 + std::time::Duration::from_millis(50)),
+            RecoveryAction::FullIdr
+        );
+        assert_eq!(ctrl.idr_fallbacks, 2);
+        assert_eq!(ctrl.non_idr_recoveries, 0);
+
+        // Driver fallback from cyclic intra-refresh tier disables non-IDR recovery too.
+        ctrl.disable_non_idr();
+        assert!(!ctrl.supports_non_idr());
+        assert_eq!(
+            ctrl.on_reference_invalidation(42, t0 + std::time::Duration::from_millis(100)),
+            RecoveryAction::FullIdr
+        );
+        assert_eq!(
+            ctrl.on_reference_invalidation(42, t0 + std::time::Duration::from_millis(150)),
+            RecoveryAction::FullIdr
+        );
+
+        // Non-intra-refresh encoders always produce FullIdr even for known sequences.
+        let mut av1 = IntraRefreshController::for_encoder("av1_qsv", true);
+        assert_eq!(av1.on_reference_invalidation(7, t0), RecoveryAction::FullIdr);
+        assert_eq!(
+            av1.on_reference_invalidation(7, t0 + std::time::Duration::from_millis(20)),
+            RecoveryAction::FullIdr
+        );
     }
 }
 // RETIRED-NAME-ANCHOR-END

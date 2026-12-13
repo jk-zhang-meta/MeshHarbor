@@ -19,6 +19,7 @@ pub mod overlay_block;
 pub mod overlay_network;
 pub mod overlay_node;
 pub mod overlay_policy;
+pub mod overlay_service;
 pub mod peer_relay_audit;
 pub mod privacy_activity;
 pub mod push_subscription;

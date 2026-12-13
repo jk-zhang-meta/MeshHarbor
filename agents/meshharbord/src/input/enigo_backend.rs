@@ -15,9 +15,9 @@
 //! [enigo]: https://docs.rs/enigo
 
 use anyhow::{Context, Result, anyhow};
-use enigo::{
-    Axis, Button as EnigoButton, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings,
-};
+#[cfg(any(not(target_os = "windows"), test))]
+use enigo::Axis;
+use enigo::{Button as EnigoButton, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 
@@ -84,10 +84,11 @@ impl EnigoInjector {
 }
 
 fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<Job>) {
+    let mut wheel = WheelAccumulator::new();
     while let Ok(job) = rx.recv() {
         match job {
             Job::Input(msg) => {
-                if let Err(e) = dispatch(&mut enigo, msg) {
+                if let Err(e) = dispatch_with_wheel(&mut enigo, msg, &mut wheel) {
                     tracing::debug!(%e, "input event dropped");
                 }
             }
@@ -131,13 +132,27 @@ pub(super) fn enigo_settings() -> Settings {
     feature = "enigo-input"
 ))]
 pub(super) fn dispatch_for_external(enigo: &mut Enigo, msg: InputMsg) -> Result<()> {
-    dispatch(enigo, msg)
+    use std::cell::RefCell;
+    thread_local! {
+        static EXTERNAL_WHEEL: RefCell<WheelAccumulator> = RefCell::new(WheelAccumulator::new());
+    }
+    EXTERNAL_WHEEL.with(|w| dispatch_with_wheel(enigo, msg, &mut w.borrow_mut()))
 }
 
-/// Generic over enigo's two traits only so a test can record which calls an
-/// event makes (`tests::a_release_never_moves_the_pointer`); production
-/// passes the one concrete `Enigo`.
-fn dispatch<E: Mouse + Keyboard>(enigo: &mut E, msg: InputMsg) -> Result<()> {
+/// Generic over enigo's two traits + [`WheelSink`] so unit tests can record
+/// calls while production uses smooth native Windows wheel injection where
+/// supported.
+#[cfg(test)]
+fn dispatch<E: Mouse + Keyboard + WheelSink>(enigo: &mut E, msg: InputMsg) -> Result<()> {
+    let mut wheel = WheelAccumulator::new();
+    dispatch_with_wheel(enigo, msg, &mut wheel)
+}
+
+fn dispatch_with_wheel<E: Mouse + Keyboard + WheelSink>(
+    enigo: &mut E,
+    msg: InputMsg,
+    wheel: &mut WheelAccumulator,
+) -> Result<()> {
     match msg {
         InputMsg::MouseMove { x, y, mon } => {
             // rc.227 — coarse layout sampling (every 32nd event) so a
@@ -203,17 +218,7 @@ fn dispatch<E: Mouse + Keyboard>(enigo: &mut E, msg: InputMsg) -> Result<()> {
                 .map_err(|e| anyhow!("button: {e}"))?;
         }
         InputMsg::MouseWheel { dx, dy, mode } => {
-            let (x_steps, y_steps) = wheel_to_steps(dx, dy, mode);
-            if y_steps != 0 {
-                enigo
-                    .scroll(y_steps, Axis::Vertical)
-                    .map_err(|e| anyhow!("scroll y: {e}"))?;
-            }
-            if x_steps != 0 {
-                enigo
-                    .scroll(x_steps, Axis::Horizontal)
-                    .map_err(|e| anyhow!("scroll x: {e}"))?;
-            }
+            enigo.inject_wheel(wheel, dx, dy, mode)?;
         }
         InputMsg::Key {
             code,
@@ -504,21 +509,225 @@ fn verify_cursor_position(expected_x: i32, expected_y: i32, op: &str) {
 #[cfg(not(target_os = "windows"))]
 fn verify_cursor_position(_expected_x: i32, _expected_y: i32, _op: &str) {}
 
-/// Convert a browser `WheelEvent` delta into enigo scroll "notches".
-/// Browsers emit pixels at 100+ per notch; enigo wants integer notches,
-/// so we accumulate fractional pixels and round.
-fn wheel_to_steps(dx: f32, dy: f32, mode: WheelMode) -> (i32, i32) {
-    let px_per_step = match mode {
+const WHEEL_IDLE_RESET: std::time::Duration = std::time::Duration::from_millis(300);
+const WHEEL_NOTCH_UNITS: f64 = 120.0;
+
+#[inline]
+fn trunc_with_eps(v: f64) -> i32 {
+    if v == 0.0 || !v.is_finite() {
+        0
+    } else {
+        (v + v.signum() * 1e-6).trunc() as i32
+    }
+}
+
+#[inline]
+fn wheel_mode_px_per_notch(mode: WheelMode) -> f64 {
+    match mode {
         WheelMode::Pixel => 100.0,
         WheelMode::Line => 1.0,
         WheelMode::Page => 1.0,
+    }
+}
+
+/// Per-axis fractional wheel residual accumulator.
+///
+/// Browsers and trackpads frequently emit sub-notch pixel deltas (e.g. 12 px or
+/// 40 px when 1 notch = 100 px). Accumulating residuals avoids dropping tiny
+/// scroll gestures while resetting cleanly on sign reversals or >300 ms idle gaps.
+#[derive(Debug, Default)]
+pub(crate) struct WheelAccumulator {
+    pub(crate) wheel_rem_x: f64,
+    pub(crate) wheel_rem_y: f64,
+    last_event: Option<std::time::Instant>,
+}
+
+impl WheelAccumulator {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub(crate) fn accumulate_notches(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        mode: WheelMode,
+        now: std::time::Instant,
+    ) -> (i32, i32) {
+        self.accumulate_scaled(dx, dy, mode, 1.0, now)
+    }
+
+    /// Accumulate into Win32 `WHEEL_DELTA` units (`120` per notch) so Windows
+    /// delivers smooth sub-notch precision (`MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn accumulate_highres_120(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        mode: WheelMode,
+        now: std::time::Instant,
+    ) -> (i32, i32) {
+        self.accumulate_scaled(dx, dy, mode, WHEEL_NOTCH_UNITS, now)
+    }
+
+    fn accumulate_scaled(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        mode: WheelMode,
+        units_per_notch: f64,
+        now: std::time::Instant,
+    ) -> (i32, i32) {
+        if self
+            .last_event
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= WHEEL_IDLE_RESET)
+        {
+            self.wheel_rem_x = 0.0;
+            self.wheel_rem_y = 0.0;
+        }
+        self.last_event = Some(now);
+
+        let denom = wheel_mode_px_per_notch(mode);
+        let nx = if dx.is_finite() {
+            f64::from(dx) / denom
+        } else {
+            0.0
+        };
+        let ny = if dy.is_finite() {
+            f64::from(dy) / denom
+        } else {
+            0.0
+        };
+
+        let out_x = Self::step_axis(&mut self.wheel_rem_x, nx, units_per_notch);
+        let out_y = Self::step_axis(&mut self.wheel_rem_y, ny, units_per_notch);
+        (out_x, out_y)
+    }
+
+    fn step_axis(rem_notches: &mut f64, delta_notches: f64, units_per_notch: f64) -> i32 {
+        if delta_notches == 0.0 {
+            return 0;
+        }
+        if (*rem_notches > 0.0 && delta_notches < 0.0)
+            || (*rem_notches < 0.0 && delta_notches > 0.0)
+        {
+            *rem_notches = 0.0;
+        }
+        let total_notches = *rem_notches + delta_notches;
+        let units = trunc_with_eps(total_notches * units_per_notch);
+        let consumed = f64::from(units) / units_per_notch;
+        let next_rem = total_notches - consumed;
+        *rem_notches = if next_rem.abs() < 1e-6 { 0.0 } else { next_rem };
+        units
+    }
+}
+
+trait WheelSink {
+    fn inject_wheel(
+        &mut self,
+        acc: &mut WheelAccumulator,
+        dx: f32,
+        dy: f32,
+        mode: WheelMode,
+    ) -> Result<()>;
+}
+
+impl WheelSink for Enigo {
+    #[cfg(target_os = "windows")]
+    fn inject_wheel(
+        &mut self,
+        acc: &mut WheelAccumulator,
+        dx: f32,
+        dy: f32,
+        mode: WheelMode,
+    ) -> Result<()> {
+        let (win_dx, win_dy) = acc.accumulate_highres_120(dx, dy, mode, std::time::Instant::now());
+        send_windows_smooth_wheel(win_dx, win_dy)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn inject_wheel(
+        &mut self,
+        acc: &mut WheelAccumulator,
+        dx: f32,
+        dy: f32,
+        mode: WheelMode,
+    ) -> Result<()> {
+        let (x_steps, y_steps) = acc.accumulate_notches(dx, dy, mode, std::time::Instant::now());
+        if y_steps != 0 {
+            self.scroll(y_steps, Axis::Vertical)
+                .map_err(|e| anyhow!("scroll y: {e}"))?;
+        }
+        if x_steps != 0 {
+            self.scroll(x_steps, Axis::Horizontal)
+                .map_err(|e| anyhow!("scroll x: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn send_windows_smooth_wheel(win_dx: i32, win_dy: i32) -> Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
     };
-    // Browsers use "positive Y == down". enigo's convention matches on
-    // every platform we target.
-    (
-        (dx / px_per_step).round() as i32,
-        (dy / px_per_step).round() as i32,
-    )
+
+    let mut inputs = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: 0,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }; 2];
+    let mut count = 0usize;
+
+    if win_dy != 0 {
+        // Browser positive Y scrolls down; Win32 MOUSEEVENTF_WHEEL positive
+        // rotates forward/up, so invert vertical sign (matching enigo::scroll).
+        inputs[count].Anonymous.mi = MOUSEINPUT {
+            dx: 0,
+            dy: 0,
+            mouseData: (-win_dy) as u32,
+            dwFlags: MOUSEEVENTF_WHEEL,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        count += 1;
+    }
+    if win_dx != 0 {
+        inputs[count].Anonymous.mi = MOUSEINPUT {
+            dx: 0,
+            dy: 0,
+            mouseData: win_dx as u32,
+            dwFlags: MOUSEEVENTF_HWHEEL,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        count += 1;
+    }
+    if count > 0 {
+        let sent = unsafe {
+            SendInput(
+                count as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent != count as u32 {
+            return Err(anyhow!(
+                "SendInput smooth wheel sent {sent}/{count}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Map a USB HID usage code (what the browser emits via the `Key*`
@@ -944,11 +1153,41 @@ mod tests {
     }
 
     #[test]
-    fn wheel_pixel_deltas_round_to_notches() {
-        assert_eq!(wheel_to_steps(0.0, 50.0, WheelMode::Pixel), (0, 1));
-        assert_eq!(wheel_to_steps(0.0, -150.0, WheelMode::Pixel), (0, -2));
-        assert_eq!(wheel_to_steps(100.0, 0.0, WheelMode::Pixel), (1, 0));
-        assert_eq!(wheel_to_steps(0.0, 30.0, WheelMode::Pixel), (0, 0)); // below threshold
+    fn wheel_pixel_deltas_accumulate_without_dropping_sub_notch() {
+        let mut acc = WheelAccumulator::new();
+        let t0 = std::time::Instant::now();
+        // 50 px carries 0.5 notch; a second 50 px completes 1 notch cleanly.
+        assert_eq!(acc.accumulate_notches(0.0, 50.0, WheelMode::Pixel, t0), (0, 0));
+        assert_eq!(
+            acc.accumulate_notches(0.0, 50.0, WheelMode::Pixel, t0 + std::time::Duration::from_millis(10)),
+            (0, 1)
+        );
+        // -150 px emits -1 and retains -0.5; next -50 px completes the second -1.
+        assert_eq!(
+            acc.accumulate_notches(0.0, -150.0, WheelMode::Pixel, t0 + std::time::Duration::from_millis(20)),
+            (0, -1)
+        );
+        assert_eq!(
+            acc.accumulate_notches(0.0, -50.0, WheelMode::Pixel, t0 + std::time::Duration::from_millis(30)),
+            (0, -1)
+        );
+        assert_eq!(
+            acc.accumulate_notches(100.0, 0.0, WheelMode::Pixel, t0 + std::time::Duration::from_millis(40)),
+            (1, 0)
+        );
+        // Repeating 30 px deltas accumulate instead of being lost to 0 forever.
+        let sum_y: i32 = (0..4)
+            .map(|i| {
+                acc.accumulate_notches(
+                    0.0,
+                    30.0,
+                    WheelMode::Pixel,
+                    t0 + std::time::Duration::from_millis(60 + i * 10),
+                )
+                .1
+            })
+            .sum();
+        assert_eq!(sum_y, 1);
     }
 
     #[test]
@@ -1155,6 +1394,114 @@ mod tests {
         let mut r = Recorder::default();
         dispatch(&mut r, InputMsg::MouseRel { dx: 37, dy: -12 }).unwrap();
         assert_eq!(r.calls, ["move 37,-12 Rel"]);
+    }
+
+    impl WheelSink for Recorder {
+        fn inject_wheel(
+            &mut self,
+            acc: &mut WheelAccumulator,
+            dx: f32,
+            dy: f32,
+            mode: WheelMode,
+        ) -> Result<()> {
+            let (x_steps, y_steps) =
+                acc.accumulate_notches(dx, dy, mode, std::time::Instant::now());
+            if y_steps != 0 {
+                self.scroll(y_steps, Axis::Vertical)
+                    .map_err(|e| anyhow!("scroll y: {e}"))?;
+            }
+            if x_steps != 0 {
+                self.scroll(x_steps, Axis::Horizontal)
+                    .map_err(|e| anyhow!("scroll x: {e}"))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wheel_accumulator_preserves_sub_notch_deltas_until_full_notch() {
+        let mut acc = WheelAccumulator::new();
+        let t0 = std::time::Instant::now();
+        // 5 ticks of 25 px = 125 px = 1 notch + 25 px residual.
+        let mut total_y = 0;
+        for i in 0..5 {
+            let (sx, sy) =
+                acc.accumulate_notches(0.0, 25.0, WheelMode::Pixel, t0 + std::time::Duration::from_millis(i * 20));
+            assert_eq!(sx, 0);
+            total_y += sy;
+        }
+        assert_eq!(total_y, 1);
+        assert!((acc.wheel_rem_y - 0.25).abs() < 1e-6);
+
+        // Next 75 px crosses 1.0 cleanly leaving 0.0 residual.
+        let (_, sy) = acc.accumulate_notches(0.0, 75.0, WheelMode::Pixel, t0 + std::time::Duration::from_millis(120));
+        assert_eq!(sy, 1);
+        assert_eq!(acc.wheel_rem_y, 0.0);
+    }
+
+    #[test]
+    fn wheel_accumulator_resets_on_sign_flip_and_300ms_idle() {
+        let mut acc = WheelAccumulator::new();
+        let t0 = std::time::Instant::now();
+        let (sx, sy) = acc.accumulate_notches(40.0, 80.0, WheelMode::Pixel, t0);
+        assert_eq!((sx, sy), (0, 0));
+        assert!((acc.wheel_rem_x - 0.4).abs() < 1e-6);
+        assert!((acc.wheel_rem_y - 0.8).abs() < 1e-6);
+
+        // Sign flip on Y clears +0.8 residual immediately instead of fighting -40px.
+        let (sx, sy) = acc.accumulate_notches(20.0, -40.0, WheelMode::Pixel, t0 + std::time::Duration::from_millis(50));
+        assert_eq!((sx, sy), (0, 0));
+        assert!((acc.wheel_rem_x - 0.6).abs() < 1e-6);
+        assert!((acc.wheel_rem_y - (-0.4)).abs() < 1e-6);
+
+        // Idle gap >= 300ms clears both residuals before applying next delta.
+        let (sx, sy) = acc.accumulate_notches(50.0, -50.0, WheelMode::Pixel, t0 + std::time::Duration::from_millis(400));
+        assert_eq!((sx, sy), (0, 0));
+        assert!((acc.wheel_rem_x - 0.5).abs() < 1e-6);
+        assert!((acc.wheel_rem_y - (-0.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wheel_highres_windows_units_map_smoothly_without_losing_sub_notch() {
+        let mut acc = WheelAccumulator::new();
+        let t0 = std::time::Instant::now();
+        // 10px = 0.1 notch = 12 WHEEL_DELTA units; 30px = 36 units (float-safe).
+        assert_eq!(
+            acc.accumulate_highres_120(10.0, 30.0, WheelMode::Pixel, t0),
+            (12, 36)
+        );
+        assert_eq!(acc.wheel_rem_x, 0.0);
+        assert_eq!(acc.wheel_rem_y, 0.0);
+
+        // 0.5px = 0.6 units -> 0 on tick 1, 1 on tick 2 (cumulative 1.2 -> 1 + rem 0.2).
+        assert_eq!(
+            acc.accumulate_highres_120(0.0, 0.5, WheelMode::Pixel, t0 + std::time::Duration::from_millis(10)),
+            (0, 0)
+        );
+        assert_eq!(
+            acc.accumulate_highres_120(0.0, 0.5, WheelMode::Pixel, t0 + std::time::Duration::from_millis(20)),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn wheel_dispatch_on_recorder_accumulates_across_events() {
+        let mut r = Recorder::default();
+        let mut acc = WheelAccumulator::new();
+        for _ in 0..4 {
+            dispatch_with_wheel(
+                &mut r,
+                InputMsg::MouseWheel {
+                    dx: 0.0,
+                    dy: 30.0,
+                    mode: WheelMode::Pixel,
+                },
+                &mut acc,
+            )
+            .unwrap();
+        }
+        // 4 * 30px = 120px -> 1 vertical notch emitted cleanly (0 previously!).
+        assert_eq!(r.calls, ["scroll 1 Vertical"]);
     }
 
     /// FR-109 — relative mode's press lands where the pointer is. A press

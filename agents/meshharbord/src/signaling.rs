@@ -2984,6 +2984,8 @@ async fn connect_once(
     // format. Same lifecycle as `pending_chroma`: stashed by the Request
     // handler, consumed when the peer is built, cleared on WS teardown.
     let mut pending_chunk_framing: HashMap<bson::oid::ObjectId, bool> = HashMap::new();
+    let mut pending_wire_caps: HashMap<bson::oid::ObjectId, crate::peer::SessionWireCaps> =
+        HashMap::new();
     // Same lifecycle as `pending_transports`/`pending_chroma` but for the
     // opt-in system-audio flag forwarded from the controller's
     // `rc:session.request.audio_enabled`. `false`/missing → no audio
@@ -3691,6 +3693,27 @@ async fn connect_once(
                     remote_cfg.peer_auth_policy(),
                     &mut outbound_msg,
                 );
+                match &outbound_msg {
+                    ClientMsg::Consent {
+                        session_id,
+                        granted: false,
+                        ..
+                    }
+                    | ClientMsg::Terminate { session_id, .. } => {
+                        clear_pending_session(
+                            session_id,
+                            &mut pending_codecs,
+                            &mut pending_transports,
+                            &mut pending_chroma,
+                            &mut pending_chunk_framing,
+                            &mut pending_wire_caps,
+                            &mut pending_audio,
+                            &mut pending_permissions,
+                            &mut pending_session_meta,
+                        );
+                    }
+                    _ => {}
+                }
                 if let Err(e) = send_msg(&mut ws, &outbound_msg).await {
                     // A failed control-WS write means the connection is
                     // done — warn-and-continue only deferred the cycle to
@@ -3777,11 +3800,17 @@ async fn connect_once(
                     && s.table.holds(&sid)
                 {
                     end_delegated_by_device(&mut s.table, sid, end, true).await;
-                    pending_codecs.remove(&sid);
-                    pending_transports.remove(&sid);
-                    pending_audio.remove(&sid);
-                    pending_permissions.remove(&sid);
-                    pending_session_meta.remove(&sid);
+                    clear_pending_session(
+                        &sid,
+                        &mut pending_codecs,
+                        &mut pending_transports,
+                        &mut pending_chroma,
+                        &mut pending_chunk_framing,
+                        &mut pending_wire_caps,
+                        &mut pending_audio,
+                        &mut pending_permissions,
+                        &mut pending_session_meta,
+                    );
                     crate::extauth::end_session(remote_cfg, sid);
                     watchdog::tick(ctx.pump);
                     continue;
@@ -3901,11 +3930,17 @@ async fn connect_once(
                     });
                 }
                 crate::gpu_clock::on_sessions_changed(peers.len());
-                pending_codecs.remove(&sid);
-                pending_transports.remove(&sid);
-                pending_audio.remove(&sid);
-                pending_permissions.remove(&sid);
-                pending_session_meta.remove(&sid);
+                clear_pending_session(
+                    &sid,
+                    &mut pending_codecs,
+                    &mut pending_transports,
+                    &mut pending_chroma,
+                    &mut pending_chunk_framing,
+                    &mut pending_wire_caps,
+                    &mut pending_audio,
+                    &mut pending_permissions,
+                    &mut pending_session_meta,
+                );
                 crate::extauth::end_session(remote_cfg, sid);
                 indicator.hide_session(sid.to_hex());
                 watchdog::tick(ctx.pump);
@@ -4033,6 +4068,7 @@ async fn connect_once(
                                 pending_transports.insert(sid, p.transport);
                                 pending_chroma.insert(sid, p.chroma);
                                 pending_chunk_framing.insert(sid, p.chunk_framing);
+                                pending_wire_caps.insert(sid, p.wire_caps);
                                 pending_audio.insert(sid, p.audio);
                                 pending_permissions.insert(sid, p.permissions);
                                 // FR-130 P2b (B2) — the daemon will claim this
@@ -4117,6 +4153,7 @@ async fn connect_once(
                     &mut pending_transports,
                     &mut pending_chroma,
                     &mut pending_chunk_framing,
+                    &mut pending_wire_caps,
                     &mut pending_audio,
                     &mut pending_permissions,
                     &mut pending_session_meta,
@@ -4274,6 +4311,7 @@ async fn connect_once(
                                 &mut pending_transports,
                                 &mut pending_chroma,
                                 &mut pending_chunk_framing,
+                                &mut pending_wire_caps,
                                 &mut pending_audio,
                                 &mut pending_permissions,
                                 &mut pending_session_meta,
@@ -4604,6 +4642,7 @@ async fn handle_server_msg(
     pending_transports: &mut HashMap<bson::oid::ObjectId, Option<String>>,
     pending_chroma: &mut HashMap<bson::oid::ObjectId, Option<String>>,
     pending_chunk_framing: &mut HashMap<bson::oid::ObjectId, bool>,
+    pending_wire_caps: &mut HashMap<bson::oid::ObjectId, crate::peer::SessionWireCaps>,
     pending_audio: &mut HashMap<bson::oid::ObjectId, bool>,
     pending_permissions: &mut HashMap<
         bson::oid::ObjectId,
@@ -5357,6 +5396,13 @@ async fn handle_server_msg(
             // ignored otherwise.
             pending_chroma.insert(session_id, chroma_pref.clone());
             pending_chunk_framing.insert(session_id, chunk_framing.unwrap_or(false));
+            let wire_caps = negotiate_wire_caps(
+                negotiated_transport.is_some(),
+                chunk_framing.unwrap_or(false),
+                &browser_caps,
+                &our_caps,
+            );
+            pending_wire_caps.insert(session_id, wire_caps);
             // Opt-in system audio. Only honour the controller's request
             // when the agent actually advertises an audio codec
             // (`AgentCaps.audio` non-empty ⇒ the `audio` feature is
@@ -5623,6 +5669,7 @@ async fn handle_server_msg(
                         chunk_framing: chunk_framing.unwrap_or(false),
                         audio: audio_negotiated,
                         permissions,
+                        wire_caps,
                         controller_name: controller_name.clone(),
                         input_mode,
                         asking_org: asking_org.clone(),
@@ -5654,6 +5701,17 @@ async fn handle_server_msg(
                 if !sent {
                     if silent_monitor {
                         warn!(%session_id, "silent monitor: failed to deliver SessionParams to worker — refusing");
+                        clear_pending_session(
+                            &session_id,
+                            pending_codecs,
+                            pending_transports,
+                            pending_chroma,
+                            pending_chunk_framing,
+                            pending_wire_caps,
+                            pending_audio,
+                            pending_permissions,
+                            pending_session_meta,
+                        );
                         let _ = reply_for_session(
                             ws,
                             delegated,
@@ -6005,6 +6063,7 @@ async fn handle_server_msg(
             // rc:request) means the legacy unframed format, which is the only
             // safe default: framing bytes a peer cannot parse is unrecoverable.
             let chunk_framing = pending_chunk_framing.remove(&session_id).unwrap_or(false);
+            let wire_caps = pending_wire_caps.remove(&session_id).unwrap_or_default();
             // Pull the opt-in audio flag stashed by the Request handler.
             // Missing (session skipped rc:request in a test harness) →
             // no audio track, the safe default.
@@ -6126,7 +6185,7 @@ async fn handle_server_msg(
                 || delegated.unwrap_or(outbound_tx).clone(),
                 crate::session_table::SessionLink::sender,
             );
-            let peer = match AgentPeer::new_with_monitor(
+            let peer = match AgentPeer::new_with_opts(
                 session_id,
                 &ice_servers,
                 // FR-43 P2b-2 — THE seam. Everything this peer later emits
@@ -6165,6 +6224,7 @@ async fn handle_server_msg(
                 } else {
                     session_tenant_id
                 },
+                wire_caps,
             )
             .await
             {
@@ -6502,11 +6562,17 @@ async fn handle_server_msg(
             // this session so the maps don't accumulate under long-
             // running agents (e.g. sessions cancelled before SDP is
             // exchanged).
-            pending_codecs.remove(&session_id);
-            pending_transports.remove(&session_id);
-            pending_audio.remove(&session_id);
-            pending_permissions.remove(&session_id);
-            pending_session_meta.remove(&session_id);
+            clear_pending_session(
+                &session_id,
+                pending_codecs,
+                pending_transports,
+                pending_chroma,
+                pending_chunk_framing,
+                pending_wire_caps,
+                pending_audio,
+                pending_permissions,
+                pending_session_meta,
+            );
             crate::rc_continuity::unregister_active(session_id);
             // (FR-52 P4 — an external session's binding already ended ahead
             // of the delegation branch, which a delegated Terminate never
@@ -6521,6 +6587,19 @@ async fn handle_server_msg(
             open_nonce: _,
         } => {
             warn!(?session_id, %code, %message, "server-side rc error");
+            if let Some(sid) = session_id {
+                clear_pending_session(
+                    &sid,
+                    pending_codecs,
+                    pending_transports,
+                    pending_chroma,
+                    pending_chunk_framing,
+                    pending_wire_caps,
+                    pending_audio,
+                    pending_permissions,
+                    pending_session_meta,
+                );
+            }
         }
 
         // rc.53: server has decided this WS is over. Tear down every
@@ -6564,8 +6643,10 @@ async fn handle_server_msg(
             pending_transports.clear();
             pending_chroma.clear();
             pending_chunk_framing.clear();
+            pending_wire_caps.clear();
             pending_audio.clear();
             pending_permissions.clear();
+            pending_session_meta.clear();
             return match reason {
                 AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
                     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
@@ -8066,8 +8147,10 @@ async fn handle_server_msg(
                 pending_transports.clear();
                 pending_chroma.clear();
                 pending_chunk_framing.clear();
+                pending_wire_caps.clear();
                 pending_audio.clear();
                 pending_permissions.clear();
+                pending_session_meta.clear();
                 return Err(ConnectError::KeyRotated {
                     secret_base64: new_secret,
                     key_epoch,
@@ -8150,6 +8233,13 @@ async fn handle_server_msg(
                         .await;
                 let _ = tx.send(reply).await;
             });
+        }
+        ServerMsg::OverlayServiceMap { revision, services } => {
+            tracing::debug!(
+                revision,
+                count = services.len(),
+                "received overlay service map"
+            );
         }
 
         // Remaining tunnel-flow `ServerMsg` variants
@@ -8835,6 +8925,15 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, entry_eligible: bool) -> Age
     if crate::lock_on_end::can_honour_ask() {
         caps.rpc.push(RpcCap::LockOnEnd.wire().to_string());
     }
+    for cap in ["lossless-tiles", "dc-fec", "frame-telemetry"] {
+        if !caps.video.iter().any(|c| c == cap) {
+            caps.video.push(cap.to_owned());
+        }
+    }
+    if !caps.input.iter().any(|c| c == "cursor-clip") {
+        caps.input.push("cursor-clip".to_owned());
+    }
+    caps.supports_service_gateway = cfg!(feature = "overlay-netstack");
     // A session's verdict on the software VP9 4:4:4 cell (a host whose CPU
     // cannot encode its screen): the viewer's automatic pick then leaves the
     // cell. Live: the heartbeat re-announces when a session records one.
@@ -8845,12 +8944,70 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, entry_eligible: bool) -> Age
     caps
 }
 
-/// Put `sustain_fps` on the libvpx VP9 cell (and only there).
+/// Stamp `sustain_fps` on the libvpx VP9 cell (and only there).
 fn stamp_sw_capacity(cells: &mut [meshharbor_remote_control::models::VideoCell], fps: Option<u32>) {
     for c in cells.iter_mut() {
         if c.codec == "vp9" && c.backend == "libvpx" {
             c.sustain_fps = fps;
         }
+    }
+}
+
+/// Remove any stashed pre-SDP session negotiation entries so aborted, denied,
+/// timed-out, or terminated sessions never leak `pending_wire_caps` or siblings.
+#[allow(clippy::too_many_arguments)]
+fn clear_pending_session(
+    session_id: &bson::oid::ObjectId,
+    pending_codecs: &mut HashMap<bson::oid::ObjectId, String>,
+    pending_transports: &mut HashMap<bson::oid::ObjectId, Option<String>>,
+    pending_chroma: &mut HashMap<bson::oid::ObjectId, Option<String>>,
+    pending_chunk_framing: &mut HashMap<bson::oid::ObjectId, bool>,
+    pending_wire_caps: &mut HashMap<bson::oid::ObjectId, crate::peer::SessionWireCaps>,
+    pending_audio: &mut HashMap<bson::oid::ObjectId, bool>,
+    pending_permissions: &mut HashMap<
+        bson::oid::ObjectId,
+        meshharbor_remote_control::permissions::Permissions,
+    >,
+    pending_session_meta: &mut HashMap<bson::oid::ObjectId, SessionMeta>,
+) {
+    pending_codecs.remove(session_id);
+    pending_transports.remove(session_id);
+    pending_chroma.remove(session_id);
+    pending_chunk_framing.remove(session_id);
+    pending_wire_caps.remove(session_id);
+    pending_audio.remove(session_id);
+    pending_permissions.remove(session_id);
+    pending_session_meta.remove(session_id);
+}
+
+/// Resolve which frontier wire capabilities apply for a session by intersecting
+/// `our_caps` WITH explicit `ext:*` extension tokens in `browser_caps`.
+///
+/// Legacy viewers send `chunk_framing=true` without `ext:*` tokens — defaulting
+/// all 4 flags to `false` prevents breaking legacy viewers (e.g. `0x8000` FEC bit).
+fn negotiate_wire_caps(
+    has_dc_transport: bool,
+    chunk_framing: bool,
+    browser_caps: &[String],
+    our_caps: &AgentCaps,
+) -> crate::peer::SessionWireCaps {
+    let has_video = |cap: &str| our_caps.video.iter().any(|c| c == cap);
+    let has_input = |cap: &str| our_caps.input.iter().any(|c| c == cap);
+    let browser_has = |ext: &str| browser_caps.iter().any(|c| c == ext);
+    crate::peer::SessionWireCaps {
+        lossless_tiles: has_dc_transport
+            && chunk_framing
+            && has_video("lossless-tiles")
+            && browser_has("ext:lossless-tiles"),
+        dc_fec: has_dc_transport
+            && chunk_framing
+            && has_video("dc-fec")
+            && browser_has("ext:dc-fec"),
+        frame_telemetry: has_dc_transport
+            && chunk_framing
+            && has_video("frame-telemetry")
+            && browser_has("ext:frame-telemetry"),
+        cursor_clip: has_input("cursor-clip") && browser_has("ext:cursor-clip"),
     }
 }
 
@@ -10998,5 +11155,135 @@ mod tests {
         let manifest = load_manifest_for_config(&cfg_path).unwrap();
         let rec_b = manifest.profiles.iter().find(|p| p.profile_id == pid_b).unwrap();
         assert_eq!(rec_b.credential_state, ProfileCredentialState::Active);
+    }
+
+    #[tokio::test]
+    async fn stub_caps_advertises_frontier_caps_and_negotiates_subset() {
+        let caps = stub_caps(false, true, false);
+        for v in ["lossless-tiles", "dc-fec", "frame-telemetry"] {
+            assert!(
+                caps.video.iter().any(|c| c == v),
+                "missing video cap {v} in {:?}",
+                caps.video
+            );
+        }
+        assert!(caps.input.iter().any(|c| c == "cursor-clip"));
+        assert_eq!(
+            caps.supports_service_gateway,
+            cfg!(feature = "overlay-netstack")
+        );
+
+        let detected = tokio::task::spawn_blocking(crate::encode::caps::detect)
+            .await
+            .expect("detect task panicked");
+        for v in ["lossless-tiles", "dc-fec", "frame-telemetry"] {
+            assert!(
+                detected.video.iter().any(|c| c == v),
+                "detect() missing video cap {v} in {:?}",
+                detected.video
+            );
+        }
+        assert!(detected.input.iter().any(|c| c == "cursor-clip"));
+        assert_eq!(
+            detected.supports_service_gateway,
+            cfg!(feature = "overlay-netstack")
+        );
+
+        // (a) Legacy browser_caps omitting ext:* tokens MUST yield all 4 false even on framed DC.
+        let legacy_caps = vec!["h264".to_string(), "h265".to_string()];
+        let legacy_wire = negotiate_wire_caps(true, true, &legacy_caps, &detected);
+        assert_eq!(legacy_wire, crate::peer::SessionWireCaps::default());
+
+        // (b) Explicit ext:* tokens activate all 4 when detect() advertises them.
+        let ext_caps = vec![
+            "h264".to_string(),
+            "ext:dc-fec".to_string(),
+            "ext:lossless-tiles".to_string(),
+            "ext:frame-telemetry".to_string(),
+            "ext:cursor-clip".to_string(),
+        ];
+        let dc_wire = negotiate_wire_caps(true, true, &ext_caps, &detected);
+        assert!(dc_wire.lossless_tiles);
+        assert!(dc_wire.dc_fec);
+        assert!(dc_wire.frame_telemetry);
+        assert!(dc_wire.cursor_clip);
+
+        // RTP transport keeps DC-only extensions disabled while preserving cursor-clip.
+        let rtp_wire = negotiate_wire_caps(false, false, &ext_caps, &detected);
+        assert!(!rtp_wire.lossless_tiles);
+        assert!(!rtp_wire.dc_fec);
+        assert!(!rtp_wire.frame_telemetry);
+        assert!(rtp_wire.cursor_clip);
+    }
+
+    #[test]
+    fn clear_pending_session_removes_pending_wire_caps_and_siblings() {
+        let sid = bson::oid::ObjectId::new();
+        let other = bson::oid::ObjectId::new();
+        let mut codecs = HashMap::new();
+        let mut transports = HashMap::new();
+        let mut chroma = HashMap::new();
+        let mut chunk_framing = HashMap::new();
+        let mut wire_caps = HashMap::new();
+        let mut audio = HashMap::new();
+        let mut permissions = HashMap::new();
+        let mut session_meta = HashMap::new();
+
+        for id in [sid, other] {
+            codecs.insert(id, "h264".to_string());
+            transports.insert(id, Some("data-channel-h264".to_string()));
+            chroma.insert(id, None);
+            chunk_framing.insert(id, true);
+            wire_caps.insert(
+                id,
+                crate::peer::SessionWireCaps {
+                    lossless_tiles: true,
+                    dc_fec: true,
+                    frame_telemetry: true,
+                    cursor_clip: true,
+                },
+            );
+            audio.insert(id, false);
+            permissions.insert(id, Default::default());
+            session_meta.insert(
+                id,
+                (
+                    "ctrl".to_string(),
+                    None,
+                    None,
+                    None,
+                    crate::rc_overlay::RcOverlay::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    String::new(),
+                ),
+            );
+        }
+
+        clear_pending_session(
+            &sid,
+            &mut codecs,
+            &mut transports,
+            &mut chroma,
+            &mut chunk_framing,
+            &mut wire_caps,
+            &mut audio,
+            &mut permissions,
+            &mut session_meta,
+        );
+
+        assert!(!wire_caps.contains_key(&sid));
+        assert!(!codecs.contains_key(&sid));
+        assert!(!transports.contains_key(&sid));
+        assert!(!chroma.contains_key(&sid));
+        assert!(!chunk_framing.contains_key(&sid));
+        assert!(!audio.contains_key(&sid));
+        assert!(!permissions.contains_key(&sid));
+        assert!(!session_meta.contains_key(&sid));
+
+        assert!(wire_caps.contains_key(&other));
     }
 }
