@@ -2569,6 +2569,9 @@
       selectedDeviceId: null,
       hoveredDeviceId: null,
       tilesError: false,
+      sourcesDirty: false,
+      lastMarkersSig: '',
+      lastLinksSig: '',
     };
 
     let map = null;
@@ -2583,6 +2586,11 @@
     let spiderfyEaseActive = false;
     let spiderfyEaseTimer = null;
     let docKeydownHandler = null;
+    let visChangeHandler = null;
+
+    function isDocHidden() {
+      return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+    }
 
     function updateStageThemeClass() {
       if (stageEl) stageEl.classList.toggle('is-dark', state.theme === 'dark');
@@ -2975,18 +2983,31 @@
 
     function syncSourcesToMap() {
       if (!map || !mapLoaded) return;
+      if (!state.active || isDocHidden()) {
+        state.sourcesDirty = true;
+        return;
+      }
       const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
       ensureStaticIcons(map, state.theme, dpr);
       const markersSrc = map.getSource(MARKERS_SOURCE_ID);
       if (markersSrc && typeof markersSrc.setData === 'function') {
-        markersSrc.setData(
-          buildMarkerFeatures(state.clusters, map, state.theme, dpr, state.spiderfyClusterId),
-        );
+        const markerFc = buildMarkerFeatures(state.clusters, map, state.theme, dpr, state.spiderfyClusterId);
+        const markersSig = state.theme + '|' + dpr + '|' + JSON.stringify(markerFc);
+        if (markersSig !== state.lastMarkersSig) {
+          state.lastMarkersSig = markersSig;
+          markersSrc.setData(markerFc);
+        }
       }
       const linksSrc = map.getSource(LINKS_SOURCE_ID);
       if (linksSrc && typeof linksSrc.setData === 'function') {
-        linksSrc.setData(buildLinkFeatures(state.clusters, state.meshView, state.livePeers));
+        const linkFc = buildLinkFeatures(state.clusters, state.meshView, state.livePeers);
+        const linksSig = JSON.stringify(linkFc);
+        if (linksSig !== state.lastLinksSig) {
+          state.lastLinksSig = linksSig;
+          linksSrc.setData(linkFc);
+        }
       }
+      state.sourcesDirty = false;
       if (!state.framed && state.projected.locatedItems.length > 0) {
         state.framed = true;
         frameInitialView(false);
@@ -3112,6 +3133,8 @@
 
       map.on('load', () => {
         mapLoaded = true;
+        state.lastMarkersSig = '';
+        state.lastLinksSig = '';
         if (state.projected.locatedItems.length > 0) state.framed = true;
         syncSourcesToMap();
         syncFresnel();
@@ -3273,6 +3296,8 @@
       updateStageThemeClass();
       if (fresnel) fresnel.applyTheme(next);
       if (map && mapLoaded) {
+        state.lastMarkersSig = '';
+        state.lastLinksSig = '';
         applyThemeToMap(map, next);
         syncSourcesToMap();
       }
@@ -3295,6 +3320,15 @@
         attributes: true,
         attributeFilter: ['class', 'data-theme'],
       });
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      visChangeHandler = () => {
+        if (state.active && !isDocHidden() && state.sourcesDirty) {
+          syncSourcesToMap();
+        }
+      };
+      document.addEventListener('visibilitychange', visChangeHandler);
     }
 
     updateStageThemeClass();
@@ -3328,6 +3362,7 @@
           initMap();
         }
         if (map) {
+          if (mapLoaded && state.sourcesDirty) syncSourcesToMap();
           // Wait one animation frame after section becomes un-hidden so clientWidth/Height settle
           const resizeNow = () => {
             if (!map) return;
@@ -3366,6 +3401,8 @@
         updateStageThemeClass();
         if (fresnel) fresnel.applyTheme(next);
         if (map && mapLoaded) {
+          state.lastMarkersSig = '';
+          state.lastLinksSig = '';
           applyThemeToMap(map, next);
           syncSourcesToMap();
         }
@@ -3383,6 +3420,8 @@
         state.meshView = null;
         state.framed = false;
         state.pinnedClusterId = null;
+        state.lastMarkersSig = '';
+        state.lastLinksSig = '';
         hideTooltip();
         recompute();
       },
@@ -3395,6 +3434,14 @@
         ) {
           document.removeEventListener('keydown', docKeydownHandler);
           docKeydownHandler = null;
+        }
+        if (
+          visChangeHandler &&
+          typeof document !== 'undefined' &&
+          typeof document.removeEventListener === 'function'
+        ) {
+          document.removeEventListener('visibilitychange', visChangeHandler);
+          visChangeHandler = null;
         }
         if (resizeObs) resizeObs.disconnect();
         if (themeObs) themeObs.disconnect();

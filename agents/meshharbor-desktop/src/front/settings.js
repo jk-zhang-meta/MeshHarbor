@@ -787,7 +787,10 @@
   function setLogFollow(onOff) {
     if (logTimer) { clearInterval(logTimer); logTimer = null; }
     if (onOff && isSignedInForSettings()) {
-      logTimer = setInterval(() => void refreshLog(), 3000);
+      logTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) return;
+        void refreshLog();
+      }, 3000);
     }
   }
 

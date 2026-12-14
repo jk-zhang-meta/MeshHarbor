@@ -78,7 +78,11 @@
 
   const CUSTOM = '__custom__';
 
-  function visible() { return currentView() === 'tunnels'; }
+  function isDocHidden() {
+    return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+  }
+
+  function visible() { return currentView() === 'tunnels' && !isDocHidden(); }
 
   function stopPoll() {
     if (pollTimer !== null) {
@@ -658,7 +662,16 @@
     });
     // Refresh immediately when the view is entered; poll only while visible & signed in.
     document.addEventListener('meshharbor:view', (ev) => {
-      if (ev.detail === 'tunnels' && isPersonalReady()) {
+      if (ev.detail === 'tunnels' && isPersonalReady() && !isDocHidden()) {
+        paintNodeOptions();
+        startPoll();
+        void refresh({ force: true });
+      } else {
+        stopPoll();
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (visible() && isPersonalReady()) {
         paintNodeOptions();
         startPoll();
         void refresh({ force: true });

@@ -496,10 +496,23 @@
     else paintCountdown()
   })
 
+  const isDocHidden = () =>
+    typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')
+
   clearPrompt()
   void initAppearance()
   void initAuth()
-  setInterval(poll, 750)
-  setInterval(paintCountdown, 1000)
-  poll()
+  setInterval(() => {
+    if (!isDocHidden()) void poll()
+  }, 750)
+  setInterval(() => {
+    if (!isDocHidden()) paintCountdown()
+  }, 1000)
+  document.addEventListener('visibilitychange', () => {
+    if (!isDocHidden()) {
+      void poll()
+      paintCountdown()
+    }
+  })
+  if (!isDocHidden()) poll()
 })()

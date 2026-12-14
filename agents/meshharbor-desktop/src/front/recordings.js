@@ -159,6 +159,9 @@
   const rows = new Map(); // name → { tr, cells, del }
 
   function visible() {
+    if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) {
+      return false;
+    }
     const s = $('view-recordings');
     return !!s && !s.hidden;
   }
@@ -747,7 +750,10 @@
       });
     }
     document.addEventListener('meshharbor:view', (ev) => {
-      if (ev.detail === 'recordings' && isSignedInNow()) void refresh({ force: true });
+      if (ev.detail === 'recordings' && isSignedInNow() && visible()) void refresh({ force: true });
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (visible() && isSignedInNow()) tick();
     });
     // An export lands in the folder: the list shows it on the way back.
     document.addEventListener('meshharbor:editor-closed', () => {

@@ -1961,6 +1961,7 @@
 
     // Keep countdowns fresh every 60s when viewing onboarding.
     setInterval(() => {
+      if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) return;
       if (window.MeshHarbor.currentView && window.MeshHarbor.currentView() === 'onboarding') {
         const held = $('held-invitations');
         const hasOpenEditor = held && held.querySelector && held.querySelector('.inv-editor-drawer:not([hidden])');

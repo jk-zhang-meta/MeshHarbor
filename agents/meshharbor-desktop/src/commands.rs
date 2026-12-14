@@ -2499,8 +2499,9 @@ pub(crate) fn switch_profile_from_tray<R: tauri::Runtime>(
                     }),
                 );
                 if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    crate::show_webview_window(&window);
                     let _ = window.eval("window.location.hash = '#/overview'");
-                    let _ = window.show();
                     let _ = window.set_focus();
                 }
             }
@@ -7163,7 +7164,8 @@ fn open_web_window_for_server<R: tauri::Runtime>(
         existing
             .navigate(parsed)
             .map_err(|e| format!("navigating the MeshHarbor window: {e}"))?;
-        let _ = existing.show();
+        let _ = existing.unminimize();
+        crate::show_webview_window(&existing);
         let _ = existing.set_focus();
         return Ok(());
     }

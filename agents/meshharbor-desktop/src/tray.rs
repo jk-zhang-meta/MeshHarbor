@@ -956,10 +956,10 @@ fn toggle_recording<R: Runtime>(app: &AppHandle<R>) {
 /// so a stale path can't strand the window on a blank page.
 fn show_window<R: Runtime>(app: &AppHandle<R>, path: &str) {
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        crate::show_webview_window(&window);
         // Navigate (no-op when already on the same path).
         let _ = window.eval(format!("window.location.hash = '#{path}'"));
-        let _ = window.unminimize();
-        let _ = window.show();
         let _ = window.set_focus();
     }
 }
@@ -970,7 +970,7 @@ fn show_window<R: Runtime>(app: &AppHandle<R>, path: &str) {
 fn raise_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
-        let _ = window.show();
+        crate::show_webview_window(&window);
         let _ = window.set_focus();
     }
 }
@@ -1074,10 +1074,11 @@ fn check_updates<R: Runtime>(app: &AppHandle<R>) {
         };
         if let Some(window) = handle.get_webview_window("main") {
             let json = payload.to_string();
+            let _ = window.unminimize();
+            crate::show_webview_window(&window);
             let _ = window.eval(format!(
                 "window.__meshharbor_check_update_result = {json}; window.dispatchEvent(new Event('meshharbor-update-check'))"
             ));
-            let _ = window.show();
             let _ = window.set_focus();
         }
     });

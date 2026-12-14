@@ -1530,8 +1530,7 @@ body[data-app-mode="reauthRequired"] #conn-indicator:hover:not(:disabled) {
 .mh-presence--online .mh-presence__dot,
 .mh-presence__dot.mh-presence--online {
   background: var(--ok);
-  box-shadow: 0 0 0 0 var(--breathe-color);
-  animation: mh-breathe 2.4s ease-out infinite;
+  box-shadow: 0 0 0 2px var(--breathe-color);
 }
 
 .dot-warn,
@@ -1559,12 +1558,6 @@ body[data-app-mode="reauthRequired"] #conn-indicator:hover:not(:disabled) {
 .mh-presence--online { color: var(--ok); }
 .mh-presence--stale { color: var(--warn); }
 .mh-presence--offline { color: var(--fg-muted); }
-
-@keyframes mh-breathe {
-  0% { box-shadow: 0 0 0 0 var(--breathe-color); }
-  70% { box-shadow: 0 0 0 6px transparent; }
-  100% { box-shadow: 0 0 0 0 transparent; }
-}
 
 /* ── Banners & Empty States ───────────────────────────────────────── */
 
@@ -4220,6 +4213,13 @@ button.wl-skip:hover {
 }
 
 /* ── Accessibility Media Queries ──────────────────────────────────── */
+
+/* Pause any active CSS animations while the window is hidden in the tray. */
+html.mh-doc-hidden *,
+html.mh-doc-hidden *::before,
+html.mh-doc-hidden *::after {
+  animation-play-state: paused !important;
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,

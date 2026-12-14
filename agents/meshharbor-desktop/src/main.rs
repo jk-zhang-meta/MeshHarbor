@@ -159,7 +159,8 @@ fn main() {
                 if let Some(view) = view {
                     let _ = window.eval(format!("window.location.hash = '#/{view}'"));
                 }
-                let _ = window.show();
+                let _ = window.unminimize();
+                show_webview_window(&window);
                 let _ = window.set_focus();
             }
         }))
@@ -278,11 +279,25 @@ fn main() {
             // close (default destroy), else it becomes a hidden WebView2
             // zombie holding memory. The main window stays alive, so window
             // count never hits zero and the app keeps running.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window.label() == "main"
-            {
-                api.prevent_close();
-                let _ = window.hide();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                    api.prevent_close();
+                    MAIN_WEBVIEW_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
+                    for wv in window.webviews() {
+                        let _ = wv.hide();
+                    }
+                    let _ = window.hide();
+                }
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)
+                    if window.label() == "main" =>
+                {
+                    if window.is_minimized().unwrap_or(false) {
+                        sync_window_webview_visibility(window, false);
+                    } else if window.is_visible().unwrap_or(false) {
+                        sync_window_webview_visibility(window, true);
+                    }
+                }
+                _ => {}
             }
         })
         .setup(move |app| {
@@ -304,11 +319,17 @@ fn main() {
             // FR-84 D6 — a launch that asked for a view (the Welcome on a
             // first run, `--first-run`, `--view=`) shows the window at once;
             // the page routes itself from `cmd_launch_intent` when it loads.
-            if show_view.is_some()
-                && let Some(window) = app.get_webview_window("main")
-            {
-                let _ = window.show();
-                let _ = window.set_focus();
+            // Otherwise the window starts hidden in the tray: explicitly hide
+            // its embedded WebView too so WebView2 sets IsVisible=FALSE instead
+            // of compositing frames to DWM while hidden.
+            if let Some(window) = app.get_webview_window("main") {
+                if show_view.is_some() {
+                    show_webview_window(&window);
+                    let _ = window.set_focus();
+                } else {
+                    MAIN_WEBVIEW_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = AsRef::<tauri::Webview>::as_ref(&window).hide();
+                }
             }
             // Every start, not only a login start or a first run: a person
             // who double-clicks MeshHarbor while the device service is down
@@ -341,6 +362,44 @@ fn main() {
                 singleton::clear_own_instance_record();
             }
         });
+}
+
+static MAIN_WEBVIEW_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Hide both the embedded webview (`ICoreWebView2Controller::SetIsVisible(FALSE)`
+/// on Windows, `WKWebView.setHidden(true)` on macOS, GTK `hide()` on Linux) and
+/// the outer OS window. Tauri 2's `WebviewWindow::hide()` only hides the outer
+/// window, leaving WebView2's `IsVisible = TRUE` so `document.visibilityState`
+/// stays `"visible"` and Chromium keeps compositing frames to DWM in the tray.
+pub(crate) fn hide_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    if window.label() == "main" {
+        MAIN_WEBVIEW_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let _ = AsRef::<tauri::Webview<R>>::as_ref(window).hide();
+    let _ = window.hide();
+}
+
+/// Show both the embedded webview and the outer OS window.
+pub(crate) fn show_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    if window.label() == "main" {
+        MAIN_WEBVIEW_HIDDEN.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    let _ = AsRef::<tauri::Webview<R>>::as_ref(window).show();
+    let _ = window.show();
+}
+
+/// Sync the main window's webview visibility on OS minimize/restore transitions.
+fn sync_window_webview_visibility<R: tauri::Runtime>(window: &tauri::Window<R>, show: bool) {
+    if window.label() == "main" {
+        let prev = MAIN_WEBVIEW_HIDDEN.swap(!show, std::sync::atomic::Ordering::SeqCst);
+        if prev == !show {
+            return;
+        }
+    }
+    for wv in window.webviews() {
+        let _ = if show { wv.show() } else { wv.hide() };
+    }
 }
 
 /// Ask the daemon (over the LocalAPI) which sessions await consent; when a NEW

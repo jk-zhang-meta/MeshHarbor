@@ -468,9 +468,17 @@
 
   document.addEventListener('meshharbor:lang', paint)
 
+  const isDocHidden = () =>
+    typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')
+
   clearViewingUi()
   void initAppearance()
   void initAuth()
-  setInterval(poll, 1000)
-  poll()
+  setInterval(() => {
+    if (!isDocHidden()) void poll()
+  }, 1000)
+  document.addEventListener('visibilitychange', () => {
+    if (!isDocHidden()) void poll()
+  })
+  if (!isDocHidden()) poll()
 })()

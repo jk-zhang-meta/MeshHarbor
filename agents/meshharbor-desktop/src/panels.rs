@@ -144,7 +144,7 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>, label: &str) {
         frame::hide(app);
     }
     if let Some(w) = app.get_webview_window(label) {
-        let _ = w.hide();
+        crate::hide_webview_window(&w);
     }
 }
 
@@ -185,7 +185,7 @@ fn reveal_watch<R: Runtime>(app: AppHandle<R>) {
         match state.step(now, Sample::read(&win), crate::tray::recording_now()) {
             Some(true) => present(&win, false),
             Some(false) => {
-                let _ = win.hide();
+                crate::hide_webview_window(&win);
             }
             None => {}
         }
@@ -380,7 +380,8 @@ fn show<R: Runtime>(
             // like "consent does not work" — the bug this FR exists to close.
             tracing::error!(%label, %e, "could not create the panel window — falling back to the main window's modal");
             if let Some(main) = app.get_webview_window("main") {
-                let _ = main.show();
+                let _ = main.unminimize();
+                crate::show_webview_window(&main);
                 let _ = main.set_focus();
             }
             return;
@@ -428,6 +429,7 @@ fn takes_first_click(focus: bool) -> bool {
 /// Show a panel. A focused one takes the keyboard (a question needs it); an
 /// unfocused one must not.
 fn present<R: Runtime>(win: &tauri::WebviewWindow<R>, focus: bool) {
+    let _ = AsRef::<tauri::Webview<R>>::as_ref(win).show();
     if focus {
         let _ = win.show();
         let _ = win.set_focus();

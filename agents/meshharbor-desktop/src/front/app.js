@@ -3187,7 +3187,25 @@ window.MeshHarbor = (function () {
     }
   }
 
+  function isDocHidden() {
+    return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+  }
+
+  function syncDocHiddenClass() {
+    if (typeof document !== 'undefined' && document.documentElement && document.documentElement.classList) {
+      document.documentElement.classList.toggle('mh-doc-hidden', isDocHidden());
+    }
+  }
+
   document.addEventListener('DOMContentLoaded', async () => {
+    syncDocHiddenClass();
+    document.addEventListener('visibilitychange', () => {
+      syncDocHiddenClass();
+      if (!isDocHidden()) {
+        void pollStatus();
+        void pollDeviceView();
+      }
+    });
     syncAppModeDom();
     applyAppearance(state.appearance);
     window.addEventListener('hashchange', () => {
@@ -3226,9 +3244,14 @@ window.MeshHarbor = (function () {
       if (!snap) void pollStatus();
       void pollDeviceView();
     })();
-    setInterval(pollStatus, 10000);
-    // Peers/carriers move quickly; 2 s over the local pipe is cheap.
-    setInterval(pollDeviceView, 2000);
+    setInterval(() => {
+      if (!isDocHidden()) void pollStatus();
+    }, 10000);
+    // Peers/carriers move quickly; 2 s over the local pipe is cheap while visible,
+    // and skipped completely while hidden in the tray (tray.rs has its own Rust poll).
+    setInterval(() => {
+      if (!isDocHidden()) void pollDeviceView();
+    }, 2000);
   });
 
   return {

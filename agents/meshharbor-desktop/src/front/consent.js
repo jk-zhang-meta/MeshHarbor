@@ -318,6 +318,16 @@
     document.addEventListener('DOMContentLoaded', wireShellHooks)
   }
 
-  setInterval(poll, 1500)
-  if (canPollConsents()) void poll()
+  const isDocHidden = () =>
+    typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')
+
+  // Rust's consent_watch_loop monitors prompts while the window is hidden in the tray
+  // and surfaces the dedicated consent panel; skip the in-window SPA poll while hidden.
+  setInterval(() => {
+    if (!isDocHidden()) void poll()
+  }, 1500)
+  document.addEventListener('visibilitychange', () => {
+    if (!isDocHidden() && canPollConsents()) void poll()
+  })
+  if (canPollConsents() && !isDocHidden()) void poll()
 })()

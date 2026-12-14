@@ -306,8 +306,7 @@ body,
 .mh-presence--online .mh-presence__dot,
 .mh-presence__dot.mh-presence--online {
   background: rgb(var(--v-theme-success));
-  box-shadow: 0 0 0 0 rgba(var(--v-theme-success), 0.45);
-  animation: mh-breathe 2.4s ease-out infinite;
+  box-shadow: 0 0 0 2px rgba(var(--v-theme-success), 0.22);
 }
 .mh-presence--online {
   color: rgb(var(--v-theme-success));
@@ -326,11 +325,6 @@ body,
 .mh-presence__dot.mh-presence--offline {
   background: transparent;
   box-shadow: inset 0 0 0 1.5px rgba(var(--v-theme-on-surface), 0.35);
-}
-@keyframes mh-breathe {
-  0% { box-shadow: 0 0 0 0 rgba(var(--v-theme-success), 0.45); }
-  70% { box-shadow: 0 0 0 6px rgba(var(--v-theme-success), 0); }
-  100% { box-shadow: 0 0 0 0 rgba(var(--v-theme-success), 0); }
 }
 tr.mh-row--online > td:first-child,
 .v-card.mh-row--online {
