@@ -3001,7 +3001,30 @@
       const linksSrc = map.getSource(LINKS_SOURCE_ID);
       if (linksSrc && typeof linksSrc.setData === 'function') {
         const linkFc = buildLinkFeatures(state.clusters, state.meshView, state.livePeers);
-        const linksSig = JSON.stringify(linkFc);
+        // Dedupe strictly on properties rendered by MapLibre link layers (carrier,
+        // stalled, count, geometry) — exclude non-rendered rttMs jitter so RTT
+        // probes never force redundant WebGL2 re-tiling on the GPU.
+        const linksSig = (linkFc.features || [])
+          .map((f) => {
+            const p = f.properties || {};
+            const coords = (f.geometry && f.geometry.coordinates) || [];
+            const first = coords[0];
+            const last = coords[coords.length - 1];
+            return (
+              (p.key || '') +
+              ':' +
+              (p.carrier || '') +
+              ':' +
+              (p.stalled ? '1' : '0') +
+              ':' +
+              (p.count || 0) +
+              ':' +
+              (first ? first[0] + ',' + first[1] : '') +
+              '>' +
+              (last ? last[0] + ',' + last[1] : '')
+            );
+          })
+          .join('|');
         if (linksSig !== state.lastLinksSig) {
           state.lastLinksSig = linksSig;
           linksSrc.setData(linkFc);
@@ -3135,6 +3158,9 @@
         mapLoaded = true;
         state.lastMarkersSig = '';
         state.lastLinksSig = '';
+        // Reapply latest theme/lang in case either changed while the style was loading.
+        applyThemeToMap(map, state.theme);
+        applyLangToMap(map, state.lang);
         if (state.projected.locatedItems.length > 0) state.framed = true;
         syncSourcesToMap();
         syncFresnel();
@@ -3351,7 +3377,12 @@
         }
       },
       setActive(isActive) {
-        state.active = Boolean(isActive);
+        const nextActive = Boolean(isActive);
+        if (nextActive === state.active && (!nextActive || map || state.fallback)) {
+          if (nextActive && map && mapLoaded && state.sourcesDirty) syncSourcesToMap();
+          return;
+        }
+        state.active = nextActive;
         if (!state.active) {
           collapseSpiderfy();
           hideTooltip();

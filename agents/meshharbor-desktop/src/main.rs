@@ -153,14 +153,14 @@ fn main() {
                 first_run::SecondLaunch::ShowView(view) => Some(view),
             };
             if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                show_webview_window(&window);
                 // The name is whitelisted to ascii-alphanumeric by the parser
                 // before it goes near eval; the router maps anything unknown
                 // to Overview.
                 if let Some(view) = view {
                     let _ = window.eval(format!("window.location.hash = '#/{view}'"));
                 }
-                let _ = window.unminimize();
-                show_webview_window(&window);
                 let _ = window.set_focus();
             }
         }))
@@ -282,19 +282,19 @@ fn main() {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                     api.prevent_close();
-                    MAIN_WEBVIEW_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
-                    for wv in window.webviews() {
-                        let _ = wv.hide();
-                    }
+                    hide_attached_webviews(window);
                     let _ = window.hide();
                 }
-                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)
-                    if window.label() == "main" =>
-                {
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true) => {
                     if window.is_minimized().unwrap_or(false) {
                         sync_window_webview_visibility(window, false);
                     } else if window.is_visible().unwrap_or(false) {
                         sync_window_webview_visibility(window, true);
+                    }
+                }
+                tauri::WindowEvent::Destroyed => {
+                    if let Ok(mut set) = HIDDEN_WEBVIEW_LABELS.lock() {
+                        set.remove(window.label());
                     }
                 }
                 _ => {}
@@ -327,8 +327,12 @@ fn main() {
                     show_webview_window(&window);
                     let _ = window.set_focus();
                 } else {
-                    MAIN_WEBVIEW_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let _ = AsRef::<tauri::Webview>::as_ref(&window).hide();
+                    match AsRef::<tauri::Webview>::as_ref(&window).hide() {
+                        Ok(()) => record_webview_hidden(window.label(), true),
+                        Err(err) => {
+                            tracing::warn!(%err, "startup: failed to hide initial main webview");
+                        }
+                    }
                 }
             }
             // Every start, not only a login start or a first run: a person
@@ -364,8 +368,38 @@ fn main() {
         });
 }
 
-static MAIN_WEBVIEW_HIDDEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static HIDDEN_WEBVIEW_LABELS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn record_webview_hidden(label: &str, hidden: bool) {
+    if let Ok(mut set) = HIDDEN_WEBVIEW_LABELS.lock() {
+        if hidden {
+            set.insert(label.to_string());
+        } else {
+            set.remove(label);
+        }
+    }
+}
+
+fn is_webview_recorded_hidden(label: &str) -> bool {
+    HIDDEN_WEBVIEW_LABELS
+        .lock()
+        .is_ok_and(|set| set.contains(label))
+}
+
+fn hide_attached_webviews<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let mut all_ok = true;
+    for wv in window.webviews() {
+        if let Err(err) = wv.hide() {
+            all_ok = false;
+            tracing::warn!(label = %window.label(), %err, "failed to hide attached webview");
+        }
+    }
+    if all_ok {
+        record_webview_hidden(window.label(), true);
+    }
+}
 
 /// Hide both the embedded webview (`ICoreWebView2Controller::SetIsVisible(FALSE)`
 /// on Windows, `WKWebView.setHidden(true)` on macOS, GTK `hide()` on Linux) and
@@ -373,32 +407,56 @@ static MAIN_WEBVIEW_HIDDEN: std::sync::atomic::AtomicBool =
 /// window, leaving WebView2's `IsVisible = TRUE` so `document.visibilityState`
 /// stays `"visible"` and Chromium keeps compositing frames to DWM in the tray.
 pub(crate) fn hide_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
-    if window.label() == "main" {
-        MAIN_WEBVIEW_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    match AsRef::<tauri::Webview<R>>::as_ref(window).hide() {
+        Ok(()) => record_webview_hidden(window.label(), true),
+        Err(err) => {
+            tracing::warn!(label = %window.label(), %err, "failed to hide embedded webview");
+        }
     }
-    let _ = AsRef::<tauri::Webview<R>>::as_ref(window).hide();
     let _ = window.hide();
+}
+
+/// Show only the embedded webview (used by panel presentation paths such as
+/// macOS `orderFrontRegardless` that reveal the outer window themselves).
+pub(crate) fn show_embedded_webview<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    match AsRef::<tauri::Webview<R>>::as_ref(window).show() {
+        Ok(()) => record_webview_hidden(window.label(), false),
+        Err(err) => {
+            tracing::warn!(label = %window.label(), %err, "failed to show embedded webview");
+        }
+    }
 }
 
 /// Show both the embedded webview and the outer OS window.
 pub(crate) fn show_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
-    if window.label() == "main" {
-        MAIN_WEBVIEW_HIDDEN.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-    let _ = AsRef::<tauri::Webview<R>>::as_ref(window).show();
+    show_embedded_webview(window);
     let _ = window.show();
 }
 
-/// Sync the main window's webview visibility on OS minimize/restore transitions.
+/// Sync any window's embedded webview visibility on OS minimize/restore
+/// transitions (covers `main`, `meshharbor-web`, `meshharbor-account`, etc.).
 fn sync_window_webview_visibility<R: tauri::Runtime>(window: &tauri::Window<R>, show: bool) {
-    if window.label() == "main" {
-        let prev = MAIN_WEBVIEW_HIDDEN.swap(!show, std::sync::atomic::Ordering::SeqCst);
-        if prev == !show {
-            return;
-        }
+    let label = window.label();
+    let recorded_hidden = is_webview_recorded_hidden(label);
+    if show && !recorded_hidden {
+        return;
     }
-    for wv in window.webviews() {
-        let _ = if show { wv.show() } else { wv.hide() };
+    if !show && recorded_hidden {
+        return;
+    }
+    if show {
+        let mut all_ok = true;
+        for wv in window.webviews() {
+            if let Err(err) = wv.show() {
+                all_ok = false;
+                tracing::warn!(%label, %err, "failed to restore embedded webview");
+            }
+        }
+        if all_ok {
+            record_webview_hidden(label, false);
+        }
+    } else {
+        hide_attached_webviews(window);
     }
 }
 
@@ -489,7 +547,7 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
         // entire SPA over whatever the person was doing, to ask one yes/no.
         if pending.difference(&seen).next().is_some() {
             panels::show_consent(&app);
-        } else if pending.is_empty() {
+        } else if !seen.is_empty() && pending.is_empty() {
             panels::hide(&app, panels::CONSENT);
         }
         seen = pending;

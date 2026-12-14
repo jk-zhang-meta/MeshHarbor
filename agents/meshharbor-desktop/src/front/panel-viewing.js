@@ -393,7 +393,7 @@
     const reqEpoch = panelEpoch
     try {
       const next = await invoke('cmd_rc_sessions')
-      if (mySeq !== pollSeq || reqEpoch !== panelEpoch || isBlockedAuthMode(authMode)) return
+      if (mySeq !== pollSeq || reqEpoch !== panelEpoch || isBlockedAuthMode(authMode) || isDocHidden()) return
       sessions = Array.isArray(next) ? next : []
     } catch (_) {
       if (mySeq !== pollSeq || reqEpoch !== panelEpoch) return
@@ -478,7 +478,12 @@
     if (!isDocHidden()) void poll()
   }, 1000)
   document.addEventListener('visibilitychange', () => {
-    if (!isDocHidden()) void poll()
+    if (isDocHidden()) {
+      pollSeq += 1
+      clearViewingUi()
+    } else {
+      void poll()
+    }
   })
   if (!isDocHidden()) poll()
 })()

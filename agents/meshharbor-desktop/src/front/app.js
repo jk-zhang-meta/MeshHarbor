@@ -1085,14 +1085,19 @@ window.MeshHarbor = (function () {
     }
   }
 
+  let deviceViewSeq = 0;
+  let deviceViewApplied = 0;
+
   async function pollDeviceView() {
     // Zero-leak polling: never poll cmd_device_view in booting, idle, or reauthRequired.
     if (state.appMode !== 'signedIn' && state.appMode !== 'guest') return;
     const epochBefore = state.authEpoch;
+    const mySeq = ++deviceViewSeq;
     try {
       const dv = await invoke('cmd_device_view');
-      if (state.authEpoch !== epochBefore) return;
+      if (state.authEpoch !== epochBefore || mySeq < deviceViewApplied) return;
       if (state.appMode !== 'signedIn' && state.appMode !== 'guest') return;
+      deviceViewApplied = mySeq;
       emit('deviceView', dv);
     } catch (e) {
       console.error('cmd_device_view failed', e);

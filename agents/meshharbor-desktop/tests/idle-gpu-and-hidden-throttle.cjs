@@ -88,10 +88,15 @@ function checkCssAndRustContracts() {
   assert.match(mainRs, /pub\(crate\)\s+fn\s+show_webview_window/, 'main.rs must define show_webview_window');
   assert.match(mainRs, /AsRef::<tauri::Webview>::as_ref\(&window\)\.hide\(\)/, 'main.rs setup must hide webview on hidden tray startup');
   assert.match(mainRs, /for\s+wv\s+in\s+window\.webviews\(\)/, 'main.rs CloseRequested/minimize must hide attached webviews');
+  assert.match(mainRs, /HIDDEN_WEBVIEW_LABELS/, 'main.rs must track per-window hidden webviews across all windows');
 
   const panelsRs = fs.readFileSync(path.join(desktopDir, 'src/panels.rs'), 'utf8');
   assert.match(panelsRs, /crate::hide_webview_window\(&w\)/, 'panels::hide must hide webview too');
   assert.match(panelsRs, /crate::hide_webview_window\(&win\)/, 'panels reveal_watch hide must hide webview too');
+  assert.match(panelsRs, /crate::show_embedded_webview\(win\)/, 'panels::present must reveal embedded webview');
+
+  const accountWinRs = fs.readFileSync(path.join(desktopDir, 'src/account_window.rs'), 'utf8');
+  assert.match(accountWinRs, /crate::show_webview_window\(&window\)/, 'account_window reuse must unminimize and reveal webview');
 }
 
 async function testHiddenPollingThrottle() {
@@ -245,6 +250,8 @@ async function testNetworkMapDedupeAndHiddenSkip() {
   };
 
   let loadCb = null;
+  let paintPropCalls = 0;
+  let layoutPropCalls = 0;
   class MockMap {
     constructor() {
       this._imgs = new Set();
@@ -256,6 +263,10 @@ async function testNetworkMapDedupeAndHiddenSkip() {
     on(ev, fn) { if (ev === 'load') loadCb = fn; }
     getCanvas() { return { addEventListener() {}, style: {} }; }
     getSource(id) { return this._sources[id]; }
+    isStyleLoaded() { return true; }
+    getLayer() { return true; }
+    setPaintProperty() { paintPropCalls += 1; }
+    setLayoutProperty() { layoutPropCalls += 1; }
     hasImage(id) { return this._imgs.has(id); }
     addImage(id) { this._imgs.add(id); }
     getCenter() { return { lng: 114, lat: 22 }; }
@@ -302,17 +313,26 @@ async function testNetworkMapDedupeAndHiddenSkip() {
   ctrl.setLiveContext(liveCtx, livePeers);
   ctrl.setActive(true);
   assert.ok(loadCb, 'MockMap load handler must register');
+  // Theme and language changed before MapLibre 'load' completes must still apply on load!
+  ctrl.setTheme('dark');
+  ctrl.setLang('zh-CN');
   loadCb();
+  assert.ok(paintPropCalls > 0, 'Theme changed before load must apply on load');
+  assert.ok(layoutPropCalls > 0, 'Language changed before load must apply on load');
 
   assert.equal(markerSetDataCount, 1);
   assert.equal(linkSetDataCount, 1);
 
-  // 10 identical 2s deviceView ticks while visible -> ZERO redundant WebGL setData calls!
+  // 10 identical 2s deviceView ticks AND 10 RTT-only jitter ticks -> ZERO redundant WebGL setData calls!
   for (let i = 0; i < 10; i++) {
     ctrl.setLiveContext(liveCtx, livePeers);
   }
+  for (let i = 0; i < 10; i++) {
+    const jitterPeers = [{ node_id: 'n2', agent_id: 'a2', online: true, connection: 'direct', rtt_ms: 20 + i }];
+    ctrl.setLiveContext({ selfConnected: true, peerFor: (r) => (r.id === 'a2' ? jitterPeers[0] : null) }, jitterPeers);
+  }
   assert.equal(markerSetDataCount, 1, 'Unchanged markers must not re-upload GeoJSON to MapLibre');
-  assert.equal(linkSetDataCount, 1, 'Unchanged links must not re-upload GeoJSON to MapLibre');
+  assert.equal(linkSetDataCount, 1, 'RTT-only jitter must not re-upload link GeoJSON to MapLibre');
 
   // Topology changes while hidden -> ZERO setData calls while hidden; flushes once on visible!
   doc.hidden = true;

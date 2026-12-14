@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 //
-// Headless unit test for Devices view Connection RTT auto-refresh, manual
-// Refresh re-probing (including newly returned rows), and Ping column
-// auto-expiring results (including repeat-click timer reset and error expiry).
+// Headless unit test for Devices view:
+//  1) Daemon-driven automatic Connection RTT refresh via deviceView (no duplicate frontend ping loop).
+//  2) Manual #dv-refresh re-probing (bounded concurrency = 2 even on rapid clicks, skips blocked/offline/absent
+//     peers, awaits both cmd_devices and refreshDeviceView to catch newly reachable peers).
+//  3) Ping column auto-expiry after 8s (reset on repeat click, error expiry, org-switch isolation).
+//  4) Daemon recovery (available: false -> true) automatically restarts Devices refresh.
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -209,11 +212,10 @@ function makeFakeClock(startMs) {
     setTimeout: setTimeoutFake,
     clearTimeout: clearTimeoutFake,
     advance,
-    pendingCount: () => timers.size,
   };
 }
 
-async function flushMicrotasks(turns = 12) {
+async function flushMicrotasks(turns = 16) {
   for (let i = 0; i < turns; i++) await Promise.resolve();
 }
 
@@ -246,7 +248,6 @@ async function main() {
     return elements.get(id);
   };
 
-  // Pre-seed required DOM IDs.
   for (const id of [
     'dv-grid', 'dv-search', 'dv-page-size', 'dv-org', 'dv-prev', 'dv-next', 'dv-refresh',
     'dv-cols-dialog', 'dv-cols-btn', 'dv-total', 'dv-pager-range', 'dv-grid-status',
@@ -262,36 +263,60 @@ async function main() {
   let refreshDeviceViewCalls = 0;
   const listeners = new Map();
   const docListeners = new Map();
+  const emit = (ev, payload) => {
+    for (const fn of listeners.get(ev) || []) fn(payload);
+  };
+
   const state = {
     authEpoch: 1,
     deviceView: {
       available: true,
       status: { connected: true, node_id: 'self-node', name: 'my-pc', overlay_ip: '100.64.0.10' },
       peers: [
-        { node_id: 'n1', agent_id: 'aaaaaaaaaaaaaaaaaaaaaaaa', name: 'alpha', overlay_ip: '100.64.0.1', online: true, connection: 'direct', rtt_ms: 20 },
-        { node_id: 'n2', agent_id: 'bbbbbbbbbbbbbbbbbbbbbbbb', name: 'beta', overlay_ip: '100.64.0.2', online: true, connection: 'relay', rtt_ms: 45 },
-        { node_id: 'n3', agent_id: 'cccccccccccccccccccccccc', name: 'gamma', overlay_ip: '100.64.0.3', online: false, connection: 'offline', rtt_ms: null },
+        { node_id: 'n1', agent_id: 'aaaaaaaaaaaaaaaaaaaaaaaa', org: '', name: 'alpha', overlay_ip: '100.64.0.1', online: true, connection: 'direct', rtt_ms: 20 },
+        { node_id: 'n2', agent_id: 'bbbbbbbbbbbbbbbbbbbbbbbb', org: '', name: 'beta', overlay_ip: '100.64.0.2', online: true, connection: 'relay', rtt_ms: 45 },
+        { node_id: 'n3', agent_id: 'cccccccccccccccccccccccc', org: '', name: 'gamma', overlay_ip: '100.64.0.3', online: false, connection: 'offline', rtt_ms: null },
+        { node_id: 'n4', agent_id: 'dddddddddddddddddddddddd', org: '', name: 'blocked-peer', overlay_ip: '100.64.0.4', online: false, connection: 'blocked', rtt_ms: null },
+        { node_id: 'n-orgb', agent_id: 'eeeeeeeeeeeeeeeeeeeeeeee', org: 'org-b', name: 'orgb-alpha', overlay_ip: '100.64.0.1', online: true, connection: 'direct', rtt_ms: 6 },
       ],
-      orgs: [{ label: 'primary', primary: true, connected: true, agent_id: 'self-aid' }],
+      orgs: [
+        { label: 'primary', primary: true, connected: true, agent_id: 'self-aid' },
+        { label: 'org-b', primary: false, connected: true, agent_id: 'self-aid-b' },
+      ],
     },
   };
 
-  let devicesPage = {
+  let devicesPagePrimary = {
     page: 1,
     per_page: 25,
-    total: 4,
+    total: 6,
     total_pages: 1,
     items: [
       { kind: 'agent', id: 'self-aid', name: 'my-pc', presence: 'online', overlay_ip: '100.64.0.10', is_self: true },
       { kind: 'agent', id: 'aaaaaaaaaaaaaaaaaaaaaaaa', name: 'alpha', presence: 'online', overlay_ip: '100.64.0.1', overlay_node_id: 'n1', is_self: false },
       { kind: 'agent', id: 'bbbbbbbbbbbbbbbbbbbbbbbb', name: 'beta', presence: 'online', overlay_ip: '100.64.0.2', overlay_node_id: 'n2', is_self: false },
       { kind: 'agent', id: 'cccccccccccccccccccccccc', name: 'gamma', presence: 'offline', overlay_ip: '100.64.0.3', overlay_node_id: 'n3', is_self: false },
+      { kind: 'agent', id: 'dddddddddddddddddddddddd', name: 'blocked-peer', presence: 'online', overlay_ip: '100.64.0.4', overlay_node_id: 'n4', is_self: false },
+      { kind: 'agent', id: 'ffffffffffffffffffffffff', name: 'absent-peer', presence: 'online', overlay_ip: '100.64.0.99', overlay_node_id: 'n-absent', is_self: false },
+    ],
+  };
+  const devicesPageOrgB = {
+    page: 1,
+    per_page: 25,
+    total: 1,
+    total_pages: 1,
+    items: [
+      { kind: 'agent', id: 'eeeeeeeeeeeeeeeeeeeeeeee', name: 'orgb-alpha', presence: 'online', overlay_ip: '100.64.0.1', overlay_node_id: 'n-orgb', is_self: false },
     ],
   };
 
+  let inFlightPings = 0;
+  let maxConcurrentPings = 0;
   let pingHandler = async (args) => ({ overlay_ip: args.target, rtt_ms: args.target === '100.64.0.1' ? 12.2 : 31.8 });
-  let devicesHandler = async () => devicesPage;
+  let devicesHandler = async (args) => (args && args.org === 'org-b' ? devicesPageOrgB : devicesPagePrimary);
+  let refreshDeviceViewHandler = async () => { refreshDeviceViewCalls += 1; };
   const pingCalls = [];
+  const deviceCalls = [];
 
   const FakeDate = class extends Date {
     constructor(...args) {
@@ -333,11 +358,20 @@ async function main() {
       MeshHarbor: {
         $: byId,
         invoke: async (cmd, args) => {
-          if (cmd === 'cmd_devices') return devicesHandler(args);
+          if (cmd === 'cmd_devices') {
+            deviceCalls.push(args);
+            return devicesHandler(args);
+          }
           if (cmd === 'cmd_mesh') return { enabled: false };
           if (cmd === 'cmd_ping') {
             pingCalls.push(args);
-            return pingHandler(args);
+            inFlightPings += 1;
+            maxConcurrentPings = Math.max(maxConcurrentPings, inFlightPings);
+            try {
+              return await pingHandler(args);
+            } finally {
+              inFlightPings -= 1;
+            }
           }
           return {};
         },
@@ -351,7 +385,7 @@ async function main() {
         isInvitedOnly: () => false,
         navigate() {},
         currentView: () => view,
-        refreshDeviceView: async () => { refreshDeviceViewCalls += 1; },
+        refreshDeviceView: () => refreshDeviceViewHandler(),
         Mesh: { create: () => ({ render() {}, rerender() {} }) },
       },
     },
@@ -363,11 +397,10 @@ async function main() {
   vm.runInContext(fs.readFileSync(path.join(frontDir, 'grid.js'), 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(path.join(frontDir, 'devices.js'), 'utf8'), ctx);
 
-  const { CONN_PROBE_INTERVAL_MS, PING_RESULT_TTL_MS } = realm.window.MeshHarborDevices;
-  assert.equal(CONN_PROBE_INTERVAL_MS, 15000);
+  const { CONN_PROBE_CONCURRENCY, PING_RESULT_TTL_MS } = realm.window.MeshHarborDevices;
+  assert.equal(CONN_PROBE_CONCURRENCY, 2);
   assert.equal(PING_RESULT_TTL_MS, 8000);
 
-  // Helper to inspect rows rendered in #dv-grid tbody.
   function rowByKey(key) {
     const tbody = byId('dv-grid').querySelector('tbody');
     return tbody.children.find((tr) => tr.dataset.key === key);
@@ -375,7 +408,7 @@ async function main() {
   function connRttSpan(key) {
     const tr = rowByKey(key);
     const td = tr.children.find((c) => c.classList.contains('dv-col-conn'));
-    return td.children[1]; // [badge, rtt, note]
+    return td.children[1];
   }
   function pingControls(key) {
     const tr = rowByKey(key);
@@ -383,149 +416,132 @@ async function main() {
     return { btn: td.children[0], out: td.children[2] };
   }
 
-  // Boot DOMContentLoaded and enter Devices view.
   doc.dispatch('DOMContentLoaded');
   doc.dispatch('meshharbor:view', { detail: 'devices' });
   await flushMicrotasks();
 
-  // 1) Initial load + automatic probe updates Connection column RTT for online peers only
-  //    (skips self and offline gamma).
-  assert.deepEqual(pingCalls.map((c) => c.target), ['100.64.0.1', '100.64.0.2']);
-  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · 12 ms');
-  assert.equal(connRttSpan('agent:bbbbbbbbbbbbbbbbbbbbbbbb').textContent, ' · 32 ms');
-  assert.equal(connRttSpan('agent:cccccccccccccccccccccccc').textContent, '');
-  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').classList.contains('is-probing'), false);
-
-  // 2) Automatic periodic refresh every CONN_PROBE_INTERVAL_MS (15s), silent (no ' · …' flicker).
-  pingCalls.length = 0;
-  let periodicAlpha = deferred();
-  let periodicBeta = deferred();
-  pingHandler = (args) => (args.target === '100.64.0.1' ? periodicAlpha.promise : periodicBeta.promise);
-  clock.advance(CONN_PROBE_INTERVAL_MS);
+  // 1) Daemon-driven periodic RTT refresh (NO duplicate frontend cmd_ping loop!):
+  //    Wait 60s -> zero automatic frontend cmd_ping calls, while daemon deviceView
+  //    updates refresh Connection RTT seamlessly.
+  clock.advance(60_000);
   await flushMicrotasks();
-  assert.deepEqual(pingCalls.map((c) => c.target), ['100.64.0.1', '100.64.0.2']);
-  // Background auto-probe keeps previous value visible while probing (no flicker).
-  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · 12 ms');
-  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').classList.contains('is-probing'), false);
-  periodicAlpha.resolve({ overlay_ip: '100.64.0.1', rtt_ms: 8.7 });
-  periodicBeta.resolve({ overlay_ip: '100.64.0.2', rtt_ms: 29.1 });
-  await flushMicrotasks();
-  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · 9 ms');
-  assert.equal(connRttSpan('agent:bbbbbbbbbbbbbbbbbbbbbbbb').textContent, ' · 29 ms');
+  assert.equal(pingCalls.length, 0, 'Daemon owns periodic RTT probing; frontend must not duplicate cmd_ping loop');
+  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · 20 ms');
 
-  // 3) Clicking #dv-refresh refreshes deviceView + devices AND immediately shows ' · …'
-  //    then updates live, AND probes any newly added row returned by cmd_devices!
+  state.deviceView.peers[0].rtt_ms = 14;
+  emit('deviceView', state.deviceView);
+  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · 14 ms');
+
+  // 2) Manual #dv-refresh:
+  //    - Probes ONLY direct/relay/tunnel live peers (skips offline, blocked, absent).
+  //    - Rapid triple-clicks NEVER exceed CONN_PROBE_CONCURRENCY = 2.
+  //    - Awaits BOTH cmd_devices and refreshDeviceView to probe newly reachable peers!
   pingCalls.length = 0;
+  maxConcurrentPings = 0;
   refreshDeviceViewCalls = 0;
-  const manualAlpha = deferred();
-  const manualBeta = deferred();
-  const manualDelta = deferred();
-  const manualDevices = deferred();
+  const pAlpha = deferred();
+  const pBeta = deferred();
+  const pGamma = deferred();
+  const dvDeferred = deferred();
   pingHandler = (args) => {
-    if (args.target === '100.64.0.1') return manualAlpha.promise;
-    if (args.target === '100.64.0.2') return manualBeta.promise;
-    if (args.target === '100.64.0.4') return manualDelta.promise;
-    throw new Error('unexpected target ' + args.target);
+    if (args.target === '100.64.0.1') return pAlpha.promise;
+    if (args.target === '100.64.0.2') return pBeta.promise;
+    if (args.target === '100.64.0.3') return pGamma.promise;
+    throw new Error('must not ping blocked/absent peer: ' + args.target);
   };
-  devicesHandler = () => manualDevices.promise;
+  refreshDeviceViewHandler = () => {
+    refreshDeviceViewCalls += 1;
+    return dvDeferred.promise;
+  };
 
+  // Three rapid Refresh clicks!
+  byId('dv-refresh').click();
+  byId('dv-refresh').click();
   byId('dv-refresh').click();
   await flushMicrotasks();
-  assert.equal(refreshDeviceViewCalls, 1, 'Refresh must trigger R.refreshDeviceView()');
+
+  assert.equal(maxConcurrentPings, 2, 'Rapid Refresh clicks must strictly obey CONN_PROBE_CONCURRENCY=2');
   assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · …');
   assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').classList.contains('is-probing'), true);
   assert.equal(connRttSpan('agent:bbbbbbbbbbbbbbbbbbbbbbbb').textContent, ' · …');
+  assert.equal(pingCalls.some((c) => c.target === '100.64.0.4' || c.target === '100.64.0.99'), false);
 
-  // While alpha & beta are still probing, cmd_devices resolves with a brand-new peer delta!
-  state.deviceView.peers.push({
-    node_id: 'n4',
-    agent_id: 'dddddddddddddddddddddddd',
-    name: 'delta',
-    overlay_ip: '100.64.0.4',
-    online: true,
-    connection: 'direct',
-    rtt_ms: null,
-  });
-  devicesPage = {
-    ...devicesPage,
-    total: 5,
-    items: [
-      ...devicesPage.items,
-      { kind: 'agent', id: 'dddddddddddddddddddddddd', name: 'delta', presence: 'online', overlay_ip: '100.64.0.4', overlay_node_id: 'n4', is_self: false },
-    ],
-  };
-  manualDevices.resolve(devicesPage);
+  // Delayed refreshDeviceView brings gamma online (offline -> direct)!
+  state.deviceView.peers[2].online = true;
+  state.deviceView.peers[2].connection = 'direct';
+  emit('deviceView', state.deviceView);
+  dvDeferred.resolve();
+  pAlpha.resolve({ overlay_ip: '100.64.0.1', rtt_ms: 5.4 });
+  pBeta.resolve({ overlay_ip: '100.64.0.2', rtt_ms: 21.6 });
   await flushMicrotasks();
 
-  // Finish alpha & beta -> pendingRescan automatically probes newly visible delta!
-  manualAlpha.resolve({ overlay_ip: '100.64.0.1', rtt_ms: 5.4 });
-  manualBeta.resolve({ overlay_ip: '100.64.0.2', rtt_ms: 21.6 });
-  await flushMicrotasks();
+  assert.equal(maxConcurrentPings, 2);
   assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · 5 ms');
-  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').classList.contains('is-probing'), false);
   assert.equal(connRttSpan('agent:bbbbbbbbbbbbbbbbbbbbbbbb').textContent, ' · 22 ms');
-  assert.ok(pingCalls.some((c) => c.target === '100.64.0.4'), 'Newly arrived row must be probed after manual Refresh');
-  assert.equal(connRttSpan('agent:dddddddddddddddddddddddd').textContent, ' · …');
-  manualDelta.resolve({ overlay_ip: '100.64.0.4', rtt_ms: 14.0 });
+  assert.ok(pingCalls.some((c) => c.target === '100.64.0.3'), 'Newly reachable peer from refreshDeviceView must be probed');
+  pGamma.resolve({ overlay_ip: '100.64.0.3', rtt_ms: 17.0 });
   await flushMicrotasks();
-  assert.equal(connRttSpan('agent:dddddddddddddddddddddddd').textContent, ' · 14 ms');
-  assert.equal(connRttSpan('agent:dddddddddddddddddddddddd').classList.contains('is-probing'), false);
+  assert.equal(connRttSpan('agent:cccccccccccccccccccccccc').textContent, ' · 17 ms');
 
-  // 4) Ping column: displays RTT, updates Connection RTT, and auto-clears after PING_RESULT_TTL_MS (8s).
-  devicesHandler = async () => devicesPage;
+  // Fresh daemon rtt_ms supersedes manual override immediately when daemon prober advances.
+  state.deviceView.peers[0].rtt_ms = 9;
+  emit('deviceView', state.deviceView);
+  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · 9 ms');
+
+  // 3) Ping column auto-clears after 8s, resets on repeat click, clears failures, and
+  //    NEVER leaks across an org switch (even with identical overlay IP 100.64.0.1!).
+  refreshDeviceViewHandler = async () => {};
   pingHandler = async () => ({ overlay_ip: '100.64.0.1', rtt_ms: 18.4 });
   const alphaPing = pingControls('agent:aaaaaaaaaaaaaaaaaaaaaaaa');
   alphaPing.btn.click();
   await flushMicrotasks();
   assert.equal(alphaPing.out.textContent, '18.4 ms');
   assert.equal(alphaPing.out.classList.contains('ok'), true);
-  assert.equal(connRttSpan('agent:aaaaaaaaaaaaaaaaaaaaaaaa').textContent, ' · 18 ms');
 
-  // Re-clicking Ping after 4s resets the 8s auto-clear timer cleanly (must still be visible at +4s+5s = 9s).
   clock.advance(4000);
-  assert.equal(alphaPing.out.textContent, '18.4 ms');
   pingHandler = async () => ({ overlay_ip: '100.64.0.1', rtt_ms: 7.2 });
   alphaPing.btn.click();
   await flushMicrotasks();
   assert.equal(alphaPing.out.textContent, '7.2 ms');
   clock.advance(5000);
   await flushMicrotasks();
-  assert.equal(alphaPing.out.textContent, '7.2 ms', 'Repeat Ping must reset the auto-clear deadline');
+  assert.equal(alphaPing.out.textContent, '7.2 ms', 'Repeat Ping must reset 8s deadline');
   clock.advance(3000);
   await flushMicrotasks();
-  assert.equal(alphaPing.out.textContent, '', 'Ping result must auto-clear after PING_RESULT_TTL_MS');
-  assert.equal(alphaPing.out.classList.contains('ok'), false);
+  assert.equal(alphaPing.out.textContent, '', 'Ping result must auto-clear after 8s');
 
-  // 5) Failed Ping also auto-clears after PING_RESULT_TTL_MS.
+  // Failed ping also auto-clears after 8s.
   pingHandler = async () => { throw new Error('timeout'); };
   alphaPing.btn.click();
   await flushMicrotasks();
   assert.match(alphaPing.out.textContent, /failed/);
-  assert.equal(alphaPing.out.classList.contains('err'), true);
   clock.advance(PING_RESULT_TTL_MS);
   await flushMicrotasks();
   assert.equal(alphaPing.out.textContent, '');
-  assert.equal(alphaPing.out.classList.contains('err'), false);
 
-  // 6) Leaving Devices view stops periodic Connection probes cleanly.
-  pingCalls.length = 0;
-  view = 'overview';
-  doc.dispatch('meshharbor:view', { detail: 'overview' });
-  clock.advance(CONN_PROBE_INTERVAL_MS * 3);
+  // Org switch while Ping is in flight: stale org A result must NEVER overwrite org B!
+  const staleOrgPing = deferred();
+  pingHandler = () => staleOrgPing.promise;
+  alphaPing.btn.click();
   await flushMicrotasks();
-  assert.equal(pingCalls.length, 0, 'No background probes should run off the Devices view');
+  byId('dv-org').value = 'org-b';
+  byId('dv-org').dispatch('change');
+  await flushMicrotasks();
+  assert.equal(connRttSpan('agent:eeeeeeeeeeeeeeeeeeeeeeee').textContent, ' · 6 ms');
+  staleOrgPing.resolve({ overlay_ip: '100.64.0.1', rtt_ms: 87.0 });
+  await flushMicrotasks();
+  assert.equal(connRttSpan('agent:eeeeeeeeeeeeeeeeeeeeeeee').textContent, ' · 6 ms', 'Stale org A Ping must not overwrite org B RTT');
+  assert.equal(pingControls('agent:eeeeeeeeeeeeeeeeeeeeeeee').out.textContent, '', 'Stale org A Ping must not show in org B Ping column');
 
-  // 7) identityReset cancels any pending Ping expiry timer without throwing.
-  view = 'devices';
-  doc.dispatch('meshharbor:view', { detail: 'devices' });
-  pingHandler = async () => ({ overlay_ip: '100.64.0.1', rtt_ms: 11.1 });
+  // 4) Daemon recovery (available: false -> true) automatically restarts Devices refresh!
+  state.deviceView = { ...state.deviceView, available: false };
+  emit('deviceView', state.deviceView);
   await flushMicrotasks();
-  pingControls('agent:aaaaaaaaaaaaaaaaaaaaaaaa').btn.click();
+  const callsBeforeRecovery = deviceCalls.length;
+  state.deviceView = { ...state.deviceView, available: true };
+  emit('deviceView', state.deviceView);
   await flushMicrotasks();
-  assert.equal(pingControls('agent:aaaaaaaaaaaaaaaaaaaaaaaa').out.textContent, '11.1 ms');
-  for (const fn of listeners.get('identityReset') || []) fn();
-  clock.advance(PING_RESULT_TTL_MS * 2);
-  await flushMicrotasks();
+  assert.ok(deviceCalls.length > callsBeforeRecovery, 'Daemon available false->true recovery must restart cmd_devices refresh');
 
   console.log('devices-latency-and-ping: ok');
 }

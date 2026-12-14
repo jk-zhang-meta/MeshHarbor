@@ -464,7 +464,7 @@
       clearPrompt()
       return
     }
-    if (mySeq !== pollSeq || reqEpoch !== panelEpoch || isBlockedAuthMode(authMode)) return
+    if (mySeq !== pollSeq || reqEpoch !== panelEpoch || isBlockedAuthMode(authMode) || isDocHidden()) return
     // FR-27 — skip anything the DAEMON is already showing natively. The marker
     // is written either way (it is also what `mh consent --list` reads),
     // so without this filter a Windows/X11/macOS host would get two Approve
@@ -509,7 +509,10 @@
     if (!isDocHidden()) paintCountdown()
   }, 1000)
   document.addEventListener('visibilitychange', () => {
-    if (!isDocHidden()) {
+    if (isDocHidden()) {
+      pollSeq += 1
+      clearPrompt()
+    } else {
       void poll()
       paintCountdown()
     }

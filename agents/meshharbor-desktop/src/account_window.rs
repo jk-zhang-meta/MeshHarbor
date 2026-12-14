@@ -216,12 +216,11 @@ fn open_destination<R: tauri::Runtime>(
     // navigation or popup event can ever observe the previous centre's policy.
     app.state::<CenterPolicy>().replace(base)?;
     if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.unminimize();
+        crate::show_webview_window(&window);
         window
             .navigate(url)
             .map_err(|_| "Cannot navigate the account window")?;
-        window
-            .show()
-            .map_err(|_| "Cannot show the account window")?;
         window
             .set_focus()
             .map_err(|_| "Cannot focus the account window")?;

@@ -229,6 +229,12 @@
       rows.forEach((h) => updateRow(h, c, true));
     }
 
+    /** Re-run only the `live` columns of one keyed row on screen. */
+    function patchLiveKey(key) {
+      const h = rows.get(key);
+      if (h) updateRow(h, ctx(), true);
+    }
+
     /** The visible column set or order changed: every row's cells change
      *  shape, so rebuild them from the last data. */
     function layout() {
@@ -428,6 +434,7 @@
     return {
       render,
       patchLive,
+      patchLiveKey,
       relayout: layout,
       setSort,
       setStorageKey,

@@ -429,7 +429,7 @@ fn takes_first_click(focus: bool) -> bool {
 /// Show a panel. A focused one takes the keyboard (a question needs it); an
 /// unfocused one must not.
 fn present<R: Runtime>(win: &tauri::WebviewWindow<R>, focus: bool) {
-    let _ = AsRef::<tauri::Webview<R>>::as_ref(win).show();
+    crate::show_embedded_webview(win);
     if focus {
         let _ = win.show();
         let _ = win.set_focus();

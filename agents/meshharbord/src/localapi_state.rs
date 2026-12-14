@@ -82,6 +82,7 @@ impl NetstackPinger for OsPinger {
             cmd.args(["-c", "1", "-W", &ms, &target]);
         }
         cmd.stdin(std::process::Stdio::null());
+        cmd.kill_on_drop(true);
         let out = tokio::time::timeout(timeout + Duration::from_secs(2), cmd.output())
             .await
             .map_err(|_| "ping subprocess timed out".to_string())?
@@ -4709,16 +4710,14 @@ pub(crate) fn rtt_prober_targets(
 }
 
 /// Spawn the RTT prober (P3b-3): every [`RTT_PROBE_INTERVAL`], ICMP-ping each
-/// carrier-reachable peer over the userspace netstack and cache the round-trip
-/// so `peers()` can surface `rtt_ms`. Only meaningful on a netstack node (the
-/// caller spawns it only when a `pinger` exists); the cache stays empty
-/// otherwise and every peer's `rtt_ms` is `None`.
+/// carrier-reachable peer (via the userspace netstack or [`OsPinger`]) and cache
+/// the round-trip so `peers()` can surface `rtt_ms`.
 ///
 /// Probes **only** `Direct`/`Relay` peers — a `Blocked`/`Offline` peer has no
-/// working carrier, so a ping just burns the full timeout and would stretch the
-/// sequential cycle. Pings sequentially so a burst of ICMP never hits the wire
-/// at once; the worst-case cycle is (live-peer-count × [`RTT_PROBE_TIMEOUT`]),
-/// comfortably under the interval for realistic meshes. Exits on `shutdown`.
+/// working carrier, so a ping just burns the full timeout. Uses bounded
+/// concurrency (4 on Windows to limit `ping.exe` creation bursts, 8 on Unix)
+/// so larger meshes refresh well inside [`RTT_PROBE_INTERVAL`]. Exits cleanly
+/// on `shutdown` or sender drop.
 pub fn spawn_rtt_prober(
     pinger: Arc<dyn NetstackPinger>,
     overlay: watch::Receiver<OverlayView>,
@@ -4732,18 +4731,19 @@ pub fn spawn_rtt_prober(
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() { return; }
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() { return; }
                 }
                 _ = tick.tick() => {}
             }
             // Snapshot the peers to probe, then release the watch borrow before
-            // any await (the borrow is not held across the ping). Probe with
-            // bounded concurrency (8) so larger meshes refresh well inside
-            // RTT_PROBE_INTERVAL instead of serializing 2 s timeouts.
+            // any await (the borrow is not held across the ping).
             let targets = rtt_prober_targets(&overlay.borrow(), on_demand_rtt_prober_suppressed());
             let mut join_set = tokio::task::JoinSet::new();
             let mut iter = targets.into_iter();
+            #[cfg(windows)]
+            const MAX_CONCURRENT_PROBES: usize = 4;
+            #[cfg(not(windows))]
             const MAX_CONCURRENT_PROBES: usize = 8;
             let spawn_one =
                 |js: &mut tokio::task::JoinSet<()>, (node_id, key, ip): (String, String, IpAddr)| {
@@ -4778,8 +4778,8 @@ pub fn spawn_rtt_prober(
                 }
                 tokio::select! {
                     biased;
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
                             join_set.abort_all();
                             return;
                         }
