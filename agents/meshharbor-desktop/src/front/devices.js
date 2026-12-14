@@ -103,6 +103,11 @@
   const BACKOFF_MS = [30000, 60000, 120000];
   const MESH_MS = 60000;
   const SEARCH_DEBOUNCE_MS = 300;
+  const CONN_PROBE_INTERVAL_MS = 15000;
+  const CONN_PROBE_CONCURRENCY = 2;
+  const CONN_PROBE_TIMEOUT_MS = 2500;
+  const CONN_RTT_TTL_MS = 45000;
+  const PING_RESULT_TTL_MS = 8000;
   const PRIMARY = 'primary';
   const PREF_PAGE_SIZE = 'meshharbor-desktop:devices-per-page';
   const PREF_VIZ_MODE = 'meshharbor-desktop:devices-viz-mode';
@@ -169,8 +174,18 @@
     applied: 0,
     inFlight: 0,
   };
-  // Last Ping outcome per target, so a result survives row patches.
+  // Last Ping outcome per target (auto-clears after PING_RESULT_TTL_MS).
   const pingResults = new Map();
+  // Connection-column live RTT cache populated by periodic + manual refresh probes
+  // and manual Ping clicks (`overlay_ip -> { rttMs, at, probing }`).
+  const connRtt = new Map();
+  const connProbe = {
+    timer: null,
+    gen: 0,
+    inFlight: false,
+    lastRunAt: 0,
+    pendingRescan: false,
+  };
 
   let grid = null;
   let graph = null;
@@ -882,7 +897,19 @@
             ? 'relay' + (kind ? ' ' + kind : '') + ' ' + (p.relay_local || '?') + ' → ' + (p.relay_dst || '?')
             : kind;
         if (s.badge.title !== tip) s.badge.title = tip;
-        setText(s.rtt, p.rtt_ms != null ? ' · ' + p.rtt_ms + ' ms' : '');
+        const ip = (p && p.overlay_ip) || row.overlay_ip || null;
+        const probed = ip ? connRtt.get(ip) : null;
+        const freshProbed = probed && probed.rttMs != null && Date.now() - probed.at < CONN_RTT_TTL_MS;
+        let rttText = '';
+        if (probed && probed.probing) {
+          rttText = ' · …';
+        } else if (freshProbed) {
+          rttText = ' · ' + probed.rttMs + ' ms';
+        } else if (p.rtt_ms != null) {
+          rttText = ' · ' + p.rtt_ms + ' ms';
+        }
+        setText(s.rtt, rttText);
+        if (s.rtt && s.rtt.classList) s.rtt.classList.toggle('is-probing', !!(probed && probed.probing));
         setText(s.note, '');
       },
     },
@@ -1060,7 +1087,165 @@
     return row.legacy ? 'peer:' + (row.overlay_node_id || row.id) : (row.kind || 'agent') + ':' + row.id;
   }
 
-  /* ── Ping ───────────────────────────────────────────────────────── */
+  /* ── Ping & Connection RTT probing ──────────────────────────────── */
+
+  function clearPingResult(target) {
+    const prev = pingResults.get(target);
+    if (!prev) return;
+    if (prev.timer) clearTimeout(prev.timer);
+    pingResults.delete(target);
+    if (grid) grid.patchLive();
+  }
+
+  function clearAllPingResults() {
+    for (const entry of pingResults.values()) {
+      if (entry && entry.timer) clearTimeout(entry.timer);
+    }
+    pingResults.clear();
+  }
+
+  function setPingResult(target, result) {
+    const prev = pingResults.get(target);
+    if (prev && prev.timer) clearTimeout(prev.timer);
+    const entry = Object.assign({}, result, {
+      timer: setTimeout(() => clearPingResult(target), PING_RESULT_TTL_MS),
+    });
+    pingResults.set(target, entry);
+  }
+
+  function stopConnProbe(clearCache) {
+    clearTimeout(connProbe.timer);
+    connProbe.timer = null;
+    connProbe.gen += 1;
+    connProbe.inFlight = false;
+    connProbe.pendingRescan = false;
+    if (clearCache) {
+      connRtt.clear();
+      connProbe.lastRunAt = 0;
+    } else {
+      let clearedProbing = false;
+      for (const [ip, entry] of connRtt) {
+        if (entry && entry.probing) {
+          connRtt.set(ip, { rttMs: entry.rttMs, at: entry.at, probing: false });
+          clearedProbing = true;
+        }
+      }
+      if (clearedProbing && grid) grid.patchLive();
+    }
+  }
+
+  function scheduleConnProbe() {
+    clearTimeout(connProbe.timer);
+    connProbe.timer = null;
+    if (!active()) return;
+    connProbe.timer = setTimeout(() => void probeConnections({ manual: false }), CONN_PROBE_INTERVAL_MS);
+  }
+
+  function visibleProbeTargets() {
+    const dv = get('deviceView');
+    if (!dv || !dv.available) return [];
+    const ctx = liveContext();
+    const rows = currentRows(dv).rows || [];
+    const seen = new Set();
+    const out = [];
+    for (const row of rows) {
+      if (!row || row.is_self) continue;
+      const p = ctx.peerFor(row);
+      const ip = (p && p.overlay_ip) || row.overlay_ip || null;
+      if (!ip || seen.has(ip)) continue;
+      if (p) {
+        const key = String(p.connection || 'offline').toLowerCase();
+        if (key === 'offline') continue;
+      } else if (row.presence === 'offline') {
+        continue;
+      }
+      seen.add(ip);
+      out.push(ip);
+    }
+    return out;
+  }
+
+  async function probeConnections(opts) {
+    if (!active() || !grid) return;
+    const manual = !!(opts && opts.manual);
+    if (connProbe.inFlight && !manual) return;
+    clearTimeout(connProbe.timer);
+    connProbe.timer = null;
+    const targets = opts && Array.isArray(opts.onlyTargets) ? opts.onlyTargets : visibleProbeTargets();
+    if (!targets.length) {
+      scheduleConnProbe();
+      return;
+    }
+    const myGen = ++connProbe.gen;
+    const epoch = epochNow();
+    const org = st.org;
+    const startedAt = Date.now();
+    connProbe.inFlight = true;
+    connProbe.lastRunAt = startedAt;
+    connProbe.pendingRescan = false;
+    if (manual) {
+      for (const ip of targets) {
+        const prev = connRtt.get(ip);
+        connRtt.set(ip, { rttMs: prev ? prev.rttMs : null, at: prev ? prev.at : 0, probing: true });
+      }
+      grid.patchLive();
+    }
+    let cursor = 0;
+    const workers = Math.min(CONN_PROBE_CONCURRENCY, targets.length);
+    async function worker() {
+      while (cursor < targets.length) {
+        if (myGen !== connProbe.gen || !active() || epochNow() !== epoch || st.org !== org) return;
+        const ip = targets[cursor++];
+        try {
+          const r = await invoke('cmd_ping', { target: ip, timeoutMs: CONN_PROBE_TIMEOUT_MS });
+          if (myGen !== connProbe.gen || !isPersonalReady() || epochNow() !== epoch || st.org !== org) return;
+          const rttMs = Math.round(Number(r && r.rtt_ms));
+          if (Number.isFinite(rttMs) && rttMs >= 0) {
+            connRtt.set(ip, { rttMs, at: Date.now(), probing: false });
+          } else {
+            connRtt.delete(ip);
+          }
+        } catch (_) {
+          if (myGen !== connProbe.gen || !isPersonalReady() || epochNow() !== epoch || st.org !== org) return;
+          if (manual) {
+            connRtt.delete(ip);
+          } else {
+            const prev = connRtt.get(ip);
+            if (prev && prev.probing) {
+              connRtt.set(ip, { rttMs: prev.rttMs, at: prev.at, probing: false });
+            }
+          }
+        }
+        if (grid) grid.patchLive();
+      }
+    }
+    try {
+      await Promise.all(Array.from({ length: workers }, () => worker()));
+    } finally {
+      if (myGen === connProbe.gen) {
+        for (const [ip, entry] of connRtt) {
+          if (entry && entry.probing) {
+            connRtt.set(ip, { rttMs: entry.rttMs, at: entry.at, probing: false });
+          }
+        }
+        const rescan = connProbe.pendingRescan;
+        connProbe.pendingRescan = false;
+        connProbe.inFlight = false;
+        if (grid) grid.patchLive();
+        if (rescan && active()) {
+          const missing = visibleProbeTargets().filter((ip) => {
+            const e = connRtt.get(ip);
+            return !e || e.at < startedAt;
+          });
+          if (missing.length) {
+            void probeConnections({ manual: true, onlyTargets: missing });
+            return;
+          }
+        }
+        scheduleConnProbe();
+      }
+    }
+  }
 
   function paintPing(out, result) {
     out.className = 'ping-result' + (result ? (result.ok ? ' ok' : ' err') : '');
@@ -1073,6 +1258,7 @@
     const target = s.target;
     if (!target || s.busy) return;
     const epoch = get ? get('authEpoch') : 0;
+    clearPingResult(target);
     s.busy = true;
     s.btn.disabled = true;
     const label = s.btn.textContent;
@@ -1081,18 +1267,23 @@
     try {
       const r = await invoke('cmd_ping', { target });
       if (!isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
-      pingResults.set(target, { ok: true, text: Number(r.rtt_ms).toFixed(1) + ' ms' });
+      const ms = Number(r.rtt_ms);
+      setPingResult(target, { ok: true, text: ms.toFixed(1) + ' ms' });
+      if (Number.isFinite(ms) && ms >= 0) {
+        connRtt.set(target, { rttMs: Math.round(ms), at: Date.now(), probing: false });
+      }
     } catch (err) {
       if (!isPersonalReady() || (get && get('authEpoch') !== epoch)) return;
       // A short reason inline, the whole of it on hover.
       const msg = formatErr(err, 'ping');
       const short = msg.length > 60 ? msg.slice(0, 57) + '…' : msg;
-      pingResults.set(target, { ok: false, text: t('dv.ping.failed', { msg: short }, 'failed — ' + short), title: msg });
+      setPingResult(target, { ok: false, text: t('dv.ping.failed', { msg: short }, 'failed — ' + short), title: msg });
     } finally {
       s.busy = false;
       s.btn.textContent = label;
-      s.btn.disabled = false;
-      paintPing(s.out, pingResults.get(target));
+      s.btn.disabled = !s.target;
+      paintPing(s.out, s.target ? pingResults.get(s.target) : null);
+      if (grid) grid.patchLive();
       // A ping is a person asking "is it there?" — ask the server too.
       if (isPersonalReady() && (!get || get('authEpoch') === epoch)) {
         void refresh({ force: true });
@@ -1157,6 +1348,13 @@
     }
     schedule();
     paint();
+    if (active() && !connProbe.inFlight) {
+      if (Date.now() - connProbe.lastRunAt >= CONN_PROBE_INTERVAL_MS) {
+        void probeConnections({ manual: false });
+      } else if (!connProbe.timer) {
+        scheduleConnProbe();
+      }
+    }
   }
 
   function schedule() {
@@ -1518,6 +1716,8 @@
     mesh.timer = null;
     clearTimeout(searchTimer);
     searchTimer = null;
+    stopConnProbe(true);
+    clearAllPingResults();
     st.applied = ++st.seq;
     mesh.applied = ++mesh.seq;
     mapFeed.applied = ++mapFeed.seq;
@@ -1539,7 +1739,6 @@
     mesh.lastAskAt = 0;
     mapFeed.rows = [];
     mapFeed.lastAskAt = 0;
-    pingResults.clear();
     if (grid) grid.render([]);
     const search = $('dv-search');
     if (search) search.value = '';
@@ -1620,6 +1819,7 @@
       st.timer = null;
       clearTimeout(mesh.timer);
       mesh.timer = null;
+      stopConnProbe(false);
       show($('devices-unavailable'));
       hide($('devices-content'));
       if (networkMap) networkMap.setActive(false);
@@ -1804,6 +2004,8 @@
     mesh.view = null;
     mesh.error = null;
     mesh.failures = 0;
+    stopConnProbe(true);
+    clearAllPingResults();
     if (grid) grid.setStorageKey(prefKey());
     if (networkMap) networkMap.resetOrg();
     void refresh({ force: true, loading: true });
@@ -1853,11 +2055,27 @@
     });
 
     $('dv-refresh').addEventListener('click', () => {
-      void refresh({ force: true, loading: true });
+      const refreshP = refresh({ force: true, loading: true });
+      if (typeof R.refreshDeviceView === 'function') void R.refreshDeviceView();
+      void probeConnections({ manual: true });
       void refreshMesh({ force: true });
       if (st.q.trim() || (st.lastPage && Number(st.lastPage.total || 0) > (st.lastPage.items || []).length)) {
         void refreshMapDevices({ force: true });
       }
+      // If the page returned new rows after the refresh response landed, make sure
+      // any newly visible rows without a fresh probe also get measured.
+      void Promise.resolve(refreshP).then(() => {
+        if (!active()) return;
+        if (connProbe.inFlight) {
+          connProbe.pendingRescan = true;
+          return;
+        }
+        const missing = visibleProbeTargets().filter((ip) => {
+          const e = connRtt.get(ip);
+          return !e || Date.now() - e.at > 5000;
+        });
+        if (missing.length) void probeConnections({ manual: true, onlyTargets: missing });
+      });
     });
 
     const dialog = $('dv-cols-dialog');
@@ -1991,9 +2209,15 @@
         paint();
         void refresh({ force: true });
         void refreshMesh({ force: true });
+        if (Date.now() - connProbe.lastRunAt >= CONN_PROBE_INTERVAL_MS) {
+          void probeConnections({ manual: false });
+        } else {
+          scheduleConnProbe();
+        }
       } else {
         clearTimeout(st.timer);
         clearTimeout(mesh.timer);
+        stopConnProbe(false);
         if (networkMap) networkMap.setActive(false);
       }
     });
@@ -2013,6 +2237,7 @@
       if (!active()) {
         clearTimeout(st.timer);
         clearTimeout(mesh.timer);
+        stopConnProbe(false);
         return;
       }
       // Back on screen: ask again if the last answer is older than a cycle.
@@ -2020,6 +2245,8 @@
       else schedule();
       if (Date.now() - mesh.lastAskAt >= MESH_MS) void refreshMesh({ force: true });
       else scheduleMesh();
+      if (Date.now() - connProbe.lastRunAt >= CONN_PROBE_INTERVAL_MS) void probeConnections({ manual: false });
+      else scheduleConnProbe();
     });
   });
 
@@ -2033,5 +2260,7 @@
     viewerNoteFor,
     normalizeVizMode,
     PREF_VIZ_MODE,
+    CONN_PROBE_INTERVAL_MS,
+    PING_RESULT_TTL_MS,
   };
 })();

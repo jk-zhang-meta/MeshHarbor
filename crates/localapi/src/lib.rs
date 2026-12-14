@@ -4122,13 +4122,13 @@ pub fn person_may(req: &Request) -> bool {
         | Request::ProfileList
         | Request::ProfileSwitch { .. }
         | Request::ProfileDelete { .. }
-        // Read-only service discovery and unified diagnostics (`mh service ls`,
-        // `mh service status`, `mh service connect`, `mh why --ssh|--cp|--service|--rc`).
+        // Read-only service discovery, overlay ping, and unified diagnostics.
+        // DaemonState::ping only resolves overlay peers / overlay ranges (never arbitrary hosts).
+        | Request::Ping { .. }
         | Request::ServiceList
         | Request::ServiceStatus { .. }
         | Request::WhyDiag { .. } => true,
         Request::Flows
-        | Request::Ping { .. }
         | Request::CreateForward { .. }
         | Request::CreateSocks5 { .. }
         | Request::KillFlow { .. }
@@ -9376,6 +9376,7 @@ mod tests {
             r#"{"t":"mesh","d":{"org":"primary"}}"#,
             // FR-97 P2h — and its live links, without the endpoints.
             r#"{"t":"peers"}"#,
+            r#"{"t":"ping","d":{"target":"100.65.72.1"}}"#,
             // `mh ssh` / `mh cp` without sudo: the server's SSH gates decide.
             r#"{"t":"ssh_session","d":{"node":"winhost-a","public_key":"ssh-ed25519 AAAA x"}}"#,
             // Desktop companion liveness hello/bye from the console user's tray.

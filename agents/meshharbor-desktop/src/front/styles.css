@@ -2081,6 +2081,7 @@ button.dv-copy-btn.is-copied:hover:not(:disabled) {
 .ping-result { font-size: 0.9em; font-variant-numeric: tabular-nums; }
 .ping-result.ok  { color: var(--ok); }
 .ping-result.err { color: var(--error); cursor: help; }
+.dv-col-conn .is-probing { opacity: 0.55; }
 
 /* Column chooser dialog */
 .cols-dialog {

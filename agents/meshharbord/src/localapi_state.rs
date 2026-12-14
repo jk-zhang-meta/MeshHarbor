@@ -1144,9 +1144,30 @@ impl DaemonState {
     /// `DaemonState` holds. A name resolves to the peer's IPv4 by default, or
     /// its *derived* overlay IPv6 (published by the runtime) with `prefer_v6`;
     /// a literal is used as-is (an unroutable v6 fails cleanly at the send).
+    fn is_permitted_ping_ip(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        if tunnel_core::overlay_footprint::is_overlay_addr(
+            &tunnel_core::overlay_footprint::v4_nets(),
+            canonical,
+        ) {
+            return true;
+        }
+        if matches!(
+            canonical,
+            IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64
+        ) {
+            return true;
+        }
+        let s = canonical.to_string();
+        self.overlay.borrow().peers.iter().any(|p| {
+            p.overlay_ip.as_deref() == Some(s.as_str())
+                || p.overlay_ip6.as_deref() == Some(s.as_str())
+        })
+    }
+
     fn resolve_overlay(&self, target: &str, prefer_v6: bool) -> Option<IpAddr> {
         if let Ok(ip) = target.parse::<IpAddr>() {
-            return Some(ip);
+            return self.is_permitted_ping_ip(ip).then_some(ip.to_canonical());
         }
         let tl = target.to_ascii_lowercase();
         let bare = tl.split('.').next().unwrap_or(&tl).to_string();
@@ -2243,13 +2264,23 @@ impl LocalApiState for DaemonState {
                 message: format!("no overlay peer named '{target}' — try an overlay IP or `peers`"),
             };
         };
-        let timeout = Duration::from_millis(if timeout_ms == 0 { 3000 } else { timeout_ms });
+        let timeout = Duration::from_millis(if timeout_ms == 0 {
+            3000
+        } else {
+            timeout_ms.min(10_000)
+        });
         match pinger.ping(ip, timeout).await {
-            Ok(rtt) => Response::Pong {
-                target: target.to_string(),
-                overlay_ip: ip.to_string(),
-                rtt_micros: rtt.as_micros() as u64,
-            },
+            Ok(rtt) => {
+                let ms = rtt.as_millis().min(u32::MAX as u128) as u32;
+                if let Ok(mut c) = self.rtt_cache.lock() {
+                    c.insert(ip.to_string(), (ms, Instant::now()));
+                }
+                Response::Pong {
+                    target: target.to_string(),
+                    overlay_ip: ip.to_string(),
+                    rtt_micros: rtt.as_micros() as u64,
+                }
+            }
             Err(message) => Response::Error { message },
         }
     }
@@ -4707,19 +4738,56 @@ pub fn spawn_rtt_prober(
                 _ = tick.tick() => {}
             }
             // Snapshot the peers to probe, then release the watch borrow before
-            // any await (the borrow is not held across the ping).
+            // any await (the borrow is not held across the ping). Probe with
+            // bounded concurrency (8) so larger meshes refresh well inside
+            // RTT_PROBE_INTERVAL instead of serializing 2 s timeouts.
             let targets = rtt_prober_targets(&overlay.borrow(), on_demand_rtt_prober_suppressed());
-            for (node_id, key, ip) in targets {
-                if let Ok(rtt) = pinger.ping(ip, RTT_PROBE_TIMEOUT).await {
-                    let ms = rtt.as_millis().min(u32::MAX as u128) as u32;
-                    if let Ok(mut c) = cache.lock() {
-                        c.insert(key, (ms, Instant::now()));
+            let mut join_set = tokio::task::JoinSet::new();
+            let mut iter = targets.into_iter();
+            const MAX_CONCURRENT_PROBES: usize = 8;
+            let spawn_one =
+                |js: &mut tokio::task::JoinSet<()>, (node_id, key, ip): (String, String, IpAddr)| {
+                    let pinger = pinger.clone();
+                    let cache = cache.clone();
+                    let on_sample = on_sample.clone();
+                    js.spawn(async move {
+                        if let Ok(rtt) = pinger.ping(ip, RTT_PROBE_TIMEOUT).await {
+                            let ms = rtt.as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(mut c) = cache.lock() {
+                                c.insert(key, (ms, Instant::now()));
+                            }
+                            // B1 — hand the sample to the overlay runtime's quality
+                            // plane (a timeout deliberately hands over NOTHING —
+                            // loss is the death path's business).
+                            if let Some(hook) = &on_sample {
+                                hook(&node_id, ms);
+                            }
+                        }
+                    });
+                };
+            for _ in 0..MAX_CONCURRENT_PROBES {
+                if let Some(t) = iter.next() {
+                    spawn_one(&mut join_set, t);
+                } else {
+                    break;
+                }
+            }
+            loop {
+                if join_set.is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            join_set.abort_all();
+                            return;
+                        }
                     }
-                    // B1 — hand the sample to the overlay runtime's quality
-                    // plane (a timeout deliberately hands over NOTHING —
-                    // loss is the death path's business).
-                    if let Some(hook) = &on_sample {
-                        hook(&node_id, ms);
+                    _ = join_set.join_next() => {
+                        if let Some(t) = iter.next() {
+                            spawn_one(&mut join_set, t);
+                        }
                     }
                 }
             }
@@ -8466,6 +8534,61 @@ mod tests {
             st.ping("peer", 0, false).await,
             Response::Error { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn ping_populates_rtt_cache_and_rejects_non_overlay_ips() {
+        struct FixedPinger(Duration);
+        #[async_trait]
+        impl NetstackPinger for FixedPinger {
+            async fn ping(&self, _dst: IpAddr, _timeout: Duration) -> Result<Duration, String> {
+                Ok(self.0)
+            }
+        }
+
+        let (_tx, rx) = watch::channel(view());
+        let cache = empty_rtt_cache();
+        let st = DaemonState::new(
+            "aid".into(),
+            "host".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("ping-cache"),
+            Some(Arc::new(FixedPinger(Duration::from_millis(27)))),
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            cache.clone(),
+        );
+
+        // Non-overlay IPs (including IPv4-mapped loopback) are rejected even as literal IPs.
+        assert_eq!(st.resolve_overlay("8.8.8.8", false), None);
+        assert_eq!(st.resolve_overlay("169.254.169.254", false), None);
+        assert_eq!(st.resolve_overlay("::ffff:127.0.0.1", false), None);
+        assert!(matches!(
+            st.ping("8.8.8.8", 0, false).await,
+            Response::Error { .. }
+        ));
+        // IPv4-mapped overlay address canonicalizes to IPv4.
+        assert_eq!(
+            st.resolve_overlay("::ffff:100.64.0.9", false),
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)))
+        );
+
+        // Successful ping immediately refreshes rtt_cache so peers() reports it.
+        assert_eq!(st.peers()[0].rtt_ms, None);
+        match st.ping("peer", 0, false).await {
+            Response::Pong {
+                overlay_ip,
+                rtt_micros,
+                ..
+            } => {
+                assert_eq!(overlay_ip, "100.64.0.1");
+                assert_eq!(rtt_micros, 27_000);
+            }
+            other => panic!("expected Pong, got {other:?}"),
+        }
+        assert_eq!(st.peers()[0].rtt_ms, Some(27));
     }
 
     #[test]
