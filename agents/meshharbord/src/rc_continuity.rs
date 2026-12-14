@@ -168,7 +168,7 @@ pub fn platform_runtime_state_dir() -> PathBuf {
     }
     crate::config::default_config_path()
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .and_then(|p| p.parent().map(|d| d.join("runtime")))
         .unwrap_or_else(|| std::env::temp_dir().join("meshharbor"))
 }
 
@@ -653,5 +653,21 @@ mod tests {
 
         assert_eq!(load_and_consume_from_dir(dir.path()), 0);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn platform_runtime_state_dir_never_targets_top_level_config_dir() {
+        if std::env::var_os("MESHHARBORD_SSH_PERSIST_DIR").is_some() {
+            return;
+        }
+        let runtime_dir = platform_runtime_state_dir();
+        if let Ok(cfg_path) = crate::config::default_config_path()
+            && let Some(cfg_parent) = cfg_path.parent()
+        {
+            assert_ne!(
+                runtime_dir, cfg_parent,
+                "runtime state dir must never equal the top-level config directory"
+            );
+        }
     }
 }

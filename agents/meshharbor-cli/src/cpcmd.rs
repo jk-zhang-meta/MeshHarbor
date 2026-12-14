@@ -1420,7 +1420,7 @@ pub(crate) fn open_local_private_stage_dir_pinned(stage_dir: &Path) -> Result<Pi
         // Verify current-user ownership BEFORE updating DACL so a foreign-owned
         // pre-created stage dir is always refused!
         verify_windows_handle_owner_is_current_user(f.as_raw_handle(), stage_dir)?;
-        restrict_windows_handle_private_dacl(f.as_raw_handle(), stage_dir)?;
+        restrict_windows_handle_private_dacl(f.as_raw_handle(), stage_dir, true)?;
         Ok(PinnedStageDir {
             handle: f,
             path: stage_dir.to_path_buf(),
@@ -1628,7 +1628,7 @@ pub(crate) fn open_local_private_no_follow(
         // so even an elevated token whose default `TokenOwner` is a group
         // (e.g. `BUILTIN\Administrators`) creates files owned by `TokenUser`.
         let sd = if create {
-            build_windows_owner_private_sd(path)?
+            build_windows_owner_private_sd(path, false)?
         } else {
             core::ptr::null_mut()
         };
@@ -1758,7 +1758,7 @@ pub(crate) fn open_local_private_no_follow(
         // foreign-owned file can never retain foreign ownership after publication.
         verify_windows_handle_owner_is_current_user(f.as_raw_handle(), path)?;
         if write {
-            restrict_windows_handle_private_dacl(f.as_raw_handle(), path)?;
+            restrict_windows_handle_private_dacl(f.as_raw_handle(), path, false)?;
         }
     }
     Ok(f)
@@ -1926,7 +1926,7 @@ fn verify_windows_handle_owner_is_current_user(
 }
 
 #[cfg(windows)]
-fn build_windows_owner_private_sd(path: &Path) -> Result<*mut core::ffi::c_void> {
+fn build_windows_owner_private_sd(path: &Path, is_dir: bool) -> Result<*mut core::ffi::c_void> {
     const SDDL_REVISION_1: u32 = 1;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1965,8 +1965,11 @@ fn build_windows_owner_private_sd(path: &Path) -> Result<*mut core::ffi::c_void>
     };
     // Explicit `O:{sid_str}` ensures newly created objects are owned by
     // `TokenUser` even when the token's default `TokenOwner` is a group
-    // (e.g. elevated `BUILTIN\Administrators`).
-    let sddl: Vec<u16> = format!("O:{sid_str}D:P(A;;FA;;;{sid_str})")
+    // (e.g. elevated `BUILTIN\Administrators`). Directories MUST include
+    // `OICI` so children inherit owner full control instead of receiving
+    // an empty DACL (`ERROR_ACCESS_DENIED`).
+    let ace_flags = if is_dir { "OICI" } else { "" };
+    let sddl: Vec<u16> = format!("O:{sid_str}D:P(A;{ace_flags};FA;;;{sid_str})")
         .encode_utf16()
         .chain(Some(0))
         .collect();
@@ -2008,7 +2011,7 @@ fn create_windows_private_stage_dir_if_absent(stage_dir: &Path) -> Result<()> {
         ) -> i32;
         fn LocalFree(hMem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
-    let sd = build_windows_owner_private_sd(stage_dir)?;
+    let sd = build_windows_owner_private_sd(stage_dir, true)?;
     let sa = SecurityAttributes {
         n_length: core::mem::size_of::<SecurityAttributes>() as u32,
         lp_security_descriptor: sd,
@@ -2027,13 +2030,14 @@ fn create_windows_private_stage_dir_if_absent(stage_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Apply a protected owner-only DACL (`D:P(A;;FA;;;{current_user_sid})`) to an
-/// opened Windows staging file handle so a broadly accessible parent directory
+/// Apply a protected owner-only DACL (`D:P(A;[OICI];FA;;;{current_user_sid})`)
+/// to an opened Windows staging handle so a broadly accessible parent directory
 /// cannot expose in-flight downloaded bytes to other local accounts.
 #[cfg(windows)]
 fn restrict_windows_handle_private_dacl(
     handle: *mut core::ffi::c_void,
     path: &Path,
+    is_dir: bool,
 ) -> Result<()> {
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
@@ -2146,7 +2150,8 @@ fn restrict_windows_handle_private_dacl(
         LocalFree(sid_w.cast());
         s
     };
-    let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid_str})")
+    let ace_flags = if is_dir { "OICI" } else { "" };
+    let sddl: Vec<u16> = format!("D:P(A;{ace_flags};FA;;;{sid_str})")
         .encode_utf16()
         .chain(Some(0))
         .collect();

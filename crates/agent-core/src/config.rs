@@ -3810,6 +3810,561 @@ pub fn machine_global_config_path() -> PathBuf {
     crate::appdirs::machine_global_dir().join("config.toml")
 }
 
+/// Self-heal a per-user Windows config directory whose DACL was locked without
+/// `(OI)(CI)` inheritance by `0.7.0`'s `ensure_private_dir` regression
+/// (`D:P(A;;FA;;;{owner})` stripping existing child files to an empty 0-ACE DACL
+/// and causing `ERROR_ACCESS_DENIED` / `os error 5` for the owner themselves).
+///
+/// Strictly scoped:
+/// - Never touches `machine_global_dir()` (`%PROGRAMDATA%\meshharbor\...`).
+/// - Never follows symlinks / reparse points.
+/// - Only modifies objects owned by the current process user whose DACL matches
+///   either (a) the exact `0.7.0` protected-without-inheritance directory signature
+///   or (b) an empty 0-ACE file DACL.
+/// - Opens with `READ_CONTROL` first so healthy installs perform zero ACL writes.
+///
+/// Returns `true` if any directory or file DACL was repaired.
+#[cfg(windows)]
+pub fn heal_windows_per_user_config_acl_if_needed(config_path: &std::path::Path) -> bool {
+    win_per_user_acl_heal::heal_if_needed(config_path)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_per_user_acl_heal {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_OWNER_CLASS: u32 = 4;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const OBJECT_INHERIT_ACE: u8 = 0x01;
+    const CONTAINER_INHERIT_ACE: u8 = 0x02;
+    const INHERITED_ACE: u8 = 0x10;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut core::ffi::c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenOwner {
+        owner: *mut core::ffi::c_void,
+    }
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    struct AccessAllowedAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+        fn LocalFree(hMem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const core::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            ProcessHandle: *mut core::ffi::c_void,
+            DesiredAccess: u32,
+            TokenHandle: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            TokenHandle: *mut core::ffi::c_void,
+            TokenInformationClass: u32,
+            TokenInformation: *mut core::ffi::c_void,
+            TokenInformationLength: u32,
+            ReturnLength: *mut u32,
+        ) -> i32;
+        fn GetSecurityInfo(
+            handle: *mut core::ffi::c_void,
+            ObjectType: u32,
+            SecurityInfo: u32,
+            ppsidOwner: *mut *mut core::ffi::c_void,
+            ppsidGroup: *mut *mut core::ffi::c_void,
+            ppDacl: *mut *mut core::ffi::c_void,
+            ppSacl: *mut *mut core::ffi::c_void,
+            ppSecurityDescriptor: *mut *mut core::ffi::c_void,
+        ) -> u32;
+        fn GetSecurityDescriptorControl(
+            pSecurityDescriptor: *mut core::ffi::c_void,
+            pControl: *mut u16,
+            lpdwRevision: *mut u32,
+        ) -> i32;
+        fn GetAclInformation(
+            pAcl: *mut core::ffi::c_void,
+            pAclInformation: *mut core::ffi::c_void,
+            nAclInformationLength: u32,
+            dwAclInformationClass: u32,
+        ) -> i32;
+        fn GetAce(
+            pAcl: *mut core::ffi::c_void,
+            dwAceIndex: u32,
+            pAce: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn EqualSid(pSid1: *mut core::ffi::c_void, pSid2: *mut core::ffi::c_void) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: *const u16,
+            StringSDRevision: u32,
+            SecurityDescriptor: *mut *mut core::ffi::c_void,
+            SecurityDescriptorSize: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            pSecurityDescriptor: *mut core::ffi::c_void,
+            lpbDaclPresent: *mut i32,
+            pDacl: *mut *mut core::ffi::c_void,
+            lpbDaclDefaulted: *mut i32,
+        ) -> i32;
+        fn SetSecurityInfo(
+            handle: *mut core::ffi::c_void,
+            ObjectType: u32,
+            SecurityInfo: u32,
+            psidOwner: *mut core::ffi::c_void,
+            psidGroup: *mut core::ffi::c_void,
+            pDacl: *mut core::ffi::c_void,
+            pSacl: *mut core::ffi::c_void,
+        ) -> u32;
+    }
+
+    struct HandleGuard(*mut core::ffi::c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            let invalid = (-1isize) as *mut core::ffi::c_void;
+            if !self.0.is_null() && self.0 != invalid {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn is_under_machine_global(path: &Path) -> bool {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let mg = norm(&crate::appdirs::machine_global_dir());
+        let target = norm(path);
+        target == mg || target.starts_with(&format!("{mg}\\"))
+    }
+
+    struct ProcessSids {
+        _user_buf: Vec<u64>,
+        user_sid: *mut core::ffi::c_void,
+        _owner_buf: Vec<u64>,
+        owner_sid: *mut core::ffi::c_void,
+    }
+
+    impl ProcessSids {
+        fn owns(&self, sid: *mut core::ffi::c_void) -> bool {
+            if sid.is_null() {
+                return false;
+            }
+            unsafe {
+                EqualSid(sid, self.user_sid) != 0
+                    || (!self.owner_sid.is_null() && EqualSid(sid, self.owner_sid) != 0)
+            }
+        }
+    }
+
+    fn current_process_sids() -> Option<ProcessSids> {
+        let mut token: *mut core::ffi::c_void = core::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let _tok_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(token, TOKEN_USER_CLASS, core::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return None;
+        }
+        let mut user_buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                user_buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let user_sid = unsafe { (*(user_buf.as_ptr() as *const SidAndAttributes)).sid };
+        if user_sid.is_null() {
+            return None;
+        }
+
+        // Also query TokenOwner (equals TokenUser for standard users, and
+        // BUILTIN\Administrators when running elevated).
+        let mut owner_needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_OWNER_CLASS,
+                core::ptr::null_mut(),
+                0,
+                &mut owner_needed,
+            );
+        }
+        let (owner_buf, owner_sid) = if owner_needed > 0 {
+            let mut obuf = vec![0u64; (owner_needed as usize).div_ceil(8)];
+            let ook = unsafe {
+                GetTokenInformation(
+                    token,
+                    TOKEN_OWNER_CLASS,
+                    obuf.as_mut_ptr().cast(),
+                    owner_needed,
+                    &mut owner_needed,
+                )
+            };
+            if ook != 0 {
+                let osid = unsafe { (*(obuf.as_ptr() as *const TokenOwner)).owner };
+                (obuf, osid)
+            } else {
+                (Vec::new(), core::ptr::null_mut())
+            }
+        } else {
+            (Vec::new(), core::ptr::null_mut())
+        };
+
+        Some(ProcessSids {
+            _user_buf: user_buf,
+            user_sid,
+            _owner_buf: owner_buf,
+            owner_sid,
+        })
+    }
+
+    fn open_object(path: &Path, desired_access: u32, is_dir: bool) -> Option<HandleGuard> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let flags = if is_dir {
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                FILE_SHARE_ALL,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                core::ptr::null_mut(),
+            )
+        };
+        let invalid = (-1isize) as *mut core::ffi::c_void;
+        if h.is_null() || h == invalid {
+            None
+        } else {
+            Some(HandleGuard(h))
+        }
+    }
+
+    fn dir_matches_070_no_inherit_bug(
+        handle: *mut core::ffi::c_void,
+        sids: &ProcessSids,
+    ) -> bool {
+        let mut owner: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                core::ptr::null_mut(),
+                &mut dacl,
+                core::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != 0 || sd.is_null() {
+            if !sd.is_null() {
+                unsafe { LocalFree(sd) };
+            }
+            return false;
+        }
+        let mut matches = false;
+        let mut control: u16 = 0;
+        let mut rev: u32 = 0;
+        if sids.owns(owner)
+            && !dacl.is_null()
+            && unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) != 0 }
+            && (control & SE_DACL_PRESENT) != 0
+            && (control & SE_DACL_PROTECTED) != 0
+        {
+            let mut info = AclSizeInformation {
+                ace_count: 0,
+                acl_bytes_in_use: 0,
+                acl_bytes_free: 0,
+            };
+            if unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut info as *mut AclSizeInformation).cast(),
+                    core::mem::size_of::<AclSizeInformation>() as u32,
+                    ACL_SIZE_INFORMATION_CLASS,
+                ) != 0
+            } {
+                let mut all_owner_non_inheriting = true;
+                for idx in 0..info.ace_count {
+                    let mut ace_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+                    if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                        all_owner_non_inheriting = false;
+                        break;
+                    }
+                    let hdr = unsafe { &*(ace_ptr as *const AceHeader) };
+                    if hdr.ace_type != ACCESS_ALLOWED_ACE_TYPE
+                        || (hdr.ace_size as usize) < core::mem::size_of::<AccessAllowedAce>()
+                    {
+                        all_owner_non_inheriting = false;
+                        break;
+                    }
+                    if (hdr.ace_flags
+                        & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE))
+                        != 0
+                    {
+                        all_owner_non_inheriting = false;
+                        break;
+                    }
+                    let ace = ace_ptr as *const AccessAllowedAce;
+                    let sid_ptr = unsafe {
+                        core::ptr::addr_of!((*ace).sid_start) as *mut core::ffi::c_void
+                    };
+                    if !sids.owns(sid_ptr) {
+                        all_owner_non_inheriting = false;
+                        break;
+                    }
+                }
+                matches = all_owner_non_inheriting;
+            }
+        }
+        unsafe { LocalFree(sd) };
+        matches
+    }
+
+    fn file_has_empty_owned_dacl(
+        handle: *mut core::ffi::c_void,
+        sids: &ProcessSids,
+    ) -> bool {
+        let mut owner: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                core::ptr::null_mut(),
+                &mut dacl,
+                core::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != 0 || sd.is_null() {
+            if !sd.is_null() {
+                unsafe { LocalFree(sd) };
+            }
+            return false;
+        }
+        let mut empty = false;
+        let mut control: u16 = 0;
+        let mut rev: u32 = 0;
+        if sids.owns(owner)
+            && !dacl.is_null()
+            && unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) != 0 }
+            && (control & SE_DACL_PRESENT) != 0
+        {
+            let mut info = AclSizeInformation {
+                ace_count: 0,
+                acl_bytes_in_use: 0,
+                acl_bytes_free: 0,
+            };
+            if unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut info as *mut AclSizeInformation).cast(),
+                    core::mem::size_of::<AclSizeInformation>() as u32,
+                    ACL_SIZE_INFORMATION_CLASS,
+                ) != 0
+            } {
+                empty = info.ace_count == 0;
+            }
+        }
+        unsafe { LocalFree(sd) };
+        empty
+    }
+
+    fn restore_unprotected_inherited_dacl(handle: *mut core::ffi::c_void) -> bool {
+        let sddl: [u16; 3] = [b'D' as u16, b':' as u16, 0];
+        let mut empty_sd: *mut core::ffi::c_void = core::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut empty_sd,
+                core::ptr::null_mut(),
+            )
+        } == 0
+            || empty_sd.is_null()
+        {
+            return false;
+        }
+        let mut dacl_present: i32 = 0;
+        let mut dacl_def: i32 = 0;
+        let mut empty_dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+        let got = unsafe {
+            GetSecurityDescriptorDacl(empty_sd, &mut dacl_present, &mut empty_dacl, &mut dacl_def)
+        };
+        let ok = if got != 0 && dacl_present != 0 {
+            unsafe {
+                SetSecurityInfo(
+                    handle,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    empty_dacl,
+                    core::ptr::null_mut(),
+                ) == 0
+            }
+        } else {
+            false
+        };
+        unsafe { LocalFree(empty_sd) };
+        ok
+    }
+
+    fn heal_empty_dacl_file(path: &Path, sids: &ProcessSids) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let Some(ro) = open_object(path, READ_CONTROL, false) else {
+            return false;
+        };
+        if !file_has_empty_owned_dacl(ro.0, sids) {
+            return false;
+        }
+        drop(ro);
+        let Some(rw) = open_object(path, READ_CONTROL | WRITE_DAC, false) else {
+            return false;
+        };
+        restore_unprotected_inherited_dacl(rw.0)
+    }
+
+    pub(super) fn heal_if_needed(config_path: &Path) -> bool {
+        if is_under_machine_global(config_path) {
+            return false;
+        }
+        let Some(dir) = config_path.parent() else {
+            return false;
+        };
+        if dir.as_os_str().is_empty() {
+            return false;
+        }
+        let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return false;
+        }
+        let Some(sids) = current_process_sids() else {
+            return false;
+        };
+
+        let mut healed = false;
+        if let Some(ro_dir) = open_object(dir, READ_CONTROL, true) {
+            let needs_dir_heal = dir_matches_070_no_inherit_bug(ro_dir.0, &sids);
+            drop(ro_dir);
+            if needs_dir_heal
+                && let Some(rw_dir) = open_object(dir, READ_CONTROL | WRITE_DAC, true)
+                && restore_unprotected_inherited_dacl(rw_dir.0)
+            {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    "config: healed Windows per-user config directory DACL missing inheritance"
+                );
+                healed = true;
+            }
+        }
+
+        // Also check direct config/prev files (and sibling files if dir was healed)
+        // in case any child was left with an empty 0-ACE DACL.
+        if heal_empty_dacl_file(config_path, &sids) {
+            healed = true;
+        }
+        let prev = super::prev_path(config_path);
+        if heal_empty_dacl_file(&prev, &sids) {
+            healed = true;
+        }
+        if healed && let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p != config_path && p != prev {
+                    let _ = heal_empty_dacl_file(&p, &sids);
+                }
+            }
+        }
+        healed
+    }
+}
+
 /// FR-43 P3 — the configuration of a GUI worker that holds no enrollment.
 ///
 /// A single-enrollment Mac (the personal account promoted into the system
@@ -3972,8 +4527,26 @@ pub fn read_if_present(path: &PathBuf) -> Option<AgentConfig> {
 }
 
 fn try_load(path: &PathBuf) -> Result<AgentConfig> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading config at {}", path.display()))?;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(windows)]
+            {
+                if heal_windows_per_user_config_acl_if_needed(path) {
+                    std::fs::read_to_string(path)
+                        .with_context(|| format!("reading config at {}", path.display()))?
+                } else {
+                    return Err(e)
+                        .with_context(|| format!("reading config at {}", path.display()));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(e).with_context(|| format!("reading config at {}", path.display()));
+            }
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading config at {}", path.display())),
+    };
     // An all-NUL file of the correct length is the signature of a power loss
     // between `rename` and the data reaching disk. `toml` reports it as a
     // parse error at line 1, which reads like a hand-edit typo; name it.
@@ -4270,6 +4843,8 @@ fn save_inner_with_prev_sync(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating parent dir {}", parent.display()))?;
     }
+    #[cfg(windows)]
+    let _ = heal_windows_per_user_config_acl_if_needed(path);
     let serialised = toml::to_string_pretty(cfg).context("serialising config")?;
 
     // ATOMIC + PRIVATE FROM CREATION: write a sibling pid-suffixed temp file
@@ -6088,5 +6663,145 @@ tenant_id = "tid2"
         cfg.orgs[0].enabled = true;
         assert!(cfg.has_active_enrollment());
         assert!(!cfg.is_standby());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_self_heals_locked_per_user_config_dir_from_070_regression() {
+        use std::os::windows::ffi::OsStrExt;
+        const SDDL_REVISION_1: u32 = 1;
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lpFileName: *const u16,
+                dwDesiredAccess: u32,
+                dwShareMode: u32,
+                lpSecurityAttributes: *const core::ffi::c_void,
+                dwCreationDisposition: u32,
+                dwFlagsAndAttributes: u32,
+                hTemplateFile: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+            fn LocalFree(hMem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                StringSecurityDescriptor: *const u16,
+                StringSDRevision: u32,
+                SecurityDescriptor: *mut *mut core::ffi::c_void,
+                SecurityDescriptorSize: *mut u32,
+            ) -> i32;
+            fn GetSecurityDescriptorDacl(
+                pSecurityDescriptor: *mut core::ffi::c_void,
+                lpbDaclPresent: *mut i32,
+                pDacl: *mut *mut core::ffi::c_void,
+                lpbDaclDefaulted: *mut i32,
+            ) -> i32;
+            fn SetSecurityInfo(
+                handle: *mut core::ffi::c_void,
+                ObjectType: u32,
+                SecurityInfo: u32,
+                psidOwner: *mut core::ffi::c_void,
+                psidGroup: *mut core::ffi::c_void,
+                pDacl: *mut core::ffi::c_void,
+                pSacl: *mut core::ffi::c_void,
+            ) -> u32;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        let mut cfg = test_fixture();
+        cfg.agent_id = "aid-healed-071".into();
+        save(&cfg_path, &cfg).unwrap();
+        // Second save creates config.toml.prev too.
+        cfg.machine_name = "healed-laptop".into();
+        save(&cfg_path, &cfg).unwrap();
+        let sibling = cfg_dir.join("temporary.json");
+        std::fs::write(&sibling, b"{}").unwrap();
+
+        // Reproduce the exact 0.7.0 regression: apply D:P(A;;FA;;;{sid}) WITHOUT OICI
+        // to the existing config/ directory.
+        let bad_sddl = crate::pty_resume::proof::build_windows_owner_private_sddl().unwrap();
+        let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    bad_sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    core::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut dacl_present = 0i32;
+        let mut dacl_def = 0i32;
+        let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+        assert_ne!(
+            unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_def) },
+            0
+        );
+        let dir_w: Vec<u16> = cfg_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                dir_w.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_ALL,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        assert!(!h.is_null() && h != (-1isize) as *mut core::ffi::c_void);
+        let rc = unsafe {
+            SetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                dacl,
+                core::ptr::null_mut(),
+            )
+        };
+        unsafe {
+            CloseHandle(h);
+            LocalFree(sd);
+        }
+        assert_eq!(rc, 0, "reproducing 0.7.0 broken ACL failed");
+
+        // Confirm the exact symptom: owner cannot even read config.toml (os error 5).
+        let read_err = std::fs::read_to_string(&cfg_path).unwrap_err();
+        assert_eq!(
+            read_err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "expected PermissionDenied after 0.7.0 broken ACL, got {read_err:?}"
+        );
+
+        // Now load(&cfg_path) MUST self-heal automatically without elevation.
+        let loaded = load(&cfg_path).expect("config::load must self-heal 0.7.0 ACL bug");
+        assert_eq!(loaded.agent_id, "aid-healed-071");
+        assert_eq!(loaded.machine_name, "healed-laptop");
+        assert!(std::fs::read_to_string(&prev_path(&cfg_path)).is_ok());
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"{}");
+
+        // Subsequent save must succeed cleanly too.
+        save(&cfg_path, &loaded).expect("config::save must succeed after self-heal");
+        // Calling heal again on the now-healthy dir must be a clean no-op.
+        assert!(!heal_windows_per_user_config_acl_if_needed(&cfg_path));
     }
 }

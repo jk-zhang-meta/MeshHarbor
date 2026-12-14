@@ -653,13 +653,21 @@ pub fn map_error_text(operation: &str, raw: &str) -> GuiError {
         return new_gui_error(CODE_SERVICE_UNAVAILABLE, operation, true, Some(raw), None);
     }
 
-    // 14. Generic OS / access denials.
+    // 14. Generic OS / access denials (include localized OS permission strings
+    // and raw Windows ERROR_ACCESS_DENIED / Unix EACCES codes so non-English
+    // hosts never collapse permission errors into opaque MH-XXXX codes).
     if lower.contains("not_allowed")
         || lower.contains("not allowed")
         || lower.contains("does not accept invite codes")
         || lower.contains("permission denied")
         || lower.contains("access denied")
         || lower.contains("access is denied")
+        || lower.contains("(os error 5)")
+        || lower.contains("(os error 13)")
+        || lower.contains("拒绝访问")
+        || lower.contains("zugriff verweigert")
+        || lower.contains("accès refusé")
+        || lower.contains("acceso denegado")
     {
         let code = if is_privileged_operation(operation) {
             CODE_ADMIN_REQUIRED
@@ -927,5 +935,28 @@ mod tests {
         assert!(!red_kv.contains("tok123"), "{red_kv}");
         assert!(!red_kv.contains("tok456"), "{red_kv}");
         assert!(!red_kv.contains("u:p@"), "{red_kv}");
+    }
+
+    #[test]
+    fn localized_os_permission_errors_map_without_unexpected_code() {
+        let zh_win = "reading config at C:\\Users\\Amilia\\AppData\\Roaming\\meshharbor\\meshharbor\\config\\config.toml: 拒绝访问。 (os error 5)";
+        let join_err = map_error_text("join_invite", zh_win);
+        assert_eq!(join_err.code, CODE_ADMIN_REQUIRED);
+        assert_no_raw_leak(&join_err);
+
+        let status_err = map_error_text("status", zh_win);
+        assert_eq!(status_err.code, CODE_NOT_ALLOWED);
+        assert_no_raw_leak(&status_err);
+
+        let de_win = "Zugriff verweigert (os error 5)";
+        assert_eq!(map_error_text("status", de_win).code, CODE_NOT_ALLOWED);
+
+        let unix_eacces = "open failed: (os error 13)";
+        assert_eq!(map_error_text("status", unix_eacces).code, CODE_NOT_ALLOWED);
+
+        // Must NOT false-match other os error codes starting with 5 or 13.
+        let other_err = map_error_text("status", "network path error (os error 53)");
+        assert_eq!(other_err.code, CODE_UNEXPECTED);
+        assert_no_raw_leak(&other_err);
     }
 }

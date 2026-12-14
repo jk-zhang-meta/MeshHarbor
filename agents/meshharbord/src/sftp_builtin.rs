@@ -2577,7 +2577,7 @@ fn commit_open_handle_atomic(
 }
 
 #[cfg(windows)]
-fn build_windows_owner_private_sddl() -> std::io::Result<Vec<u16>> {
+fn build_windows_owner_private_sddl(inherit_for_dir: bool) -> std::io::Result<Vec<u16>> {
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
 
@@ -2655,7 +2655,10 @@ fn build_windows_owner_private_sddl() -> std::io::Result<Vec<u16>> {
     // Include explicit `O:{sid}` alongside `D:P(...)` so even under a token
     // whose default `TokenOwner` is a group (e.g. elevated `BUILTIN\Administrators`),
     // newly created private staging dirs/files are owned by `TokenUser` itself.
-    Ok(format!("O:{sid_str}D:P(A;;FA;;;{sid_str})")
+    // Directories MUST include `OICI` so children inherit owner full control
+    // instead of receiving an empty DACL (`ERROR_ACCESS_DENIED`).
+    let ace_flags = if inherit_for_dir { "OICI" } else { "" };
+    Ok(format!("O:{sid_str}D:P(A;{ace_flags};FA;;;{sid_str})")
         .encode_utf16()
         .chain(Some(0))
         .collect())
@@ -2688,7 +2691,7 @@ fn create_windows_private_dacl_dir(path: &Path) -> std::io::Result<()> {
             SecurityDescriptorSize: *mut u32,
         ) -> i32;
     }
-    let sddl = build_windows_owner_private_sddl()?;
+    let sddl = build_windows_owner_private_sddl(true)?;
     let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -2767,7 +2770,7 @@ fn open_windows_private_dacl_file(path: &Path, pflags: OpenFlags) -> std::io::Re
         ) -> i32;
     }
 
-    let sddl = build_windows_owner_private_sddl()?;
+    let sddl = build_windows_owner_private_sddl(false)?;
     let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -3186,7 +3189,7 @@ fn restrict_windows_sftp_handle_private_dacl(file: &std::fs::File) -> std::io::R
         ) -> u32;
     }
 
-    let sddl = build_windows_owner_private_sddl()?;
+    let sddl = build_windows_owner_private_sddl(false)?;
     let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(

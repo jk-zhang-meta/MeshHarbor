@@ -2937,6 +2937,12 @@ fn main() -> Result<()> {
     meshharbord::ssh_pty_host::exit_if_requested();
 
     exit_for_cli_help_or_version();
+    #[cfg(windows)]
+    if let Ok(default_cfg) = meshharbor_node_core::config::default_config_path() {
+        let _ = meshharbor_node_core::config::heal_windows_per_user_config_acl_if_needed(
+            &default_cfg,
+        );
+    }
     #[cfg(target_os = "macos")]
     if meshharbord::tcc_recovery::probe_if_requested()? {
         return Ok(());

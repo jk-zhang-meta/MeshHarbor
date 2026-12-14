@@ -191,11 +191,25 @@ pub fn current_process_user_sid_string() -> std::io::Result<String> {
 }
 
 /// Build a NUL-terminated UTF-16 SDDL granting `FILE_ALL_ACCESS` solely to the
-/// current process user (`O:{sid}D:P(A;;FA;;;{sid})`).
+/// current process user (`O:{sid}D:P(A;;FA;;;{sid})`) — for files and non-container
+/// kernel objects (e.g. JobObjects).
 #[cfg(windows)]
 pub fn build_windows_owner_private_sddl() -> std::io::Result<Vec<u16>> {
     let sid = win_acl::current_user_sid_string()?;
     Ok(format!("O:{sid}D:P(A;;FA;;;{sid})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect())
+}
+
+/// Build a NUL-terminated UTF-16 SDDL granting inheritable `FILE_ALL_ACCESS`
+/// solely to the current process user (`O:{sid}D:P(A;OICI;FA;;;{sid})`) — MUST
+/// be used for directories so NTFS propagates `(I)(F)` to existing and future
+/// children instead of stripping them to an empty DACL (`ERROR_ACCESS_DENIED`).
+#[cfg(windows)]
+pub fn build_windows_owner_private_dir_sddl() -> std::io::Result<Vec<u16>> {
+    let sid = win_acl::current_user_sid_string()?;
+    Ok(format!("O:{sid}D:P(A;OICI;FA;;;{sid})")
         .encode_utf16()
         .chain(Some(0))
         .collect())
@@ -254,7 +268,7 @@ mod win_acl {
             lpFileName: *const u16,
             dwDesiredAccess: u32,
             dwShareMode: u32,
-            lpSecurityAttributes: *const SecurityAttributes,
+            lpSecurityAttributes: *const core::ffi::c_void,
             dwCreationDisposition: u32,
             dwFlagsAndAttributes: u32,
             hTemplateFile: *mut core::ffi::c_void,
@@ -351,8 +365,12 @@ mod win_acl {
         Ok(sid_str)
     }
 
-    fn alloc_owner_sd() -> std::io::Result<*mut core::ffi::c_void> {
-        let sddl = super::build_windows_owner_private_sddl()?;
+    fn alloc_owner_sd(is_dir: bool) -> std::io::Result<*mut core::ffi::c_void> {
+        let sddl = if is_dir {
+            super::build_windows_owner_private_dir_sddl()?
+        } else {
+            super::build_windows_owner_private_sddl()?
+        };
         let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -424,7 +442,7 @@ mod win_acl {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let sd = alloc_owner_sd()?;
+        let sd = alloc_owner_sd(true)?;
         let sa = SecurityAttributes {
             n_length: core::mem::size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: sd,
@@ -482,7 +500,7 @@ mod win_acl {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let sd = alloc_owner_sd()?;
+        let sd = alloc_owner_sd(false)?;
         let sa = SecurityAttributes {
             n_length: core::mem::size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: sd,
@@ -494,7 +512,7 @@ mod win_acl {
                 pw.as_ptr(),
                 GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
                 0,
-                &sa,
+                (&sa as *const SecurityAttributes).cast(),
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                 core::ptr::null_mut(),
@@ -746,5 +764,31 @@ mod tests {
         let k2 = MasterKey::load_or_create(&path).unwrap();
         assert_eq!(k1.as_bytes(), k2.as_bytes());
         assert_eq!(format!("{k1:?}"), "MasterKey(<redacted>)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ensure_private_dir_preserves_access_to_existing_and_new_children() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("private-dir");
+        std::fs::create_dir_all(&target).unwrap();
+        let existing = target.join("existing.toml");
+        std::fs::write(&existing, b"agent_id = \"preexisting\"\n").unwrap();
+
+        ensure_private_dir(&target).expect("ensure_private_dir must succeed");
+
+        assert_eq!(
+            std::fs::read(&existing).expect("pre-existing child must stay readable"),
+            b"agent_id = \"preexisting\"\n"
+        );
+        std::fs::write(&existing, b"agent_id = \"updated\"\n")
+            .expect("pre-existing child must stay writable");
+
+        let created = target.join("after.toml");
+        std::fs::write(&created, b"ok").expect("new child must be creatable");
+        assert_eq!(
+            std::fs::read(&created).expect("new child must be readable"),
+            b"ok"
+        );
     }
 }

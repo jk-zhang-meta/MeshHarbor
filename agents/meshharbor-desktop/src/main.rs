@@ -60,6 +60,14 @@ fn main() {
     // the top of the screen there.
     #[cfg(target_os = "linux")]
     pin::prefer_x11();
+    // Self-heal per-user Windows config dir ACL if locked by 0.7.0 before any
+    // config or desktop-state read happens.
+    #[cfg(windows)]
+    if let Ok(default_cfg) = meshharbor_node_core::config::default_config_path() {
+        let _ = meshharbor_node_core::config::heal_windows_per_user_config_acl_if_needed(
+            &default_cfg,
+        );
+    }
     // FR-135 — the device's proxy opt-in, where this user can read the device config; then the
     // web views follow the same choice as the HTTP clients. Before any thread exists.
     meshharbor_node_core::http_client::read_device_opt_in();
