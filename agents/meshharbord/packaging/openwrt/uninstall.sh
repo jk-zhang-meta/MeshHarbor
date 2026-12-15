@@ -12,11 +12,15 @@ iptables -t nat -F mh_vpn_tcp 2>/dev/null || true
 iptables -t nat -X mh_vpn_tcp 2>/dev/null || true
 iptables -t nat -F mh_vpn_dns 2>/dev/null || true
 iptables -t nat -X mh_vpn_dns 2>/dev/null || true
-iptables -t mangle -D PREROUTING -j mh_vpn_udp 2>/dev/null || true
-iptables -t mangle -F mh_vpn_udp 2>/dev/null || true
-iptables -t mangle -X mh_vpn_udp 2>/dev/null || true
-while ip rule del fwmark 0x1ed4/0x1ed4 table 100 2>/dev/null; do :; done
-ip route flush table 100 2>/dev/null || true
+if iptables -t mangle -L mh_vpn_udp >/dev/null 2>&1; then
+	iptables -t mangle -D PREROUTING -j mh_vpn_udp 2>/dev/null || true
+	iptables -t mangle -F mh_vpn_udp 2>/dev/null || true
+	iptables -t mangle -X mh_vpn_udp 2>/dev/null || true
+	ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+	if ! ip route show table 100 2>/dev/null | grep -q .; then
+		while ip rule del fwmark 0x1ed4/0x1ed4 table 100 2>/dev/null; do :; done
+	fi
+fi
 ipset destroy mh_cn_ip 2>/dev/null || true
 rm -f /etc/init.d/meshharbord /etc/rc.d/*meshharbord
 uci -q delete firewall.meshharbor && uci commit firewall
