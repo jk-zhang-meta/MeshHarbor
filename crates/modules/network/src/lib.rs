@@ -45,6 +45,7 @@ use meshharbor_services::dao::{
     overlay_service::OverlayServiceDao, peer_relay_audit::PeerRelayAuditDao,
     ssh_activity::SshActivityDao, ssh_audit::SshAuditDao, ssh_pending::SshPendingDao,
     tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao, tunnel_policy::TunnelPolicyDao,
+    vpn::VpnDao,
 };
 use std::collections::HashSet;
 use tokio::sync::mpsc;
@@ -71,6 +72,7 @@ pub mod shared_ssh;
 pub mod ssh_grant_acks;
 pub mod tunnel;
 pub mod turn_usage;
+pub mod vpn;
 pub mod routes {
     pub mod agent_ssh;
     pub mod business_authority;
@@ -86,6 +88,7 @@ pub mod routes {
     pub mod service;
     pub mod temporary;
     pub mod tunnel;
+    pub mod vpn;
 }
 
 /// Per-connection backpressure disconnect triggers for tunnel-client WS sockets,
@@ -124,6 +127,8 @@ pub struct NetworkState {
     /// not per flow — the overlay data plane never touches the server.
     pub overlay_policies: Arc<OverlayPolicyDao>,
     pub overlay_services: Arc<OverlayServiceDao>,
+    /// Unified Smart Mesh VPN DAO (grants, transit policies, user profiles, router gateways).
+    pub vpn: Arc<VpnDao>,
     /// Connection-lifetime WS outbound channels for **tunnel-client**
     /// overlay nodes, keyed by `tunnel_client_id` (agent nodes are reached
     /// via the Hub's `send_to_agent`). Used by the overlay broker to fan
@@ -343,6 +348,7 @@ impl Module for NetworkState {
             overlay_nodes: Arc::new(OverlayNodeDao::new(db)),
             overlay_policies: Arc::new(OverlayPolicyDao::new(db)),
             overlay_services: Arc::new(OverlayServiceDao::new(db)),
+            vpn: Arc::new(VpnDao::new(db)),
             overlay_nodes_by_id: Arc::new(DashMap::new()),
             tunnel_client_cancels: Arc::new(DashMap::new()),
             tunnel_overlay_locks: Arc::new(DashMap::new()),
@@ -395,6 +401,11 @@ impl Module for NetworkState {
         // side never fires and this task just parks).
         overlay::spawn_removes_applier(state.clone(), overlay_ctrl_rx);
         overlay::spawn_key_expiry_reaper(state.clone());
+
+        // Unified Smart Mesh VPN — wire cross-pod Redis `vpn_sync` applier into Hub.
+        let (vpn_sync_tx, vpn_sync_rx) = mpsc::channel::<serde_json::Value>(256);
+        state.fleet.rc_hub.register_vpn_sync_sender(vpn_sync_tx);
+        vpn::spawn_sync_applier(state.clone(), vpn_sync_rx);
 
         // P7b — the sockets' machinery, from the host's `AppState::new`.
         // The agent socket is fleet's; this module's half (the tunnel and
@@ -697,6 +708,43 @@ impl Module for NetworkState {
             // `exp`, the row checked).
             .route("/renew", post(routes::tunnel::renew_tunnel_client));
 
+        // Unified Smart Mesh VPN — dual-dimension RBAC topology, user routing
+        // profile, admin provisioning/grants/transit-policies, and remote router
+        // gateway declarative management + probe RPC.
+        let vpn_routes = Router::new()
+            .route("/topology", get(routes::vpn::get_topology))
+            .route(
+                "/profile",
+                get(routes::vpn::get_profile).put(routes::vpn::put_profile),
+            )
+            .route("/admin/nodes", get(routes::vpn::list_admin_nodes))
+            .route(
+                "/admin/nodes/{node_id}",
+                put(routes::vpn::update_admin_node),
+            )
+            .route("/admin/grants", get(routes::vpn::list_admin_grants))
+            .route(
+                "/admin/grants/{user_id}",
+                put(routes::vpn::update_admin_grant),
+            )
+            .route(
+                "/admin/grants/{user_id}/reset-traffic",
+                post(routes::vpn::reset_admin_grant_traffic),
+            )
+            .route(
+                "/admin/transit-policies",
+                get(routes::vpn::list_transit_policies).put(routes::vpn::upsert_transit_policy),
+            )
+            .route("/gateway/{agent_id}", get(routes::vpn::get_gateway))
+            .route(
+                "/gateway/{agent_id}/config",
+                put(routes::vpn::put_gateway_config),
+            )
+            .route(
+                "/gateway/{agent_id}/probe",
+                post(routes::vpn::probe_gateway),
+            );
+
         // The unified device listing is NOT here. It joins fleet's agents
         // with this module's tunnel clients and overlay nodes, and P7b put
         // it in this crate on the strength of the graph edge — which left a
@@ -752,8 +800,13 @@ impl Module for NetworkState {
             .nest("/tenant/{tenant_id}/ssh-audit", ssh_audit)
             .nest("/tenant/{tenant_id}/ssh-activity", ssh_activity)
             .nest("/tenant/{tenant_id}/ssh-settings", ssh_settings)
+            .nest("/tenant/{tenant_id}/vpn", vpn_routes)
             .nest("/tunnel-client", public_tunnel)
             .nest("/agent", agent_service_ssh)
+            .route(
+                "/agent/self/vpn/topology",
+                get(routes::vpn::get_agent_self_topology),
+            )
             .route(
                 "/agent/self/services",
                 get(routes::service::list_self).post(routes::service::expose_self),
@@ -1041,18 +1094,22 @@ impl Module for NetworkState {
             // relay) and mints (what was routed through it), granted or
             // refused. `agent_id` answers both halves of the incident-review
             // question in one query, `requester_node_id` is what a rate-limit
-            // forensics pass walks, and the TTL is the same 90 days as the
-            // other decision logs: making a device a chokepoint for the
-            // tenant's traffic is the same class of event as opening exec on
-            // it.
+            // forensics pass walks, and the 14-day TTL bounds collection
+            // growth while retaining two full weeks of relay decision forensics.
             IndexSet {
                 collection: "peer_relay_audit",
-                pre_ops: Vec::new(),
+                pre_ops: vec![IndexOp::UpdateTtlIfPresent {
+                    expected_name: "at_1",
+                    keys: bson::doc! { "at": 1 },
+                    expected_legacy_ttls_secs: &[90 * 24 * 60 * 60],
+                    expire_after_secs: 14 * 24 * 60 * 60,
+                    why: "shorten peer_relay_audit TTL from 90d to 14d via collMod",
+                }],
                 indexes: vec![
                     index(bson::doc! { "tenant_id": 1, "at": -1 }),
                     index(bson::doc! { "tenant_id": 1, "agent_id": 1, "at": -1 }),
                     index(bson::doc! { "tenant_id": 1, "requester_node_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    index_ttl(bson::doc! { "at": 1 }, 14 * 24 * 60 * 60),
                 ],
             },
             // MeshHarbor-SSH grant decisions. Same three questions as

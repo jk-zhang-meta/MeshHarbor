@@ -794,6 +794,8 @@ pub struct OrgCtx {
     /// this set with `DaemonState` so `retire_primary_runtime` disconnects ONLY
     /// primary RC sessions and leaves surviving secondary org sessions intact).
     pub active_rc_sessions: Arc<std::sync::Mutex<std::collections::HashSet<bson::oid::ObjectId>>>,
+    /// Unified Smart Mesh VPN runtime manager (primary enrollment only).
+    pub vpn: Option<Arc<crate::vpn::VpnRuntimeManager>>,
 }
 
 impl OrgCtx {
@@ -812,6 +814,7 @@ impl OrgCtx {
             retired: Arc::new(AtomicBool::new(false)),
             live_netmap_applied: Arc::new(AtomicBool::new(false)),
             active_rc_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            vpn: None,
         }
     }
 
@@ -832,7 +835,16 @@ impl OrgCtx {
             retired: Arc::new(AtomicBool::new(false)),
             live_netmap_applied: Arc::new(AtomicBool::new(false)),
             active_rc_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            vpn: None,
         }
+    }
+
+    /// Attach the unified Smart Mesh VPN runtime manager (primary org only).
+    pub fn with_vpn(mut self, vpn: Arc<crate::vpn::VpnRuntimeManager>) -> Self {
+        if self.is_primary {
+            self.vpn = Some(vpn);
+        }
+        self
     }
 
     /// Attach the detected process supervisor so planned standby / promotion
@@ -2829,6 +2841,12 @@ async fn connect_once(
     // `worker_exit` on the first healthy connection of the org each belonged to.
     crate::privacy::drain_leftovers(&org_key, &outbound_tx);
     let _sink_guard = tunnel_hub.publish_sink(outbound_tx.clone());
+    // Unified Smart Mesh VPN — bind this primary WS connection's outbound channel
+    // so active Entry/Exit ingress servers can emit periodic `rc:vpn.usage_report`
+    // accounting deltas, and auto-clear on disconnect.
+    let _vpn_sink_guard = (ctx.is_primary && !ctx.unenrolled)
+        .then(|| ctx.vpn.as_ref().map(|v| v.attach_ws_sink(outbound_tx.clone())))
+        .flatten();
     // FR-139 — GPU telemetry & host-load reporting belong strictly to the
     // primary organization (data is host-global; secondary orgs must neither
     // read host Linux usernames/processes nor inject desktop tray alerts).
@@ -3715,6 +3733,11 @@ async fn connect_once(
                     _ => {}
                 }
                 if let Err(e) = send_msg(&mut ws, &outbound_msg).await {
+                    if let ClientMsg::VpnUsageReport { records, .. } = outbound_msg {
+                        if let Some(vpn) = ctx.vpn.as_ref() {
+                            vpn.requeue_usage_records(records);
+                        }
+                    }
                     // A failed control-WS write means the connection is
                     // done — warn-and-continue only deferred the cycle to
                     // the RX deadline (~80 s of dead air), and a WEDGED
@@ -7439,20 +7462,42 @@ async fn handle_server_msg(
         } => {
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             if ctx.is_primary {
-                info!(
-                    org = %ctx.label,
-                    serve,
-                    ?revision,
-                    backbone_endpoints = backbone_endpoints.len(),
-                    "org-relay: applying server peer-relay directive"
-                );
-                crate::relay_server::apply_server_policy(
+                let outcome = crate::relay_server::apply_server_policy_detailed(
                     serve,
                     revision,
                     &backbone_endpoints,
                     remote_cfg,
                 )
                 .await;
+                match outcome {
+                    crate::relay_server::PolicyApplyOutcome::AppliedChanged
+                    | crate::relay_server::PolicyApplyOutcome::IdempotentReconnect {
+                        recovered: true,
+                    } => {
+                        info!(
+                            org = %ctx.label,
+                            serve,
+                            ?revision,
+                            backbone_endpoints = backbone_endpoints.len(),
+                            ?outcome,
+                            "org-relay: applied server peer-relay directive"
+                        );
+                    }
+                    crate::relay_server::PolicyApplyOutcome::AppliedUnchanged
+                    | crate::relay_server::PolicyApplyOutcome::IdempotentReconnect {
+                        recovered: false,
+                    }
+                    | crate::relay_server::PolicyApplyOutcome::RejectedStale => {
+                        debug!(
+                            org = %ctx.label,
+                            serve,
+                            ?revision,
+                            backbone_endpoints = backbone_endpoints.len(),
+                            ?outcome,
+                            "org-relay: peer-relay directive unchanged or ignored"
+                        );
+                    }
+                }
             } else {
                 debug!(
                     org = %ctx.label,
@@ -8241,6 +8286,56 @@ async fn handle_server_msg(
                 "received overlay service map"
             );
         }
+        ServerMsg::VpnTopology { payload } => {
+            if ctx.is_primary
+                && let Some(vpn) = ctx.vpn.clone()
+            {
+                tokio::spawn(async move {
+                    if let Err(e) = vpn.handle_topology(*payload).await {
+                        warn!(%e, "vpn: failed to apply topology snapshot from server");
+                    }
+                });
+            }
+        }
+        ServerMsg::VpnNodeAuthTable { payload } => {
+            if ctx.is_primary
+                && let Some(vpn) = ctx.vpn.clone()
+            {
+                let tx = outbound_tx.clone();
+                tokio::spawn(async move {
+                    let reply = vpn.handle_node_auth_table(*payload).await;
+                    let _ = tx.send(reply).await;
+                });
+            }
+        }
+        ServerMsg::VpnGatewayConfig { payload } => {
+            if ctx.is_primary
+                && let Some(vpn) = ctx.vpn.clone()
+            {
+                let tx = outbound_tx.clone();
+                tokio::spawn(async move {
+                    let reply = vpn.handle_gateway_config(*payload).await;
+                    let _ = tx.send(reply).await;
+                });
+            }
+        }
+        ServerMsg::VpnGatewayProbe {
+            request_id,
+            group_or_exits,
+            timeout_ms,
+        } => {
+            if ctx.is_primary
+                && let Some(vpn) = ctx.vpn.clone()
+            {
+                let tx = outbound_tx.clone();
+                tokio::spawn(async move {
+                    let reply = vpn
+                        .handle_gateway_probe(request_id, group_or_exits, timeout_ms)
+                        .await;
+                    let _ = tx.send(reply).await;
+                });
+            }
+        }
 
         // Remaining tunnel-flow `ServerMsg` variants
         // (TunnelOpened / TcpForwardAccept / TcpForwardReject /
@@ -8756,6 +8851,8 @@ fn detect_os() -> OsKind {
         "linux" => OsKind::Linux,
         "macos" => OsKind::Macos,
         "windows" => OsKind::Windows,
+        "android" => OsKind::Android,
+        "ios" => OsKind::Ios,
         _ => OsKind::Linux,
     }
 }

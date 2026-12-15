@@ -12,6 +12,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
 
 use bson::oid::ObjectId;
 use meshharbor_core::business_authority::{AuthenticatedDevice, connection_zone};
@@ -37,6 +39,693 @@ pub static ZONE_SNAPSHOT_CACHE: std::sync::LazyLock<
 /// Drop any cached zone snapshot for `tenant_id`.
 pub fn invalidate_tenant_cache(tenant_id: ObjectId) {
     ZONE_SNAPSHOT_CACHE.remove(&tenant_id);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedRelayDirective {
+    pub serve: bool,
+    pub endpoints: Vec<String>,
+    pub peer_relay_revision: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CachedTenantRelayDirectives {
+    pub zone_revision: u64,
+    pub directives: HashMap<ObjectId, PublishedRelayDirective>,
+    /// Relay recipients (both serving and disabled/withdrawn) whose latest
+    /// directive delivery (local Hub enqueue, cross-pod Redis publish, or
+    /// authoritative backbone probe refresh) failed and therefore must remain
+    /// pending for retry — including when `net.zones` is empty.
+    pub pending_recipients: HashSet<ObjectId>,
+}
+
+const MAX_CACHED_RELAY_DIRECTIVE_TENANTS: usize = 2048;
+const MAX_CACHED_RELAYS_PER_TENANT: usize = 512;
+const BACKBONE_DEBOUNCE_TRAILING: Duration = Duration::from_millis(500);
+const BACKBONE_DEBOUNCE_MAX_DELAY: Duration = Duration::from_secs(2);
+const BACKBONE_RETRY_BACKOFF_MS: [u64; 5] = [500, 1000, 2000, 4000, 8000];
+const BACKBONE_MAX_CONSECUTIVE_FAILURES: usize = 6;
+
+static LAST_PUBLISHED_RELAY_DIRECTIVES: std::sync::LazyLock<
+    dashmap::DashMap<ObjectId, CachedTenantRelayDirectives>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+struct BackboneReconcileSlot {
+    dirty_gen: AtomicU64,
+    active: AtomicBool,
+    first_dirty_at_ms: AtomicI64,
+    last_dirty_at_ms: AtomicI64,
+    notify: tokio::sync::Notify,
+}
+
+static BACKBONE_RECONCILE_SLOTS: std::sync::LazyLock<
+    dashmap::DashMap<ObjectId, Arc<BackboneReconcileSlot>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn backbone_now_ms() -> i64 {
+    bson::DateTime::now().timestamp_millis()
+}
+
+fn backbone_jitter_unit() -> f64 {
+    use rand::Rng;
+    rand::rng().random_range(0.0..1.0)
+}
+
+fn backbone_retry_delay_ms(attempt: usize, jitter_unit: f64) -> u64 {
+    let base = BACKBONE_RETRY_BACKOFF_MS[attempt.min(BACKBONE_RETRY_BACKOFF_MS.len() - 1)];
+    let clamped = jitter_unit.clamp(0.0, 1.0);
+    let min_ms = (base / 2).max(100);
+    min_ms + (((base - min_ms) as f64) * clamped) as u64
+}
+
+pub(crate) fn diff_published_directives_for_revision(
+    cached: Option<&CachedTenantRelayDirectives>,
+    current_zone_revision: u64,
+    desired: &[(ObjectId, PublishedRelayDirective)],
+) -> Vec<(ObjectId, PublishedRelayDirective)> {
+    let valid_cache = cached.filter(|c| c.zone_revision == current_zone_revision);
+    desired
+        .iter()
+        .filter(|(aid, dir)| {
+            // Always re-deliver any pending failed recipient (serving OR withdrawal)
+            // regardless of revision or current desired directive.
+            if cached.is_some_and(|c| c.pending_recipients.contains(aid)) {
+                return true;
+            }
+            match valid_cache {
+                Some(c) => {
+                    if dir.serve {
+                        c.directives.get(aid) != Some(dir)
+                    } else {
+                        c.directives.get(aid).is_some_and(|prev| prev.serve)
+                    }
+                }
+                // Cache absent OR DB `zone_revision` moved since this pod's last
+                // commit (e.g. another pod published in between): treat cache as
+                // stale and do NOT suppress.
+                None => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// Apply one recipient's delivery outcome (local Hub enqueue AND cross-pod
+/// Redis publish) to the tenant directive cache.
+///
+/// Only caches a directive (or prunes a disabled relay) when BOTH local and
+/// remote deliveries succeeded; on ANY failure, unconditionally invalidates
+/// any previously cached directive for `aid` and marks `aid` in
+/// `pending_recipients` so reverting back to an earlier directive before retry
+/// never suppresses the corrective delivery.
+pub(crate) fn apply_directive_delivery_result(
+    cache: &mut CachedTenantRelayDirectives,
+    aid: ObjectId,
+    dir: PublishedRelayDirective,
+    local_ok: bool,
+    remote_ok: bool,
+) -> bool {
+    if local_ok && remote_ok {
+        if dir.serve {
+            cache.directives.insert(aid, dir);
+        } else {
+            cache.directives.remove(&aid);
+        }
+        cache.pending_recipients.remove(&aid);
+        true
+    } else {
+        cache.directives.remove(&aid);
+        cache.pending_recipients.insert(aid);
+        false
+    }
+}
+
+/// Invalidate any cached clean directive for `aid` and mark it pending for
+/// retry (used when post-delivery authoritative `backbone_probe_targets`
+/// refresh fails locally or cross-pod).
+fn mark_relay_directive_pending(tenant_id: ObjectId, aid: ObjectId) {
+    LAST_PUBLISHED_RELAY_DIRECTIVES
+        .entry(tenant_id)
+        .and_modify(|entry| {
+            entry.directives.remove(&aid);
+            entry.pending_recipients.insert(aid);
+        })
+        .or_insert_with(|| {
+            let mut pending = HashSet::new();
+            pending.insert(aid);
+            CachedTenantRelayDirectives {
+                zone_revision: 0,
+                directives: HashMap::new(),
+                pending_recipients: pending,
+            }
+        });
+}
+
+/// Refresh authoritative `backbone_offers` and deliver a targeted full netmap
+/// to a serving relay `aid` on whichever pod owns its socket (local pod directly
+/// AND cross-pod via `overlay_policy_sync` with `reason = "backbone_probe_refresh"`).
+async fn refresh_serving_relay_backbone_probes_checked(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    aid: ObjectId,
+    context: &'static str,
+) -> bool {
+    let local_ok =
+        crate::overlay::repush_full_netmap_for_agent_checked(state, tenant_id, aid).await;
+    if !local_ok {
+        warn!(
+            %tenant_id,
+            agent = %aid,
+            context,
+            "network zones: local backbone_probe_targets refresh failed; retaining dirty state for retry"
+        );
+    }
+    let remote_ok = match meshharbor_mod_fleet::ctrl::publish_rc_ctrl_checked(
+        &state.fleet,
+        "overlay_policy_sync",
+        serde_json::json!({
+            "db": state.core.db.name(),
+            "tenant_id": tenant_id.to_hex(),
+            "agent_id": aid.to_hex(),
+            "reason": "backbone_probe_refresh",
+        }),
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(
+                %tenant_id,
+                agent = %aid,
+                context,
+                %e,
+                "network zones: cross-pod backbone_probe_refresh publish failed; retaining dirty state for retry"
+            );
+            false
+        }
+    };
+    local_ok && remote_ok
+}
+
+async fn deliver_peer_relay_serve_checked(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    relay: &Agent,
+    aid: ObjectId,
+    dir: &PublishedRelayDirective,
+    zone_rev: u64,
+    context: &'static str,
+) -> (bool, bool) {
+    let rev = effective_peer_relay_serve_revision(zone_rev, dir.peer_relay_revision);
+    let local_pushed = state.fleet.rc_hub.push_peer_relay_serve(
+        tenant_id,
+        aid,
+        dir.serve,
+        Some(rev),
+        dir.endpoints.clone(),
+    );
+    let locally_connected = state.fleet.rc_hub.agent_org(aid) == Some(tenant_id);
+    let local_expected = locally_connected
+        && (relay
+            .capabilities
+            .has_rpc(meshharbor_remote_control::models::RpcCap::RelayControl)
+            || state.fleet.rc_hub.agent_supports_relay_server(aid) == Some(true));
+    let local_ok = local_pushed || !local_expected;
+    if !local_ok {
+        warn!(
+            %tenant_id,
+            agent = %aid,
+            serve = dir.serve,
+            revision = rev,
+            context,
+            "network zones: local Hub peer_relay_serve enqueue failed; retaining dirty state for retry"
+        );
+    }
+
+    let ctrl_res = meshharbor_mod_fleet::ctrl::publish_rc_ctrl_checked(
+        &state.fleet,
+        "peer_relay_serve",
+        serde_json::json!({
+            "tenant_id": tenant_id.to_hex(),
+            "agent_id": aid.to_hex(),
+            "serve": dir.serve,
+            "revision": rev,
+            "backbone_endpoints": dir.endpoints,
+        }),
+    )
+    .await;
+    let remote_ok = match ctrl_res {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(
+                %tenant_id,
+                agent = %aid,
+                serve = dir.serve,
+                revision = rev,
+                context,
+                %e,
+                "network zones: cross-pod peer_relay_serve publish failed; retaining dirty state for retry"
+            );
+            false
+        }
+    };
+    (local_ok, remote_ok)
+}
+
+fn snapshot_published_directives(tenant_id: ObjectId) -> Option<CachedTenantRelayDirectives> {
+    LAST_PUBLISHED_RELAY_DIRECTIVES
+        .get(&tenant_id)
+        .map(|entry| entry.value().clone())
+}
+
+fn store_published_directives(tenant_id: ObjectId, mut next: CachedTenantRelayDirectives) {
+    if next.directives.len() > MAX_CACHED_RELAYS_PER_TENANT {
+        let mut keys: Vec<ObjectId> = next.directives.keys().copied().collect();
+        keys.sort_unstable();
+        for k in keys.into_iter().skip(MAX_CACHED_RELAYS_PER_TENANT) {
+            next.directives.remove(&k);
+        }
+    }
+    if next.pending_recipients.len() > MAX_CACHED_RELAYS_PER_TENANT {
+        let mut keys: Vec<ObjectId> = next.pending_recipients.iter().copied().collect();
+        keys.sort_unstable();
+        for k in keys.into_iter().skip(MAX_CACHED_RELAYS_PER_TENANT) {
+            next.pending_recipients.remove(&k);
+        }
+    }
+    if !LAST_PUBLISHED_RELAY_DIRECTIVES.contains_key(&tenant_id)
+        && LAST_PUBLISHED_RELAY_DIRECTIVES.len() >= MAX_CACHED_RELAY_DIRECTIVE_TENANTS
+    {
+        LAST_PUBLISHED_RELAY_DIRECTIVES.clear();
+    }
+    if next.directives.is_empty() && next.pending_recipients.is_empty() {
+        LAST_PUBLISHED_RELAY_DIRECTIVES.remove(&tenant_id);
+    } else {
+        LAST_PUBLISHED_RELAY_DIRECTIVES.insert(tenant_id, next);
+    }
+}
+
+/// Clear cached last-published relay directives for `tenant_id`.
+pub fn invalidate_relay_directive_cache(tenant_id: ObjectId) {
+    LAST_PUBLISHED_RELAY_DIRECTIVES.remove(&tenant_id);
+}
+
+fn cleanup_backbone_reconcile_slot(tenant_id: ObjectId, slot: Arc<BackboneReconcileSlot>) {
+    drop(slot);
+    BACKBONE_RECONCILE_SLOTS.remove_if(&tenant_id, |_, existing| {
+        Arc::strong_count(existing) == 1 && !existing.active.load(Ordering::Acquire)
+    });
+}
+
+/// Schedule a per-tenant debounced (500 ms trailing, 2 s max delay), single-flight
+/// dirty-generation backbone endpoint reconciliation off the caller's critical section.
+pub fn schedule_relay_backbone_sync(state: &NetworkState, tenant_id: ObjectId) {
+    let slot = BACKBONE_RECONCILE_SLOTS
+        .entry(tenant_id)
+        .or_insert_with(|| {
+            Arc::new(BackboneReconcileSlot {
+                dirty_gen: AtomicU64::new(0),
+                active: AtomicBool::new(false),
+                first_dirty_at_ms: AtomicI64::new(0),
+                last_dirty_at_ms: AtomicI64::new(0),
+                notify: tokio::sync::Notify::new(),
+            })
+        })
+        .value()
+        .clone();
+    let now_ms = backbone_now_ms();
+    slot.last_dirty_at_ms.store(now_ms, Ordering::Release);
+    let _ = slot
+        .first_dirty_at_ms
+        .compare_exchange(0, now_ms, Ordering::AcqRel, Ordering::Acquire);
+    slot.dirty_gen.fetch_add(1, Ordering::AcqRel);
+    slot.notify.notify_one();
+
+    if slot
+        .active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut consecutive_failures = 0usize;
+        loop {
+            // Trailing debounce (500 ms) capped by max delay (2 s) from the
+            // first dirty event in this burst.
+            loop {
+                let now_ms = backbone_now_ms();
+                let last_ms = slot.last_dirty_at_ms.load(Ordering::Acquire);
+                let first_ms = slot.first_dirty_at_ms.load(Ordering::Acquire);
+                let trailing_due = last_ms.saturating_add(BACKBONE_DEBOUNCE_TRAILING.as_millis() as i64);
+                let max_due = if first_ms > 0 {
+                    first_ms.saturating_add(BACKBONE_DEBOUNCE_MAX_DELAY.as_millis() as i64)
+                } else {
+                    trailing_due
+                };
+                let target_ms = trailing_due.min(max_due);
+                let remaining_ms = target_ms.saturating_sub(now_ms);
+                if remaining_ms <= 0 {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(remaining_ms as u64)) => break,
+                    _ = slot.notify.notified() => {}
+                }
+            }
+
+            let seen_gen = slot.dirty_gen.load(Ordering::Acquire);
+            slot.first_dirty_at_ms.store(0, Ordering::Release);
+
+            match reconcile_relay_backbone_endpoints_if_changed(&st, tenant_id).await {
+                Ok(_) => {
+                    consecutive_failures = 0;
+                    if slot.dirty_gen.load(Ordering::Acquire) != seen_gen {
+                        continue;
+                    }
+                    slot.active.store(false, Ordering::Release);
+                    if slot.dirty_gen.load(Ordering::Acquire) != seen_gen
+                        && slot
+                            .active
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                Err(()) => {
+                    if slot.dirty_gen.load(Ordering::Acquire) != seen_gen {
+                        consecutive_failures = 0;
+                        continue;
+                    }
+                    if consecutive_failures >= BACKBONE_MAX_CONSECUTIVE_FAILURES {
+                        warn!(
+                            %tenant_id,
+                            attempts = consecutive_failures,
+                            "network zones: backbone endpoint reconciliation failed repeatedly; deferring until next change"
+                        );
+                        slot.active.store(false, Ordering::Release);
+                        if slot.dirty_gen.load(Ordering::Acquire) != seen_gen
+                            && slot
+                                .active
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            consecutive_failures = 0;
+                            continue;
+                        }
+                        break;
+                    }
+                    let delay_ms =
+                        backbone_retry_delay_ms(consecutive_failures, backbone_jitter_unit());
+                    consecutive_failures += 1;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        _ = slot.notify.notified() => {}
+                    }
+                }
+            }
+        }
+        cleanup_backbone_reconcile_slot(tenant_id, slot);
+    });
+}
+
+async fn load_consistent_relay_backbone_parts(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> Option<(
+    Option<meshharbor_remote_control::models::OverlayNetwork>,
+    Vec<Agent>,
+    Vec<Agent>,
+    HashMap<ObjectId, OverlayNode>,
+)> {
+    for _ in 0..5 {
+        let net_before = match state.overlay_networks.find_for_tenant(tenant_id).await {
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        let Ok(active_agents) = state
+            .fleet
+            .agents
+            .list_all_active_for_tenant(tenant_id)
+            .await
+        else {
+            return None;
+        };
+        let mut relays: Vec<Agent> = active_agents
+            .iter()
+            .filter(|a| a.peer_relay_policy.serve)
+            .cloned()
+            .collect();
+        relays.sort_by_key(|a| a.id);
+        let has_zones = net_before.as_ref().is_some_and(|n| !n.zones.is_empty());
+        let mut live_nodes = HashMap::new();
+        if has_zones {
+            let machine_ids: Vec<String> = relays.iter().map(|p| p.machine_id.clone()).collect();
+            let Ok(mut by_machine) = state
+                .overlay_nodes
+                .find_live_by_tenant_and_machines(tenant_id, &machine_ids)
+                .await
+            else {
+                return None;
+            };
+            for peer in &relays {
+                let Some(peer_aid) = peer.id else { continue };
+                if let Some(node) = by_machine.remove(&peer.machine_id) {
+                    live_nodes.insert(peer_aid, node);
+                }
+            }
+        }
+        let net_after = match state.overlay_networks.find_for_tenant(tenant_id).await {
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        let matched = match (&net_before, &net_after) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.zone_revision == b.zone_revision,
+            _ => false,
+        };
+        if matched {
+            return Some((net_before, active_agents, relays, live_nodes));
+        }
+    }
+    None
+}
+
+/// Diff-suppressed dynamic backbone endpoint reconciliation for `tenant_id`.
+///
+/// Computes every relay's canonical effective `(serve, backbone_endpoints,
+/// peer_relay_revision)` directive and compares against the bounded per-tenant
+/// cache. If nothing changed, returns `Ok(false)` with ZERO `zone_revision` /
+/// `auth_revision` bumps and ZERO `PeerRelayServe` pushes.
+///
+/// Only when a material diff exists does it atomically advance ONLY
+/// `zone_revision` via CAS (`advance_backbone_generation_if_current`) and
+/// publish `PeerRelayServe` exclusively to relays whose effective directive
+/// changed.
+pub async fn reconcile_relay_backbone_endpoints_if_changed(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> Result<bool, ()> {
+    let lock = tenant_zone_publish_lock(tenant_id);
+    let _guard = lock.lock().await;
+
+    let Some((net, active_agents, relays, live_nodes)) =
+        load_consistent_relay_backbone_parts(state, tenant_id).await
+    else {
+        return Err(());
+    };
+    let Some(net) = net else {
+        return Ok(false);
+    };
+    let cached = snapshot_published_directives(tenant_id);
+    let has_pending = cached
+        .as_ref()
+        .is_some_and(|c| !c.pending_recipients.is_empty());
+    let has_cached_serving = cached
+        .as_ref()
+        .is_some_and(|c| c.directives.values().any(|d| d.serve));
+    if net.zones.is_empty() && !has_pending && !has_cached_serving {
+        return Ok(false);
+    }
+    let zone_rev = net.zone_revision;
+    let overlay_cidr = net.cidr.as_str();
+    let snap = TenantZoneSnapshot::from_parts(state, zone_rev, net.zones.clone(), &active_agents);
+
+    let active_agent_ids: HashSet<ObjectId> = active_agents.iter().filter_map(|a| a.id).collect();
+    let mut targets: Vec<Agent> = if net.zones.is_empty() {
+        Vec::new()
+    } else {
+        relays.clone()
+    };
+    // Preserve notifications for any previously published serving relay or
+    // previously failed recipient (serving OR withdrawal) that is still active,
+    // including when `net.zones` became empty.
+    if let Some(prev) = cached.as_ref() {
+        for (prev_aid, prev_dir) in &prev.directives {
+            if prev_dir.serve
+                && !targets.iter().any(|r| r.id == Some(*prev_aid))
+                && let Some(row) = active_agents.iter().find(|a| a.id == Some(*prev_aid))
+            {
+                targets.push(row.clone());
+            }
+        }
+        for pending_aid in &prev.pending_recipients {
+            if !targets.iter().any(|r| r.id == Some(*pending_aid))
+                && let Some(row) = active_agents.iter().find(|a| a.id == Some(*pending_aid))
+            {
+                targets.push(row.clone());
+            }
+        }
+    }
+    targets.sort_by_key(|a| a.id);
+
+    let mut relay_by_id: HashMap<ObjectId, Agent> = HashMap::with_capacity(targets.len());
+    let mut desired_by_id: HashMap<ObjectId, PublishedRelayDirective> =
+        HashMap::with_capacity(targets.len());
+    let mut desired_list: Vec<(ObjectId, PublishedRelayDirective)> =
+        Vec::with_capacity(targets.len());
+    for relay in &targets {
+        let Some(aid) = relay.id else { continue };
+        let endpoints = snap.effective_backbone_endpoints_from_consistent_parts(
+            state,
+            overlay_cidr,
+            relay,
+            &relays,
+            &live_nodes,
+        );
+        let dir = PublishedRelayDirective {
+            serve: relay.peer_relay_policy.serve,
+            endpoints,
+            peer_relay_revision: relay.peer_relay_revision,
+        };
+        relay_by_id.insert(aid, relay.clone());
+        desired_by_id.insert(aid, dir.clone());
+        desired_list.push((aid, dir));
+    }
+
+    let changed = diff_published_directives_for_revision(cached.as_ref(), zone_rev, &desired_list);
+    if changed.is_empty() {
+        return Ok(false);
+    }
+
+    // Reserve one new `zone_revision` ONLY (never `auth_revision`!) via CAS
+    // BEFORE publishing any changed directive. A lost CAS or store error
+    // returns `Err(())` without publishing a mismatched payload.
+    let new_zone_rev = match state
+        .overlay_networks
+        .advance_backbone_generation_if_current(tenant_id, zone_rev)
+        .await
+    {
+        Ok(Some(updated)) => {
+            invalidate_tenant_cache(tenant_id);
+            updated.zone_revision
+        }
+        Ok(None) => return Err(()),
+        Err(e) => {
+            warn!(%tenant_id, %e, "network zones: backbone generation CAS failed");
+            return Err(());
+        }
+    };
+
+    let mut next_cache = match cached {
+        Some(mut prev) if prev.zone_revision == zone_rev => {
+            prev.zone_revision = new_zone_rev;
+            prev.directives.retain(|aid, _| desired_by_id.contains_key(aid));
+            prev.pending_recipients
+                .retain(|aid| active_agent_ids.contains(aid));
+            prev
+        }
+        Some(mut stale) => {
+            // Cache came from an older `zone_revision`: do not carry forward
+            // unverified directives as clean, only retain still-active pending
+            // recipients until redelivered.
+            stale
+                .pending_recipients
+                .retain(|aid| active_agent_ids.contains(aid));
+            CachedTenantRelayDirectives {
+                zone_revision: new_zone_rev,
+                directives: HashMap::new(),
+                pending_recipients: stale.pending_recipients,
+            }
+        }
+        None => CachedTenantRelayDirectives {
+            zone_revision: new_zone_rev,
+            directives: HashMap::new(),
+            pending_recipients: HashSet::new(),
+        },
+    };
+    // Pre-invalidate every changed recipient before advancing delivery so even
+    // a mid-loop abort never retains stale cached directives under `new_zone_rev`.
+    for (aid, _) in &changed {
+        next_cache.directives.remove(aid);
+        next_cache.pending_recipients.insert(*aid);
+    }
+    let mut any_failed = false;
+    let mut refreshed_serving_relays: Vec<ObjectId> = Vec::new();
+
+    for (aid, dir) in changed {
+        let still_current = match state.overlay_networks.find_for_tenant(tenant_id).await {
+            Ok(Some(cur)) => {
+                cur.zone_revision <= new_zone_rev
+                    && (!cur.zones.is_empty() || net.zones.is_empty())
+            }
+            _ => false,
+        };
+        if !still_current {
+            store_published_directives(tenant_id, next_cache);
+            return Err(());
+        }
+        let Some(relay) = relay_by_id.get(&aid) else {
+            continue;
+        };
+        let (local_ok, remote_ok) = deliver_peer_relay_serve_checked(
+            state,
+            tenant_id,
+            relay,
+            aid,
+            &dir,
+            new_zone_rev,
+            "reconcile",
+        )
+        .await;
+        let is_serving = dir.serve;
+        let delivered =
+            apply_directive_delivery_result(&mut next_cache, aid, dir, local_ok, remote_ok);
+        if !delivered {
+            any_failed = true;
+        } else if is_serving {
+            refreshed_serving_relays.push(aid);
+        }
+    }
+    store_published_directives(tenant_id, next_cache);
+    drop(_guard);
+
+    // P1-3: refresh server-side `backbone_offers` and push a targeted full
+    // netmap on the socket-owning pod (local + cross-pod) for every serving
+    // relay whose directive changed, retaining dirty state for retry on failure.
+    let mut probe_failed_relays: Vec<ObjectId> = Vec::new();
+    for aid in refreshed_serving_relays {
+        if !refresh_serving_relay_backbone_probes_checked(state, tenant_id, aid, "reconcile").await
+        {
+            probe_failed_relays.push(aid);
+            any_failed = true;
+        }
+    }
+    if !probe_failed_relays.is_empty() {
+        let _retry_guard = lock.lock().await;
+        for aid in probe_failed_relays {
+            mark_relay_directive_pending(tenant_id, aid);
+        }
+    }
+
+    if any_failed {
+        Err(())
+    } else {
+        Ok(true)
+    }
 }
 
 fn tenant_zone_publish_lock(tenant_id: ObjectId) -> Arc<tokio::sync::Mutex<()>> {
@@ -773,9 +1462,14 @@ impl TenantZoneSnapshot {
             return out;
         };
         let auto_links = crate::org_relay::relay_auto_links(state);
+        // Sort relays deterministically by `agent_id` so Mongo cursor order
+        // jitter matches `fleet::socket::compute_connect_backbone_endpoints`
+        // and never triggers false backbone diffs.
+        let mut ordered_relays: Vec<&Agent> = relays.iter().collect();
+        ordered_relays.sort_by_key(|p| p.id);
         // Each other relay's valid endpoints, and whether it shares our zone.
         let mut per_relay: Vec<(bool, Vec<String>)> = Vec::new();
-        for peer in relays {
+        for peer in ordered_relays {
             let Some(peer_aid) = peer.id else { continue };
             if peer_aid == own_id || explicit_targets.contains(&peer_aid) {
                 continue;
@@ -793,7 +1487,12 @@ impl TenantZoneSnapshot {
             if let Some(node) = live_nodes.get(&peer_aid) {
                 let port = node
                     .id
-                    .and_then(|nid| state.org_relay.relay_port_of(nid))
+                    .and_then(|nid| {
+                        state
+                            .org_relay
+                            .relay_port_of(nid)
+                            .or_else(|| meshharbor_mod_fleet::socket::relay_listener_port(nid))
+                    })
                     .unwrap_or(limits::DEFAULT_RELAY_PORT);
                 if let Ok(eps) = crate::org_relay::relay_endpoints(
                     node,
@@ -861,6 +1560,10 @@ impl TenantZoneSnapshot {
     /// `(net_before -> active_agents + relays + live overlay_nodes -> net_after)` snapshot
     /// (`net_before.zone_revision == net_after.zone_revision`), serialized per tenant and
     /// fenced before publication.
+    ///
+    /// Used by immediate administrative mutations (zone updates, pin changes,
+    /// relay approvals/revocations) where `zone_revision` was already bumped;
+    /// bypasses debounce and preserves `include_agent` for newly disabled relays.
     pub async fn sync_relay_backbone_endpoints_at_current_revision(
         &self,
         state: &NetworkState,
@@ -873,58 +1576,9 @@ impl TenantZoneSnapshot {
         let lock = tenant_zone_publish_lock(tenant_id);
         let _guard = lock.lock().await;
 
-        let mut consistent_state = None;
-        for _ in 0..5 {
-            let net_before = match state.overlay_networks.find_for_tenant(tenant_id).await {
-                Ok(n) => n,
-                Err(_) => return,
-            };
-            let Ok(active_agents) = state
-                .fleet
-                .agents
-                .list_all_active_for_tenant(tenant_id)
-                .await
-            else {
-                return;
-            };
-            let relays: Vec<Agent> = active_agents
-                .iter()
-                .filter(|a| a.peer_relay_policy.serve)
-                .cloned()
-                .collect();
-            let has_zones = net_before.as_ref().is_some_and(|n| !n.zones.is_empty());
-            let mut live_nodes = HashMap::new();
-            if has_zones {
-                let machine_ids: Vec<String> = relays.iter().map(|p| p.machine_id.clone()).collect();
-                let Ok(mut by_machine) = state
-                    .overlay_nodes
-                    .find_live_by_tenant_and_machines(tenant_id, &machine_ids)
-                    .await
-                else {
-                    return;
-                };
-                for peer in &relays {
-                    let Some(peer_aid) = peer.id else { continue };
-                    if let Some(node) = by_machine.remove(&peer.machine_id) {
-                        live_nodes.insert(peer_aid, node);
-                    }
-                }
-            }
-            let net_after = match state.overlay_networks.find_for_tenant(tenant_id).await {
-                Ok(n) => n,
-                Err(_) => return,
-            };
-            let matched = match (&net_before, &net_after) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.zone_revision == b.zone_revision,
-                _ => false,
-            };
-            if matched {
-                consistent_state = Some((net_before, active_agents, relays, live_nodes));
-                break;
-            }
-        }
-        let Some((net, active_agents, relays, live_nodes)) = consistent_state else {
+        let Some((net, active_agents, relays, live_nodes)) =
+            load_consistent_relay_backbone_parts(state, tenant_id).await
+        else {
             return;
         };
         let zone_rev = net.as_ref().map(|n| n.zone_revision).unwrap_or(0);
@@ -938,6 +1592,12 @@ impl TenantZoneSnapshot {
         // Republish ALL approved serving relays even when `zones` becomes empty (`[]`),
         // so removing the final zone immediately replaces synthesized same-zone endpoints
         // with each router's explicit-only `approved_backbone_edges`.
+        // Also retain any newly disabled (`include_agent`), previously serving, or
+        // previously failed-withdrawal agents so a failed local/remote publish is
+        // never pruned before it can retry.
+        let prev_cache = snapshot_published_directives(tenant_id);
+        let active_agent_ids: HashSet<ObjectId> =
+            active_agents.iter().filter_map(|a| a.id).collect();
         let mut targets: Vec<Agent> = relays.clone();
         if let Some(extra_aid) = include_agent
             && !targets.iter().any(|r| r.id == Some(extra_aid))
@@ -945,6 +1605,56 @@ impl TenantZoneSnapshot {
         {
             targets.push(extra_row.clone());
         }
+        if let Some(prev) = prev_cache.as_ref() {
+            for (prev_aid, prev_dir) in &prev.directives {
+                if prev_dir.serve
+                    && !targets.iter().any(|r| r.id == Some(*prev_aid))
+                    && let Some(row) = active_agents.iter().find(|a| a.id == Some(*prev_aid))
+                {
+                    targets.push(row.clone());
+                }
+            }
+            for pending_aid in &prev.pending_recipients {
+                if !targets.iter().any(|r| r.id == Some(*pending_aid))
+                    && let Some(row) = active_agents.iter().find(|a| a.id == Some(*pending_aid))
+                {
+                    targets.push(row.clone());
+                }
+            }
+        }
+        targets.sort_by_key(|a| a.id);
+
+        let mut published_cache = match prev_cache {
+            Some(mut prev) if prev.zone_revision == zone_rev => {
+                prev.directives.retain(|aid, _| active_agent_ids.contains(aid));
+                prev.pending_recipients
+                    .retain(|aid| active_agent_ids.contains(aid));
+                prev
+            }
+            Some(mut stale) => {
+                stale
+                    .pending_recipients
+                    .retain(|aid| active_agent_ids.contains(aid));
+                CachedTenantRelayDirectives {
+                    zone_revision: zone_rev,
+                    directives: HashMap::new(),
+                    pending_recipients: stale.pending_recipients,
+                }
+            }
+            None => CachedTenantRelayDirectives {
+                zone_revision: zone_rev,
+                directives: HashMap::new(),
+                pending_recipients: HashSet::new(),
+            },
+        };
+        for relay in &targets {
+            if let Some(aid) = relay.id {
+                published_cache.directives.remove(&aid);
+                published_cache.pending_recipients.insert(aid);
+            }
+        }
+        let mut any_failed = false;
+        let mut refreshed_serving_relays: Vec<ObjectId> = Vec::new();
 
         for relay in &targets {
             let Some(aid) = relay.id else { continue };
@@ -956,6 +1666,9 @@ impl TenantZoneSnapshot {
                 Err(_) => false,
             };
             if !still_current {
+                store_published_directives(tenant_id, published_cache);
+                drop(_guard);
+                schedule_relay_backbone_sync(state, tenant_id);
                 return;
             }
             let endpoints = snap.effective_backbone_endpoints_from_consistent_parts(
@@ -965,32 +1678,64 @@ impl TenantZoneSnapshot {
                 &relays,
                 &live_nodes,
             );
-            let rev = effective_peer_relay_serve_revision(zone_rev, relay.peer_relay_revision);
-            state.fleet.rc_hub.push_peer_relay_serve(
+            let dir = PublishedRelayDirective {
+                serve: relay.peer_relay_policy.serve,
+                endpoints,
+                peer_relay_revision: relay.peer_relay_revision,
+            };
+            let (local_ok, remote_ok) = deliver_peer_relay_serve_checked(
+                state,
                 tenant_id,
+                relay,
                 aid,
-                relay.peer_relay_policy.serve,
-                Some(rev),
-                endpoints.clone(),
-            );
-            meshharbor_mod_fleet::ctrl::publish_rc_ctrl(
-                &state.fleet,
-                "peer_relay_serve",
-                serde_json::json!({
-                    "tenant_id": tenant_id.to_hex(),
-                    "agent_id": aid.to_hex(),
-                    "serve": relay.peer_relay_policy.serve,
-                    "revision": rev,
-                    "backbone_endpoints": endpoints,
-                }),
+                &dir,
+                zone_rev,
+                "immediate",
             )
             .await;
+            let is_serving = dir.serve;
+            if !apply_directive_delivery_result(
+                &mut published_cache,
+                aid,
+                dir,
+                local_ok,
+                remote_ok,
+            ) {
+                any_failed = true;
+            } else if is_serving {
+                refreshed_serving_relays.push(aid);
+            }
+        }
+        store_published_directives(tenant_id, published_cache);
+        drop(_guard);
+
+        // P1-3: refresh authoritative `backbone_offers` & targeted full netmap on
+        // the socket-owning pod for every serving relay updated by this immediate
+        // mutation, retaining dirty state and scheduling retry on failure.
+        let mut probe_failed_relays: Vec<ObjectId> = Vec::new();
+        for aid in refreshed_serving_relays {
+            if !refresh_serving_relay_backbone_probes_checked(state, tenant_id, aid, "immediate")
+                .await
+            {
+                probe_failed_relays.push(aid);
+                any_failed = true;
+            }
+        }
+        if !probe_failed_relays.is_empty() {
+            let _retry_guard = lock.lock().await;
+            for aid in probe_failed_relays {
+                mark_relay_directive_pending(tenant_id, aid);
+            }
+        }
+        if any_failed {
+            schedule_relay_backbone_sync(state, tenant_id);
         }
     }
 
     /// Re-push `ServerMsg::PeerRelayServe` with up-to-date `backbone_endpoints`
-    /// (explicit + same-zone router mesh) to all active serving relays in `tenant_id`
-    /// after bumping `zone_revision` so dynamic endpoint refreshes advance monotonically.
+    /// (explicit + same-zone router mesh) to serving relays whose effective
+    /// directive actually changed, advancing ONLY `zone_revision` via CAS when
+    /// a material diff exists (zero revision bump and zero pushes on no-op).
     pub async fn sync_relay_backbone_endpoints_for_tenant(
         &self,
         state: &NetworkState,
@@ -999,12 +1744,12 @@ impl TenantZoneSnapshot {
         if self.read_failed || self.superseded {
             return;
         }
-        if let Ok(Some(_)) = state.overlay_networks.find_for_tenant(tenant_id).await {
-            let _ = state.overlay_networks.bump_zone_revision(tenant_id).await;
-            invalidate_tenant_cache(tenant_id);
+        if reconcile_relay_backbone_endpoints_if_changed(state, tenant_id)
+            .await
+            .is_err()
+        {
+            schedule_relay_backbone_sync(state, tenant_id);
         }
-        self.sync_relay_backbone_endpoints_at_current_revision(state, tenant_id, None)
-            .await;
     }
 
     /// Push revisioned Hub ICE policy + `RelayRegions` to all active agents in `tenant_id`.
@@ -1135,6 +1880,189 @@ mod tests {
         assert_eq!(
             superseded.resolve_agent(ObjectId::new()),
             DeviceZoneResolution::UnresolvedStrict
+        );
+    }
+
+    #[test]
+    fn identical_and_reordered_relay_directives_produce_zero_diff_and_zero_pushes() {
+        let relay_a = ObjectId::new();
+        let relay_b = ObjectId::new();
+        let dir_a = PublishedRelayDirective {
+            serve: true,
+            endpoints: vec!["1.1.1.1:3478".into(), "8.8.8.8:3478".into()],
+            peer_relay_revision: 3,
+        };
+        let dir_b = PublishedRelayDirective {
+            serve: true,
+            endpoints: vec!["202.181.7.6:45000".into()],
+            peer_relay_revision: 2,
+        };
+        let mut directives = HashMap::new();
+        directives.insert(relay_a, dir_a.clone());
+        directives.insert(relay_b, dir_b.clone());
+        let cached = CachedTenantRelayDirectives {
+            zone_revision: 10,
+            directives,
+            pending_recipients: HashSet::new(),
+        };
+
+        // Identical desired directives at the SAME committed zone_revision -> empty diff.
+        let desired_same = vec![(relay_a, dir_a.clone()), (relay_b, dir_b.clone())];
+        assert!(
+            diff_published_directives_for_revision(Some(&cached), 10, &desired_same).is_empty(),
+            "unchanged relay directives at matching zone_revision must produce empty diff"
+        );
+
+        // Moving ONLY relay_b's peer endpoint produces a diff containing ONLY relay_b.
+        let dir_b_moved = PublishedRelayDirective {
+            serve: true,
+            endpoints: vec!["8.8.4.4:45000".into(), "202.181.7.6:45000".into()],
+            peer_relay_revision: 2,
+        };
+        let desired_partial = vec![(relay_a, dir_a), (relay_b, dir_b_moved.clone())];
+        let changed = diff_published_directives_for_revision(Some(&cached), 10, &desired_partial);
+        assert_eq!(changed, vec![(relay_b, dir_b_moved)]);
+    }
+
+    #[test]
+    fn multi_pod_zone_revision_mismatch_invalidates_stale_cache_instead_of_suppressing() {
+        // P1-2: Pod A published X at zone_revision=10, then Pod B published Y at
+        // zone_revision=11. When state returns to X and Pod A reconciles at
+        // DB zone_revision=11, Pod A must NOT suppress against its stale rev-10 cache.
+        let relay_a = ObjectId::new();
+        let dir_x = PublishedRelayDirective {
+            serve: true,
+            endpoints: vec!["1.1.1.1:45000".into()],
+            peer_relay_revision: 4,
+        };
+        let mut directives = HashMap::new();
+        directives.insert(relay_a, dir_x.clone());
+        let pod_a_cache = CachedTenantRelayDirectives {
+            zone_revision: 10,
+            directives,
+            pending_recipients: HashSet::new(),
+        };
+
+        let desired = vec![(relay_a, dir_x.clone())];
+        assert!(
+            diff_published_directives_for_revision(Some(&pod_a_cache), 10, &desired).is_empty(),
+            "same revision should suppress no-op"
+        );
+        let changed = diff_published_directives_for_revision(Some(&pod_a_cache), 11, &desired);
+        assert_eq!(
+            changed,
+            vec![(relay_a, dir_x)],
+            "drifted DB zone_revision must treat pod-local cache as stale and emit return-to-X"
+        );
+    }
+
+    #[test]
+    fn failed_local_or_remote_delivery_invalidates_prior_x_and_retains_pending_recipients() {
+        // P1-1:
+        // 1. After cleanly publishing X, a partial delivery failure for Y must
+        //    INVALIDATE cached X and mark `relay_serving` pending so returning
+        //    to X before retry still emits X instead of suppressing it!
+        // 2. Disabled relay failing Redis publish must stay in `pending_recipients`.
+        let relay_serving = ObjectId::new();
+        let relay_disabled = ObjectId::new();
+
+        let dir_x = PublishedRelayDirective {
+            serve: true,
+            endpoints: vec!["1.1.1.1:45000".into()],
+            peer_relay_revision: 4,
+        };
+        let dir_y = PublishedRelayDirective {
+            serve: true,
+            endpoints: vec!["9.9.9.9:45000".into()],
+            peer_relay_revision: 5,
+        };
+        let dir_disabled = PublishedRelayDirective {
+            serve: false,
+            endpoints: Vec::new(),
+            peer_relay_revision: 6,
+        };
+
+        let mut cache = CachedTenantRelayDirectives {
+            zone_revision: 20,
+            directives: HashMap::new(),
+            pending_recipients: HashSet::new(),
+        };
+
+        // Cleanly publish X at rev 20.
+        assert!(apply_directive_delivery_result(
+            &mut cache,
+            relay_serving,
+            dir_x.clone(),
+            true,
+            true,
+        ));
+        assert_eq!(cache.directives.get(&relay_serving), Some(&dir_x));
+
+        // Partial delivery failure for Y (e.g. local succeeded, Redis failed) at rev 21:
+        // must REMOVE stale X and insert `relay_serving` into `pending_recipients`.
+        cache.zone_revision = 21;
+        assert!(!apply_directive_delivery_result(
+            &mut cache,
+            relay_serving,
+            dir_y.clone(),
+            true,
+            false,
+        ));
+        assert!(!cache.directives.contains_key(&relay_serving));
+        assert!(cache.pending_recipients.contains(&relay_serving));
+
+        // Returning to X BEFORE retry at rev 21 must NOT be suppressed!
+        let revert_diff = diff_published_directives_for_revision(
+            Some(&cache),
+            21,
+            &[(relay_serving, dir_x.clone())],
+        );
+        assert_eq!(revert_diff, vec![(relay_serving, dir_x)]);
+
+        // Failed remote publish on disabled relay must also retain it in `pending_recipients`.
+        assert!(!apply_directive_delivery_result(
+            &mut cache,
+            relay_disabled,
+            dir_disabled.clone(),
+            true,
+            false,
+        ));
+        assert!(cache.pending_recipients.contains(&relay_disabled));
+
+        // Next reconcile at rev 21 must emit BOTH serving and disabled pending recipients!
+        let desired = vec![
+            (relay_serving, dir_y.clone()),
+            (relay_disabled, dir_disabled.clone()),
+        ];
+        let retry_diff = diff_published_directives_for_revision(Some(&cache), 21, &desired);
+        assert_eq!(retry_diff, desired);
+
+        // Once BOTH local & remote succeed for both recipients, serving is cached and disabled is pruned.
+        assert!(apply_directive_delivery_result(
+            &mut cache,
+            relay_serving,
+            dir_y.clone(),
+            true,
+            true,
+        ));
+        assert!(apply_directive_delivery_result(
+            &mut cache,
+            relay_disabled,
+            dir_disabled,
+            true,
+            true,
+        ));
+        assert_eq!(cache.directives.get(&relay_serving), Some(&dir_y));
+        assert!(!cache.directives.contains_key(&relay_disabled));
+        assert!(!cache.pending_recipients.contains(&relay_serving));
+        assert!(!cache.pending_recipients.contains(&relay_disabled));
+        assert!(
+            diff_published_directives_for_revision(
+                Some(&cache),
+                21,
+                &[(relay_serving, dir_y)],
+            )
+            .is_empty()
         );
     }
 }

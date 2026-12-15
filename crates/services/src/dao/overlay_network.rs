@@ -145,6 +145,8 @@ impl OverlayNetworkDao {
             auth_revision: 1,
             zones: Vec::new(),
             zone_revision: 0,
+            vpn_auth_secret: None,
+            vpn_revision: 0,
             created_at: now,
             updated_at: now,
         };
@@ -381,6 +383,49 @@ impl OverlayNetworkDao {
             .return_document(ReturnDocument::After)
             .await?
             .ok_or(DaoError::NotFound)?;
+        Ok(updated)
+    }
+
+    /// Atomically advance ONLY `zone_revision` (never `auth_revision`) for
+    /// dynamic relay backbone endpoint refreshes using a compare-and-swap on
+    /// `expected_zone_revision`.
+    ///
+    /// Returns `Ok(Some(updated))` when the CAS matched and incremented
+    /// `zone_revision`, or `Ok(None)` if the tenant network does not exist or
+    /// another writer already advanced `zone_revision`. Real zone/policy
+    /// mutations must continue calling [`Self::bump_zone_revision`] or
+    /// [`Self::set_network_zones`].
+    pub async fn advance_backbone_generation_if_current(
+        &self,
+        tenant_id: ObjectId,
+        expected_zone_revision: u64,
+    ) -> DaoResult<Option<OverlayNetwork>> {
+        let filter = if expected_zone_revision == 0 {
+            doc! {
+                "tenant_id": tenant_id,
+                "$or": [
+                    { "zone_revision": { "$exists": false } },
+                    { "zone_revision": 0i64 },
+                ],
+            }
+        } else {
+            doc! {
+                "tenant_id": tenant_id,
+                "zone_revision": expected_zone_revision as i64,
+            }
+        };
+        let updated = self
+            .base
+            .collection()
+            .find_one_and_update(
+                filter,
+                doc! {
+                    "$inc": { "zone_revision": 1i64 },
+                    "$set": { "updated_at": DateTime::now() },
+                },
+            )
+            .return_document(ReturnDocument::After)
+            .await?;
         Ok(updated)
     }
 

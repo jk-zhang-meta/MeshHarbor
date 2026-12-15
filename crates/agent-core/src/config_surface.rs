@@ -2045,6 +2045,110 @@ const KEYS: &[KeyMeta] = &[
         kind: "json",
         description: "Remote app launcher config for virtual-desktop hosts (JSON; browser only ever sends an allowlist key).",
     },
+    KeyMeta {
+        key: "vpn_enabled",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "bool",
+        description: "Enable Smart Mesh VPN local/router gateway at startup. Default: off (safe for headless servers).",
+    },
+    KeyMeta {
+        key: "vpn_gateway_mode",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "enum:off|proxy|tun|router_mix",
+        description: "Smart Mesh VPN gateway mode: off | proxy | tun | router_mix. Default: off.",
+    },
+    KeyMeta {
+        key: "vpn_route_mode",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "enum:rule|global|direct",
+        description: "Smart Mesh VPN routing mode: rule | global | direct. Default: rule.",
+    },
+    KeyMeta {
+        key: "vpn_listen_port",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "number",
+        description: "Local Mixed HTTP CONNECT + SOCKS5 proxy listen port (1-65535). Default: 7890.",
+    },
+    KeyMeta {
+        key: "vpn_allow_lan",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "bool",
+        description: "Allow LAN devices to reach the local Mixed VPN proxy (binds 0.0.0.0 instead of 127.0.0.1). Default: off.",
+    },
+    KeyMeta {
+        key: "vpn_system_proxy",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "bool",
+        description: "Configure OS desktop system proxy while Smart Mesh VPN proxy mode is active. Default: off.",
+    },
+    KeyMeta {
+        key: "vpn_dns_port",
+        group: Group::Network,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "number",
+        description: "Local Fake-IP Split-DNS listen port (1-65535, OpenWrt dnsmasq coexistence). Default: 1053.",
+    },
+    KeyMeta {
+        key: "vpn_template_preset",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "enum:full|essential|minimal",
+        description: "Built-in zero-subscription Smart Mesh VPN service template preset: full | essential | minimal. Default: full.",
+    },
+    KeyMeta {
+        key: "vpn_cn_bypass",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "bool",
+        description: "Bypass China domains and IPs directly in rule mode. Default: on.",
+    },
+    KeyMeta {
+        key: "vpn_adblock",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "bool",
+        description: "Block advertising and tracking domains via built-in Smart Mesh VPN rules. Default: on.",
+    },
+    KeyMeta {
+        key: "vpn_lan_fail_policy",
+        group: Group::Network,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "enum:availability_first|strict_vpn",
+        description: "OpenWrt router LAN failure policy when VPN exits are unreachable: availability_first (default) | strict_vpn.",
+    },
+    KeyMeta {
+        key: "vpn_group_selections",
+        group: Group::Network,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "json",
+        description: "Manual Smart Mesh VPN policy group selections as a JSON object {\"group\": \"target\"}.",
+    },
+    KeyMeta {
+        key: "vpn_custom_rules",
+        group: Group::Network,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "json",
+        description: "Custom Smart Mesh VPN routing rules as a JSON string array (e.g. [\"DOMAIN-SUFFIX,example.com,DIRECT\"]).",
+    },
 ];
 
 /// The full editable surface with current values from `cfg`, in DISPLAY
@@ -2351,6 +2455,35 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "use_system_proxy" => Some(fmt_bool(cfg.use_system_proxy)),
         "forward_acl" => serde_json::to_string(&cfg.forward_acl).ok(),
         "virtual_desktop_apps" => serde_json::to_string(&cfg.virtual_desktop_apps).ok(),
+        "vpn_enabled" => Some(fmt_bool(cfg.vpn_enabled)),
+        "vpn_gateway_mode" => Some(if cfg.vpn_gateway_mode.is_empty() {
+            crate::config::default_vpn_gateway_mode()
+        } else {
+            cfg.vpn_gateway_mode.clone()
+        }),
+        "vpn_route_mode" => Some(if cfg.vpn_route_mode.is_empty() {
+            crate::config::default_vpn_route_mode()
+        } else {
+            cfg.vpn_route_mode.clone()
+        }),
+        "vpn_listen_port" => Some(cfg.vpn_listen_port.to_string()),
+        "vpn_allow_lan" => Some(fmt_bool(cfg.vpn_allow_lan)),
+        "vpn_system_proxy" => Some(fmt_bool(cfg.vpn_system_proxy)),
+        "vpn_dns_port" => Some(cfg.vpn_dns_port.to_string()),
+        "vpn_template_preset" => Some(if cfg.vpn_template_preset.is_empty() {
+            crate::config::default_vpn_template_preset()
+        } else {
+            cfg.vpn_template_preset.clone()
+        }),
+        "vpn_cn_bypass" => Some(fmt_bool(cfg.vpn_cn_bypass)),
+        "vpn_adblock" => Some(fmt_bool(cfg.vpn_adblock)),
+        "vpn_lan_fail_policy" => Some(if cfg.vpn_lan_fail_policy.is_empty() {
+            crate::config::default_vpn_lan_fail_policy()
+        } else {
+            cfg.vpn_lan_fail_policy.clone()
+        }),
+        "vpn_group_selections" => serde_json::to_string(&cfg.vpn_group_selections).ok(),
+        "vpn_custom_rules" => serde_json::to_string(&cfg.vpn_custom_rules).ok(),
         _ => None,
     }
 }
@@ -3111,6 +3244,99 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
                 Some(v) => serde_json::from_str(v)
                     .map_err(|e| format!("virtual_desktop_apps: invalid JSON: {e}"))?,
             }
+        }
+        "vpn_enabled" => cfg.vpn_enabled = parse_bool_or(value, false)?,
+        "vpn_gateway_mode" => {
+            cfg.vpn_gateway_mode = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => crate::config::default_vpn_gateway_mode(),
+                Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                    "off" => "off".to_string(),
+                    "proxy" => "proxy".to_string(),
+                    "tun" => "tun".to_string(),
+                    "router_mix" | "router-mix" => "router_mix".to_string(),
+                    other => {
+                        return Err(format!(
+                            "vpn_gateway_mode must be off|proxy|tun|router_mix (got {other:?})"
+                        ));
+                    }
+                },
+            };
+        }
+        "vpn_route_mode" => {
+            cfg.vpn_route_mode = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => crate::config::default_vpn_route_mode(),
+                Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                    "rule" => "rule".to_string(),
+                    "global" => "global".to_string(),
+                    "direct" => "direct".to_string(),
+                    other => {
+                        return Err(format!(
+                            "vpn_route_mode must be rule|global|direct (got {other:?})"
+                        ));
+                    }
+                },
+            };
+        }
+        "vpn_listen_port" => {
+            cfg.vpn_listen_port = match parse_u32_range(key, value, 1, 65535)? {
+                None => crate::config::default_vpn_listen_port(),
+                Some(p) => p as u16,
+            };
+        }
+        "vpn_allow_lan" => cfg.vpn_allow_lan = parse_bool_or(value, false)?,
+        "vpn_system_proxy" => cfg.vpn_system_proxy = parse_bool_or(value, false)?,
+        "vpn_dns_port" => {
+            cfg.vpn_dns_port = match parse_u32_range(key, value, 1, 65535)? {
+                None => crate::config::default_vpn_dns_port(),
+                Some(p) => p as u16,
+            };
+        }
+        "vpn_template_preset" => {
+            cfg.vpn_template_preset = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => crate::config::default_vpn_template_preset(),
+                Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                    "full" => "full".to_string(),
+                    "essential" => "essential".to_string(),
+                    "minimal" => "minimal".to_string(),
+                    other => {
+                        return Err(format!(
+                            "vpn_template_preset must be full|essential|minimal (got {other:?})"
+                        ));
+                    }
+                },
+            };
+        }
+        "vpn_cn_bypass" => cfg.vpn_cn_bypass = parse_bool_or(value, true)?,
+        "vpn_adblock" => cfg.vpn_adblock = parse_bool_or(value, true)?,
+        "vpn_lan_fail_policy" => {
+            cfg.vpn_lan_fail_policy = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => crate::config::default_vpn_lan_fail_policy(),
+                Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                    "availability_first" | "availability-first" => {
+                        "availability_first".to_string()
+                    }
+                    "strict_vpn" | "strict-vpn" => "strict_vpn".to_string(),
+                    other => {
+                        return Err(format!(
+                            "vpn_lan_fail_policy must be availability_first|strict_vpn (got {other:?})"
+                        ));
+                    }
+                },
+            };
+        }
+        "vpn_group_selections" => {
+            cfg.vpn_group_selections = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => std::collections::BTreeMap::new(),
+                Some(v) => serde_json::from_str(v)
+                    .map_err(|e| format!("vpn_group_selections: invalid JSON object: {e}"))?,
+            };
+        }
+        "vpn_custom_rules" => {
+            cfg.vpn_custom_rules = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => Vec::new(),
+                Some(v) => serde_json::from_str(v)
+                    .map_err(|e| format!("vpn_custom_rules: invalid JSON string array: {e}"))?,
+            };
         }
         other => return Err(format!("unknown or non-editable config key {other:?}")),
     }
@@ -5998,5 +6224,85 @@ mod external_access_surface_tests {
             cfg.management_entry_port_allowed(),
             Some(meshharbor_remote_control::management_entry::DEFAULT_MANAGEMENT_ENTRY_PORT)
         );
+    }
+
+    #[test]
+    fn smart_vpn_config_keys_validate_apply_and_reset_to_safe_defaults() {
+        let mut cfg = crate::config::test_fixture();
+        assert!(!cfg.vpn_enabled);
+        assert_eq!(cfg.vpn_gateway_mode, "off");
+        assert_eq!(cfg.vpn_route_mode, "rule");
+        assert_eq!(cfg.vpn_listen_port, 7890);
+        assert_eq!(cfg.vpn_dns_port, 1053);
+        assert!(cfg.vpn_cn_bypass);
+        assert!(cfg.vpn_adblock);
+        assert_eq!(cfg.vpn_template_preset, "full");
+        assert_eq!(cfg.vpn_lan_fail_policy, "availability_first");
+
+        apply(&mut cfg, "vpn_enabled", Some("true")).unwrap();
+        apply(&mut cfg, "vpn_gateway_mode", Some("router-mix")).unwrap();
+        assert_eq!(cfg.vpn_gateway_mode, "router_mix");
+        apply(&mut cfg, "vpn_route_mode", Some("global")).unwrap();
+        apply(&mut cfg, "vpn_listen_port", Some("7891")).unwrap();
+        apply(&mut cfg, "vpn_dns_port", Some("5353")).unwrap();
+        apply(&mut cfg, "vpn_allow_lan", Some("true")).unwrap();
+        apply(&mut cfg, "vpn_system_proxy", Some("true")).unwrap();
+        apply(&mut cfg, "vpn_template_preset", Some("essential")).unwrap();
+        apply(&mut cfg, "vpn_cn_bypass", Some("false")).unwrap();
+        apply(&mut cfg, "vpn_adblock", Some("false")).unwrap();
+        apply(&mut cfg, "vpn_lan_fail_policy", Some("strict-vpn")).unwrap();
+        assert_eq!(cfg.vpn_lan_fail_policy, "strict_vpn");
+        apply(
+            &mut cfg,
+            "vpn_group_selections",
+            Some(r#"{"🚀 节点选择":"🇭🇰 香港"}"#),
+        )
+        .unwrap();
+        apply(
+            &mut cfg,
+            "vpn_custom_rules",
+            Some(r#"["DOMAIN-SUFFIX,example.com,DIRECT"]"#),
+        )
+        .unwrap();
+
+        assert!(apply(&mut cfg, "vpn_gateway_mode", Some("bogus")).is_err());
+        assert!(apply(&mut cfg, "vpn_route_mode", Some("bogus")).is_err());
+        assert!(apply(&mut cfg, "vpn_listen_port", Some("0")).is_err());
+        assert!(apply(&mut cfg, "vpn_dns_port", Some("70000")).is_err());
+        assert!(apply(&mut cfg, "vpn_template_preset", Some("huge")).is_err());
+        assert!(apply(&mut cfg, "vpn_lan_fail_policy", Some("drop")).is_err());
+        assert!(apply(&mut cfg, "vpn_group_selections", Some("not-json")).is_err());
+        assert!(apply(&mut cfg, "vpn_custom_rules", Some("not-json")).is_err());
+
+        for key in [
+            "vpn_enabled",
+            "vpn_gateway_mode",
+            "vpn_route_mode",
+            "vpn_listen_port",
+            "vpn_allow_lan",
+            "vpn_system_proxy",
+            "vpn_dns_port",
+            "vpn_template_preset",
+            "vpn_cn_bypass",
+            "vpn_adblock",
+            "vpn_lan_fail_policy",
+            "vpn_group_selections",
+            "vpn_custom_rules",
+        ] {
+            apply(&mut cfg, key, None).unwrap();
+        }
+        assert!(!cfg.vpn_enabled);
+        assert_eq!(cfg.vpn_gateway_mode, "off");
+        assert_eq!(cfg.vpn_route_mode, "rule");
+        assert_eq!(cfg.vpn_listen_port, 7890);
+        assert_eq!(cfg.vpn_dns_port, 1053);
+        assert!(!cfg.vpn_allow_lan);
+        assert!(!cfg.vpn_system_proxy);
+        assert_eq!(cfg.vpn_template_preset, "full");
+        assert!(cfg.vpn_cn_bypass);
+        assert!(cfg.vpn_adblock);
+        assert_eq!(cfg.vpn_lan_fail_policy, "availability_first");
+        assert!(cfg.vpn_group_selections.is_empty());
+        assert!(cfg.vpn_custom_rules.is_empty());
     }
 }

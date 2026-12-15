@@ -42,6 +42,7 @@ mod editor;
 mod error_map;
 mod first_run;
 mod globe_url;
+mod localapi_pool;
 mod panels;
 #[cfg(target_os = "linux")]
 mod pin;
@@ -258,6 +259,23 @@ fn main() {
             commands::cmd_gpu_fleet,
             commands::cmd_gpu_users,
             commands::cmd_open_gpu_web,
+            // Unified Smart Mesh VPN & Proxy (LocalAPI + Remote Router Gateways + Admin RBAC).
+            commands::cmd_vpn_status,
+            commands::cmd_vpn_apply,
+            commands::cmd_vpn_select_group,
+            commands::cmd_vpn_probe,
+            commands::cmd_vpn_topology,
+            commands::cmd_vpn_profile_save,
+            commands::cmd_vpn_gateway_get,
+            commands::cmd_vpn_gateway_put,
+            commands::cmd_vpn_gateway_probe,
+            commands::cmd_vpn_admin_nodes,
+            commands::cmd_vpn_admin_node_update,
+            commands::cmd_vpn_admin_grants,
+            commands::cmd_vpn_admin_grant_update,
+            commands::cmd_vpn_admin_grant_reset_traffic,
+            commands::cmd_vpn_admin_transit_list,
+            commands::cmd_vpn_admin_transit_upsert,
             // FR-84 D6 — the Welcome tour and the login start.
             first_run::cmd_launch_intent,
             first_run::cmd_desktop_state,
@@ -296,6 +314,7 @@ fn main() {
                     if let Ok(mut set) = HIDDEN_WEBVIEW_LABELS.lock() {
                         set.remove(window.label());
                     }
+                    clear_webview_visibility_gen(window.label());
                 }
                 _ => {}
             }
@@ -328,7 +347,10 @@ fn main() {
                     let _ = window.set_focus();
                 } else {
                     match AsRef::<tauri::Webview>::as_ref(&window).hide() {
-                        Ok(()) => record_webview_hidden(window.label(), true),
+                        Ok(()) => {
+                            record_webview_hidden(window.label(), true);
+                            on_webview_hidden(window.app_handle(), window.label(), AsRef::<tauri::Webview>::as_ref(&window));
+                        }
                         Err(err) => {
                             tracing::warn!(%err, "startup: failed to hide initial main webview");
                         }
@@ -352,10 +374,7 @@ fn main() {
             tauri::async_runtime::spawn(consent_watch_loop(handle));
             #[cfg(target_os = "windows")]
             {
-                let quit_handle = app.handle().clone();
-                tauri::async_runtime::spawn(quit_sentinel_watch_loop(quit_handle));
-                let handover_handle = app.handle().clone();
-                tauri::async_runtime::spawn(singleton::handover_watch_loop(handover_handle));
+                spawn_windows_exit_sentinel_watch(app.handle().clone());
             }
             Ok(())
         })
@@ -371,6 +390,36 @@ fn main() {
 static HIDDEN_WEBVIEW_LABELS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+static WEBVIEW_VIS_GEN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(target_os = "windows")]
+const WEBVIEW2_SUSPEND_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn bump_webview_visibility_gen(label: &str) -> u64 {
+    let mut map = WEBVIEW_VIS_GEN.lock().unwrap_or_else(|e| e.into_inner());
+    let next = map.get(label).copied().unwrap_or(0).wrapping_add(1);
+    map.insert(label.to_string(), next);
+    next
+}
+
+#[cfg(target_os = "windows")]
+fn current_webview_visibility_gen(label: &str) -> u64 {
+    WEBVIEW_VIS_GEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(label)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn clear_webview_visibility_gen(label: &str) {
+    if let Ok(mut map) = WEBVIEW_VIS_GEN.lock() {
+        map.remove(label);
+    }
+}
 
 fn record_webview_hidden(label: &str, hidden: bool) {
     if let Ok(mut set) = HIDDEN_WEBVIEW_LABELS.lock() {
@@ -388,27 +437,180 @@ fn is_webview_recorded_hidden(label: &str) -> bool {
         .is_ok_and(|set| set.contains(label))
 }
 
+pub(crate) fn is_main_window_hidden() -> bool {
+    is_webview_recorded_hidden("main")
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_webview_low_memory<R: tauri::Runtime>(wv: &tauri::Webview<R>) {
+    let _ = wv.with_webview(|platform| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+
+        // SAFETY: `with_webview` runs on the WebView2 UI thread with a live controller.
+        unsafe {
+            let controller = platform.controller();
+            let mut visible = windows_core::BOOL(1);
+            if controller.IsVisible(&mut visible).is_ok() && visible.as_bool() {
+                return;
+            }
+            if let Ok(core) = controller.CoreWebView2()
+                && let Ok(wv19) = core.cast::<ICoreWebView2_19>()
+            {
+                let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn suspend_windows_webview<R: tauri::Runtime>(wv: &tauri::Webview<R>) {
+    let _ = wv.with_webview(|platform| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_3, ICoreWebView2_19,
+        };
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows_core::Interface;
+
+        // SAFETY: `with_webview` runs on the WebView2 UI thread with a live controller.
+        unsafe {
+            let controller = platform.controller();
+            let mut visible = windows_core::BOOL(1);
+            // WebView2 requires IsVisible == FALSE before TrySuspend; also guards
+            // against a show() racing ahead of this queued UI-thread callback.
+            if controller.IsVisible(&mut visible).is_ok() && visible.as_bool() {
+                return;
+            }
+            let Ok(core) = controller.CoreWebView2() else {
+                return;
+            };
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                let handler = TrySuspendCompletedHandler::create(Box::new(|res, is_successful| {
+                    if let Err(err) = res {
+                        tracing::debug!(%err, "webview2 TrySuspend returned error");
+                    } else {
+                        tracing::debug!(is_successful, "webview2 TrySuspend completed");
+                    }
+                    Ok(())
+                }));
+                let _ = wv3.TrySuspend(&handler);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn resume_windows_webview<R: tauri::Runtime>(wv: &tauri::Webview<R>) {
+    let _ = wv.with_webview(|platform| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+
+        // SAFETY: `with_webview` runs on the WebView2 UI thread with a live controller.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let _ =
+                    wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            }
+            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                let _ = wv3.Resume();
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_windows_webview_suspend<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    vis_gen: u64,
+) {
+    let app = app.clone();
+    let label = label.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(WEBVIEW2_SUSPEND_GRACE).await;
+        if current_webview_visibility_gen(&label) != vis_gen
+            || !is_webview_recorded_hidden(&label)
+        {
+            return;
+        }
+        if let Some(win) = app.get_webview_window(&label) {
+            suspend_windows_webview(AsRef::<tauri::Webview<R>>::as_ref(&win));
+        }
+    });
+}
+
+fn on_webview_hidden<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    wv: &tauri::Webview<R>,
+) {
+    let vis_gen = bump_webview_visibility_gen(label);
+    #[cfg(target_os = "windows")]
+    {
+        set_windows_webview_low_memory(wv);
+        schedule_windows_webview_suspend(app, label, vis_gen);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, wv, vis_gen);
+    }
+}
+
+fn on_webview_shown<R: tauri::Runtime>(label: &str, wv: &tauri::Webview<R>) {
+    let _ = bump_webview_visibility_gen(label);
+    #[cfg(target_os = "windows")]
+    resume_windows_webview(wv);
+    #[cfg(not(target_os = "windows"))]
+    let _ = wv;
+    if label == "main" {
+        tray::wake_on_main_window_show();
+    }
+}
+
 fn hide_attached_webviews<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let mut all_ok = true;
+    let vis_gen = bump_webview_visibility_gen(window.label());
     for wv in window.webviews() {
         if let Err(err) = wv.hide() {
             all_ok = false;
             tracing::warn!(label = %window.label(), %err, "failed to hide attached webview");
+        } else {
+            #[cfg(target_os = "windows")]
+            set_windows_webview_low_memory(&wv);
         }
     }
     if all_ok {
         record_webview_hidden(window.label(), true);
+        #[cfg(target_os = "windows")]
+        schedule_windows_webview_suspend(window.app_handle(), window.label(), vis_gen);
+        #[cfg(not(target_os = "windows"))]
+        let _ = vis_gen;
     }
 }
 
 /// Hide both the embedded webview (`ICoreWebView2Controller::SetIsVisible(FALSE)`
-/// on Windows, `WKWebView.setHidden(true)` on macOS, GTK `hide()` on Linux) and
-/// the outer OS window. Tauri 2's `WebviewWindow::hide()` only hides the outer
-/// window, leaving WebView2's `IsVisible = TRUE` so `document.visibilityState`
-/// stays `"visible"` and Chromium keeps compositing frames to DWM in the tray.
+/// + low-memory / delayed `TrySuspend` on Windows, `WKWebView.setHidden(true)`
+/// on macOS, GTK `hide()` on Linux) and the outer OS window. Tauri 2's
+/// `WebviewWindow::hide()` only hides the outer window, leaving WebView2's
+/// `IsVisible = TRUE` so `document.visibilityState` stays `"visible"` and
+/// Chromium keeps compositing frames to DWM in the tray.
 pub(crate) fn hide_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
-    match AsRef::<tauri::Webview<R>>::as_ref(window).hide() {
-        Ok(()) => record_webview_hidden(window.label(), true),
+    let wv = AsRef::<tauri::Webview<R>>::as_ref(window);
+    match wv.hide() {
+        Ok(()) => {
+            record_webview_hidden(window.label(), true);
+            on_webview_hidden(window.app_handle(), window.label(), wv);
+        }
         Err(err) => {
             tracing::warn!(label = %window.label(), %err, "failed to hide embedded webview");
         }
@@ -419,7 +621,9 @@ pub(crate) fn hide_webview_window<R: tauri::Runtime>(window: &tauri::WebviewWind
 /// Show only the embedded webview (used by panel presentation paths such as
 /// macOS `orderFrontRegardless` that reveal the outer window themselves).
 pub(crate) fn show_embedded_webview<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
-    match AsRef::<tauri::Webview<R>>::as_ref(window).show() {
+    let wv = AsRef::<tauri::Webview<R>>::as_ref(window);
+    on_webview_shown(window.label(), wv);
+    match wv.show() {
         Ok(()) => record_webview_hidden(window.label(), false),
         Err(err) => {
             tracing::warn!(label = %window.label(), %err, "failed to show embedded webview");
@@ -446,7 +650,10 @@ fn sync_window_webview_visibility<R: tauri::Runtime>(window: &tauri::Window<R>, 
     }
     if show {
         let mut all_ok = true;
+        let _ = bump_webview_visibility_gen(label);
         for wv in window.webviews() {
+            #[cfg(target_os = "windows")]
+            resume_windows_webview(&wv);
             if let Err(err) = wv.show() {
                 all_ok = false;
                 tracing::warn!(%label, %err, "failed to restore embedded webview");
@@ -454,21 +661,21 @@ fn sync_window_webview_visibility<R: tauri::Runtime>(window: &tauri::Window<R>, 
         }
         if all_ok {
             record_webview_hidden(label, false);
+            if label == "main" {
+                tray::wake_on_main_window_show();
+            }
         }
     } else {
         hide_attached_webviews(window);
     }
 }
 
-/// Ask the daemon (over the LocalAPI) which sessions await consent; when a NEW
-/// one appears (not shown yet), surface the tray window so the SPA's consent
-/// modal is visible. P2b: polling the daemon — not a profile-specific sentinel
-/// dir — means this also works when the agent runs as SYSTEM (the dir would be
-/// in the SYSTEM profile, unreachable to this interactive-user process). Runs on
-/// Tauri's async runtime; a 750 ms poll over the local pipe is cheap. The SPA
-/// does the actual render/approve/deny via `cmd_get_pending_consents` + the
-/// approve/deny commands; this loop's only job is "bring the window forward when
-/// something new needs a decision."
+/// Ask the daemon (over the pooled LocalAPI) which sessions await consent; when
+/// a NEW one appears (not shown yet), surface the small consent panel. Parks
+/// completely on [`commands::consent_watch_wake`] when the device is signed out
+/// / reauth-required, backs off gently when hidden & idle (1.5 s) or when the
+/// daemon is down (4 s), and caches the latest `(pending, live)` snapshot so
+/// visible SPA/panel surfaces reuse it without duplicating LocalAPI RPCs.
 async fn consent_watch_loop(app: tauri::AppHandle) {
     use std::collections::HashSet;
 
@@ -476,7 +683,6 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
     let mut banner_up = false;
     let mut skipped_quiet = false;
     loop {
-        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
         if commands::should_skip_consent_poll() {
             if !seen.is_empty() {
                 seen.clear();
@@ -486,36 +692,58 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
                 banner_up = false;
                 panels::hide(&app, panels::VIEWING);
             }
+            commands::store_consent_snapshot(Vec::new(), Vec::new());
             if !skipped_quiet {
                 tray::sessions_answered(&app, Some(&[]));
                 skipped_quiet = true;
             }
+            commands::consent_watch_wake().notified().await;
             continue;
         }
         skipped_quiet = false;
-        let (pending, live) = match meshharbor_localapi::connect().await {
-            Ok(mut c) => {
-                if commands::consent_poll_needs_mode_probe() {
-                    let node = c.status().await.ok();
-                    commands::update_app_mode_from_node_status(node.as_ref());
+
+        let need_mode_probe = commands::consent_poll_needs_mode_probe();
+        let poll_res = localapi_pool::with_client(|c| {
+            Box::pin(async move {
+                if need_mode_probe {
+                    let node = c.status().await?;
+                    commands::record_live_service_state(&node);
+                    commands::update_app_mode_from_node_status(Some(&node));
                     if commands::should_skip_consent_poll() {
-                        if !seen.is_empty() {
-                            seen.clear();
-                            panels::hide(&app, panels::CONSENT);
-                        }
-                        if banner_up {
-                            banner_up = false;
-                            panels::hide(&app, panels::VIEWING);
-                        }
-                        tray::sessions_answered(&app, Some(&[]));
-                        skipped_quiet = true;
-                        continue;
+                        return Ok(None);
                     }
                 }
-                let pending: HashSet<String> = c
-                    .consent_pending()
-                    .await
-                    .unwrap_or_default()
+                let pending_all = c.consent_pending().await?;
+                let live_opt = localapi_pool::opt_non_transport(c.rc_sessions().await)?;
+                Ok(Some((pending_all, live_opt)))
+            })
+        })
+        .await;
+
+        let mut daemon_down = false;
+        let (pending, live) = match poll_res {
+            Ok(None) => {
+                // Mode probe discovered idle / reauthRequired; next iteration parks.
+                if !seen.is_empty() {
+                    seen.clear();
+                    panels::hide(&app, panels::CONSENT);
+                }
+                if banner_up {
+                    banner_up = false;
+                    panels::hide(&app, panels::VIEWING);
+                }
+                commands::store_consent_snapshot(Vec::new(), Vec::new());
+                tray::sessions_answered(&app, Some(&[]));
+                skipped_quiet = true;
+                continue;
+            }
+            Ok(Some((pending_all, live_opt))) => {
+                // FR-85 — the tray turns red with the banner, from this same
+                // answer; a failed poll leaves it as the last answer said.
+                tray::sessions_answered(&app, live_opt.as_deref());
+                let live = live_opt.unwrap_or_default();
+                commands::store_consent_snapshot(pending_all.clone(), live.clone());
+                let pending: HashSet<String> = pending_all
                     .into_iter()
                     // FR-27 — ignore anything the DAEMON is already showing
                     // natively. It still writes a marker for those (that list
@@ -525,14 +753,13 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
                     .filter(|p| p.surface != "native")
                     .map(|p| p.session_id)
                     .collect();
-                let live = c.rc_sessions().await;
-                // FR-85 — the tray turns red with the banner, from this same
-                // answer; a failed poll leaves it as the last answer said.
-                tray::sessions_answered(&app, live.as_deref().ok());
-                (pending, live.unwrap_or_default())
+                (pending, live)
             }
             // Daemon down / pipe absent ⇒ nothing pending, nothing live.
             Err(e) => {
+                daemon_down = true;
+                commands::invalidate_live_service_on_disconnect();
+                commands::store_consent_snapshot(Vec::new(), Vec::new());
                 // FR-85 — for the tray, no service at all is an answer:
                 // nothing records without it (a busy pipe is not).
                 if tray::no_service(&e) {
@@ -564,6 +791,18 @@ async fn consent_watch_loop(app: tauri::AppHandle) {
             }
             banner_up = want_banner;
         }
+
+        let delay = if daemon_down {
+            std::time::Duration::from_secs(4)
+        } else if !seen.is_empty() || !live.is_empty() || !is_main_window_hidden() {
+            std::time::Duration::from_millis(750)
+        } else {
+            std::time::Duration::from_millis(1500)
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = commands::consent_watch_wake().notified() => {}
+        }
     }
 }
 
@@ -590,21 +829,202 @@ fn sentinel_requests_pid(contents: &str, pid: u32) -> bool {
         .any(|target| target == pid)
 }
 
+/// Event-driven Windows watcher for BOTH the installer quit sentinel
+/// (`<exe>.quit`) and the singleton handover file (`companion-handover.pid`).
+///
+/// Replaces the two 250 ms blocking `std::fs::read_to_string` loops that used
+/// to run directly on Tokio async worker threads (480 blocking disk reads/min).
+/// Runs off Tokio on a single parked OS thread blocked inside
+/// `WaitForMultipleObjects` on `FindFirstChangeNotificationW` handles — 0 idle
+/// disk reads/min and < 5 ms wake latency when either file is written.
 #[cfg(target_os = "windows")]
-async fn quit_sentinel_watch_loop(app: tauri::AppHandle) {
-    let Some(exe) = std::env::current_exe().ok() else {
+fn spawn_windows_exit_sentinel_watch(app: tauri::AppHandle) {
+    let quit_sentinel = std::env::current_exe()
+        .ok()
+        .map(|exe| quit_sentinel_path_for(&exe));
+    let handover_path = singleton::handover_pid_path();
+    if quit_sentinel.is_none() && handover_path.is_none() {
         return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("exit-sentinel-watch".into())
+        .spawn(move || windows_exit_sentinel_thread(app, quit_sentinel, handover_path));
+}
+
+#[cfg(target_os = "windows")]
+fn windows_exit_sentinel_thread(
+    app: tauri::AppHandle,
+    quit_sentinel: Option<std::path::PathBuf>,
+    handover_path: Option<std::path::PathBuf>,
+) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        FALSE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    let sentinel = quit_sentinel_path_for(&exe);
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    };
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+
+    struct ChangeHandles(Vec<HANDLE>);
+    impl Drop for ChangeHandles {
+        fn drop(&mut self) {
+            for &h in &self.0 {
+                // SAFETY: each handle came from a successful FindFirstChangeNotificationW.
+                unsafe {
+                    FindCloseChangeNotification(h);
+                }
+            }
+        }
+    }
+
     let own_pid = std::process::id();
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if let Ok(contents) = std::fs::read_to_string(&sentinel)
+    let check_exit = || -> bool {
+        if let Some(ref sentinel) = quit_sentinel
+            && let Ok(contents) = std::fs::read_to_string(sentinel)
             && sentinel_requests_pid(&contents, own_pid)
         {
-            tracing::info!(pid = own_pid, path = %sentinel.display(), "meshharbor-desktop observed quit sentinel; exiting");
+            tracing::info!(
+                pid = own_pid,
+                path = %sentinel.display(),
+                "meshharbor-desktop observed quit sentinel; exiting"
+            );
             companion_hello::notify_bye_and_exit(&app);
-            return;
+            return true;
+        }
+        if let Some(ref path) = handover_path
+            && let Ok(contents) = std::fs::read_to_string(path)
+            && meshharbor_node_core::companion_handover::pid_file_requests_pid(&contents, own_pid)
+        {
+            tracing::info!(
+                pid = own_pid,
+                path = %path.display(),
+                "meshharbor-desktop observed cooperative handover request; exiting"
+            );
+            companion_hello::notify_bye_and_exit(&app);
+            return true;
+        }
+        false
+    };
+
+    // Ensure the per-user handover directory exists so FindFirstChangeNotificationW
+    // can arm immediately instead of falling back to slow polling.
+    if let Some(parent) = handover_path.as_deref().and_then(std::path::Path::parent) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let mut watch_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for p in [&quit_sentinel, &handover_path].into_iter().flatten() {
+        if let Some(parent) = p.parent()
+            && !watch_dirs.iter().any(|d| d == parent)
+        {
+            watch_dirs.push(parent.to_path_buf());
+        }
+    }
+
+    let open_watch = |dir: &std::path::Path| -> Option<HANDLE> {
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; return value is checked against INVALID_HANDLE_VALUE.
+        let h = unsafe {
+            FindFirstChangeNotificationW(
+                wide.as_ptr(),
+                FALSE,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SIZE,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            None
+        } else {
+            Some(h)
+        }
+    };
+
+    let mut handles = ChangeHandles(Vec::new());
+    for dir in &watch_dirs {
+        if let Some(h) = open_watch(dir) {
+            handles.0.push(h);
+        }
+    }
+
+    // Initial check AFTER arming directory notifications so nothing written
+    // during startup can slip between check and watch registration.
+    if check_exit() {
+        return;
+    }
+
+    loop {
+        if handles.0.is_empty() {
+            // Rare fallback if neither directory could be watched (e.g. non-standard FS):
+            // 1 s off-Tokio blocking wait rather than 250 ms on Tokio workers.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if check_exit() {
+                return;
+            }
+            for dir in &watch_dirs {
+                if let Some(h) = open_watch(dir) {
+                    handles.0.push(h);
+                }
+            }
+            continue;
+        }
+
+        // Wait up to 60 s when every parent directory is watched (or 2 s if a
+        // directory is still missing its handle), waking immediately (< 5 ms)
+        // on any file create/write in the watched directories.
+        let timeout_ms: u32 = if handles.0.len() == watch_dirs.len() {
+            60_000
+        } else {
+            2_000
+        };
+        // SAFETY: `handles.0` holds valid waitable change-notification handles.
+        let waited = unsafe {
+            WaitForMultipleObjects(
+                handles.0.len() as u32,
+                handles.0.as_ptr(),
+                FALSE,
+                timeout_ms,
+            )
+        };
+        if waited >= WAIT_OBJECT_0 && (waited - WAIT_OBJECT_0) < handles.0.len() as u32 {
+            let idx = (waited - WAIT_OBJECT_0) as usize;
+            // Re-arm BEFORE reading files so a concurrent write is never missed.
+            // SAFETY: `handles.0[idx]` is a live change-notification handle.
+            if unsafe { FindNextChangeNotification(handles.0[idx]) } == 0 {
+                let bad = handles.0.remove(idx);
+                // SAFETY: closing invalid/errored handle removed from `handles.0`.
+                unsafe {
+                    FindCloseChangeNotification(bad);
+                }
+            }
+            if check_exit() {
+                return;
+            }
+        } else if waited == WAIT_TIMEOUT {
+            if check_exit() {
+                return;
+            }
+            if handles.0.len() < watch_dirs.len() {
+                handles.0.clear();
+                for dir in &watch_dirs {
+                    if let Some(h) = open_watch(dir) {
+                        handles.0.push(h);
+                    }
+                }
+            }
+        } else {
+            // Unexpected WaitForMultipleObjects failure: tear down handles and retry slowly.
+            handles.0.clear();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if check_exit() {
+                return;
+            }
         }
     }
 }

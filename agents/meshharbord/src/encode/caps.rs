@@ -723,6 +723,10 @@ impl HostFacts {
                 OsKind::Windows
             } else if cfg!(target_os = "macos") {
                 OsKind::Macos
+            } else if cfg!(target_os = "android") {
+                OsKind::Android
+            } else if cfg!(target_os = "ios") {
+                OsKind::Ios
             } else {
                 OsKind::Linux
             },
@@ -883,6 +887,10 @@ pub(crate) fn with_honest_words(mut caps: AgentCaps, facts: &HostFacts) -> Agent
                 "no-backend",
                 "System-audio capture is not implemented on this OS yet, so this host sends no sound",
             ),
+            OsKind::Android | OsKind::Ios => Unavailable::new(
+                "no-backend",
+                "System-audio capture is managed by the mobile platform when available",
+            ),
         };
         caps.unavailable.insert("audio".into(), why);
     }
@@ -931,6 +939,10 @@ pub(crate) fn with_honest_words(mut caps: AgentCaps, facts: &HostFacts) -> Agent
                 "unsupported",
                 "This host's display cannot be switched to your window: display match needs an X11 desktop with a per-user install, or the agent's own virtual desktop; a Wayland desktop and a system install keep their screen as it is",
             ),
+            OsKind::Android | OsKind::Ios => Unavailable::new(
+                "unsupported",
+                "Display match is not applicable to mobile screens",
+            ),
         };
         caps.unavailable.insert("display-match".into(), why);
     }
@@ -952,6 +964,10 @@ pub(crate) fn with_honest_words(mut caps: AgentCaps, facts: &HostFacts) -> Agent
         OsKind::Macos => Unavailable::new(
             Unavailable::NOT_APPLICABLE,
             "Ctrl+Alt+Del has no system meaning on macOS",
+        ),
+        OsKind::Android | OsKind::Ios => Unavailable::new(
+            Unavailable::NOT_APPLICABLE,
+            "Ctrl+Alt+Del has no system meaning on mobile devices",
         ),
     };
     caps.unavailable.insert("sas".into(), sas);
@@ -987,7 +1003,104 @@ fn with_config_lists(mut caps: AgentCaps) -> AgentCaps {
     caps.rpc = rpc_caps();
     caps.apps = apps_caps();
     caps.files = files_caps();
+    caps.vpn = detect_vpn_caps();
     caps
+}
+
+/// Detect compiled Smart Mesh VPN capabilities and OS firewall/TUN backends
+/// advertised in `AgentCaps.vpn` (`None` when built without `vpn-client`).
+pub fn detect_vpn_caps() -> Option<meshharbor_remote_control::models::VpnCaps> {
+    #[cfg(not(feature = "vpn-client"))]
+    {
+        None
+    }
+    #[cfg(feature = "vpn-client")]
+    {
+        let transports = vec![
+            "mhvf1".to_string(),
+            "wireguard".to_string(),
+            "vless_reality".to_string(),
+            "hysteria2".to_string(),
+            "ss2022".to_string(),
+        ];
+
+        let (firewall_backend, gateway_modes) = detect_vpn_firewall_and_modes();
+
+        Some(meshharbor_remote_control::models::VpnCaps {
+            protocol_version: 1,
+            client: true,
+            entry: cfg!(feature = "vpn-ingress"),
+            exit: cfg!(feature = "vpn-ingress"),
+            gateway: true,
+            transports,
+            udp: true,
+            ipv6: true,
+            firewall_backend,
+            gateway_modes,
+            chain_mhvf: true,
+        })
+    }
+}
+
+#[cfg(feature = "vpn-client")]
+fn detect_vpn_firewall_and_modes() -> (Option<String>, Vec<String>) {
+    let mut modes = vec!["off".to_string(), "proxy".to_string()];
+    if cfg!(feature = "overlay-l3") {
+        modes.push("tun".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let has_cmd = |bin: &str| {
+            std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+            })
+        };
+        let is_openwrt = std::path::Path::new("/etc/openwrt_release").exists()
+            || std::path::Path::new("/sbin/fw3").exists()
+            || has_cmd("fw3");
+        let has_iptables = has_cmd("iptables");
+        let has_nft = has_cmd("nft");
+
+        let backend = if is_openwrt && has_iptables {
+            Some("fw3-iptables".to_string())
+        } else if has_nft && !has_iptables {
+            Some("nftables".to_string())
+        } else if has_iptables {
+            Some("fw3-iptables".to_string())
+        } else if has_nft {
+            Some("nftables".to_string())
+        } else {
+            Some("netstack".to_string())
+        };
+
+        if cfg!(feature = "router") || is_openwrt || has_iptables || has_nft {
+            modes.push("router_mix".to_string());
+        }
+        (backend, modes)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let backend = if cfg!(feature = "overlay-l3") {
+            Some("wintun".to_string())
+        } else {
+            Some("netstack".to_string())
+        };
+        (backend, modes)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let backend = if cfg!(feature = "overlay-l3") {
+            Some("utun".to_string())
+        } else {
+            Some("netstack".to_string())
+        };
+        (backend, modes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        (Some("netstack".to_string()), modes)
+    }
 }
 
 /// FR-77 P3 — the probe cache in front of the child probe. A hit reuses the
@@ -1642,6 +1755,7 @@ fn video_features() -> Vec<String> {
         "lossless-tiles".to_string(),
         "dc-fec".to_string(),
         "frame-telemetry".to_string(),
+        "annotate".to_string(),
     ];
     #[cfg(feature = "synthetic-frame-source")]
     if crate::capture::synthetic_backend::bench_active() {
@@ -2326,6 +2440,7 @@ fn compute_caps(run_hw_probes: bool, attempt_444: bool) -> AgentCaps {
         // FR-97 P0c — empty HERE: the honest "no" is the daemon's
         // (`with_honest_words`), like the config lists above.
         unavailable: Default::default(),
+        vpn: detect_vpn_caps(),
     }
 }
 
@@ -4362,7 +4477,13 @@ mod tests {
     #[test]
     fn compute_caps_advertises_frontier_wire_and_service_gateway_caps() {
         let caps = compute_caps(false, false);
-        for v in ["chunk-framing", "lossless-tiles", "dc-fec", "frame-telemetry"] {
+        for v in [
+            "chunk-framing",
+            "lossless-tiles",
+            "dc-fec",
+            "frame-telemetry",
+            "annotate",
+        ] {
             assert!(
                 caps.video.iter().any(|c| c == v),
                 "missing video cap {v} in {:?}",

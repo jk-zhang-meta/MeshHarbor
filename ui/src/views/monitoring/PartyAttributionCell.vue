@@ -47,6 +47,8 @@ const { t } = useI18n()
 
 const osIcon = computed(() => {
   const os = (props.party.device_os || '').toLowerCase()
+  if (os === 'ios' || os.includes('iphone') || os.includes('ipad')) return 'mdi-apple-ios'
+  if (os.includes('android')) return 'mdi-android'
   if (os.includes('mac') || os.includes('darwin')) return 'mdi-apple'
   if (os.includes('win')) return 'mdi-microsoft-windows'
   if (os.includes('linux')) return 'mdi-linux'

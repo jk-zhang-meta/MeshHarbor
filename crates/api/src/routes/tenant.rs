@@ -84,10 +84,9 @@ pub async fn get(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
 
-    // Verify membership
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    // Verify membership (or platform-admin access to an active tenant)
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
     let tenant = state.tenants.base.find_by_id(tid).await?;
 

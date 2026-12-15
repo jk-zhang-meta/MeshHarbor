@@ -50,8 +50,187 @@ use crate::localapi::{
 };
 use crate::transport::derp::DerpMux;
 use meshharbor_remote_control::signaling::{
-    ClientMsg, IceServer, NetmapPeer, NetmapService, OverlayNetworkInfo, ServiceProto,
+    ClientMsg, IceServer, NetmapPeer, NetmapService, OverlayNetworkInfo, RelayProbeTargetWire,
+    ServiceProto,
 };
+
+static RUNTIME_BACKBONE_PROBE_ENDPOINTS: std::sync::OnceLock<watch::Sender<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+fn runtime_backbone_probe_endpoints_tx() -> &'static watch::Sender<Vec<String>> {
+    RUNTIME_BACKBONE_PROBE_ENDPOINTS.get_or_init(|| watch::channel(Vec::new()).0)
+}
+
+/// Publish the latest server-advertised `PeerRelayServe::backbone_endpoints`
+/// into the overlay runtime so `backbone_probe_targets` refreshes immediately
+/// without triggering a full `OverlayJoin`.
+pub fn set_runtime_backbone_probe_endpoints(serve: bool, endpoints: &[String]) {
+    let next = if serve {
+        endpoints.to_vec()
+    } else {
+        Vec::new()
+    };
+    let tx = runtime_backbone_probe_endpoints_tx();
+    if *tx.borrow() != next {
+        tx.send_replace(next);
+    }
+}
+
+/// Read the latest server-advertised `PeerRelayServe::backbone_endpoints`.
+pub fn runtime_backbone_probe_endpoints() -> Vec<String> {
+    runtime_backbone_probe_endpoints_tx().borrow().clone()
+}
+
+fn peer_matches_ip(peer: &NetmapPeer, ip: IpAddr) -> bool {
+    peer.srflx_endpoints
+        .iter()
+        .chain(peer.lan_endpoints.iter())
+        .chain(peer.endpoints.iter())
+        .filter_map(|raw| raw.parse::<SocketAddr>().ok())
+        .any(|sa| sa.ip() == ip)
+}
+
+/// Merge refreshed `PeerRelayServe::backbone_endpoints` into the runtime's
+/// `backbone_probe_targets` so newly advertised replacement relay endpoints
+/// are immediately probed without requiring a full `OverlayJoin`.
+fn merge_refreshed_backbone_probe_targets(
+    existing_backbone: &[RelayProbeTargetWire],
+    relay_probe_targets: &[RelayProbeTargetWire],
+    current_peers: &HashMap<ObjectId, NetmapPeer>,
+    refreshed_endpoints: &[String],
+    policy: Option<&super::orgrelay::backbone::LocalBackbonePolicy>,
+) -> Vec<RelayProbeTargetWire> {
+    let Some(policy) = policy else {
+        return existing_backbone.to_vec();
+    };
+    let mut parsed_refreshed: Vec<(String, SocketAddr)> = Vec::new();
+    let mut seen_addrs: HashSet<SocketAddr> = HashSet::new();
+    for raw in refreshed_endpoints {
+        let Ok(addr) = raw.parse::<SocketAddr>() else {
+            continue;
+        };
+        if policy.permits(addr) && seen_addrs.insert(addr) {
+            parsed_refreshed.push((addr.to_string(), addr));
+        }
+    }
+
+    let existing_backbone_ids: HashSet<ObjectId> = existing_backbone
+        .iter()
+        .map(|t| t.relay_node_id)
+        .collect();
+    let relay_probe_ids: HashSet<ObjectId> = relay_probe_targets
+        .iter()
+        .map(|t| t.relay_node_id)
+        .collect();
+
+    let mut merged: Vec<RelayProbeTargetWire> = Vec::with_capacity(existing_backbone.len());
+    let mut displaced_relays: Vec<ObjectId> = Vec::new();
+    for target in existing_backbone {
+        let kept: Vec<String> = target
+            .endpoints
+            .iter()
+            .filter_map(|raw| raw.parse::<SocketAddr>().ok())
+            .filter(|addr| policy.permits(*addr))
+            .map(|addr| addr.to_string())
+            .collect();
+        if kept.is_empty() && !target.endpoints.is_empty() {
+            displaced_relays.push(target.relay_node_id);
+        }
+        if !kept.is_empty() {
+            merged.push(RelayProbeTargetWire {
+                relay_node_id: target.relay_node_id,
+                endpoints: kept,
+            });
+        }
+    }
+
+    fn push_backbone_endpoint(
+        merged: &mut Vec<RelayProbeTargetWire>,
+        relay_node_id: ObjectId,
+        ep_str: String,
+        ep_addr: SocketAddr,
+    ) {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|t| t.relay_node_id == relay_node_id)
+        {
+            if !existing
+                .endpoints
+                .iter()
+                .filter_map(|e| e.parse::<SocketAddr>().ok())
+                .any(|a| a == ep_addr)
+                && existing.endpoints.len() < 4
+            {
+                existing.endpoints.push(ep_str);
+            }
+        } else {
+            merged.push(RelayProbeTargetWire {
+                relay_node_id,
+                endpoints: vec![ep_str],
+            });
+        }
+    }
+
+    for (ep_str, ep_addr) in parsed_refreshed {
+        let already_covered = merged.iter().any(|t| {
+            t.endpoints
+                .iter()
+                .filter_map(|e| e.parse::<SocketAddr>().ok())
+                .any(|a| a == ep_addr)
+        });
+        if already_covered {
+            continue;
+        }
+        // 1. Exact endpoint or IP match in `relay_probe_targets`.
+        let resolved_id = relay_probe_targets
+            .iter()
+            .find(|t| {
+                t.endpoints
+                    .iter()
+                    .filter_map(|e| e.parse::<SocketAddr>().ok())
+                    .any(|a| a == ep_addr)
+            })
+            .or_else(|| {
+                relay_probe_targets.iter().find(|t| {
+                    t.endpoints
+                        .iter()
+                        .filter_map(|e| e.parse::<SocketAddr>().ok())
+                        .any(|a| a.ip() == ep_addr.ip())
+                })
+            })
+            .map(|t| t.relay_node_id)
+            // 2. Match against live peer endpoint sets (preferring known relays).
+            .or_else(|| {
+                let mut candidates: Vec<(u8, ObjectId)> = current_peers
+                    .iter()
+                    .filter(|(_, peer)| peer_matches_ip(peer, ep_addr.ip()))
+                    .map(|(nid, peer)| {
+                        let prio = if existing_backbone_ids.contains(nid) {
+                            0
+                        } else if relay_probe_ids.contains(nid) {
+                            1
+                        } else if peer.supports_org_relay {
+                            2
+                        } else {
+                            3
+                        };
+                        (prio, *nid)
+                    })
+                    .collect();
+                candidates.sort_unstable();
+                candidates.first().map(|(_, nid)| *nid)
+            })
+            // 3. Single displaced backbone relay fallback (1-for-1 endpoint rotation
+            //    arriving before the peer's endpoint delta).
+            .or_else(|| (displaced_relays.len() == 1).then(|| displaced_relays[0]));
+
+        if let Some(relay_node_id) = resolved_id {
+            push_backbone_endpoint(&mut merged, relay_node_id, ep_str, ep_addr);
+        }
+    }
+
+    merged
+}
 
 // rc.284 — the god-file split. The establishment half, the inbound-adopt
 // handler, and the route-ownership/exit-routing half live in CHILD modules of
@@ -4844,6 +5023,12 @@ impl OverlayRuntime {
                 if !seeded_from_cache {
                     r.set_coturn_ips(direct::resolve_stun_worker_ips(&network.stun_urls).await);
                 }
+                r.set_org_only_backbone_preferred(
+                    self.org_primary
+                        && super::direct::org_relay_enabled()
+                        && server_org_discovery
+                        && server_org_fallback,
+                );
                 Some(r)
             }
             CarrierMode::Direct(_) => None,
@@ -4908,6 +5093,17 @@ impl OverlayRuntime {
         // #5 step B — the device's own backbone opt-in decides which offered
         // lines it may measure, and on which interface.
         let mut backbone_policy = super::orgrelay::backbone::configured_local_policy();
+        let mut backbone_ep_rx = runtime_backbone_probe_endpoints_tx().subscribe();
+        let mut last_backbone_endpoints = backbone_ep_rx.borrow_and_update().clone();
+        if !last_backbone_endpoints.is_empty() {
+            network.backbone_probe_targets = merge_refreshed_backbone_probe_targets(
+                &network.backbone_probe_targets,
+                &network.relay_probe_targets,
+                &current_peers,
+                &last_backbone_endpoints,
+                backbone_policy.as_ref(),
+            );
+        }
         let (probe_targets_tx, probe_targets_rx) =
             watch::channel(super::orgrelay::prober::targets_from_wire(
                 &network.relay_probe_targets,
@@ -4917,6 +5113,8 @@ impl OverlayRuntime {
         let (probe_res_tx, mut probe_res_rx) =
             mpsc::channel::<Vec<super::orgrelay::prober::Outcome>>(4);
         let mut probe_updates = RelayProbeUpdates::default();
+        let mut last_probe_info_log: Option<(Instant, Vec<(ObjectId, SocketAddr, bool)>)> = None;
+        let mut probe_info_suppressed: u64 = 0;
         probe_updates.reset_full(
             &probe_targets_tx.borrow(),
             &first_peers,
@@ -5168,6 +5366,14 @@ impl OverlayRuntime {
                     if changed {
                         post_join_retry = None;
                         backbone_policy = super::orgrelay::backbone::configured_local_policy();
+                        last_backbone_endpoints = backbone_ep_rx.borrow_and_update().clone();
+                        network.backbone_probe_targets = merge_refreshed_backbone_probe_targets(
+                            &network.backbone_probe_targets,
+                            &network.relay_probe_targets,
+                            &current_peers,
+                            &last_backbone_endpoints,
+                            backbone_policy.as_ref(),
+                        );
                         probe_targets_tx.send_replace(super::orgrelay::prober::targets_from_wire(
                             &network.relay_probe_targets,
                             &network.backbone_probe_targets,
@@ -5177,8 +5383,43 @@ impl OverlayRuntime {
                         // No Reattach: keep WG/direct paths and discovery state.
                         if self.outbound.send(self.make_join(advertised.clone())).await.is_err() {
                             warn!("overlay: listener readiness rejoin send failed; normal reattach will retry");
+                        } else {
+                            // Server-side rejoin rehydrates the row and clears
+                            // srflx; immediately re-advertise current valid srflx
+                            // so peers never see a transient blank-srflx oscillation.
+                            if srflx_keepalive.is_some() {
+                                srflx_reattach_tx.send_modify(|n| *n += 1);
+                            } else if !srflx_advertised.is_empty() {
+                                let _ = self
+                                    .outbound
+                                    .send(ClientMsg::OverlaySrflx {
+                                        candidates: srflx_advertised.clone(),
+                                        nat: srflx_my_nat.clone(),
+                                        udp_dialer_ok: Some(super::dialer::advertised_dialer_ok()),
+                                    })
+                                    .await;
+                            }
                         }
                     }
+                }
+                Ok(()) = backbone_ep_rx.changed() => {
+                    // Refresh `backbone_probe_targets` immediately when `PeerRelayServe`
+                    // advertises updated/replacement backbone endpoints without triggering
+                    // a full `OverlayJoin`.
+                    last_backbone_endpoints = backbone_ep_rx.borrow_and_update().clone();
+                    backbone_policy = super::orgrelay::backbone::configured_local_policy();
+                    network.backbone_probe_targets = merge_refreshed_backbone_probe_targets(
+                        &network.backbone_probe_targets,
+                        &network.relay_probe_targets,
+                        &current_peers,
+                        &last_backbone_endpoints,
+                        backbone_policy.as_ref(),
+                    );
+                    probe_targets_tx.send_replace(super::orgrelay::prober::targets_from_wire(
+                        &network.relay_probe_targets,
+                        &network.backbone_probe_targets,
+                        backbone_policy.as_ref(),
+                    ));
                 }
                 () = async {
                     match post_join_retry.as_mut() {
@@ -5525,6 +5766,7 @@ impl OverlayRuntime {
                 // MeshHarbor #5 — one prober round: a report per endpoint, the
                 // same row a bind writes.
                 Some(round) = probe_res_rx.recv() => {
+                    const RELAY_PROBE_INFO_LOG_GAP: Duration = Duration::from_secs(600);
                     let rtts: Vec<String> = round
                         .iter()
                         .map(|o| match o.rtt {
@@ -5532,7 +5774,28 @@ impl OverlayRuntime {
                             None => format!("{}@{}=unreachable", o.relay_node_id, o.endpoint),
                         })
                         .collect();
-                    info!(?rtts, "overlay relay: measured our RTT to the relays the netmap offers");
+                    let mut reach_sig: Vec<(ObjectId, SocketAddr, bool)> = round
+                        .iter()
+                        .map(|o| (o.relay_node_id, o.endpoint, o.rtt.is_some()))
+                        .collect();
+                    reach_sig.sort_unstable();
+                    let now_probe = Instant::now();
+                    let info_due = match last_probe_info_log.as_ref() {
+                        None => true,
+                        Some((at, prev_sig)) => {
+                            *prev_sig != reach_sig
+                                || now_probe.saturating_duration_since(*at) >= RELAY_PROBE_INFO_LOG_GAP
+                        }
+                    };
+                    if info_due {
+                        let suppressed = probe_info_suppressed;
+                        probe_info_suppressed = 0;
+                        last_probe_info_log = Some((now_probe, reach_sig));
+                        info!(?rtts, suppressed, "overlay relay: measured our RTT to the relays the netmap offers");
+                    } else {
+                        probe_info_suppressed = probe_info_suppressed.saturating_add(1);
+                        debug!(?rtts, "overlay relay: measured our RTT to the relays the netmap offers");
+                    }
                     let now_unix = super::orgrelay::demotion::now_unix_secs();
                     let due_set: HashSet<ObjectId> = demotion_book
                         .due_for_reprobe(now_unix)
@@ -6235,6 +6498,29 @@ impl OverlayRuntime {
                                 }
                             }
                         }
+                    }
+                    // Refresh backbone probe targets whenever `PeerRelayServe`
+                    // updated local backbone endpoints without needing a full OverlayJoin.
+                    let latest_backbone_policy =
+                        super::orgrelay::backbone::configured_local_policy();
+                    let latest_backbone_endpoints = runtime_backbone_probe_endpoints();
+                    if latest_backbone_policy != backbone_policy
+                        || latest_backbone_endpoints != last_backbone_endpoints
+                    {
+                        backbone_policy = latest_backbone_policy;
+                        last_backbone_endpoints = latest_backbone_endpoints;
+                        network.backbone_probe_targets = merge_refreshed_backbone_probe_targets(
+                            &network.backbone_probe_targets,
+                            &network.relay_probe_targets,
+                            &current_peers,
+                            &last_backbone_endpoints,
+                            backbone_policy.as_ref(),
+                        );
+                        probe_targets_tx.send_replace(super::orgrelay::prober::targets_from_wire(
+                            &network.relay_probe_targets,
+                            &network.backbone_probe_targets,
+                            backbone_policy.as_ref(),
+                        ));
                     }
                     // Lightweight background burst re-probe sweep for any
                     // locally demoted relays whose backoff TTL has expired.
@@ -6966,6 +7252,9 @@ impl OverlayRuntime {
                         server_org_discovery = false; // await explicit support on the NEW full netmap
                         server_org_fallback = false;
                         server_org_loss = false;
+                        if let Some(r) = relay.as_mut() {
+                            r.set_org_only_backbone_preferred(false);
+                        }
                         prefer.server_wants = false;
                         org_discovery.invalidate(); // old WS replies cannot refresh metadata
                         self.outbound.swap(outbound);
@@ -7251,6 +7540,14 @@ impl OverlayRuntime {
                         server_org_discovery = org_relay_discovery;
                         server_org_fallback = new_network.org_relay_fallback_v1;
                         server_org_loss = new_network.org_relay_loss_v1;
+                        if let Some(r) = relay.as_mut() {
+                            r.set_org_only_backbone_preferred(
+                                self.org_primary
+                                    && super::direct::org_relay_enabled()
+                                    && server_org_discovery
+                                    && server_org_fallback,
+                            );
+                        }
                         prefer.server_wants = new_network.path_quality_v1;
                         network.relay_probe_targets = new_network.relay_probe_targets.clone();
                         network.backbone_probe_targets = new_network.backbone_probe_targets.clone();
@@ -7274,6 +7571,11 @@ impl OverlayRuntime {
                                 != org_peer_identity(old)
                             {
                                 invalidate_org_bind_identity(nid, &mut org_q, &mut relay);
+                            }
+                        }
+                        if let Some(r) = relay.as_mut() {
+                            for nid in &positive {
+                                r.reset_generic_request_backoff(nid);
                             }
                         }
                         // P4 — refresh per-source ingress rules from the netmap
@@ -7477,6 +7779,11 @@ impl OverlayRuntime {
                         wg.sync_peer_ingress(&current_peers);
                         if relay_changed {
                             positive.extend(current_peers.keys().copied());
+                        }
+                        if let Some(r) = relay.as_mut() {
+                            for nid in &positive {
+                                r.reset_generic_request_backoff(nid);
+                            }
                         }
                         self.retire_forbidden_backbone_carriers(
                             &mut wg, &mut by_node, &tun, &mut relay, &mut relay_bq,
@@ -18445,5 +18752,102 @@ mod org_upgrade_tests {
 
         drop(evt_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refreshed_backbone_endpoints_replace_stale_probe_targets_without_overlay_join() {
+        use super::super::orgrelay::backbone::LocalBackbonePolicy;
+        use super::super::orgrelay::prober::targets_from_wire;
+
+        let relay_b_id = ObjectId::new();
+        let relay_c_id = ObjectId::new();
+        let old_b_ep = "198.51.100.10:45000";
+        let new_b_ep = "203.0.113.20:45000";
+        let new_c_ep = "203.0.113.30:45000";
+
+        // Stale pre-change netmap only carried Relay B's old IP.
+        let stale_backbone = vec![RelayProbeTargetWire {
+            relay_node_id: relay_b_id,
+            endpoints: vec![old_b_ep.to_string()],
+        }];
+        let relay_targets = vec![RelayProbeTargetWire {
+            relay_node_id: relay_c_id,
+            endpoints: vec![new_c_ep.to_string()],
+        }];
+
+        // Peer delta updated Relay B's public IP to 203.0.113.20 (no OverlayJoin needed).
+        let mut peers = HashMap::new();
+        let mut peer_b =
+            test_netmap_peer(relay_b_id, Ipv4Addr::new(100, 64, 0, 9), &WgKeypair::generate());
+        peer_b.srflx_endpoints = vec!["203.0.113.20:51820".to_string()];
+        peer_b.supports_org_relay = true;
+        peers.insert(relay_b_id, peer_b);
+
+        // `PeerRelayServe` now permits the replacement endpoints (NOT the old 198.51.100.10).
+        let updated_policy = LocalBackbonePolicy {
+            enabled: true,
+            interface: "eth0".to_string(),
+            allowed_cidrs: vec![
+                "203.0.113.20/32".parse().unwrap(),
+                "203.0.113.30/32".parse().unwrap(),
+            ],
+            overlay_cidrs: vec!["100.64.0.0/10".parse().unwrap()],
+        };
+        let refreshed_eps = vec![new_b_ep.to_string(), new_c_ep.to_string()];
+
+        // Before our fix, `targets_from_wire(&[], &stale_backbone, Some(&updated_policy))`
+        // dropped the stale endpoint and produced an EMPTY backbone target set!
+        assert!(
+            targets_from_wire(&[], &stale_backbone, Some(&updated_policy)).is_empty(),
+            "sanity check: raw intersection against stale backbone_probe_targets drops everything"
+        );
+
+        let merged = merge_refreshed_backbone_probe_targets(
+            &stale_backbone,
+            &relay_targets,
+            &peers,
+            &refreshed_eps,
+            Some(&updated_policy),
+        );
+        let probe_targets = targets_from_wire(&[], &merged, Some(&updated_policy));
+        let b_target = probe_targets
+            .iter()
+            .find(|t| t.relay_node_id == relay_b_id)
+            .expect("replacement endpoint for relay_b must appear in refreshed probe targets");
+        assert_eq!(b_target.endpoints, vec![new_b_ep.parse::<SocketAddr>().unwrap()]);
+        assert_eq!(b_target.via.as_deref(), Some("eth0"));
+
+        let c_target = probe_targets
+            .iter()
+            .find(|t| t.relay_node_id == relay_c_id)
+            .expect("new relay_c endpoint matched via relay_probe_targets must appear");
+        assert_eq!(c_target.endpoints, vec![new_c_ep.parse::<SocketAddr>().unwrap()]);
+
+        // Also verify single-relay displacement fallback when PeerRelayServe arrives
+        // BEFORE the peer's srflx delta updates `current_peers`.
+        let merged_before_peer_delta = merge_refreshed_backbone_probe_targets(
+            &stale_backbone,
+            &[],
+            &HashMap::new(),
+            &[new_b_ep.to_string()],
+            Some(&LocalBackbonePolicy {
+                enabled: true,
+                interface: "eth0".to_string(),
+                allowed_cidrs: vec!["203.0.113.20/32".parse().unwrap()],
+                overlay_cidrs: vec!["100.64.0.0/10".parse().unwrap()],
+            }),
+        );
+        let fallback_targets = targets_from_wire(
+            &[],
+            &merged_before_peer_delta,
+            Some(&updated_policy),
+        );
+        assert_eq!(fallback_targets.len(), 1);
+        assert_eq!(fallback_targets[0].relay_node_id, relay_b_id);
+        assert_eq!(
+            fallback_targets[0].endpoints,
+            vec![new_b_ep.parse::<SocketAddr>().unwrap()]
+        );
     }
 }

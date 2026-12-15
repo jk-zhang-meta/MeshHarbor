@@ -108,9 +108,8 @@ pub async fn get_org_settings(
     Path(tenant_id): Path<String>,
 ) -> Result<Json<OrgKeepBusySettings>, ApiError> {
     let tid = tenant_of(&tenant_id)?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let tenant = state.tenants.base.find_by_id(tid).await?;
     Ok(Json(OrgKeepBusySettings::of(&tenant.settings)))
 }

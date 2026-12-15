@@ -1,0 +1,12 @@
+# Generated Xcode project & build artifacts
+MeshHarbor.xcodeproj/
+Frameworks/
+build/
+DerivedData/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+.DS_Store
+xcuserdata/
+*.xcuserstate

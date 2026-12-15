@@ -1,0 +1,1745 @@
+//! Local Mixed Proxy (HTTP CONNECT + HTTP Forward + SOCKS5 TCP/UDP),
+//! Linux Transparent `REDIRECT`/`TPROXY` Acceptors, and Local UDP/TCP Fake-IP DNS Server.
+//!
+//! Designed for Desktop, Daemon, and OpenWrt Router `Mix` mode (`dnsmasq` coexistence
+//! on `127.0.0.1:1053`, single-port mixed proxy on `127.0.0.1:7890` or `0.0.0.0:7890`).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use parking_lot::RwLock;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, watch};
+
+use crate::dns::SplitDnsEngine;
+use crate::fake_ip::{FakeIpPinGuard, FakeIpPool, is_fake_ip_v4};
+use crate::outbounds::TargetAddr;
+use crate::policy_group::{PolicyGroupManager, ResolvedDialPlan};
+use crate::rules::RuleAction;
+#[cfg(target_os = "linux")]
+use crate::sniffer;
+use crate::tun_loop::{TunRuntimeConfig, TunStats};
+
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const UDP_ASSOC_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(target_os = "linux")]
+const REDIRECT_SNIFF_TIMEOUT: Duration = Duration::from_millis(60);
+
+/// Configuration for [`MixedProxyServer`].
+#[derive(Debug, Clone)]
+pub struct LocalProxyConfig {
+    pub listen_addr: SocketAddr,
+    pub allow_lan: bool,
+    pub auth: Option<(String, String)>,
+}
+
+impl Default for LocalProxyConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7890),
+            allow_lan: false,
+            auth: None,
+        }
+    }
+}
+
+impl LocalProxyConfig {
+    pub fn effective_bind_addr(&self) -> SocketAddr {
+        if self.allow_lan && self.listen_addr.ip().is_loopback() {
+            match self.listen_addr {
+                SocketAddr::V4(v4) => {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), v4.port())
+                }
+                SocketAddr::V6(v6) => {
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), v6.port())
+                }
+            }
+        } else {
+            self.listen_addr
+        }
+    }
+}
+
+/// Shared routing dependencies injected into local/transparent proxy acceptors.
+#[derive(Clone)]
+pub struct LocalProxyDeps {
+    pub fake_ip: Arc<FakeIpPool>,
+    pub policy_groups: Arc<PolicyGroupManager>,
+    pub runtime_cfg: Arc<RwLock<TunRuntimeConfig>>,
+    pub stats: Arc<TunStats>,
+}
+
+/// Handle to a running local server (`MixedProxyServer`, `LinuxRedirectTcpServer`, `LinuxTproxyUdpServer`).
+pub struct LocalServerHandle {
+    pub local_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LocalServerHandle {
+    pub fn stop(self) {
+        let _ = self.shutdown_tx.send(true);
+        self.task.abort();
+    }
+}
+
+/// Single-port Mixed HTTP CONNECT + HTTP Forward + SOCKS5 (CONNECT + UDP ASSOCIATE) server.
+pub struct MixedProxyServer;
+
+impl MixedProxyServer {
+    pub async fn start(cfg: LocalProxyConfig, deps: LocalProxyDeps) -> Result<LocalServerHandle> {
+        let bind_addr = cfg.effective_bind_addr();
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .with_context(|| format!("bind mixed local proxy on {bind_addr}"))?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let auth = cfg.auth.map(Arc::new);
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, peer)) = accepted else { break };
+                        let _ = stream.set_nodelay(true);
+                        let deps_c = deps.clone();
+                        let auth_c = auth.clone();
+                        let bind_ip = local_addr.ip();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_mixed_connection(stream, peer, bind_ip, auth_c, deps_c).await {
+                                tracing::debug!(%peer, %e, "mixed proxy connection ended");
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(LocalServerHandle {
+            local_addr,
+            shutdown_tx,
+            task,
+        })
+    }
+}
+
+async fn handle_mixed_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    bind_ip: IpAddr,
+    auth: Option<Arc<(String, String)>>,
+    deps: LocalProxyDeps,
+) -> Result<()> {
+    let mut first = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first))
+        .await
+        .map_err(|_| anyhow!("mixed proxy initial peek timeout"))??;
+    if n == 0 {
+        return Ok(());
+    }
+
+    if first[0] == 0x05 {
+        handle_socks5_connection(stream, peer, bind_ip, auth, deps).await
+    } else if first[0].is_ascii_alphabetic() {
+        handle_http_proxy_connection(stream, auth, deps).await
+    } else {
+        bail!("unsupported local proxy protocol byte 0x{:02x}", first[0])
+    }
+}
+
+/// Resolve a target via Fake-IP pin (if Fake-IP), RuleEngine, and PolicyGroupManager
+/// into a failover-capable [`ResolvedDialPlan`].
+fn resolve_proxy_target(
+    deps: &LocalProxyDeps,
+    raw_target: &TargetAddr,
+    is_udp: bool,
+) -> Result<(TargetAddr, ResolvedDialPlan, Option<FakeIpPinGuard>)> {
+    let (target, domain_opt, real_ip, pin_guard) = match raw_target {
+        TargetAddr::Socket(SocketAddr::V4(v4)) if is_fake_ip_v4(*v4.ip()) => {
+            let (dom, guard) = deps
+                .fake_ip
+                .pin_guard(*v4.ip())
+                .ok_or_else(|| anyhow!("stale Fake-IP {}", v4.ip()))?;
+            (
+                TargetAddr::Domain(dom.clone(), v4.port()),
+                Some(dom),
+                None,
+                Some(guard),
+            )
+        }
+        TargetAddr::Socket(sa) => (raw_target.clone(), None, Some(sa.ip()), None),
+        TargetAddr::Domain(dom, _) => (raw_target.clone(), Some(dom.clone()), None, None),
+    };
+
+    let rules = deps.runtime_cfg.read().rules.clone();
+    let action = rules.evaluate(domain_opt.as_deref(), real_ip);
+    let plan = match action {
+        RuleAction::Reject => bail!("blocked by rule (REJECT)"),
+        RuleAction::Direct => ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()),
+        RuleAction::Target(ref name) => deps
+            .policy_groups
+            .resolve_dial_plan(name, is_udp, target.is_ipv6_literal())?,
+    };
+    if matches!(plan, ResolvedDialPlan::Reject) {
+        bail!("blocked by policy group (REJECT)");
+    }
+
+    Ok((target, plan, pin_guard))
+}
+
+// ─────────────────────── SOCKS5 (CONNECT + UDP ASSOCIATE) ───────────────────────
+
+async fn handle_socks5_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    bind_ip: IpAddr,
+    auth: Option<Arc<(String, String)>>,
+    deps: LocalProxyDeps,
+) -> Result<()> {
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 {
+        bail!("invalid SOCKS5 version {}", hdr[0]);
+    }
+    let nmethods = hdr[1] as usize;
+    let mut methods = vec![0u8; nmethods];
+    stream.read_exact(&mut methods).await?;
+
+    if let Some(ref creds) = auth {
+        if !methods.contains(&0x02) {
+            let _ = stream.write_all(&[0x05, 0xFF]).await;
+            bail!("SOCKS5 client missing username/password method");
+        }
+        stream.write_all(&[0x05, 0x02]).await?;
+
+        // RFC 1929 Username/Password subnegotiation
+        let mut ver_ulen = [0u8; 2];
+        stream.read_exact(&mut ver_ulen).await?;
+        let mut user = vec![0u8; ver_ulen[1] as usize];
+        stream.read_exact(&mut user).await?;
+        let mut plen = [0u8; 1];
+        stream.read_exact(&mut plen).await?;
+        let mut pass = vec![0u8; plen[0] as usize];
+        stream.read_exact(&mut pass).await?;
+
+        let u_ok = user.as_slice() == creds.0.as_bytes();
+        let p_ok = pass.as_slice() == creds.1.as_bytes();
+        if !(u_ok && p_ok) {
+            let _ = stream.write_all(&[0x01, 0x01]).await;
+            bail!("SOCKS5 authentication failed");
+        }
+        stream.write_all(&[0x01, 0x00]).await?;
+    } else {
+        if !methods.contains(&0x00) {
+            let _ = stream.write_all(&[0x05, 0xFF]).await;
+            bail!("SOCKS5 client missing no-auth method");
+        }
+        stream.write_all(&[0x05, 0x00]).await?;
+    }
+
+    // Request: VER CMD RSV ATYP DST.ADDR DST.PORT
+    let mut req_hdr = [0u8; 3];
+    stream.read_exact(&mut req_hdr).await?;
+    if req_hdr[0] != 0x05 {
+        bail!("invalid SOCKS5 request version {}", req_hdr[0]);
+    }
+    let cmd = req_hdr[1];
+    let raw_target = TargetAddr::read_socks5(&mut stream).await?;
+
+    match cmd {
+        // CONNECT
+        0x01 => {
+            let (target, plan, _pin) = match resolve_proxy_target(&deps, &raw_target, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = send_socks5_reply(&mut stream, 0x02, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await;
+                    return Err(e);
+                }
+            };
+
+            let mut remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = send_socks5_reply(&mut stream, 0x05, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await;
+                    deps.stats.set_error(Some(e.to_string()));
+                    return Err(e);
+                }
+            };
+
+            send_socks5_reply(
+                &mut stream,
+                0x00,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            )
+            .await?;
+
+            if let Ok((up, down)) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
+                deps.stats.tx_bytes.fetch_add(up, std::sync::atomic::Ordering::Relaxed);
+                deps.stats.rx_bytes.fetch_add(down, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        // UDP ASSOCIATE
+        0x03 => {
+            let udp_bind = SocketAddr::new(bind_ip, 0);
+            let relay_sock = Arc::new(UdpSocket::bind(udp_bind).await?);
+            let relay_addr = relay_sock.local_addr()?;
+            let advert_ip = if relay_addr.ip().is_unspecified() {
+                match peer.ip() {
+                    IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                }
+            } else {
+                relay_addr.ip()
+            };
+            send_socks5_reply(&mut stream, 0x00, SocketAddr::new(advert_ip, relay_addr.port()))
+                .await?;
+
+            run_socks5_udp_associate(stream, relay_sock, peer.ip(), deps).await
+        }
+        other => {
+            let _ = send_socks5_reply(
+                &mut stream,
+                0x07,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            )
+            .await;
+            bail!("unsupported SOCKS5 command 0x{other:02x}")
+        }
+    }
+}
+
+async fn send_socks5_reply(stream: &mut TcpStream, rep: u8, bind_addr: SocketAddr) -> Result<()> {
+    let mut reply = Vec::with_capacity(22);
+    reply.extend_from_slice(&[0x05, rep, 0x00]);
+    TargetAddr::Socket(bind_addr).encode_socks5(&mut reply)?;
+    stream.write_all(&reply).await?;
+    Ok(())
+}
+
+async fn run_socks5_udp_associate(
+    mut ctrl_tcp: TcpStream,
+    relay_sock: Arc<UdpSocket>,
+    expected_client_ip: IpAddr,
+    deps: LocalProxyDeps,
+) -> Result<()> {
+    struct UdpSession {
+        tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+        last_active: Instant,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    let mut sessions: HashMap<String, UdpSession> = HashMap::new();
+    let mut buf = vec![0u8; 65536];
+    let mut ctrl_buf = [0u8; 32];
+
+    loop {
+        tokio::select! {
+            // Control TCP connection close terminates the UDP ASSOCIATE session (RFC 1928)
+            ctrl = ctrl_tcp.read(&mut ctrl_buf) => {
+                match ctrl {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            recv = relay_sock.recv_from(&mut buf) => {
+                let (n, src) = recv?;
+                if src.ip() != expected_client_ip && !expected_client_ip.is_loopback() {
+                    continue;
+                }
+                if n < 4 {
+                    continue;
+                }
+                // RSV(2) FRAG(1) ATYP ...
+                if buf[2] != 0x00 {
+                    continue; // fragmentation not supported
+                }
+                let Ok((raw_dst, hdr_len)) = TargetAddr::decode_socks5(&buf[3..n]) else {
+                    continue;
+                };
+                let payload = buf[3 + hdr_len..n].to_vec();
+                let key = raw_dst.host_port_string();
+
+                if let Some(sess) = sessions.get_mut(&key) {
+                    if !sess.tx.is_closed() && sess.last_active.elapsed() < UDP_ASSOC_IDLE_TIMEOUT {
+                        sess.last_active = Instant::now();
+                        let _ = sess.tx.try_send((payload, raw_dst));
+                        continue;
+                    } else if let Some(dead) = sessions.remove(&key) {
+                        dead.task.abort();
+                    }
+                }
+
+                let Ok((target, plan, pin_guard)) = resolve_proxy_target(&deps, &raw_dst, true) else {
+                    continue;
+                };
+
+                let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(16);
+                let _ = tx.try_send((payload, target.clone()));
+                let relay_clone = Arc::clone(&relay_sock);
+                let policy_groups = Arc::clone(&deps.policy_groups);
+                let cli_addr = src;
+                let init_target = target.clone();
+                let task = tokio::spawn(async move {
+                    let _pin = pin_guard;
+                    let Ok(out_sock) = policy_groups.dial_udp_plan(&plan, &init_target).await else {
+                        return;
+                    };
+                    let mut rbuf = vec![0u8; 4096];
+                    loop {
+                        tokio::select! {
+                            msg = rx.recv() => {
+                                let Some((data, _)) = msg else { break };
+                                if out_sock.send_to(&data, &init_target).await.is_err() {
+                                    break;
+                                }
+                            }
+                            resp = out_sock.recv_from(&mut rbuf) => {
+                                match resp {
+                                    Ok((rn, from_addr)) => {
+                                        let mut frame = Vec::with_capacity(3 + 32 + rn);
+                                        frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+                                        if from_addr.encode_socks5(&mut frame).is_ok() {
+                                            frame.extend_from_slice(&rbuf[..rn]);
+                                            let _ = relay_clone.send_to(&frame, cli_addr).await;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            _ = tokio::time::sleep(UDP_ASSOC_IDLE_TIMEOUT) => break,
+                        }
+                    }
+                });
+
+                sessions.insert(
+                    key,
+                    UdpSession {
+                        tx,
+                        last_active: Instant::now(),
+                        task,
+                    },
+                );
+            }
+            _ = tokio::time::sleep(UDP_ASSOC_IDLE_TIMEOUT) => {
+                sessions.retain(|_, s| {
+                    let alive = !s.tx.is_closed() && s.last_active.elapsed() < UDP_ASSOC_IDLE_TIMEOUT;
+                    if !alive {
+                        s.task.abort();
+                    }
+                    alive
+                });
+            }
+        }
+    }
+
+    for (_, s) in sessions {
+        s.task.abort();
+    }
+    Ok(())
+}
+
+// ─────────────────────── HTTP CONNECT & HTTP Forward Proxy ───────────────────────
+
+async fn handle_http_proxy_connection(
+    mut stream: TcpStream,
+    auth: Option<Arc<(String, String)>>,
+    deps: LocalProxyDeps,
+) -> Result<()> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow!("HTTP proxy header read timeout"))??;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            let _ = stream
+                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
+                .await;
+            bail!("HTTP proxy headers exceed 16 KiB");
+        }
+    };
+
+    let head_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| anyhow!("non-UTF8 HTTP proxy request"))?;
+    let leftover = &buf[header_end..];
+
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let uri = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    if let Some(ref creds) = auth {
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", creds.0, creds.1))
+        );
+        let authorized = head_str.split("\r\n").skip(1).any(|line| {
+            if let Some((k, v)) = line.split_once(':') {
+                k.eq_ignore_ascii_case("proxy-authorization") && v.trim() == expected
+            } else {
+                false
+            }
+        });
+        if !authorized {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"MeshHarbor\"\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            bail!("HTTP proxy authentication failed");
+        }
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let raw_target = TargetAddr::parse_host_port(uri)?;
+        let (target, plan, _pin) = match resolve_proxy_target(&deps, &raw_target, false) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+                return Err(e);
+            }
+        };
+
+        let mut remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                deps.stats.set_error(Some(e.to_string()));
+                return Err(e);
+            }
+        };
+
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        if !leftover.is_empty() {
+            remote.write_all(leftover).await?;
+        }
+        if let Ok((up, down)) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
+            deps.stats
+                .tx_bytes
+                .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
+            deps.stats
+                .rx_bytes
+                .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    } else {
+        // Plain HTTP forward proxy (e.g. `GET http://example.com/path HTTP/1.1`)
+        let (raw_target, origin_path) = if let Ok(parsed) = url::Url::parse(uri) {
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| anyhow!("HTTP proxy URL missing host"))?
+                .to_string();
+            let port = parsed.port_or_known_default().unwrap_or(80);
+            let target = if let Ok(ip) = host.parse::<IpAddr>() {
+                TargetAddr::Socket(SocketAddr::new(ip, port))
+            } else {
+                TargetAddr::Domain(host, port)
+            };
+            let path = match parsed.query() {
+                Some(q) => format!("{}?{q}", parsed.path()),
+                None => parsed.path().to_string(),
+            };
+            (target, path)
+        } else {
+            let host_hdr = head_str
+                .split("\r\n")
+                .skip(1)
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("host") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| anyhow!("HTTP proxy request missing Host header"))?;
+            let target = if host_hdr.contains(':') {
+                TargetAddr::parse_host_port(&host_hdr)?
+            } else {
+                TargetAddr::Domain(host_hdr, 80)
+            };
+            (target, uri.to_string())
+        };
+
+        let (target, plan, _pin) = match resolve_proxy_target(&deps, &raw_target, false) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+                return Err(e);
+            }
+        };
+
+        let mut remote = match deps.policy_groups.dial_tcp_plan(&plan, &target).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                deps.stats.set_error(Some(e.to_string()));
+                return Err(e);
+            }
+        };
+
+        // Reconstruct origin-form request stripping hop-by-hop proxy headers
+        let mut rebuilt = format!("{method} {origin_path} {version}\r\n");
+        for line in head_str.split("\r\n").skip(1) {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, _)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("proxy-connection")
+                    || k.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    continue;
+                }
+            }
+            rebuilt.push_str(line);
+            rebuilt.push_str("\r\n");
+        }
+        rebuilt.push_str("\r\n");
+
+        remote.write_all(rebuilt.as_bytes()).await?;
+        if !leftover.is_empty() {
+            remote.write_all(leftover).await?;
+        }
+        if let Ok((up, down)) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
+            deps.stats
+                .tx_bytes
+                .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
+            deps.stats
+                .rx_bytes
+                .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+// ─────────────────────── Local UDP + RFC 1035 TCP Fake-IP DNS Server ───────────────────────
+
+/// Handle to a running local UDP+TCP Fake-IP DNS server (e.g., `127.0.0.1:1053` for OpenWrt `dnsmasq`).
+pub struct LocalDnsHandle {
+    pub udp_addr: SocketAddr,
+    pub tcp_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    udp_task: tokio::task::JoinHandle<()>,
+    tcp_task: tokio::task::JoinHandle<()>,
+}
+
+impl LocalDnsHandle {
+    pub fn stop(self) {
+        let _ = self.shutdown_tx.send(true);
+        self.udp_task.abort();
+        self.tcp_task.abort();
+    }
+}
+
+/// Local UDP + RFC 1035 TCP DNS listener delegating queries to [`SplitDnsEngine`].
+pub struct LocalDnsServer;
+
+impl LocalDnsServer {
+    pub async fn start(bind_addr: SocketAddr, dns: Arc<SplitDnsEngine>) -> Result<LocalDnsHandle> {
+        let udp_sock = Arc::new(
+            UdpSocket::bind(bind_addr)
+                .await
+                .with_context(|| format!("bind local DNS UDP on {bind_addr}"))?,
+        );
+        let udp_addr = udp_sock.local_addr()?;
+
+        // Bind TCP on the exact same port (supports port 0 in tests!)
+        let tcp_bind = SocketAddr::new(udp_addr.ip(), udp_addr.port());
+        let tcp_listener = TcpListener::bind(tcp_bind)
+            .await
+            .with_context(|| format!("bind local DNS TCP on {tcp_bind}"))?;
+        let tcp_addr = tcp_listener.local_addr()?;
+
+        let (shutdown_tx, mut udp_shutdown) = watch::channel(false);
+        let mut tcp_shutdown = shutdown_tx.subscribe();
+
+        let dns_udp = Arc::clone(&dns);
+        let udp_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                tokio::select! {
+                    _ = udp_shutdown.changed() => {
+                        if *udp_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    res = udp_sock.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = res else { break };
+                        let query = buf[..n].to_vec();
+                        let dns_c = Arc::clone(&dns_udp);
+                        let sock_c = Arc::clone(&udp_sock);
+                        tokio::spawn(async move {
+                            let resp = dns_c.handle_query(&query).await;
+                            let _ = sock_c.send_to(&resp, peer).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let tcp_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tcp_shutdown.changed() => {
+                        if *tcp_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    res = tcp_listener.accept() => {
+                        let Ok((mut stream, _peer)) = res else { break };
+                        let dns_c = Arc::clone(&dns);
+                        tokio::spawn(async move {
+                            let mut len_buf = [0u8; 2];
+                            while tokio::time::timeout(
+                                Duration::from_secs(5),
+                                stream.read_exact(&mut len_buf),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_some()
+                            {
+                                let qlen = u16::from_be_bytes(len_buf) as usize;
+                                if qlen == 0 || qlen > 8192 {
+                                    break;
+                                }
+                                let mut q = vec![0u8; qlen];
+                                if stream.read_exact(&mut q).await.is_err() {
+                                    break;
+                                }
+                                let resp = dns_c.handle_query(&q).await;
+                                if resp.len() > u16::MAX as usize {
+                                    break;
+                                }
+                                let rlen = (resp.len() as u16).to_be_bytes();
+                                if stream.write_all(&rlen).await.is_err()
+                                    || stream.write_all(&resp).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(LocalDnsHandle {
+            udp_addr,
+            tcp_addr,
+            shutdown_tx,
+            udp_task,
+            tcp_task,
+        })
+    }
+}
+
+// ─────────────────────── Linux Transparent REDIRECT (TCP) & TPROXY (UDP) ───────────────────────
+
+#[cfg(target_os = "linux")]
+pub mod linux_transparent {
+    use super::*;
+    use std::mem::{size_of, zeroed};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    const SO_ORIGINAL_DST: libc::c_int = 80;
+    const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
+    const IP_TRANSPARENT: libc::c_int = 19;
+    const IP_RECVORIGDSTADDR: libc::c_int = 20;
+    const IP_ORIGDSTADDR: libc::c_int = 20;
+    const IPV6_TRANSPARENT: libc::c_int = 75;
+    const IPV6_RECVORIGDSTADDR: libc::c_int = 74;
+    const IPV6_ORIGDSTADDR: libc::c_int = 74;
+
+    /// Recover the original pre-NAT destination from a Linux `iptables`/`nftables` `REDIRECT` socket.
+    pub fn get_original_dst(stream: &TcpStream) -> Result<SocketAddr> {
+        let fd = stream.as_raw_fd();
+        let peer = stream.peer_addr()?;
+        match peer {
+            SocketAddr::V4(_) => unsafe {
+                let mut addr: libc::sockaddr_in = zeroed();
+                let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                let rc = libc::getsockopt(
+                    fd,
+                    libc::SOL_IP,
+                    SO_ORIGINAL_DST,
+                    (&mut addr as *mut libc::sockaddr_in).cast::<libc::c_void>(),
+                    &mut len,
+                );
+                if rc != 0 {
+                    bail!(
+                        "getsockopt(SO_ORIGINAL_DST) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+                let port = u16::from_be(addr.sin_port);
+                Ok(SocketAddr::new(IpAddr::V4(ip), port))
+            },
+            SocketAddr::V6(_) => unsafe {
+                let mut addr: libc::sockaddr_in6 = zeroed();
+                let mut len = size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                let rc = libc::getsockopt(
+                    fd,
+                    libc::SOL_IPV6,
+                    IP6T_SO_ORIGINAL_DST,
+                    (&mut addr as *mut libc::sockaddr_in6).cast::<libc::c_void>(),
+                    &mut len,
+                );
+                if rc != 0 {
+                    bail!(
+                        "getsockopt(IP6T_SO_ORIGINAL_DST) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
+                let port = u16::from_be(addr.sin6_port);
+                Ok(SocketAddr::new(IpAddr::V6(ip), port))
+            },
+        }
+    }
+
+    /// Linux transparent TCP acceptor for `iptables`/`nftables` `REDIRECT` rules.
+    pub struct LinuxRedirectTcpServer;
+
+    impl LinuxRedirectTcpServer {
+        pub async fn start(
+            bind_addr: SocketAddr,
+            deps: LocalProxyDeps,
+        ) -> Result<LocalServerHandle> {
+            let listener = TcpListener::bind(bind_addr)
+                .await
+                .with_context(|| format!("bind Linux REDIRECT TCP on {bind_addr}"))?;
+            let local_addr = listener.local_addr()?;
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            let Ok((stream, peer)) = accepted else { break };
+                            let _ = stream.set_nodelay(true);
+                            let deps_c = deps.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = handle_redirect_tcp(stream, deps_c).await {
+                                    tracing::debug!(%peer, %e, "Linux REDIRECT TCP flow ended");
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            Ok(LocalServerHandle {
+                local_addr,
+                shutdown_tx,
+                task,
+            })
+        }
+    }
+
+    async fn handle_redirect_tcp(mut stream: TcpStream, deps: LocalProxyDeps) -> Result<()> {
+        let orig_dst = get_original_dst(&stream)?;
+
+        let (fake_domain, pin_guard) = match orig_dst.ip() {
+            IpAddr::V4(v4) if is_fake_ip_v4(v4) => {
+                let (d, g) = deps
+                    .fake_ip
+                    .pin_guard(v4)
+                    .ok_or_else(|| anyhow!("stale Fake-IP {v4} in REDIRECT"))?;
+                (Some(d), Some(g))
+            }
+            _ => (None, None),
+        };
+
+        let mut first_buf = Vec::new();
+        let mut sniffed = fake_domain;
+        if sniffed.is_none() {
+            let mut tmp = vec![0u8; 2048];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(REDIRECT_SNIFF_TIMEOUT, stream.read(&mut tmp)).await
+            {
+                if n > 0 {
+                    tmp.truncate(n);
+                    if let Some(s) = sniffer::sniff_domain(&tmp) {
+                        sniffed = Some(s.domain);
+                    }
+                    first_buf = tmp;
+                }
+            }
+        }
+
+        let target = match sniffed {
+            Some(dom) => TargetAddr::Domain(dom, orig_dst.port()),
+            None => TargetAddr::Socket(orig_dst),
+        };
+
+        let rules = deps.runtime_cfg.read().rules.clone();
+        let real_ip = if pin_guard.is_some() {
+            None
+        } else {
+            Some(orig_dst.ip())
+        };
+        let dom_ref = match &target {
+            TargetAddr::Domain(d, _) => Some(d.as_str()),
+            TargetAddr::Socket(_) => None,
+        };
+        let action = rules.evaluate(dom_ref, real_ip);
+        let plan = match action {
+            RuleAction::Reject => return Ok(()),
+            RuleAction::Direct => ResolvedDialPlan::Direct(deps.policy_groups.direct_outbound()),
+            RuleAction::Target(ref name) => deps
+                .policy_groups
+                .resolve_dial_plan(name, false, orig_dst.is_ipv6())?,
+        };
+        if matches!(plan, ResolvedDialPlan::Reject) {
+            return Ok(());
+        }
+
+        let mut remote = deps.policy_groups.dial_tcp_plan(&plan, &target).await?;
+        if !first_buf.is_empty() {
+            remote.write_all(&first_buf).await?;
+        }
+        let _pin = pin_guard;
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut remote).await;
+        Ok(())
+    }
+
+    /// Linux transparent UDP acceptor using `IP_TRANSPARENT` + `IP_RECVORIGDSTADDR` (`TPROXY`).
+    pub struct LinuxTproxyUdpServer;
+
+    impl LinuxTproxyUdpServer {
+        pub async fn start(
+            bind_addr: SocketAddr,
+            deps: LocalProxyDeps,
+        ) -> Result<LocalServerHandle> {
+            let domain = if bind_addr.is_ipv6() {
+                socket2::Domain::IPV6
+            } else {
+                socket2::Domain::IPV4
+            };
+            let sock = socket2::Socket::new(
+                domain,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            sock.set_reuse_address(true)?;
+            sock.set_nonblocking(true)?;
+
+            let fd = sock.as_raw_fd();
+            let one: libc::c_int = 1;
+            unsafe {
+                if bind_addr.is_ipv6() {
+                    if libc::setsockopt(
+                        fd,
+                        libc::SOL_IPV6,
+                        IPV6_TRANSPARENT,
+                        (&one as *const libc::c_int).cast(),
+                        size_of::<libc::c_int>() as libc::socklen_t,
+                    ) != 0
+                    {
+                        bail!(
+                            "setsockopt(IPV6_TRANSPARENT) failed (requires CAP_NET_ADMIN): {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                    if libc::setsockopt(
+                        fd,
+                        libc::SOL_IPV6,
+                        IPV6_RECVORIGDSTADDR,
+                        (&one as *const libc::c_int).cast(),
+                        size_of::<libc::c_int>() as libc::socklen_t,
+                    ) != 0
+                    {
+                        bail!(
+                            "setsockopt(IPV6_RECVORIGDSTADDR) failed: {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                } else {
+                    if libc::setsockopt(
+                        fd,
+                        libc::SOL_IP,
+                        IP_TRANSPARENT,
+                        (&one as *const libc::c_int).cast(),
+                        size_of::<libc::c_int>() as libc::socklen_t,
+                    ) != 0
+                    {
+                        bail!(
+                            "setsockopt(IP_TRANSPARENT) failed (requires CAP_NET_ADMIN): {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                    if libc::setsockopt(
+                        fd,
+                        libc::SOL_IP,
+                        IP_RECVORIGDSTADDR,
+                        (&one as *const libc::c_int).cast(),
+                        size_of::<libc::c_int>() as libc::socklen_t,
+                    ) != 0
+                    {
+                        bail!(
+                            "setsockopt(IP_RECVORIGDSTADDR) failed: {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                }
+            }
+
+            sock.bind(&socket2::SockAddr::from(bind_addr))?;
+            let std_sock: std::net::UdpSocket = sock.into();
+            let local_addr = std_sock.local_addr()?;
+            let async_fd = tokio::io::unix::AsyncFd::new(std_sock)?;
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+            let task = tokio::spawn(async move {
+                let mut flows: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>> =
+                    HashMap::new();
+                let mut data_buf = vec![0u8; 65536];
+                let mut cmsg_buf = vec![0u8; 256];
+
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        guard_res = async_fd.readable() => {
+                            let Ok(mut guard) = guard_res else { break };
+                            let recv_res = guard.try_io(|inner| {
+                                recvmsg_with_orig_dst(inner.get_ref().as_raw_fd(), &mut data_buf, &mut cmsg_buf)
+                            });
+                            let Ok(Ok((n, src, orig_dst))) = recv_res else {
+                                continue;
+                            };
+                            let payload = data_buf[..n].to_vec();
+                            let key = (src, orig_dst);
+
+                            if let Some(tx) = flows.get(&key) {
+                                if !tx.is_closed() {
+                                    let _ = tx.try_send(payload);
+                                    continue;
+                                }
+                                flows.remove(&key);
+                            }
+
+                            let Ok((target, plan, pin_guard)) =
+                                resolve_proxy_target(&deps, &TargetAddr::Socket(orig_dst), true)
+                            else {
+                                continue;
+                            };
+
+                            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+                            let _ = tx.try_send(payload);
+                            flows.insert(key, tx);
+                            let policy_groups = Arc::clone(&deps.policy_groups);
+
+                            tokio::spawn(async move {
+                                let _pin = pin_guard;
+                                let Ok(out_sock) = policy_groups.dial_udp_plan(&plan, &target).await else {
+                                    return;
+                                };
+                                let Ok(reply_sock) = bind_transparent_reply_socket(orig_dst) else {
+                                    return;
+                                };
+                                let mut rbuf = vec![0u8; 4096];
+                                loop {
+                                    tokio::select! {
+                                        msg = rx.recv() => {
+                                            let Some(p) = msg else { break };
+                                            if out_sock.send_to(&p, &target).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        resp = out_sock.recv_from(&mut rbuf) => {
+                                            match resp {
+                                                Ok((rn, _)) => {
+                                                    let _ = reply_sock.send_to(&rbuf[..rn], src).await;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                        _ = tokio::time::sleep(UDP_ASSOC_IDLE_TIMEOUT) => break,
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            Ok(LocalServerHandle {
+                local_addr,
+                shutdown_tx,
+                task,
+            })
+        }
+    }
+
+    fn bind_transparent_reply_socket(orig_dst: SocketAddr) -> Result<UdpSocket> {
+        let domain = if orig_dst.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let sock =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        sock.set_reuse_address(true)?;
+        sock.set_nonblocking(true)?;
+        let fd = sock.as_raw_fd();
+        let one: libc::c_int = 1;
+        unsafe {
+            let (lvl, opt) = if orig_dst.is_ipv6() {
+                (libc::SOL_IPV6, IPV6_TRANSPARENT)
+            } else {
+                (libc::SOL_IP, IP_TRANSPARENT)
+            };
+            if libc::setsockopt(
+                fd,
+                lvl,
+                opt,
+                (&one as *const libc::c_int).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            ) != 0
+            {
+                bail!(
+                    "setsockopt(TRANSPARENT) for reply socket failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        sock.bind(&socket2::SockAddr::from(orig_dst))?;
+        let std_sock: std::net::UdpSocket = sock.into();
+        Ok(UdpSocket::from_std(std_sock)?)
+    }
+
+    fn recvmsg_with_orig_dst(
+        fd: libc::c_int,
+        data_buf: &mut [u8],
+        cmsg_buf: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr, SocketAddr)> {
+        unsafe {
+            let mut src_storage: libc::sockaddr_storage = zeroed();
+            let mut iov = libc::iovec {
+                iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(),
+                iov_len: data_buf.len(),
+            };
+            let mut msg: libc::msghdr = zeroed();
+            msg.msg_name = (&mut src_storage as *mut libc::sockaddr_storage).cast::<libc::c_void>();
+            msg.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = cmsg_buf.len() as _;
+
+            let n = libc::recvmsg(fd, &mut msg, 0);
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let src = sockaddr_storage_to_std(&src_storage).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid TPROXY src addr")
+            })?;
+
+            let mut orig_dst: Option<SocketAddr> = None;
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                let hdr = &*cmsg;
+                if hdr.cmsg_level == libc::SOL_IP && hdr.cmsg_type == IP_ORIGDSTADDR {
+                    let sin_ptr = libc::CMSG_DATA(cmsg).cast::<libc::sockaddr_in>();
+                    let sin = std::ptr::read_unaligned(sin_ptr);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let port = u16::from_be(sin.sin_port);
+                    orig_dst = Some(SocketAddr::new(IpAddr::V4(ip), port));
+                    break;
+                } else if hdr.cmsg_level == libc::SOL_IPV6 && hdr.cmsg_type == IPV6_ORIGDSTADDR {
+                    let sin6_ptr = libc::CMSG_DATA(cmsg).cast::<libc::sockaddr_in6>();
+                    let sin6 = std::ptr::read_unaligned(sin6_ptr);
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let port = u16::from_be(sin6.sin6_port);
+                    orig_dst = Some(SocketAddr::new(IpAddr::V6(ip), port));
+                    break;
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+
+            let dst = orig_dst.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing IP_ORIGDSTADDR cmsg",
+                )
+            })?;
+            Ok((n as usize, src, dst))
+        }
+    }
+
+    fn sockaddr_storage_to_std(st: &libc::sockaddr_storage) -> Option<SocketAddr> {
+        unsafe {
+            match st.ss_family as libc::c_int {
+                libc::AF_INET => {
+                    let sin = &*(st as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>();
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let port = u16::from_be(sin.sin_port);
+                    Some(SocketAddr::new(IpAddr::V4(ip), port))
+                }
+                libc::AF_INET6 => {
+                    let sin6 = &*(st as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>();
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let port = u16::from_be(sin6.sin6_port);
+                    Some(SocketAddr::new(IpAddr::V6(ip), port))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    // Keep unused import warning clean when FromRawFd isn't needed directly
+    #[allow(dead_code)]
+    fn _use_from_raw_fd<T: FromRawFd>() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{QTYPE_A, SplitDnsConfig, build_dns_query, parse_dns_response_ips};
+    use crate::rules::RuleEngine;
+    use crate::subscription::MESHHARBOR_EXIT_GROUP;
+    use crate::types::{
+        ExitNodeCandidate, Ipv6Policy, MemoryProfile, MeshFlowClientAuth, NoopSocketBinder,
+        OverlayBridge, RouteMode,
+    };
+    use parking_lot::Mutex;
+
+    struct LocalTestOverlay {
+        exits: Mutex<Vec<ExitNodeCandidate>>,
+        flow_ep: Mutex<Option<SocketAddr>>,
+        auth: Mutex<Option<MeshFlowClientAuth>>,
+    }
+
+    impl OverlayBridge for LocalTestOverlay {
+        fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+            true
+        }
+        fn resolve_mesh_dns(&self, fqdn: &str) -> Option<IpAddr> {
+            if fqdn == "router.mesh.local" {
+                Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5)))
+            } else {
+                None
+            }
+        }
+        fn is_overlay_or_service_ip(&self, _ip: IpAddr) -> bool {
+            false
+        }
+        fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+            self.exits.lock().clone()
+        }
+        fn exit_flow_endpoint(&self, _node_id: &str) -> Option<SocketAddr> {
+            *self.flow_ep.lock()
+        }
+        fn mesh_flow_auth(&self) -> Option<MeshFlowClientAuth> {
+            self.auth.lock().clone()
+        }
+    }
+
+    #[cfg(feature = "ingress-servers")]
+    #[tokio::test]
+    async fn mixed_http_connect_and_socks5_tcp_udp_route_through_mhvf1_exit() {
+        use crate::flow_proto::{NodeAuthTable, UserVpnGrant};
+        use crate::ingress::flow_server::MeshFlowServer;
+        use crate::ingress::{IngressNodeRole, IngressRouter};
+        use std::collections::HashSet;
+
+        // Local TCP & UDP echo targets
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 256];
+                    if let Ok(n) = s.read(&mut b).await {
+                        let _ = s.write_all(&b[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            while let Ok((n, from)) = udp_echo.recv_from(&mut b).await {
+                let _ = udp_echo.send_to(&b[..n], from).await;
+            }
+        });
+
+        // Start MHVF1 Exit server
+        let token = [0x88u8; 32];
+        let auth_table = NodeAuthTable::new();
+        let mut allowed = HashSet::new();
+        allowed.insert("exit-local".to_string());
+        auth_table.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "u1".into(),
+                credential_rev: 1,
+                allowed_exit_ids: allowed,
+                allow_direct_exit: true,
+                expires_at_ms: i64::MAX,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+        );
+        let router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-local".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        router.set_dns_override("echo.fake.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let mhvf_server =
+            MeshFlowServer::start("127.0.0.1:0".parse().unwrap(), auth_table, router)
+                .await
+                .unwrap();
+
+        let overlay = Arc::new(LocalTestOverlay {
+            exits: Mutex::new(vec![ExitNodeCandidate {
+                node_id: "exit-local".into(),
+                name: "Local Exit".into(),
+                overlay_ip: "127.0.0.1".into(),
+                online: true,
+                rtt_ms: Some(3),
+            }]),
+            flow_ep: Mutex::new(Some(mhvf_server.local_addr())),
+            auth: Mutex::new(Some(MeshFlowClientAuth {
+                user_token: token,
+                cred_rev: 1,
+            })),
+        });
+
+        let fake_ip = FakeIpPool::new(64);
+        let policy_groups = PolicyGroupManager::new(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Router,
+            vec![],
+            vec![],
+        );
+        let rules = Arc::new(RuleEngine::build(
+            RouteMode::Rule,
+            MESHHARBOR_EXIT_GROUP.into(),
+            false,
+            &[format!("DOMAIN,echo.fake.test,{MESHHARBOR_EXIT_GROUP}")],
+            &[],
+        ));
+        let runtime_cfg = Arc::new(RwLock::new(TunRuntimeConfig {
+            ipv6_policy: Ipv6Policy::BlockOnV4Only,
+            active_group: MESHHARBOR_EXIT_GROUP.into(),
+            active_outbound: None,
+            rules,
+            low_power: false,
+        }));
+        let deps = LocalProxyDeps {
+            fake_ip,
+            policy_groups,
+            runtime_cfg,
+            stats: Arc::new(TunStats::default()),
+        };
+
+        let mixed = MixedProxyServer::start(
+            LocalProxyConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                allow_lan: false,
+                auth: None,
+            },
+            deps,
+        )
+        .await
+        .unwrap();
+
+        // 1. HTTP CONNECT -> RuleEngine -> MHVF1 Exit -> TCP echo (domain resolved AT Exit!)
+        let mut h = TcpStream::connect(mixed.local_addr).await.unwrap();
+        let connect_req = format!(
+            "CONNECT echo.fake.test:{tcp_port} HTTP/1.1\r\nHost: echo.fake.test:{tcp_port}\r\n\r\n"
+        );
+        h.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 64];
+        let n = h.read(&mut resp).await.unwrap();
+        assert!(std::str::from_utf8(&resp[..n]).unwrap().contains("200"));
+        h.write_all(b"HTTP-CONNECT-OK").await.unwrap();
+        let mut echo = [0u8; 15];
+        h.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"HTTP-CONNECT-OK");
+
+        // 2. SOCKS5 CONNECT -> RuleEngine -> MHVF1 Exit -> TCP echo
+        let mut s = TcpStream::connect(mixed.local_addr).await.unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        s.read_exact(&mut m).await.unwrap();
+        assert_eq!(m, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00];
+        TargetAddr::Domain("echo.fake.test".into(), tcp_port)
+            .encode_socks5(&mut req)
+            .unwrap();
+        s.write_all(&req).await.unwrap();
+        let mut srep = [0u8; 10];
+        s.read_exact(&mut srep).await.unwrap();
+        assert_eq!(srep[1], 0x00);
+        s.write_all(b"SOCKS5-TCP-OK").await.unwrap();
+        let mut secho = [0u8; 13];
+        s.read_exact(&mut secho).await.unwrap();
+        assert_eq!(&secho, b"SOCKS5-TCP-OK");
+
+        // 3. SOCKS5 UDP ASSOCIATE -> RuleEngine -> MHVF1 Exit -> UDP echo
+        let mut uctrl = TcpStream::connect(mixed.local_addr).await.unwrap();
+        uctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        uctrl.read_exact(&mut m).await.unwrap();
+        uctrl
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut urep = [0u8; 10];
+        uctrl.read_exact(&mut urep).await.unwrap();
+        assert_eq!(urep[1], 0x00);
+        let relay_port = u16::from_be_bytes([urep[8], urep[9]]);
+        let relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), relay_port);
+
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut pkt = vec![0x00, 0x00, 0x00];
+        TargetAddr::Domain("echo.fake.test".into(), udp_port)
+            .encode_socks5(&mut pkt)
+            .unwrap();
+        pkt.extend_from_slice(b"SOCKS5-UDP-OK");
+        cli_udp.send_to(&pkt, relay_addr).await.unwrap();
+
+        let mut ubuf = [0u8; 512];
+        let (un, _) = tokio::time::timeout(Duration::from_secs(3), cli_udp.recv_from(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, hdr_len) = TargetAddr::decode_socks5(&ubuf[3..un]).unwrap();
+        assert_eq!(&ubuf[3 + hdr_len..un], b"SOCKS5-UDP-OK");
+
+        mixed.stop();
+        mhvf_server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_dns_server_serves_udp_and_tcp_fake_ip_and_mesh_dns() {
+        let overlay = Arc::new(LocalTestOverlay {
+            exits: Mutex::new(vec![]),
+            flow_ep: Mutex::new(None),
+            auth: Mutex::new(None),
+        });
+        let fake_ip = FakeIpPool::new(64);
+        let rules = Arc::new(RuleEngine::build(
+            RouteMode::Rule,
+            "Proxy".into(),
+            false,
+            &[],
+            &[],
+        ));
+        let dns = SplitDnsEngine::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            fake_ip,
+            SplitDnsConfig {
+                enable_fake_ip: true,
+                ipv6_policy: Ipv6Policy::BlockOnV4Only,
+                outbound_supports_ipv6: false,
+                domestic_dns: vec![],
+                remote_dns: vec![],
+                rules,
+                direct_target_names: vec![],
+                reject_target_names: vec![],
+            },
+        );
+
+        let handle = LocalDnsServer::start("127.0.0.1:0".parse().unwrap(), dns)
+            .await
+            .unwrap();
+
+        // UDP query for overseas domain -> Fake-IP
+        let q_udp = build_dns_query(0x4242, "api.openai.com", QTYPE_A).unwrap();
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli.send_to(&q_udp, handle.udp_addr).await.unwrap();
+        let mut rbuf = [0u8; 512];
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        let ips = parse_dns_response_ips(&rbuf[..rn]).unwrap();
+        assert_eq!(ips.len(), 1);
+        assert!(matches!(ips[0], IpAddr::V4(v4) if is_fake_ip_v4(v4)));
+
+        // TCP query for MeshHarbor Split-DNS -> 100.64.0.5
+        let q_tcp = build_dns_query(0x5151, "router.mesh.local", QTYPE_A).unwrap();
+        let mut ts = TcpStream::connect(handle.tcp_addr).await.unwrap();
+        ts.write_all(&(q_tcp.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        ts.write_all(&q_tcp).await.unwrap();
+        let mut rlen = [0u8; 2];
+        ts.read_exact(&mut rlen).await.unwrap();
+        let mut tresp = vec![0u8; u16::from_be_bytes(rlen) as usize];
+        ts.read_exact(&mut tresp).await.unwrap();
+        let tips = parse_dns_response_ips(&tresp).unwrap();
+        assert_eq!(tips, vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5))]);
+
+        handle.stop();
+    }
+
+    #[cfg(all(
+        feature = "client-outbounds",
+        feature = "smart-route",
+        feature = "ingress-servers"
+    ))]
+    #[tokio::test]
+    async fn mixed_proxy_runtime_failover_skips_dead_primary_on_first_request() {
+        use crate::flow_proto::{NodeAuthTable, UserVpnGrant, derive_ss2022_user_psk, now_unix_ms};
+        use crate::ingress::ss2022::{Shadowsocks2022Server, Shadowsocks2022ServerConfig};
+        use crate::ingress::{IngressNodeRole, IngressRouter};
+        use crate::outbounds::shadowsocks::SsCipherKind;
+        use crate::smart_route::{
+            AdminTransitPolicy, TransitPolicyMode, VpnExitNodeInfo, VpnProtocolEndpoint,
+            VpnTopologySnapshot,
+        };
+        use base64::Engine as _;
+        use std::collections::HashSet;
+
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 256];
+                    if let Ok(n) = s.read(&mut b).await {
+                        let _ = s.write_all(&b[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let token = [0x91u8; 32];
+        let server_ipsk = vec![0xE4u8; 32];
+        let ipsk_b64 = base64::engine::general_purpose::STANDARD.encode(&server_ipsk);
+        let auth = NodeAuthTable::new();
+        let mut allowed = HashSet::new();
+        allowed.insert("exit-lp".to_string());
+        auth.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "u-lp".into(),
+                credential_rev: 1,
+                allowed_exit_ids: allowed,
+                allow_direct_exit: true,
+                expires_at_ms: now_unix_ms() + 60_000,
+                vless_uuid: None,
+                ss2022_user_psk: Some(derive_ss2022_user_psk(&token)),
+                hy2_auth_token: None,
+            },
+        );
+        let router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-lp".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        router.set_dns_override("lp-failover.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let ss_srv = Shadowsocks2022Server::start(
+            Shadowsocks2022ServerConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                cipher: SsCipherKind::Blake3Aes256Gcm2022,
+                server_ipsk,
+                default_exit_id: None,
+                enable_udp: true,
+            },
+            Arc::clone(&auth),
+            router,
+        )
+        .await
+        .unwrap();
+
+        struct NoTunOverlay(Mutex<Vec<ExitNodeCandidate>>);
+        impl OverlayBridge for NoTunOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, _ip: IpAddr) -> bool {
+                false
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                self.0.lock().clone()
+            }
+            fn overlay_tcp_reachable(&self) -> bool {
+                false
+            }
+        }
+
+        let overlay = Arc::new(NoTunOverlay(Mutex::new(vec![ExitNodeCandidate {
+            node_id: "exit-lp".into(),
+            name: "LP Exit".into(),
+            overlay_ip: "100.65.0.8".into(),
+            online: true,
+            rtt_ms: None,
+        }])));
+        let policy_groups = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        policy_groups.update_topology(VpnTopologySnapshot {
+            tenant_id: "t-lp".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-lp".into(),
+                name: "LP Exit".into(),
+                overlay_ip: "100.65.0.8".into(),
+                flow_port: 18448,
+                region_code: "HK".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![
+                    VpnProtocolEndpoint {
+                        protocol: "vless-reality".into(),
+                        host: "127.0.0.1".into(),
+                        port: dead_port,
+                        sni: Some("www.apple.com".into()),
+                        public_key: Some(
+                            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x33u8; 32]),
+                        ),
+                        short_id: Some("01020304".into()),
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: true,
+                    },
+                    VpnProtocolEndpoint {
+                        protocol: "ss2022".into(),
+                        host: "127.0.0.1".into(),
+                        port: ss_srv.local_addr().port(),
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: Some(ipsk_b64),
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: true,
+                    },
+                ],
+            }],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec!["vless-reality".into(), "ss2022".into()],
+                forbid_direct_udp: false,
+                ..AdminTransitPolicy::default()
+            },
+            exit_transit_policies: Default::default(),
+            user_vpn_token: token,
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        });
+
+        let rules = Arc::new(RuleEngine::build(
+            RouteMode::Rule,
+            MESHHARBOR_EXIT_GROUP.into(),
+            false,
+            &[format!("DOMAIN,lp-failover.test,{MESHHARBOR_EXIT_GROUP}")],
+            &[],
+        ));
+        let deps = LocalProxyDeps {
+            fake_ip: FakeIpPool::new(64),
+            policy_groups,
+            runtime_cfg: Arc::new(RwLock::new(TunRuntimeConfig {
+                ipv6_policy: Ipv6Policy::BlockOnV4Only,
+                active_group: MESHHARBOR_EXIT_GROUP.into(),
+                active_outbound: None,
+                rules,
+                low_power: false,
+            })),
+            stats: Arc::new(TunStats::default()),
+        };
+        let mixed = MixedProxyServer::start(
+            LocalProxyConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                allow_lan: false,
+                auth: None,
+            },
+            deps,
+        )
+        .await
+        .unwrap();
+
+        // VERY FIRST HTTP CONNECT fails over from dead VLESS-REALITY to live SS2022 seamlessly!
+        let mut h = TcpStream::connect(mixed.local_addr).await.unwrap();
+        let req = format!(
+            "CONNECT lp-failover.test:{tcp_port} HTTP/1.1\r\nHost: lp-failover.test:{tcp_port}\r\n\r\n"
+        );
+        h.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 64];
+        let n = h.read(&mut resp).await.unwrap();
+        assert!(std::str::from_utf8(&resp[..n]).unwrap().contains("200"));
+        h.write_all(b"LP-FAILOVER-OK").await.unwrap();
+        let mut echo = [0u8; 14];
+        h.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"LP-FAILOVER-OK");
+
+        mixed.stop();
+        ss_srv.stop().await;
+    }
+}

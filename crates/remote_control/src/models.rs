@@ -16,6 +16,8 @@ pub enum OsKind {
     Linux,
     Macos,
     Windows,
+    Android,
+    Ios,
 }
 
 /// FR-102 P3 — how a device was installed, as the enroll request says it
@@ -260,6 +262,9 @@ pub struct AgentCaps {
     ///   to photon. Only a build with the synthetic frame source, running
     ///   it, with `MESHHARBORD_BENCH=1`, ever advertises it; a viewer sends no
     ///   probe to an agent without it.
+    /// * `annotate` — meeting-style live screen annotations (`rc:annotate`)
+    ///   accepted on the `"control"` DataChannel in any `VIEW` session, even
+    ///   when `Permissions::INPUT` is not granted.
     ///
     /// Empty / unset (older agents) deserialises to `[]` and the browser
     /// keeps the legacy unframed format. The capability is what makes the
@@ -579,6 +584,50 @@ pub struct AgentCaps {
     /// say, so an absent key never means "unavailable".
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub unavailable: std::collections::BTreeMap<String, Unavailable>,
+    /// Unified Smart Mesh VPN capabilities advertised by this agent.
+    ///
+    /// Absent (`None`) on older agents that do not speak `rc:vpn.*` frames;
+    /// the server MUST NOT push any `rc:vpn.*` frame to an agent with `vpn: None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnCaps>,
+}
+
+/// Unified Smart Mesh VPN capabilities advertised inside [`AgentCaps::vpn`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct VpnCaps {
+    /// VPN control/wire protocol version supported by the agent (v1 = `1`).
+    #[serde(default)]
+    pub protocol_version: u32,
+    /// Can operate as a Smart Mesh VPN client.
+    #[serde(default)]
+    pub client: bool,
+    /// Can operate as an Entry/Transit relay node.
+    #[serde(default)]
+    pub entry: bool,
+    /// Can operate as an Exit node.
+    #[serde(default)]
+    pub exit: bool,
+    /// Can operate as a remote LAN router gateway (`proxy` / `tun` / `router_mix`).
+    #[serde(default)]
+    pub gateway: bool,
+    /// Supported ingress/flow transports (e.g. `["wireguard","vless_reality","hysteria2","ss2022","mhvf1"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transports: Vec<String>,
+    /// Supports UDP forwarding / UDP transit.
+    #[serde(default)]
+    pub udp: bool,
+    /// Supports IPv6 forwarding / redirection.
+    #[serde(default)]
+    pub ipv6: bool,
+    /// Host firewall / TUN backend (`"fw3-iptables"`, `"nftables"`, `"wintun"`, `"utun"`, `"netstack"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_backend: Option<String>,
+    /// Supported router gateway modes (`["off","proxy","tun","router_mix"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_modes: Vec<String>,
+    /// Supports negotiated multi-hop `MHVF1` `ChainTcp`/`ChainUdp` commands.
+    #[serde(default)]
+    pub chain_mhvf: bool,
 }
 
 /// FR-67 P7 — why an enrollment will not act on a pushed `rc:agent.update`;
@@ -3263,6 +3312,60 @@ pub struct InviteWindow {
     pub access_until: String,
 }
 
+/// Counted bucket for a categorical device list facet (OS, country, zone, tag).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct FacetBucket {
+    #[serde(default)]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub count: u64,
+}
+
+/// Pre-pagination fleet counts across every device filter dimension.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeviceListFacets {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub online: u64,
+    #[serde(default)]
+    pub stale: u64,
+    #[serde(default)]
+    pub offline: u64,
+    #[serde(default)]
+    pub owned: u64,
+    #[serde(default)]
+    pub invited: u64,
+    #[serde(default)]
+    pub ephemeral: u64,
+    #[serde(default)]
+    pub vpn_nodes: u64,
+    #[serde(default)]
+    pub vpn_exits: u64,
+    #[serde(default)]
+    pub vpn_entries: u64,
+    #[serde(default)]
+    pub relay_nodes: u64,
+    #[serde(default)]
+    pub gpu_servers: u64,
+    #[serde(default)]
+    pub outdated: u64,
+    #[serde(default)]
+    pub with_overlay: u64,
+    #[serde(default)]
+    pub without_overlay: u64,
+    #[serde(default)]
+    pub os_counts: Vec<FacetBucket>,
+    #[serde(default)]
+    pub country_counts: Vec<FacetBucket>,
+    #[serde(default)]
+    pub zone_counts: Vec<FacetBucket>,
+    #[serde(default)]
+    pub tag_counts: Vec<FacetBucket>,
+}
+
 /// One device THIS device may see — itself, or a peer its netmap carries.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct VisibleDeviceRow {
@@ -3350,6 +3453,15 @@ pub struct VisibleDeviceRow {
     pub zone_source: Option<ZoneSource>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_route_vpn: bool,
+    /// Smart Mesh VPN role (`"entry"` | `"exit"` | `"both"`), omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_role: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_relay: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_server: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_outdated: bool,
 }
 
 /// The page `GET /api/agent/self/devices` answers with.
@@ -3385,6 +3497,9 @@ pub struct VisibleDevicesPage {
     /// servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_name: Option<String>,
+    /// Pre-pagination fleet facet counts across visible devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facets: Option<DeviceListFacets>,
 }
 
 #[cfg(test)]
@@ -3427,6 +3542,10 @@ mod visible_device_tests {
             effective_zone_name: None,
             zone_source: None,
             default_route_vpn: false,
+            vpn_role: None,
+            is_relay: false,
+            gpu_server: false,
+            is_outdated: false,
         }
     }
 
@@ -3535,6 +3654,7 @@ mod visible_device_tests {
             acl_mode: "enforce".into(),
             self_node_id: Some("76543210fedcba9876543210".into()),
             org_name: Some("Example Org".into()),
+            facets: None,
         };
         let text = serde_json::to_string(&page).unwrap();
         let back: VisibleDevicesPage = serde_json::from_str(&text).unwrap();
@@ -6814,6 +6934,14 @@ impl TemporaryMark {
     }
 }
 
+fn default_vpn_traffic_multiplier() -> f64 {
+    1.0
+}
+
+fn default_vpn_traffic_reset_day() -> u8 {
+    1
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct OverlayNode {
     #[serde(default)]
@@ -7037,6 +7165,31 @@ pub struct OverlayNode {
     /// was last advanced by a monotonic ack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_auth_at: Option<DateTime>,
+    /// Unified Smart Mesh VPN role (`none` | `exit` | `entry` | `both`).
+    #[serde(default)]
+    pub vpn_role: VpnNodeRole,
+    /// VPN region code (e.g. `"JP"`, `"US"`, `"SG"`, `"HK"`, `"DE"`, `"AU"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_region: Option<String>,
+    /// Human-readable VPN region label (e.g. `"🇯🇵 日本"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_region_label: Option<String>,
+    /// Public host or IP for external ingress to this Entry/Exit node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_public_host: Option<String>,
+    /// Overlay (`100.64.x.x`) `MHVF1` flow relay/exit port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_flow_port: Option<u16>,
+    /// Publicly shareable ingress endpoints advertised by this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vpn_endpoints: Vec<VpnIngressEndpointSpec>,
+    /// Server/node-private ingress secrets (Reality X25519 private key, SS2022 server PSK).
+    /// NEVER copied into `NetmapPeer` or user-facing `VpnTopology`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_node_secret_config: Option<VpnNodeSecretConfig>,
+    /// Xboard-style per-node traffic billing multiplier (default `1.0`, valid `0.0..=100.0`).
+    #[serde(default = "default_vpn_traffic_multiplier")]
+    pub vpn_traffic_multiplier: f64,
     pub status: AgentStatus,
     pub last_seen_at: DateTime,
     pub created_at: DateTime,
@@ -7191,8 +7344,546 @@ pub struct OverlayNetwork {
     /// zone-assignment mutation, ordering `RelayRegions` and netmap pushes.
     #[serde(default)]
     pub zone_revision: u64,
+    /// Per-tenant 32-byte VPN HMAC auth secret (base64 of 32 random bytes),
+    /// lazily generated & persisted atomically on first VPN credential mint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_auth_secret: Option<String>,
+    /// Monotonically increasing per-tenant VPN control-plane revision bumped
+    /// on grant, node role, and transit policy changes to order node auth tables.
+    #[serde(default)]
+    pub vpn_revision: u64,
     pub created_at: DateTime,
     pub updated_at: DateTime,
+}
+
+/// Unified Smart Mesh VPN role for an [`OverlayNode`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnNodeRole {
+    #[default]
+    None,
+    Exit,
+    Entry,
+    Both,
+}
+
+impl VpnNodeRole {
+    pub fn is_exit(self) -> bool {
+        matches!(self, Self::Exit | Self::Both)
+    }
+
+    pub fn is_entry(self) -> bool {
+        matches!(self, Self::Entry | Self::Both)
+    }
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Public ingress endpoint specification exposed in `VpnTopology`.
+///
+/// Server-side private key material MUST NEVER appear here — it belongs
+/// strictly inside [`VpnNodeSecretConfig`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnIngressEndpointSpec {
+    /// `"wireguard"` | `"vless_reality"` | `"hysteria2"` | `"ss2022"`.
+    pub protocol: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs: Option<String>,
+    /// Shared obfuscation password (e.g. Hysteria2 Salamander UDP obfuscation key).
+    /// Unlike `reality_private_key` / `ss2022_server_psk`, clients must receive this
+    /// transport obfuscation parameter in `VpnTopology` to talk to the endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<String>,
+}
+
+/// Node-private ingress secrets stored ONLY on `OverlayNode::vpn_node_secret_config`
+/// and delivered solely to the owning Entry/Exit node inside `VpnNodeAuthTable`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct VpnNodeSecretConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss2022_server_psk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hysteria2_obfs_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_protocols: Vec<String>,
+}
+
+/// Admin transit routing policy mode.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnTransitMode {
+    #[default]
+    Auto,
+    PinChain,
+    DirectOnly,
+}
+
+/// Router gateway operating mode.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnGatewayMode {
+    #[default]
+    Off,
+    Proxy,
+    Tun,
+    RouterMix,
+}
+
+/// Client/router rule engine mode.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnRouteMode {
+    #[default]
+    Rule,
+    Global,
+    Direct,
+}
+
+/// Router LAN failure posture when VPN tunnel/exit is unavailable.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnLanFailPolicy {
+    #[default]
+    AvailabilityFirst,
+    StrictVpn,
+}
+
+/// Router gateway desired-vs-applied convergence state.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnGatewayApplyState {
+    #[default]
+    Pending,
+    Applied,
+    Failed,
+}
+
+/// Visible Exit or Entry node entry inside [`VpnTopologyPayload`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct VpnTopologyNode {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub name: String,
+    pub overlay_ip: String,
+    pub role: VpnNodeRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<VpnIngressEndpointSpec>,
+    pub online: bool,
+    #[serde(default)]
+    pub supports_udp: bool,
+    #[serde(default)]
+    pub supports_ipv6: bool,
+    /// Traffic billing multiplier for this node (e.g. `3.0` for IPLC, `1.0` standard, `0.5` budget).
+    #[serde(default = "default_vpn_traffic_multiplier")]
+    pub traffic_multiplier: f64,
+}
+
+/// Region aggregation bucket inside [`VpnTopologyPayload`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnRegionGroup {
+    pub region: String,
+    pub label: String,
+    pub exit_node_ids: Vec<String>,
+    pub online_count: usize,
+}
+
+fn default_vpn_fallback_to_auto() -> bool {
+    true
+}
+
+/// Named explicit multi-hop transit chain delivered inside [`VpnTransitPolicyWire`].
+/// `hop_node_ids` holds `1..=4` ordered intermediate Entry/Both nodes (including hop 0,
+/// excluding the final Exit node).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnTransitChainWire {
+    pub name: String,
+    #[serde(default)]
+    pub hop_node_ids: Vec<String>,
+    #[serde(default)]
+    pub client_regions: Vec<String>,
+    #[serde(default)]
+    pub priority: u32,
+}
+
+/// Effective transit policy delivered inside [`VpnTopologyPayload`].
+/// `pinned_entry_node_ids` and `transit_chains` are ALREADY intersected with the user's
+/// allowed entries (an explicit chain with any unauthorized intermediate hop is omitted
+/// whole rather than silently shortened).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnTransitPolicyWire {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_exit_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_user_id: Option<String>,
+    pub mode: VpnTransitMode,
+    #[serde(default)]
+    pub pinned_entry_node_ids: Vec<String>,
+    #[serde(default)]
+    pub protocol_order: Vec<String>,
+    #[serde(default)]
+    pub forbid_direct_udp: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transit_chains: Vec<VpnTransitChainWire>,
+    #[serde(default = "default_vpn_fallback_to_auto")]
+    pub fallback_to_auto: bool,
+    pub revision: u64,
+}
+
+/// Summary of a router gateway manageable by the requesting user.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnManageableGatewaySummary {
+    pub agent_id: String,
+    pub name: String,
+    pub online: bool,
+    pub enabled: bool,
+    pub gateway_mode: VpnGatewayMode,
+    pub desired_rev: u64,
+    pub applied_rev: u64,
+    pub apply_state: VpnGatewayApplyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_modes: Vec<String>,
+}
+
+/// Wire representation of a user's Smart Mesh VPN routing template profile.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnUserProfileWire {
+    #[serde(default)]
+    pub route_mode: VpnRouteMode,
+    #[serde(default)]
+    pub template_preset: String,
+    #[serde(default)]
+    pub group_selections: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    #[serde(default)]
+    pub adblock_enabled: bool,
+    #[serde(default)]
+    pub cn_bypass: bool,
+    #[serde(default)]
+    pub ipv6_policy: String,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Read-only per-account Xboard quota, speed limit, device count, and billing
+/// cycle summary exposed inside [`VpnTopologyPayload`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct VpnAccountUsageSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_limit_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_quota_bytes: Option<u64>,
+    #[serde(default)]
+    pub traffic_used_bytes: u64,
+    #[serde(default = "default_vpn_traffic_reset_day")]
+    pub traffic_reset_day: u8,
+    #[serde(default)]
+    pub next_reset_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_limit: Option<u32>,
+    #[serde(default)]
+    pub active_devices: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_flows: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub suspended: bool,
+    #[serde(default)]
+    pub quota_exceeded: bool,
+}
+
+/// Per-account traffic & active device delta reported periodically (~30 s) by
+/// Entry/Exit nodes via `ClientMsg::VpnUsageReport` (`"rc:vpn.usage_report"`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct VpnUserUsageDelta {
+    pub user_id: String,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_client_ips: Vec<String>,
+    #[serde(default)]
+    pub active_flows: u32,
+}
+
+/// Strictly RBAC-filtered Smart Mesh VPN topology pushed via `rc:vpn.topology`
+/// and returned by `GET /api/tenant/{tid}/vpn/topology` & `GET /api/agent/self/vpn/topology`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct VpnTopologyPayload {
+    pub tenant_id: String,
+    pub user_id: String,
+    pub is_admin: bool,
+    pub allow_direct_exit: bool,
+    #[serde(default)]
+    pub exits: Vec<VpnTopologyNode>,
+    #[serde(default)]
+    pub entries: Vec<VpnTopologyNode>,
+    #[serde(default)]
+    pub regions: Vec<VpnRegionGroup>,
+    #[serde(default)]
+    pub transit_policies: Vec<VpnTransitPolicyWire>,
+    #[serde(default)]
+    pub user_vpn_token: String,
+    #[serde(default)]
+    pub credential_rev: u64,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<VpnUserProfileWire>,
+    #[serde(default)]
+    pub manageable_gateways: Vec<VpnManageableGatewaySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<VpnAccountUsageSummary>,
+    /// Normalized uppercase ISO-3166-1 alpha-2 country/region code of the requesting
+    /// client device/node (e.g. `"CN"`, `"JP"`, `"US"`), used for zone-aware smart
+    /// multi-hop path selection (`CN` <-> overseas prefers a same-zone Entry relay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_region_code: Option<String>,
+}
+
+/// One authorized account entry pushed inside [`VpnNodeAuthTablePayload`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnNodeAuthEntry {
+    pub user_id: String,
+    /// Lowercase hex SHA-256 of the active per-account HMAC-SHA256 token (today's UTC epoch_day).
+    pub token_sha256: String,
+    /// Lowercase hex SHA-256 of yesterday's UTC epoch_day token at the SAME `credential_rev`
+    /// (48h overlap across UTC midnight; immediately invalidated when `credential_rev` increments).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_token_sha256: Option<String>,
+    /// Allowed destination Exit node IDs for this account.
+    #[serde(default)]
+    pub allowed_exit_ids: Vec<String>,
+    /// Overlay IPv4 addresses (`100.64.x.x`) corresponding to `allowed_exit_ids`.
+    #[serde(default)]
+    pub allowed_exit_ips: Vec<String>,
+    /// Overlay `ip:port` `MHVF1` dial addresses corresponding to `allowed_exit_ids`
+    /// (default port `18443` when an Exit node hasn't customized `vpn_flow_port`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_exit_addrs: Vec<String>,
+    /// Whether this account is permitted to dial Exit nodes directly without an Entry relay.
+    #[serde(default)]
+    pub allow_direct_exit: bool,
+    /// Deterministically derived 16-byte VLESS-Reality UUID (32-char lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vless_uuid_hex: Option<String>,
+    /// Deterministically derived Hysteria2 auth token string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hy2_auth_token: Option<String>,
+    /// Deterministically derived 32-byte Shadowsocks-2022 user PSK (`uPSK`, 64-char
+    /// lowercase hex), populated on BOTH Entry and Exit nodes so SIP022 multi-user
+    /// EIH works identically on Exit-only, Entry-only, and Both nodes without ever
+    /// exposing raw `relay_token_hex` to Exit-only nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss2022_user_psk_hex: Option<String>,
+    /// Overlay IP addresses of Entry/Both nodes granted to this account so Exit
+    /// nodes can cryptographically distinguish authorized Entry-relayed `MHVF1`
+    /// transit connections from direct client connections when `allow_direct_exit == false`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_entry_ips: Vec<String>,
+    /// 32-byte per-account token (64-char hex) populated ONLY on Entry/Both nodes
+    /// so non-MHVF1 ingress flows (VLESS/Hysteria2/SS2022) can authenticate
+    /// Entry -> Exit `MHVF1` relay forwarding. Always `None` on Exit-only nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token_hex: Option<String>,
+    pub credential_rev: u64,
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub is_admin: bool,
+    /// Xboard per-account speed limit in Mbps (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_limit_mbps: Option<u32>,
+    /// Remaining local traffic quota in raw bytes on this node (already divided by
+    /// node traffic multiplier; `None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_quota_bytes: Option<u64>,
+    /// Max simultaneous active client source IPs (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_limit: Option<u32>,
+    /// Max concurrent TCP/UDP flows (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_flows: Option<u32>,
+    /// Admin ban/suspend flag.
+    #[serde(default)]
+    pub suspended: bool,
+    /// Server-authoritative monthly quota exceeded flag.
+    #[serde(default)]
+    pub quota_exceeded: bool,
+    /// Account VPN subscription/access expiry in Unix epoch ms (`None` = permanent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_expires_at_ms: Option<i64>,
+}
+
+/// Deterministically compute the immutable 32-char lowercase hex `route_id` for a
+/// compiled multi-hop transit chain `(tenant_id, policy_rev, hop_node_ids, exit_node_id)`.
+///
+/// Must stay byte-for-byte identical to `meshharbor_vpn_core::topology::compute_transit_route_id`.
+pub fn compute_vpn_transit_route_id(
+    tenant_id: &str,
+    policy_rev: u64,
+    hop_node_ids: &[String],
+    exit_node_id: &str,
+) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"mh-transit-route-v1\0");
+    ctx.update(tenant_id.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(&policy_rev.to_be_bytes());
+    ctx.update(b"\0");
+    ctx.update(exit_node_id.as_bytes());
+    for hop in hop_node_ids {
+        ctx.update(b"\0");
+        ctx.update(hop.as_bytes());
+    }
+    let digest = ctx.finish();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &digest.as_ref()[..16] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// One server-compiled multi-hop transit route row pushed to a participating hop or
+/// final Exit node inside [`VpnNodeAuthTablePayload`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnCompiledTransitRoute {
+    /// Immutable deterministic identifier of `(tenant_id, policy_rev, chain_hops, exit_node_id)`.
+    pub route_id: String,
+    pub policy_rev: u64,
+    pub exit_node_id: String,
+    pub hop_index: u8,
+    pub hop_node_id: String,
+    /// `None` on hop 0 (entry accepting authenticated clients); `Some(prev_hop.overlay_ip)`
+    /// on hops `1..N` and the final Exit node (verified fail-closed against peer overlay IP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_prev_overlay_ip: Option<String>,
+    /// Next intermediate hop node ID or final `exit_node_id` (empty on final Exit).
+    #[serde(default)]
+    pub next_node_id: String,
+    /// Overlay `ip:flow_port` address for the next hop / Exit (`None` on final Exit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_overlay_addr: Option<String>,
+    #[serde(default)]
+    pub is_final_exit: bool,
+}
+
+/// Authoritative credential & exit-allowlist table pushed to an Entry/Exit node
+/// over its authenticated agent WS (`rc:vpn.node_auth`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnNodeAuthTablePayload {
+    pub tenant_id: String,
+    pub node_id: String,
+    pub role: VpnNodeRole,
+    pub revision: u64,
+    pub generated_at_ms: u64,
+    #[serde(default)]
+    pub entries: Vec<VpnNodeAuthEntry>,
+    /// Node-private ingress secrets delivered ONLY to this owning Entry/Exit node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_secret_config: Option<VpnNodeSecretConfig>,
+    /// Server-compiled multi-hop transit routes authorized for this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transit_routes: Vec<VpnCompiledTransitRoute>,
+}
+
+/// Active data-plane path status reported by a gateway/client agent.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnActivePathInfo {
+    pub group: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hop_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_name: Option<String>,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    pub healthy: bool,
+}
+
+/// Declarative desired configuration pushed to a remote router gateway (`rc:vpn.gateway_config`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct VpnGatewayConfigPayload {
+    pub tenant_id: String,
+    pub agent_id: String,
+    pub desired_rev: u64,
+    pub enabled: bool,
+    pub gateway_mode: VpnGatewayMode,
+    pub route_mode: VpnRouteMode,
+    pub template_preset: String,
+    #[serde(default)]
+    pub group_selections: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    pub lan_fail_policy: VpnLanFailPolicy,
+    pub cn_bypass: bool,
+    pub ipv6_redir: bool,
+    pub adblock_enabled: bool,
+    pub dns_port: u16,
+    pub allow_lan_proxy: bool,
+    pub entitlement_user_id: String,
+    /// Topology & credentials resolved strictly under `entitlement_user_id`.
+    pub topology: VpnTopologyPayload,
+}
+
+/// One latency probe sample returned in [`VpnGatewayProbeAnswer`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnGatewayProbeItem {
+    pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Correlated probe RPC result delivered via `rc:vpn.gateway_probe_result`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnGatewayProbeAnswer {
+    pub request_id: String,
+    #[serde(default)]
+    pub results: Vec<VpnGatewayProbeItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub const MAX_NETWORK_ZONES: usize = 32;
@@ -11550,5 +12241,23 @@ mod fr130_session_ended_tests {
                 assert_eq!(limit, None);
             }
         }
+    }
+
+    #[test]
+    fn os_kind_mobile_variants_round_trip_snake_case() {
+        for (os, wire) in [
+            (OsKind::Linux, r#""linux""#),
+            (OsKind::Macos, r#""macos""#),
+            (OsKind::Windows, r#""windows""#),
+            (OsKind::Android, r#""android""#),
+            (OsKind::Ios, r#""ios""#),
+        ] {
+            let encoded = serde_json::to_string(&os).unwrap();
+            assert_eq!(encoded, wire);
+            let decoded: OsKind = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, os);
+        }
+        assert_eq!(ExecPolicy::default_shell_for(OsKind::Android), "bash");
+        assert_eq!(ExecPolicy::default_shell_for(OsKind::Ios), "bash");
     }
 }

@@ -36,11 +36,10 @@ enum HelloOutcome {
     Disconnected,
 }
 
-async fn send_hello_once(version: &str, pid: u32) -> HelloOutcome {
-    let exchange = async {
-        let mut client = meshharbor_localapi::connect().await?;
-        client.companion_hello(version, Some(pid)).await
-    };
+async fn send_hello_once(version: &'static str, pid: u32) -> HelloOutcome {
+    let exchange = crate::localapi_pool::with_client(|client| {
+        Box::pin(async move { client.companion_hello(version, Some(pid)).await })
+    });
     match tokio::time::timeout(RPC_TIMEOUT, exchange).await {
         Ok(Ok(_)) => HelloOutcome::Sent,
         Ok(Err(e)) => {

@@ -13,6 +13,7 @@ use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
 
 pub struct AgentDao {
     pub base: BaseDao<Agent>,
+    db: Database,
 }
 
 /// FR-92 P7 — the slice of the agent row a heartbeat read BEFORE it wrote
@@ -72,6 +73,7 @@ impl AgentDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, Agent::COLLECTION),
+            db: db.clone(),
         }
     }
 
@@ -333,12 +335,21 @@ impl AgentDao {
         tenant_id: ObjectId,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<Agent>> {
+        self.list_for_tenant_filtered(tenant_id, None, params).await
+    }
+
+    pub async fn list_for_tenant_filtered(
+        &self,
+        tenant_id: ObjectId,
+        owner_user_id: Option<ObjectId>,
+        params: &PaginationParams,
+    ) -> DaoResult<PaginatedResult<Agent>> {
+        let mut filter = doc! { "tenant_id": tenant_id, "deleted_at": null };
+        if let Some(owner) = owner_user_id {
+            filter.insert("owner_user_id", owner);
+        }
         self.base
-            .find_paginated(
-                doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
-                params,
-            )
+            .find_paginated(filter, Some(doc! { "created_at": -1 }), params)
             .await
     }
 
@@ -349,6 +360,78 @@ impl AgentDao {
     pub async fn list_all_active_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<Vec<Agent>> {
         self.base
             .find_many(doc! { "tenant_id": tenant_id, "deleted_at": null }, None)
+            .await
+    }
+
+    /// IDs of every active (non-deleted, non-archived) tenant.
+    pub async fn active_tenant_ids(&self) -> DaoResult<Vec<ObjectId>> {
+        use futures::TryStreamExt;
+        use meshharbor_db::models::Tenant;
+        let tenants_coll = self.db.collection::<Document>(Tenant::COLLECTION);
+        let mut cursor = tenants_coll
+            .find(doc! {
+                "deleted_at": null,
+                "is_archived": { "$ne": true },
+            })
+            .projection(doc! { "_id": 1 })
+            .await?;
+        let mut out = Vec::new();
+        while let Some(d) = cursor.try_next().await? {
+            if let Ok(id) = d.get_object_id("_id") {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every active (`deleted_at: null`) device across `tenant_ids`, newest first.
+    pub async fn list_all_active_for_tenants(
+        &self,
+        tenant_ids: &[ObjectId],
+    ) -> DaoResult<Vec<Agent>> {
+        if tenant_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.base
+            .find_many(
+                doc! { "tenant_id": { "$in": tenant_ids }, "deleted_at": null },
+                Some(doc! { "created_at": -1 }),
+            )
+            .await
+    }
+
+    /// Every active (`deleted_at: null`) device across all active (non-deleted,
+    /// non-archived) tenants, newest first. Used by platform-admin cross-account
+    /// fleet visibility.
+    pub async fn list_all_active(&self) -> DaoResult<Vec<Agent>> {
+        let active_tids = self.active_tenant_ids().await?;
+        self.list_all_active_for_tenants(&active_tids).await
+    }
+
+    /// Paginated active (`deleted_at: null`) devices across all active
+    /// (non-deleted, non-archived) tenants, optionally narrowed to one owner.
+    pub async fn list_all_active_paginated(
+        &self,
+        owner_user_id: Option<ObjectId>,
+        params: &PaginationParams,
+    ) -> DaoResult<PaginatedResult<Agent>> {
+        let active_tids = self.active_tenant_ids().await?;
+        if active_tids.is_empty() {
+            let per_page = params.clamped_per_page().max(1);
+            return Ok(PaginatedResult {
+                items: Vec::new(),
+                total: 0,
+                page: params.page.max(1),
+                per_page,
+                total_pages: 1,
+            });
+        }
+        let mut filter = doc! { "tenant_id": { "$in": active_tids }, "deleted_at": null };
+        if let Some(owner) = owner_user_id {
+            filter.insert("owner_user_id", owner);
+        }
+        self.base
+            .find_paginated(filter, Some(doc! { "created_at": -1 }), params)
             .await
     }
 

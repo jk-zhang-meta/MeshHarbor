@@ -10,7 +10,10 @@ BASE=/data/meshharbor
 RUN=/tmp/meshharbor
 
 start_daemon() {
-	[ -e "$BASE/disabled" ] && return 0
+	if [ -e "$BASE/disabled" ]; then
+		[ -x "$RUN/gateway-cleanup.sh" ] && "$RUN/gateway-cleanup.sh"
+		return 0
+	fi
 	mkdir "$RUN.lock" 2>/dev/null || return 0
 	trap 'rmdir "$RUN.lock" 2>/dev/null' EXIT INT TERM
 	umask 077
@@ -18,6 +21,7 @@ start_daemon() {
 	if [ ! -x "$RUN/meshharbord" ]; then
 		if ! (cd "$BASE" && sha256sum -c program.sha256 >/dev/null 2>&1); then
 			logger -t meshharbor 'the stored program is damaged; not starting it'
+			[ -x "$RUN/gateway-cleanup.sh" ] && "$RUN/gateway-cleanup.sh"
 			return 1
 		fi
 		unxz -c "$BASE/meshharbord.xz" >"$RUN/meshharbord.new" &&
@@ -33,8 +37,17 @@ start_daemon() {
 	mkdir -p "$RUN/overlay"
 	cp "$BASE/meshharbord.init" /etc/init.d/meshharbord
 	chmod 755 /etc/init.d/meshharbord
-	[ -s "$BASE/config.toml" ] || return 0
-	pidof meshharbord >/dev/null || /etc/init.d/meshharbord start
+	if [ ! -s "$BASE/config.toml" ]; then
+		[ -x "$RUN/gateway-cleanup.sh" ] && "$RUN/gateway-cleanup.sh"
+		return 0
+	fi
+	# fw3 reload flushes PREROUTING jumps while meshharbord is already running:
+	# re-apply Smart VPN Mix chains idempotently instead of skipping.
+	if pidof meshharbord >/dev/null; then
+		[ -x "$RUN/gateway-reconcile.sh" ] && "$RUN/gateway-reconcile.sh"
+	else
+		/etc/init.d/meshharbord start
+	fi
 }
 
 start_daemon >/dev/null 2>&1 &

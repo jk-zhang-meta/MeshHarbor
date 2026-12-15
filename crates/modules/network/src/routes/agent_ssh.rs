@@ -195,20 +195,21 @@ pub struct Caller {
 // Authorization
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Evaluate gates 1-3. `Ok(())` means a grant may be minted.
+/// Pure policy check for Gates 1–3 of [`authorize`].
 ///
-/// Split out from [`dispatch`] so the whole decision is testable on its own
-/// and so no path can skip a gate by taking a different route into the mint.
-///
-/// Takes the TARGET's [`SshGates`] — the authorize-time half of its policy,
-/// produced by [`SshPolicy::split`] — rather than the policy itself, so this
-/// function cannot quietly ignore a policy field: the split routes every
-/// field, and the exhaustive destructure below has to bind every gate.
-pub async fn authorize(
-    state: &NetworkState,
-    tenant_id: ObjectId,
+/// Platform admins bypass Gate 2 (`SSH_DEVICE`) and Gate 3 caller allowlists
+/// (`allowed_user_ids` / `allowed_role_ids`) on active (non-deleted,
+/// non-archived) tenants while still honoring org/device enable switches and
+/// host OS/agent capability checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_policy_gates(
+    tenant_active: bool,
+    remote_ssh_enabled: bool,
+    is_platform_admin: bool,
+    member_perms: u64,
     gates: &SshGates,
-    caller: &Caller,
+    caller_user_id: ObjectId,
+    role_ids: &[ObjectId],
 ) -> Result<(), SshDenyReason> {
     // EXHAUSTIVE — a gate added to `SshGates` must be bound (and, under
     // `-D warnings`, used) here before this compiles again.
@@ -220,39 +221,66 @@ pub async fn authorize(
     } = gates;
     // Two fields are consulted elsewhere, in writing: the TARGET's
     // `can_originate` is not an inbound gate (it is read off the ORIGIN
-    // device's row below), and the user allowlist is consulted through
+    // device's row in `authorize`), and the allowlists are consulted through
     // `allows_caller`. Consumed here so the destructure stays exhaustive and
     // a NEW gate cannot borrow this line as precedent for being skipped.
-    let _ = (can_originate, allowed_user_ids);
+    let _ = (can_originate, allowed_user_ids, allowed_role_ids);
 
-    // Gate 1 — the org kill-switch. First because it is the cheapest check and
-    // the most likely reason a whole fleet says no.
+    if !tenant_active || !remote_ssh_enabled {
+        return Err(SshDenyReason::OrgDisabled);
+    }
+    if !is_platform_admin && !permissions::has(member_perms, permissions::SSH_DEVICE) {
+        return Err(SshDenyReason::NoPermission);
+    }
+    if *mode != SshMode::On {
+        return Err(SshDenyReason::DeviceDisabled);
+    }
+    if !is_platform_admin && !gates.allows_caller(&caller_user_id, role_ids) {
+        return Err(SshDenyReason::CallerNotAllowed);
+    }
+    Ok(())
+}
+
+/// Evaluate gates 1-3. `Ok(())` means a grant may be minted.
+///
+/// Split out from [`dispatch`] so the whole decision is testable on its own
+/// and so no path can skip a gate by taking a different route into the mint.
+///
+/// Takes the TARGET's [`SshGates`] — the authorize-time half of its policy,
+/// produced by [`SshPolicy::split`] — rather than the policy itself, so this
+/// function cannot quietly ignore a policy field: the split routes every
+/// field, and the exhaustive destructure in [`authorize_policy_gates`] has to
+/// bind every gate.
+pub async fn authorize(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    gates: &SshGates,
+    caller: &Caller,
+) -> Result<(), SshDenyReason> {
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
+
+    // Gate 1 — active tenant + org kill-switch. First because it is the
+    // cheapest check and the most likely reason a whole fleet says no.
     let tenant = match state.tenants.base.find_by_id(tenant_id).await {
         Ok(t) => t,
         Err(_) => return Err(SshDenyReason::OrgDisabled),
     };
-    if !tenant.settings.remote_ssh_enabled {
-        return Err(SshDenyReason::OrgDisabled);
-    }
+    let tenant_active = tenant.deleted_at.is_none() && !tenant.is_archived;
 
-    // Gate 2 — the caller's role.
-    let perms = state
-        .tenants
-        .get_member_permissions(tenant_id, caller.user_id)
-        .await
-        .unwrap_or(0);
-    if !permissions::has(perms, permissions::SSH_DEVICE) {
-        return Err(SshDenyReason::NoPermission);
-    }
+    // Gate 2 — the caller's role (platform admins hold effective ADMINISTRATOR).
+    let perms = if is_padmin {
+        permissions::ADMINISTRATOR
+    } else {
+        state
+            .tenants
+            .get_member_permissions(tenant_id, caller.user_id)
+            .await
+            .unwrap_or(0)
+    };
 
-    // Gate 3 — the target device's own policy.
-    if *mode != SshMode::On {
-        return Err(SshDenyReason::DeviceDisabled);
-    }
-    // Role ids are only fetched when the policy actually restricts by role —
-    // an extra query on every SSH request would be paid by the common case to
-    // serve the rare one.
-    let role_ids = if allowed_role_ids.is_empty() {
+    // Gate 3 — the target device's own policy. Role ids are only fetched when
+    // the policy restricts by role and the caller is not a platform admin.
+    let role_ids = if is_padmin || gates.allowed_role_ids.is_empty() {
         Vec::new()
     } else {
         state
@@ -261,9 +289,15 @@ pub async fn authorize(
             .await
             .unwrap_or_default()
     };
-    if !gates.allows_caller(&caller.user_id, &role_ids) {
-        return Err(SshDenyReason::CallerNotAllowed);
-    }
+    authorize_policy_gates(
+        tenant_active,
+        tenant.settings.remote_ssh_enabled,
+        is_padmin,
+        perms,
+        gates,
+        caller.user_id,
+        &role_ids,
+    )?;
 
     // The device-originated leg only: the ORIGINATING device must be blessed.
     // Without this, compromising any enrolled laptop would inherit its owner's
@@ -1140,9 +1174,8 @@ async fn member_tenant(
     auth: &AuthUser,
 ) -> Result<ObjectId, ApiError> {
     let tid = tenant_of(tenant_id).await?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     Ok(tid)
 }
 
@@ -2502,5 +2535,60 @@ mod service_route_tests {
             serde_json::from_str(r#"{"public_key":"ssh-ed25519 AAAA","account":"alice"}"#)
                 .unwrap();
         assert_eq!(with_acct.account.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn platform_admin_bypasses_ssh_permission_and_allowlists_on_active_tenant() {
+        let allowed_user = ObjectId::new();
+        let allowed_role = ObjectId::new();
+        let admin_id = ObjectId::new();
+        let regular_id = ObjectId::new();
+        let gates = SshGates {
+            mode: SshMode::On,
+            can_originate: false,
+            allowed_user_ids: vec![allowed_user],
+            allowed_role_ids: vec![allowed_role],
+        };
+
+        // Platform admin bypasses SSH_DEVICE & allowed_user_ids/allowed_role_ids on active tenant.
+        assert_eq!(
+            authorize_policy_gates(true, true, true, 0, &gates, admin_id, &[]),
+            Ok(())
+        );
+        // Archived/deleted tenant or disabled org/device switch still denies.
+        assert_eq!(
+            authorize_policy_gates(false, true, true, 0, &gates, admin_id, &[]),
+            Err(SshDenyReason::OrgDisabled)
+        );
+        assert_eq!(
+            authorize_policy_gates(true, false, true, 0, &gates, admin_id, &[]),
+            Err(SshDenyReason::OrgDisabled)
+        );
+        let disabled = SshGates {
+            mode: SshMode::Off,
+            ..gates.clone()
+        };
+        assert_eq!(
+            authorize_policy_gates(true, true, true, 0, &disabled, admin_id, &[]),
+            Err(SshDenyReason::DeviceDisabled)
+        );
+
+        // Regular caller without SSH_DEVICE or outside allowlists is rejected.
+        assert_eq!(
+            authorize_policy_gates(true, true, false, 0, &gates, regular_id, &[]),
+            Err(SshDenyReason::NoPermission)
+        );
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                true,
+                false,
+                permissions::SSH_DEVICE,
+                &gates,
+                regular_id,
+                &[]
+            ),
+            Err(SshDenyReason::CallerNotAllowed)
+        );
     }
 }

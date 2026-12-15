@@ -612,6 +612,121 @@ impl OverlayJoinRefusal {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// Meeting-style live screen annotation (`rc:annotate` over `"control"` DC)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Wire tag carried in `"t"` on the `"control"` DataChannel.
+pub const ANNOTATE_WIRE_TAG: &str = "rc:annotate";
+/// Maximum normalized `[x, y]` points accepted in a single annotation message.
+pub const ANNOTATE_MAX_POINTS: usize = 64;
+/// Minimum auto-fade TTL in milliseconds.
+pub const ANNOTATE_MIN_TTL_MS: u32 = 500;
+/// Maximum auto-fade TTL in milliseconds.
+pub const ANNOTATE_MAX_TTL_MS: u32 = 8_000;
+/// Default auto-fade TTL when omitted by the sender.
+pub const ANNOTATE_DEFAULT_TTL_MS: u32 = 4_000;
+/// Default annotation stroke/dot color when omitted by the sender.
+pub const ANNOTATE_DEFAULT_COLOR: &str = "#FF3B30";
+
+fn default_annotation_color() -> String {
+    ANNOTATE_DEFAULT_COLOR.to_string()
+}
+
+fn default_annotation_ttl_ms() -> u32 {
+    ANNOTATE_DEFAULT_TTL_MS
+}
+
+/// Kind of ephemeral meeting annotation drawn on the controlled host's screen.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationKind {
+    Laser,
+    Stroke,
+    Circle,
+    Clear,
+}
+
+/// Bounded meeting-style screen annotation sent over the `"control"` DataChannel
+/// in any `VIEW` session (isolated from `Permissions::INPUT`).
+///
+/// Wire JSON shape:
+/// ```json
+/// {
+///   "t": "rc:annotate",
+///   "kind": "laser" | "stroke" | "circle" | "clear",
+///   "color": "#FF3B30",
+///   "points": [[0.5, 0.5]],
+///   "ttl_ms": 4000
+/// }
+/// ```
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AnnotationMsg {
+    pub kind: AnnotationKind,
+    #[serde(default = "default_annotation_color")]
+    pub color: String,
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+    #[serde(default = "default_annotation_ttl_ms")]
+    pub ttl_ms: u32,
+}
+
+impl AnnotationMsg {
+    /// Validate payload bounds (point count, finite normalized `0.0..=1.0`
+    /// coordinates, `#RRGGBB` / `#RRGGBBAA` hex color) and clamp `ttl_ms` to
+    /// [`ANNOTATE_MIN_TTL_MS`]..=[`ANNOTATE_MAX_TTL_MS`].
+    pub fn validate_and_normalize(mut self) -> Result<Self, &'static str> {
+        if self.points.len() > ANNOTATE_MAX_POINTS {
+            return Err("too many annotation points (max 64)");
+        }
+        if !is_valid_hex_color(&self.color) {
+            return Err("invalid hex color (expected #RRGGBB or #RRGGBBAA)");
+        }
+        for &[x, y] in &self.points {
+            if !x.is_finite()
+                || !y.is_finite()
+                || !(0.0..=1.0).contains(&x)
+                || !(0.0..=1.0).contains(&y)
+            {
+                return Err("annotation coordinates must be finite and within 0.0..=1.0");
+            }
+        }
+        match self.kind {
+            AnnotationKind::Clear => {
+                self.points.clear();
+            }
+            AnnotationKind::Laser | AnnotationKind::Stroke | AnnotationKind::Circle => {
+                if self.points.is_empty() {
+                    return Err("annotation requires at least one point");
+                }
+            }
+        }
+        self.ttl_ms = self.ttl_ms.clamp(ANNOTATE_MIN_TTL_MS, ANNOTATE_MAX_TTL_MS);
+        Ok(self)
+    }
+
+    /// Parse validated `#RRGGBB` / `#RRGGBBAA` into `(r, g, b)`.
+    /// Falls back to `#FF3B30` if called on an unvalidated string.
+    pub fn parse_rgb(&self) -> (u8, u8, u8) {
+        if !is_valid_hex_color(&self.color) {
+            return (0xFF, 0x3B, 0x30);
+        }
+        let hex = &self.color[1..7];
+        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0xFF);
+        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0x3B);
+        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0x30);
+        (r, g, b)
+    }
+}
+
+/// True iff `s` is `#RRGGBB` or `#RRGGBBAA` with ASCII hex digits.
+pub fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() == 7 || bytes.len() == 9)
+        && bytes[0] == b'#'
+        && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Inbound from clients (agent or controller browser)
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -2431,6 +2546,51 @@ pub enum ClientMsg {
         #[serde(flatten)]
         report: Box<crate::gpu::GpuReport>,
     },
+
+    /// Unified Smart Mesh VPN — agent reports router gateway applied state,
+    /// active paths, live VPN capabilities, and/or self-reported Entry/Exit
+    /// public ingress endpoints.
+    #[serde(rename = "rc:vpn.gateway_status")]
+    VpnGatewayStatus {
+        #[serde(default)]
+        applied_rev: u64,
+        #[serde(default)]
+        apply_state: crate::models::VpnGatewayApplyState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apply_error: Option<String>,
+        #[serde(default)]
+        active_paths: Vec<crate::models::VpnActivePathInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_caps: Option<crate::models::VpnCaps>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        vpn_endpoints: Vec<crate::models::VpnIngressEndpointSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vpn_flow_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vpn_public_host: Option<String>,
+    },
+
+    /// Unified Smart Mesh VPN — correlated latency probe reply to a server
+    /// `rc:vpn.gateway_probe` RPC.
+    #[serde(rename = "rc:vpn.gateway_probe_result")]
+    VpnGatewayProbeResult {
+        request_id: String,
+        #[serde(default)]
+        results: Vec<crate::models::VpnGatewayProbeItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+
+    /// Unified Smart Mesh VPN — periodic (~30 s) per-account traffic & active device
+    /// usage accounting report sent by Entry/Exit nodes.
+    #[serde(rename = "rc:vpn.usage_report")]
+    VpnUsageReport {
+        node_id: String,
+        #[serde(default)]
+        period_ms: u64,
+        #[serde(default)]
+        records: Vec<crate::models::VpnUserUsageDelta>,
+    },
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2577,6 +2737,9 @@ impl ClientMsg {
             ClientMsg::ExtauthSession { .. } => "rc:extauth.session",
             ClientMsg::AgentGpuInventory { .. } => "rc:agent.gpu_inventory",
             ClientMsg::AgentGpuReport { .. } => "rc:agent.gpu_report",
+            ClientMsg::VpnGatewayStatus { .. } => "rc:vpn.gateway_status",
+            ClientMsg::VpnGatewayProbeResult { .. } => "rc:vpn.gateway_probe_result",
+            ClientMsg::VpnUsageReport { .. } => "rc:vpn.usage_report",
         }
     }
 
@@ -2675,7 +2838,10 @@ impl ClientMsg {
             | ClientMsg::OverlayPathTrialReturnAbort { .. }
 
             | ClientMsg::OverlayWarmRelayRequest { .. }
-            | ClientMsg::OverlayNetmapAck { .. } => Owner::Network,
+            | ClientMsg::OverlayNetmapAck { .. }
+            | ClientMsg::VpnGatewayStatus { .. }
+            | ClientMsg::VpnGatewayProbeResult { .. }
+            | ClientMsg::VpnUsageReport { .. } => Owner::Network,
         }
     }
 }
@@ -2698,6 +2864,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:agent.net_inventory", Owner::Network),
     ("rc:forward.status", Owner::Network),
     ("rc:session.stats", Owner::Remote),
+    ("rc:session.quality", Owner::Remote),
     ("rc:recording.activity", Owner::Remote),
     ("rc:privacy.activity", Owner::Remote),
     ("rc:relay.derp_ticket_request", Owner::Network),
@@ -2769,6 +2936,9 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:extauth.session", Owner::Remote),
     ("rc:agent.gpu_inventory", Owner::Fleet),
     ("rc:agent.gpu_report", Owner::Fleet),
+    ("rc:vpn.gateway_status", Owner::Network),
+    ("rc:vpn.gateway_probe_result", Owner::Network),
+    ("rc:vpn.usage_report", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -4625,6 +4795,41 @@ pub enum ServerMsg {
         revision: u64,
         #[serde(default)]
         services: Vec<NetmapService>,
+    },
+
+    /// Unified Smart Mesh VPN — strictly RBAC-filtered topology, transit
+    /// policies, and per-account HMAC credential pushed to VPN-capable agents.
+    #[serde(rename = "rc:vpn.topology")]
+    VpnTopology {
+        #[serde(flatten)]
+        payload: Box<crate::models::VpnTopologyPayload>,
+    },
+
+    /// Unified Smart Mesh VPN — authoritative SHA-256 token & exit allowlist
+    /// table pushed to Entry/Exit nodes so revoked grants are dropped immediately.
+    #[serde(rename = "rc:vpn.node_auth")]
+    VpnNodeAuthTable {
+        #[serde(flatten)]
+        payload: Box<crate::models::VpnNodeAuthTablePayload>,
+    },
+
+    /// Unified Smart Mesh VPN — declarative desired router gateway config pushed
+    /// live on edit and reconciled automatically on agent reconnect.
+    #[serde(rename = "rc:vpn.gateway_config")]
+    VpnGatewayConfig {
+        #[serde(flatten)]
+        payload: Box<crate::models::VpnGatewayConfigPayload>,
+    },
+
+    /// Unified Smart Mesh VPN — correlated ephemeral latency probe RPC sent to
+    /// a router gateway (answered by `rc:vpn.gateway_probe_result`).
+    #[serde(rename = "rc:vpn.gateway_probe")]
+    VpnGatewayProbe {
+        request_id: String,
+        #[serde(default)]
+        group_or_exits: Vec<String>,
+        #[serde(default)]
+        timeout_ms: u32,
     },
 }
 
@@ -11504,6 +11709,370 @@ mod fr130_wire_tests {
         assert!(matches!(
             serde_json::from_str::<ClientMsg>(&req_json).unwrap(),
             ClientMsg::SessionRequest { continues_from: Some(c), .. } if c == sid
+        ));
+    }
+
+    #[test]
+    fn annotation_msg_validates_bounds_and_clamps_ttl() {
+        // Full control-DC envelope parses cleanly (ignores `"t": "rc:annotate"`).
+        let low_ttl: AnnotationMsg = serde_json::from_str(
+            r##"{"t":"rc:annotate","kind":"laser","color":"#00ff88","points":[[0.25,0.75]],"ttl_ms":50}"##,
+        )
+        .unwrap();
+        let norm = low_ttl.validate_and_normalize().unwrap();
+        assert_eq!(norm.kind, AnnotationKind::Laser);
+        assert_eq!(norm.ttl_ms, ANNOTATE_MIN_TTL_MS);
+        assert_eq!(norm.parse_rgb(), (0x00, 0xFF, 0x88));
+
+        // High TTL clamps to 8000 ms; defaults fill color & TTL.
+        let high_ttl: AnnotationMsg = serde_json::from_str(
+            r#"{"t":"rc:annotate","kind":"circle","points":[[0.5,0.5],[0.6,0.5]],"ttl_ms":99999}"#,
+        )
+        .unwrap();
+        let norm = high_ttl.validate_and_normalize().unwrap();
+        assert_eq!(norm.color, ANNOTATE_DEFAULT_COLOR);
+        assert_eq!(norm.ttl_ms, ANNOTATE_MAX_TTL_MS);
+        assert_eq!(norm.parse_rgb(), (0xFF, 0x3B, 0x30));
+
+        // Clear allows empty points and defaults ttl_ms.
+        let clear: AnnotationMsg =
+            serde_json::from_str(r#"{"t":"rc:annotate","kind":"clear"}"#).unwrap();
+        let norm = clear.validate_and_normalize().unwrap();
+        assert_eq!(norm.kind, AnnotationKind::Clear);
+        assert!(norm.points.is_empty());
+        assert_eq!(norm.ttl_ms, ANNOTATE_DEFAULT_TTL_MS);
+
+        // Exactly 64 points is allowed; 65 points is rejected.
+        let ok_64 = AnnotationMsg {
+            kind: AnnotationKind::Stroke,
+            color: "#112233FF".into(),
+            points: vec![[0.5, 0.5]; ANNOTATE_MAX_POINTS],
+            ttl_ms: 2000,
+        };
+        assert!(ok_64.validate_and_normalize().is_ok());
+
+        let too_many = AnnotationMsg {
+            kind: AnnotationKind::Stroke,
+            color: "#112233".into(),
+            points: vec![[0.5, 0.5]; ANNOTATE_MAX_POINTS + 1],
+            ttl_ms: 2000,
+        };
+        assert!(too_many.validate_and_normalize().is_err());
+
+        // Non-finite or out-of-range coordinates are rejected.
+        for bad in [
+            [f32::NAN, 0.5],
+            [0.5, f32::INFINITY],
+            [-0.01, 0.5],
+            [0.5, 1.01],
+        ] {
+            let m = AnnotationMsg {
+                kind: AnnotationKind::Laser,
+                color: "#FF3B30".into(),
+                points: vec![bad],
+                ttl_ms: 2000,
+            };
+            assert!(m.validate_and_normalize().is_err(), "expected err for {bad:?}");
+        }
+
+        // Empty points rejected for non-Clear kinds.
+        for kind in [AnnotationKind::Laser, AnnotationKind::Stroke, AnnotationKind::Circle] {
+            let m = AnnotationMsg {
+                kind,
+                color: "#FF3B30".into(),
+                points: vec![],
+                ttl_ms: 2000,
+            };
+            assert!(m.validate_and_normalize().is_err());
+        }
+
+        // Malformed hex colors are rejected.
+        for bad_color in ["", "FF3B30", "#FFF", "#GGGGGG", "#12345", "#1234567", "#123456789"] {
+            let m = AnnotationMsg {
+                kind: AnnotationKind::Laser,
+                color: bad_color.into(),
+                points: vec![[0.5, 0.5]],
+                ttl_ms: 2000,
+            };
+            assert!(
+                m.validate_and_normalize().is_err(),
+                "expected invalid color error for {bad_color:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vpn_wire_messages_round_trip_and_belong_to_network() {
+        use crate::models::{
+            AgentCaps, VpnAccountUsageSummary, VpnActivePathInfo, VpnCaps, VpnGatewayApplyState,
+            VpnGatewayConfigPayload, VpnGatewayMode, VpnGatewayProbeItem, VpnIngressEndpointSpec,
+            VpnLanFailPolicy, VpnNodeAuthEntry, VpnNodeAuthTablePayload, VpnNodeRole,
+            VpnRouteMode, VpnTopologyNode, VpnTopologyPayload, VpnTransitMode,
+            VpnTransitPolicyWire, VpnUserUsageDelta,
+        };
+
+        // Older AgentCaps JSON without `vpn` deserialises to `vpn: None`.
+        let legacy_caps: AgentCaps = serde_json::from_str(
+            r#"{"hw_encoders":[],"codecs":[],"has_input_permission":false,"supports_clipboard":false,"supports_file_transfer":false,"max_simultaneous_sessions":1}"#,
+        )
+        .unwrap();
+        assert!(legacy_caps.vpn.is_none());
+
+        let vpn_caps = VpnCaps {
+            protocol_version: 1,
+            client: true,
+            entry: true,
+            exit: true,
+            gateway: true,
+            transports: vec![
+                "wireguard".into(),
+                "vless_reality".into(),
+                "hysteria2".into(),
+                "ss2022".into(),
+                "mhvf1".into(),
+            ],
+            udp: true,
+            ipv6: true,
+            firewall_backend: Some("nftables".into()),
+            gateway_modes: vec![
+                "off".into(),
+                "proxy".into(),
+                "tun".into(),
+                "router_mix".into(),
+            ],
+            chain_mhvf: true,
+        };
+
+        let status = ClientMsg::VpnGatewayStatus {
+            applied_rev: 7,
+            apply_state: VpnGatewayApplyState::Applied,
+            apply_error: None,
+            active_paths: vec![VpnActivePathInfo {
+                group: "Anthropic · Claude".into(),
+                target: "JP Tokyo".into(),
+                exit_node_id: Some("n1".into()),
+                entry_node_id: Some("e1".into()),
+                entry_name: Some("GZ-PO0".into()),
+                hop_names: vec!["GZ-PO0".into(), "HK-PO0".into()],
+                chain_name: Some("Primary".into()),
+                transport: "vless_reality".into(),
+                rtt_ms: Some(42),
+                healthy: true,
+            }],
+            live_caps: Some(vpn_caps.clone()),
+            vpn_endpoints: vec![VpnIngressEndpointSpec {
+                protocol: "vless_reality".into(),
+                port: 8443,
+                public_key: Some("pub123".into()),
+                short_id: Some("abcd".into()),
+                sni: Some("www.apple.com".into()),
+                obfs: None,
+                obfs_password: None,
+                cipher: None,
+            }],
+            vpn_flow_port: Some(41650),
+            vpn_public_host: Some("203.0.113.10".into()),
+        };
+        assert_eq!(status.wire_tag(), "rc:vpn.gateway_status");
+        assert_eq!(status.namespace(), Owner::Network);
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(status_json.contains(r#""t":"rc:vpn.gateway_status""#));
+        let status_back: ClientMsg = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(status_back.wire_tag(), "rc:vpn.gateway_status");
+
+        let probe_res = ClientMsg::VpnGatewayProbeResult {
+            request_id: "req-1".into(),
+            results: vec![VpnGatewayProbeItem {
+                target_id: "n1".into(),
+                entry_node_id: Some("e1".into()),
+                transport: Some("hysteria2".into()),
+                rtt_ms: Some(29),
+                ok: true,
+                error: None,
+            }],
+            error: None,
+        };
+        assert_eq!(probe_res.wire_tag(), "rc:vpn.gateway_probe_result");
+        assert_eq!(probe_res.namespace(), Owner::Network);
+        let probe_res_json = serde_json::to_string(&probe_res).unwrap();
+        assert!(probe_res_json.contains(r#""t":"rc:vpn.gateway_probe_result""#));
+        let probe_res_back: ClientMsg = serde_json::from_str(&probe_res_json).unwrap();
+        assert_eq!(probe_res_back.wire_tag(), "rc:vpn.gateway_probe_result");
+
+        let usage_report = ClientMsg::VpnUsageReport {
+            node_id: "n1".into(),
+            period_ms: 30_000,
+            records: vec![VpnUserUsageDelta {
+                user_id: "u1".into(),
+                tx_bytes: 1_048_576,
+                rx_bytes: 4_194_304,
+                active_client_ips: vec!["203.0.113.5".into()],
+                active_flows: 12,
+            }],
+        };
+        assert_eq!(usage_report.wire_tag(), "rc:vpn.usage_report");
+        assert_eq!(usage_report.namespace(), Owner::Network);
+        let usage_json = serde_json::to_string(&usage_report).unwrap();
+        assert!(usage_json.contains(r#""t":"rc:vpn.usage_report""#));
+        let usage_back: ClientMsg = serde_json::from_str(&usage_json).unwrap();
+        assert_eq!(usage_back.wire_tag(), "rc:vpn.usage_report");
+        assert!(matches!(
+            usage_back,
+            ClientMsg::VpnUsageReport {
+                ref node_id,
+                period_ms: 30_000,
+                ref records,
+            } if node_id == "n1" && records.len() == 1 && records[0].tx_bytes == 1_048_576
+        ));
+
+        let topo_payload = VpnTopologyPayload {
+            tenant_id: "t1".into(),
+            user_id: "u1".into(),
+            is_admin: false,
+            allow_direct_exit: true,
+            exits: vec![VpnTopologyNode {
+                node_id: "n1".into(),
+                agent_id: Some("a1".into()),
+                name: "jp-exit".into(),
+                overlay_ip: "100.64.0.2".into(),
+                role: VpnNodeRole::Exit,
+                region: Some("JP".into()),
+                region_label: Some("JP".into()),
+                public_host: Some("203.0.113.10".into()),
+                flow_port: Some(41650),
+                endpoints: vec![],
+                online: true,
+                supports_udp: true,
+                supports_ipv6: false,
+                traffic_multiplier: 3.0,
+            }],
+            entries: vec![],
+            regions: vec![],
+            transit_policies: vec![VpnTransitPolicyWire {
+                id: "p1".into(),
+                target_exit_node_id: Some("n1".into()),
+                target_user_id: None,
+                mode: VpnTransitMode::Auto,
+                pinned_entry_node_ids: vec![],
+                protocol_order: vec!["vless_reality".into(), "wireguard".into()],
+                forbid_direct_udp: false,
+                transit_chains: vec![],
+                fallback_to_auto: true,
+                revision: 1,
+            }],
+            user_vpn_token: "deadbeef".into(),
+            credential_rev: 3,
+            expires_at_ms: 1_800_000_000_000,
+            profile: None,
+            manageable_gateways: vec![],
+            usage: Some(VpnAccountUsageSummary {
+                speed_limit_mbps: Some(100),
+                traffic_quota_bytes: Some(107_374_182_400),
+                traffic_used_bytes: 5_242_880,
+                traffic_reset_day: 1,
+                next_reset_at_ms: 1_801_000_000_000,
+                device_limit: Some(3),
+                active_devices: 1,
+                max_concurrent_flows: Some(256),
+                expires_at_ms: None,
+                suspended: false,
+                quota_exceeded: false,
+            }),
+            client_region_code: None,
+        };
+        let topo_msg = ServerMsg::VpnTopology {
+            payload: Box::new(topo_payload.clone()),
+        };
+        let topo_json = serde_json::to_string(&topo_msg).unwrap();
+        assert!(topo_json.contains(r#""t":"rc:vpn.topology""#));
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(&topo_json).unwrap(),
+            ServerMsg::VpnTopology { payload }
+                if payload.credential_rev == 3
+                    && payload.exits[0].traffic_multiplier == 3.0
+                    && payload.usage.as_ref().is_some_and(|u| u.speed_limit_mbps == Some(100))
+        ));
+
+        let auth_msg = ServerMsg::VpnNodeAuthTable {
+            payload: Box::new(VpnNodeAuthTablePayload {
+                tenant_id: "t1".into(),
+                node_id: "n1".into(),
+                role: VpnNodeRole::Both,
+                revision: 5,
+                generated_at_ms: 1_799_000_000_000,
+                entries: vec![VpnNodeAuthEntry {
+                    user_id: "u1".into(),
+                    token_sha256: "abc".into(),
+                    prev_token_sha256: Some("def".into()),
+                    allowed_exit_ids: vec!["n1".into()],
+                    allowed_exit_ips: vec!["100.64.0.2".into()],
+                    allowed_exit_addrs: vec!["100.64.0.2:18443".into()],
+                    allow_direct_exit: true,
+                    vless_uuid_hex: None,
+                    hy2_auth_token: None,
+                    ss2022_user_psk_hex: None,
+                    authorized_entry_ips: vec![],
+                    relay_token_hex: None,
+                    credential_rev: 3,
+                    expires_at_ms: 1_800_000_000_000,
+                    is_admin: false,
+                    speed_limit_mbps: Some(100),
+                    remaining_quota_bytes: Some(1_000_000),
+                    device_limit: Some(3),
+                    max_concurrent_flows: Some(256),
+                    suspended: false,
+                    quota_exceeded: false,
+                    account_expires_at_ms: Some(1_900_000_000_000),
+                }],
+                node_secret_config: None,
+                transit_routes: vec![],
+            }),
+        };
+        let auth_json = serde_json::to_string(&auth_msg).unwrap();
+        assert!(auth_json.contains(r#""t":"rc:vpn.node_auth""#));
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(&auth_json).unwrap(),
+            ServerMsg::VpnNodeAuthTable { payload } if payload.revision == 5
+        ));
+
+        let gw_msg = ServerMsg::VpnGatewayConfig {
+            payload: Box::new(VpnGatewayConfigPayload {
+                tenant_id: "t1".into(),
+                agent_id: "gw1".into(),
+                desired_rev: 4,
+                enabled: true,
+                gateway_mode: VpnGatewayMode::RouterMix,
+                route_mode: VpnRouteMode::Rule,
+                template_preset: "full".into(),
+                group_selections: Default::default(),
+                custom_rules: vec![],
+                lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                cn_bypass: true,
+                ipv6_redir: false,
+                adblock_enabled: true,
+                dns_port: 5353,
+                allow_lan_proxy: true,
+                entitlement_user_id: "u1".into(),
+                topology: topo_payload,
+            }),
+        };
+        let gw_json = serde_json::to_string(&gw_msg).unwrap();
+        assert!(gw_json.contains(r#""t":"rc:vpn.gateway_config""#));
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(&gw_json).unwrap(),
+            ServerMsg::VpnGatewayConfig { payload } if payload.desired_rev == 4
+        ));
+
+        let probe_msg = ServerMsg::VpnGatewayProbe {
+            request_id: "req-1".into(),
+            group_or_exits: vec!["n1".into()],
+            timeout_ms: 5000,
+        };
+        let probe_json = serde_json::to_string(&probe_msg).unwrap();
+        assert!(probe_json.contains(r#""t":"rc:vpn.gateway_probe""#));
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(&probe_json).unwrap(),
+            ServerMsg::VpnGatewayProbe { timeout_ms: 5000, .. }
         ));
     }
 }

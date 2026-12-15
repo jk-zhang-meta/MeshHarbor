@@ -372,6 +372,9 @@ fn account_rule_for_os(
         OsKind::Windows if account.is_some() => Err(
             "A device account applies to Linux and macOS devices; a Windows file share runs as the device's own user",
         ),
+        OsKind::Android | OsKind::Ios if account.is_some() => {
+            Err("A device account applies to Linux and macOS devices")
+        }
         OsKind::Linux | OsKind::Macos if files && account.is_none() => {
             Err("Choose the device account file transfers in this share run as")
         }
@@ -416,8 +419,8 @@ pub async fn create(
             "Only the active device owner may share it".into(),
         ));
     }
-    // A chosen account is a Unix account: Windows cannot become one without its password.
-    if body.permissions.ssh && agent.os == OsKind::Windows {
+    // A chosen account is a Unix account: Windows and mobile OSes cannot become one.
+    if body.permissions.ssh && !matches!(agent.os, OsKind::Linux | OsKind::Macos) {
         return Err(ApiError::BadRequest(
             "SSH sharing is available for Linux and macOS devices".into(),
         ));
@@ -725,5 +728,10 @@ mod tests {
         assert!(account_rule_for_os(OsKind::Windows, &files, None).is_ok());
         assert!(account_rule_for_os(OsKind::Windows, &files, Some("alice")).is_err());
         assert!(account_rule_for_os(OsKind::Windows, &view, None).is_ok());
+        for mobile in [OsKind::Android, OsKind::Ios] {
+            assert!(account_rule_for_os(mobile, &files, None).is_ok());
+            assert!(account_rule_for_os(mobile, &files, Some("alice")).is_err());
+            assert!(account_rule_for_os(mobile, &view, None).is_ok());
+        }
     }
 }

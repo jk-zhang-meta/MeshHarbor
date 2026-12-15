@@ -100,8 +100,8 @@ window.MeshHarbor = (function () {
 
   /* ── unified auth store + pollers ───────────────────────────────── */
 
-  const VIEWS = ['overview', 'devices', 'gpu', 'account', 'tunnels', 'recordings', 'settings', 'onboarding', 'welcome'];
-  const PROTECTED_VIEWS = new Set(['devices', 'gpu', 'account', 'tunnels', 'recordings']);
+  const VIEWS = ['overview', 'devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings', 'settings', 'onboarding', 'welcome'];
+  const PROTECTED_VIEWS = new Set(['devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings']);
   const DEFAULT_SERVER_STORAGE_KEY = 'meshharbor-desktop:default-server-url';
   const GUI_ERROR_PREFIX = '__MH_GUI_ERR__:';
   const GUI_ERROR_I18N = {
@@ -1088,20 +1088,33 @@ window.MeshHarbor = (function () {
   let deviceViewSeq = 0;
   let deviceViewApplied = 0;
 
-  async function pollDeviceView() {
+  let deviceViewInFlight = null;
+
+  function pollDeviceView() {
     // Zero-leak polling: never poll cmd_device_view in booting, idle, or reauthRequired.
-    if (state.appMode !== 'signedIn' && state.appMode !== 'guest') return;
+    if (state.appMode !== 'signedIn' && state.appMode !== 'guest') return Promise.resolve();
+    if (deviceViewInFlight && deviceViewInFlight.epoch === state.authEpoch) {
+      return deviceViewInFlight.promise;
+    }
     const epochBefore = state.authEpoch;
     const mySeq = ++deviceViewSeq;
-    try {
-      const dv = await invoke('cmd_device_view');
-      if (state.authEpoch !== epochBefore || mySeq < deviceViewApplied) return;
-      if (state.appMode !== 'signedIn' && state.appMode !== 'guest') return;
-      deviceViewApplied = mySeq;
-      emit('deviceView', dv);
-    } catch (e) {
-      console.error('cmd_device_view failed', e);
-    }
+    const promise = (async () => {
+      try {
+        const dv = await invoke('cmd_device_view');
+        if (state.authEpoch !== epochBefore || mySeq < deviceViewApplied) return;
+        if (state.appMode !== 'signedIn' && state.appMode !== 'guest') return;
+        deviceViewApplied = mySeq;
+        emit('deviceView', dv);
+      } catch (e) {
+        console.error('cmd_device_view failed', e);
+      } finally {
+        if (deviceViewInFlight && deviceViewInFlight.promise === promise) {
+          deviceViewInFlight = null;
+        }
+      }
+    })();
+    deviceViewInFlight = { epoch: epochBefore, promise };
+    return promise;
   }
 
   /* ── router ─────────────────────────────────────────────────────── */
@@ -1291,10 +1304,10 @@ window.MeshHarbor = (function () {
       idle: new Set(['overview', 'settings']),
       guest: new Set(['overview', 'onboarding', 'settings']),
       reauthRequired: new Set(['overview', 'settings']),
-      signedIn: new Set(['overview', 'devices', 'gpu', 'account', 'tunnels', 'recordings', 'settings', 'onboarding']),
+      signedIn: new Set(['overview', 'devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings', 'settings', 'onboarding']),
     };
     const allowed = visibleByMode[mode] || visibleByMode.idle;
-    for (const v of ['overview', 'devices', 'gpu', 'account', 'tunnels', 'recordings', 'settings', 'onboarding']) {
+    for (const v of ['overview', 'devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings', 'settings', 'onboarding']) {
       const link = document.querySelector('#nav a[data-view="' + v + '"]');
       if (link) link.hidden = !allowed.has(v);
     }
@@ -3111,10 +3124,18 @@ window.MeshHarbor = (function () {
     });
   }
 
+  function formatDisplayVersion(raw) {
+    const s = String(raw || '').trim().replace(/^v/i, '');
+    if (!s) return '';
+    if (/^[1-9]\d*\.0\.0$/.test(s)) return s.slice(0, s.indexOf('.'));
+    if (/^[1-9]\d*\.[1-9]\d*\.0$/.test(s)) return s.slice(0, s.lastIndexOf('.'));
+    return s;
+  }
+
   function paintChrome() {
     const s = state.status;
     if (s && s.agent_version) {
-      setText('brand-version', 'v' + s.agent_version);
+      setText('brand-version', 'v' + formatDisplayVersion(s.agent_version));
     }
     paintNavVisibility();
     paintConnIndicator();
@@ -3203,12 +3224,46 @@ window.MeshHarbor = (function () {
   }
 
   document.addEventListener('DOMContentLoaded', async () => {
+    let statusPollTimer = null;
+    let deviceViewPollTimer = null;
+
+    function stopVisiblePolls() {
+      if (statusPollTimer !== null) {
+        clearInterval(statusPollTimer);
+        statusPollTimer = null;
+      }
+      if (deviceViewPollTimer !== null) {
+        clearInterval(deviceViewPollTimer);
+        deviceViewPollTimer = null;
+      }
+    }
+
+    function startVisiblePolls() {
+      if (isDocHidden()) return;
+      if (statusPollTimer === null) {
+        statusPollTimer = setInterval(() => {
+          if (!isDocHidden()) void pollStatus();
+        }, 10000);
+      }
+      // Peers/carriers move quickly; 2 s over the local pipe is cheap while visible,
+      // and completely disarmed while hidden in the tray (tray.rs has its own Rust poll).
+      if (deviceViewPollTimer === null) {
+        deviceViewPollTimer = setInterval(() => {
+          if (!isDocHidden()) void pollDeviceView();
+        }, 2000);
+      }
+    }
+
     syncDocHiddenClass();
     document.addEventListener('visibilitychange', () => {
       syncDocHiddenClass();
-      if (!isDocHidden()) {
+      if (isDocHidden()) {
+        stopVisiblePolls();
+      } else {
+        if (state.accountState !== null) void refreshAccountState();
         void pollStatus();
         void pollDeviceView();
+        startVisiblePolls();
       }
     });
     syncAppModeDom();
@@ -3249,14 +3304,7 @@ window.MeshHarbor = (function () {
       if (!snap) void pollStatus();
       void pollDeviceView();
     })();
-    setInterval(() => {
-      if (!isDocHidden()) void pollStatus();
-    }, 10000);
-    // Peers/carriers move quickly; 2 s over the local pipe is cheap while visible,
-    // and skipped completely while hidden in the tray (tray.rs has its own Rust poll).
-    setInterval(() => {
-      if (!isDocHidden()) void pollDeviceView();
-    }, 2000);
+    startVisiblePolls();
   });
 
   return {
@@ -3277,6 +3325,7 @@ window.MeshHarbor = (function () {
     savedProfiles: getSavedProfiles,
     profileSubline,
     resolveDeviceName,
+    formatDisplayVersion,
     parseGuiError,
     formatGuiError,
     hasLeakyRawError,

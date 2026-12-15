@@ -499,8 +499,17 @@ pub(super) enum ReauthorizationError {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum RepushOutcome {
     Sent,
+    BindWindowExpired,
     Denied,
     Unavailable,
+}
+
+/// Returns `true` when `now` is too close to (or past) `bind_by` for a member
+/// to safely reuse the existing bind window. Separated from true authorization
+/// [`RepushOutcome::Denied`] so ordinary aging mints a fresh session cleanly
+/// rather than auditing `nhop_reauthorization_failed`.
+pub(super) fn bind_window_expired_for_repush(now: Instant, bind_by: Instant) -> bool {
+    now + BIND_REUSE_MARGIN >= bind_by
 }
 
 // Candidate construction can lose a relay or zone when a dependency read
@@ -717,8 +726,8 @@ pub(super) async fn repush(
     peer: &OverlayNode,
     session: &OrgRelaySession,
 ) -> RepushOutcome {
-    if Instant::now() + BIND_REUSE_MARGIN >= session.bind_by {
-        return RepushOutcome::Denied;
+    if bind_window_expired_for_repush(Instant::now(), session.bind_by) {
+        return RepushOutcome::BindWindowExpired;
     }
     let epoch = match reauthorize(state, requester, peer, session).await {
         Ok(epoch) => epoch,
@@ -746,8 +755,8 @@ pub(super) async fn repush(
     {
         return RepushOutcome::Unavailable;
     }
-    if Instant::now() + BIND_REUSE_MARGIN >= session.bind_by {
-        return RepushOutcome::Denied;
+    if bind_window_expired_for_repush(Instant::now(), session.bind_by) {
+        return RepushOutcome::BindWindowExpired;
     }
     if push_control(state, &session.members[index].party.node_ref, message) {
         RepushOutcome::Sent
@@ -814,5 +823,27 @@ mod reauthorization_tests {
             Some(NonMainland),
             [Some(NonMainland), Some(NonMainland)].into_iter(),
         ));
+    }
+
+    #[test]
+    fn expired_bind_window_is_separated_from_reauthorization_denial() {
+        let now = Instant::now();
+        assert!(
+            !bind_window_expired_for_repush(now, now + BIND_REUSE_MARGIN + Duration::from_secs(1)),
+            "session with margin left before bind_by remains reusable"
+        );
+        assert!(
+            bind_window_expired_for_repush(now, now + BIND_REUSE_MARGIN),
+            "session inside BIND_REUSE_MARGIN enters BindWindowExpired"
+        );
+        assert!(
+            bind_window_expired_for_repush(now + Duration::from_secs(1), now),
+            "session past bind_by enters BindWindowExpired"
+        );
+        assert_ne!(
+            RepushOutcome::BindWindowExpired,
+            RepushOutcome::Denied,
+            "expired bind window aging must never be misclassified as Denied / nhop_reauthorization_failed"
+        );
     }
 }

@@ -51,7 +51,7 @@ async fn owned_device(state: &AppState, auth: &AuthUser, id: &str) -> Result<Age
     }
     let owner = state.users.base.find_by_id(auth.user_id).await?;
     meshharbor_core::admission::require_user(state, &owner, None)?;
-    if agent.os == OsKind::Windows {
+    if !matches!(agent.os, OsKind::Linux | OsKind::Macos) {
         return Err(ApiError::BadRequest(
             "Choosing an account for SSH sharing is available on Linux and macOS devices".into(),
         ));

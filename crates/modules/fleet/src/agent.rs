@@ -1443,30 +1443,117 @@ fn configured_only<T: Default + PartialEq, B: From<T>>(policy: T) -> Option<B> {
     (policy != T::default()).then(|| policy.into())
 }
 
+/// Query parameters for `GET /api/tenant/{tid}/agent`.
+///
+/// Fields are declared inline (not `#[serde(flatten)]` over `PaginationParams`)
+/// because axum's `Query` uses `serde_urlencoded`, where flattened `u64` fields
+/// fail deserialization.
+#[derive(Debug, Deserialize)]
+pub struct AgentListQuery {
+    #[serde(default = "default_agent_list_page")]
+    pub page: u64,
+    #[serde(default = "default_agent_list_per_page")]
+    pub per_page: u64,
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Optional owner filter (ObjectId hex).
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
+    /// `"all"` | `"tenant"`. Cross-account listing is honored ONLY for
+    /// platform admins (`core.platform_admins`); non-admins are always scoped
+    /// strictly to `tenant_id` even if `scope=all` is sent.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+fn default_agent_list_page() -> u64 {
+    1
+}
+
+fn default_agent_list_per_page() -> u64 {
+    25
+}
+
+pub(crate) fn resolve_agent_list_scope(
+    is_platform_admin: bool,
+    scope: Option<&str>,
+) -> Result<bool, ApiError> {
+    match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("all") => Ok(is_platform_admin),
+        Some("tenant") => Ok(false),
+        Some(other) => Err(ApiError::BadRequest(format!("Unknown scope: {other}"))),
+    }
+}
+
 pub async fn list_agents(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Query(params): Query<PaginationParams>,
+    Query(params): Query<AgentListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
-    let page = state.agents.list_for_tenant(tid, &params).await?;
-    let zones = load_tenant_zones(&state, tid).await;
-    let redis_fresh = agent_presence_batch(&state, &page.items).await;
-    let items: Vec<AgentResponse> = page
-        .items
-        .into_iter()
-        .map(|a| {
-            let fresh = a.id.map(|i| redis_fresh.contains(&i)).unwrap_or(false);
-            to_agent_response(&state, a, fresh, &zones)
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let cross_tenant = resolve_agent_list_scope(is_padmin, params.scope.as_deref())?;
+    let owner_oid = params
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            ObjectId::parse_str(raw)
+                .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))
         })
-        .collect();
+        .transpose()?;
+    let pagination = PaginationParams {
+        page: params.page,
+        per_page: params.per_page,
+        before: params.before,
+    };
+
+    let page = if cross_tenant {
+        state
+            .agents
+            .list_all_active_paginated(owner_oid, &pagination)
+            .await?
+    } else {
+        state
+            .agents
+            .list_for_tenant_filtered(tid, owner_oid, &pagination)
+            .await?
+    };
+
+    let redis_fresh = agent_presence_batch(&state, &page.items).await;
+    let items: Vec<AgentResponse> = if cross_tenant {
+        let mut tenant_ids: Vec<ObjectId> = page.items.iter().map(|a| a.tenant_id).collect();
+        tenant_ids.sort();
+        tenant_ids.dedup();
+        let zones_by_tenant = load_tenants_zones(&state, &tenant_ids).await;
+        page.items
+            .into_iter()
+            .map(|a| {
+                let fresh = a.id.map(|i| redis_fresh.contains(&i)).unwrap_or(false);
+                let zones = zones_by_tenant
+                    .get(&a.tenant_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                to_agent_response(&state, a, fresh, zones)
+            })
+            .collect()
+    } else {
+        let zones = load_tenant_zones(&state, tid).await;
+        page.items
+            .into_iter()
+            .map(|a| {
+                let fresh = a.id.map(|i| redis_fresh.contains(&i)).unwrap_or(false);
+                to_agent_response(&state, a, fresh, &zones)
+            })
+            .collect()
+    };
 
     Ok(Json(serde_json::json!({
         "items": items,
@@ -1487,9 +1574,8 @@ pub async fn get_agent(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
     // LIVE: a removed device is a 404 here exactly as it is absent from the
     // listing (#1821 — this GET answered 200 with the whole tombstone).
@@ -2121,6 +2207,23 @@ async fn load_tenant_zones(
         .flatten()
         .map(|n| n.zones)
         .unwrap_or_default()
+}
+
+async fn load_tenants_zones(
+    state: &FleetState,
+    tids: &[ObjectId],
+) -> std::collections::HashMap<ObjectId, Vec<meshharbor_remote_control::models::NetworkZone>> {
+    if tids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db)
+        .base
+        .find_many(bson::doc! { "tenant_id": { "$in": tids } }, None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| (n.tenant_id, n.zones))
+        .collect()
 }
 
 fn to_agent_response(
@@ -2881,5 +2984,17 @@ mod geo_serialization_tests {
         assert!(city_json.get("lat").is_none());
         assert!(city_json.get("lon").is_none());
         assert!(city_json.get("accuracy_radius_km").is_none());
+    }
+
+    #[test]
+    fn agent_list_scope_never_allows_cross_tenant_for_non_admins() {
+        assert!(!super::resolve_agent_list_scope(false, None).unwrap());
+        assert!(!super::resolve_agent_list_scope(false, Some("all")).unwrap());
+        assert!(!super::resolve_agent_list_scope(false, Some("tenant")).unwrap());
+
+        assert!(super::resolve_agent_list_scope(true, None).unwrap());
+        assert!(super::resolve_agent_list_scope(true, Some("all")).unwrap());
+        assert!(!super::resolve_agent_list_scope(true, Some("tenant")).unwrap());
+        assert!(super::resolve_agent_list_scope(true, Some("bogus")).is_err());
     }
 }

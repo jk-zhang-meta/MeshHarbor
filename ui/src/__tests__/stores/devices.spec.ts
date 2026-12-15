@@ -131,4 +131,56 @@ describe('devices store', () => {
     s.patchRow({ id: 'nope', name: 'Ignored' })
     expect(s.items).toHaveLength(1)
   })
+
+  it('forwards multi-dimensional filter params and stores pre-pagination facets', async () => {
+    const facets = {
+      total: 10,
+      online: 6,
+      stale: 1,
+      offline: 3,
+      owned: 8,
+      invited: 1,
+      ephemeral: 1,
+      vpn_nodes: 3,
+      vpn_exits: 2,
+      vpn_entries: 1,
+      relay_nodes: 2,
+      gpu_servers: 1,
+      outdated: 4,
+      with_overlay: 9,
+      without_overlay: 1,
+      os_counts: [{ value: 'linux', count: 6 }],
+      country_counts: [{ value: 'JP', label: 'Japan', count: 2 }],
+      zone_counts: [{ value: 'ap-jp', label: 'Tokyo', count: 2 }],
+      tag_counts: [{ value: 'prod', count: 5 }],
+    }
+    mockApi.get.mockResolvedValue(envelope([makeRow({ vpn_role: 'exit', is_relay: true, is_outdated: true })], { facets }))
+    const s = useDeviceStore()
+    await s.fetchDevices(TENANT, {
+      page: 1,
+      perPage: 25,
+      presence: 'unhealthy',
+      access: 'invited',
+      os: 'linux',
+      role: 'vpn_exit',
+      versionState: 'outdated',
+      version: '0.7',
+      country: 'JP',
+      zone: 'ap-jp',
+      tag: 'prod,gpu',
+      scope: 'tenant',
+    })
+    const url = mockApi.get.mock.calls[0]![0] as string
+    expect(url).toContain('presence=unhealthy')
+    expect(url).toContain('access=invited')
+    expect(url).toContain('os=linux')
+    expect(url).toContain('role=vpn_exit')
+    expect(url).toContain('version_state=outdated')
+    expect(url).toContain('version=0.7')
+    expect(url).toContain('country=JP')
+    expect(url).toContain('zone=ap-jp')
+    expect(url).toContain('tag=prod%2Cgpu')
+    expect(url).toContain('scope=tenant')
+    expect(s.facets).toEqual(facets)
+  })
 })

@@ -270,6 +270,9 @@ pub mod tunnel;
 pub mod updater;
 pub mod version_sweep;
 pub mod virtual_desktop;
+/// Unified Smart Mesh VPN runtime (local proxy, crash-safe system proxy guard,
+/// OpenWrt `Mix` transparent LAN gateway, and Entry/Exit multi-protocol ingress).
+pub mod vpn;
 pub mod watchdog;
 #[cfg(target_os = "windows")]
 pub mod win32_monitors;
@@ -333,6 +336,11 @@ pub fn purge_exit_routes() {
         // control WS after a network change). A no-op when it is empty.
         tunnel_core::overlay::host_ledger::purge();
     }
+    // Unified Smart Mesh VPN crash-safety: restore any OS system proxy or
+    // OpenWrt transparent-gateway firewall rules left behind by a killed
+    // or crashed process before exiting or starting up.
+    crate::vpn::sys_proxy::purge_system_proxy();
+    crate::vpn::openwrt_mix::purge_firewall_rules();
 }
 
 /// #1690 — [`purge_exit_routes`] for a process that may NOT own the overlay

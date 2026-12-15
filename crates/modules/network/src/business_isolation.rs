@@ -131,6 +131,69 @@ pub fn log_unknown_role_with_peers(
 pub const UNKNOWN_ROLE_LOG_GAP: Duration = Duration::from_secs(600);
 const UNKNOWN_ROLE_LOG_KEYS: usize = 4096;
 
+/// Quiet period between identical cross-zone carrier refusal WARN lines.
+pub const REFUSAL_LOG_GAP: Duration = Duration::from_secs(600);
+const REFUSAL_LOG_KEYS: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RefusalLogKey {
+    tenant_id: ObjectId,
+    pair: (String, String),
+    what: String,
+    reason: &'static str,
+}
+
+fn canonical_ref_pair(a: &NodeRef, b: &NodeRef) -> (String, String) {
+    let sa = format!("{a:?}");
+    let sb = format!("{b:?}");
+    if sa <= sb { (sa, sb) } else { (sb, sa) }
+}
+
+/// `Some(repeats suppressed since the last WARN)` when a WARN line is due;
+/// `None` while inside [`REFUSAL_LOG_GAP`] (caller still enforces the refusal
+/// and emits `debug!`).
+pub(crate) fn refusal_warn_log_due(
+    tenant_id: ObjectId,
+    a: &NodeRef,
+    b: &NodeRef,
+    what: &str,
+    reason: &'static str,
+    now: std::time::Instant,
+) -> Option<u64> {
+    static SEEN: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<RefusalLogKey, (std::time::Instant, u64)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let key = RefusalLogKey {
+        tenant_id,
+        pair: canonical_ref_pair(a, b),
+        what: what.to_owned(),
+        reason,
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= REFUSAL_LOG_KEYS {
+        seen.retain(|_, (at, _)| now.saturating_duration_since(*at) < REFUSAL_LOG_GAP);
+        if seen.len() >= REFUSAL_LOG_KEYS {
+            seen.clear();
+        }
+    }
+    match seen.get_mut(&key) {
+        Some((at, repeats)) if now.saturating_duration_since(*at) < REFUSAL_LOG_GAP => {
+            *repeats = repeats.saturating_add(1);
+            None
+        }
+        Some((at, repeats)) => {
+            let suppressed = *repeats;
+            *at = now;
+            *repeats = 0;
+            Some(suppressed)
+        }
+        None => {
+            seen.insert(key, (now, 0));
+            Some(0)
+        }
+    }
+}
+
 /// `Some(repeats suppressed since the last line)` when a line is due.
 pub(crate) fn unknown_role_log_due(
     tenant_id: ObjectId,
@@ -603,6 +666,23 @@ pub async fn zone_of_with_lines(
     zone_of(state, mode, node).await
 }
 
+/// Request-scoped batched twin of [`zone_of_with_lines`] that propagates
+/// transient MongoDB query failures instead of silently degrading to empty maps.
+pub async fn try_zones_of_batch(
+    state: &NetworkState,
+    mode: Mode,
+    tenant_id: ObjectId,
+    nodes: &[OverlayNode],
+) -> Result<
+    std::collections::HashMap<ObjectId, Option<BusinessZone>>,
+    meshharbor_services::base::DaoError,
+> {
+    if mode == Mode::Off || nodes.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    crate::org_relay::try_node_zones_batch(state, tenant_id, nodes).await
+}
+
 /// Request-scoped batched twin of [`zone_of_with_lines`] for netmap fan-out
 /// and full-netmap shaping. Performs 0 Mongo reads when `mode == Mode::Off`
 /// and at most 1 projected `$in` read per backing device kind (`Agent` /
@@ -614,10 +694,9 @@ pub async fn zones_of_batch(
     tenant_id: ObjectId,
     nodes: &[OverlayNode],
 ) -> std::collections::HashMap<ObjectId, Option<BusinessZone>> {
-    if mode == Mode::Off || nodes.is_empty() {
-        return std::collections::HashMap::new();
-    }
-    crate::org_relay::node_zones_batch(state, tenant_id, nodes).await
+    try_zones_of_batch(state, mode, tenant_id, nodes)
+        .await
+        .unwrap_or_default()
 }
 
 /// How long a join waits for its own connection's zone under `enforce`.
@@ -650,6 +729,65 @@ pub async fn pair_permit(
     b: &OverlayNode,
 ) -> Permit {
     permit_refs(state, mode, a.tenant_id, &a.node_ref, &b.node_ref).await
+}
+
+/// Whether `a` and `b` are conclusively resolved into a `backbone_only` pair
+/// (both endpoints resolved under readable zone/role policy, requiring ORG
+/// backbone routing rather than TURN/direct).
+///
+/// Returns `false` for same-zone pairs (preserving same-zone ORG/TURN
+/// coexistence) and for unreadable or unresolved policy (preserving fail-closed
+/// refusal checks and warnings in [`refuses_pair`]).
+pub async fn is_resolved_backbone_only_pair(
+    state: &NetworkState,
+    a: &OverlayNode,
+    b: &OverlayNode,
+) -> bool {
+    if a.tenant_id != b.tenant_id {
+        return false;
+    }
+    let iso = mode(state);
+    let topo = lines(state, iso, a.tenant_id).await;
+    if topo.restricted_read_failed {
+        return false;
+    }
+    if iso == Mode::Enforce {
+        if topo.roles_read_failed {
+            return false;
+        }
+        if topo.unknown_role == Mode::Enforce
+            && (!topo.node_role_known(a) || !topo.node_role_known(b))
+        {
+            return false;
+        }
+    }
+    if topo.has_network_zones() {
+        let ra = topo
+            .network_zones
+            .resolve_ref(state, a.tenant_id, &a.node_ref)
+            .await;
+        let rb = topo
+            .network_zones
+            .resolve_ref(state, b.tenant_id, &b.node_ref)
+            .await;
+        if matches!(
+            (ra, rb),
+            (
+                meshharbor_remote_control::models::DeviceZoneResolution::Resolved(_),
+                meshharbor_remote_control::models::DeviceZoneResolution::Resolved(_)
+            )
+        ) && crate::network_zones::TenantZoneSnapshot::pair_requires_backbone_only(ra, rb)
+        {
+            return true;
+        }
+    }
+    if iso == Mode::Enforce
+        && let (Some(za), Some(zb)) = (zone_of(state, iso, a).await, zone_of(state, iso, b).await)
+        && za != zb
+    {
+        return true;
+    }
+    false
 }
 
 /// Whether a carrier (`what`) between `a` and `b` must be refused: `true`
@@ -738,21 +876,50 @@ pub async fn refuses_parties_with_lines_and_fallback_zone(
         );
         return true;
     }
-    if a.0 == b.0
-        && topo.has_network_zones()
-        && topo
-            .network_zones
-            .refs_require_backbone_only(state, a.0, a.1, b.1)
-            .await
-    {
-        warn!(
-            tenant_id = %a.0,
-            a = ?a.1,
-            b = ?b.1,
-            what,
-            "network zones: refusing direct/relay carrier across strict RouterOnly or unresolved zone"
-        );
-        return true;
+    if a.0 == b.0 && topo.has_network_zones() {
+        let ra = topo.network_zones.resolve_ref(state, a.0, a.1).await;
+        let rb = topo.network_zones.resolve_ref(state, b.0, b.1).await;
+        if crate::network_zones::TenantZoneSnapshot::pair_requires_backbone_only(ra, rb) {
+            let reason = if matches!(
+                ra,
+                meshharbor_remote_control::models::DeviceZoneResolution::UnresolvedStrict
+            ) || matches!(
+                rb,
+                meshharbor_remote_control::models::DeviceZoneResolution::UnresolvedStrict
+            ) {
+                "unresolved_zone"
+            } else {
+                "router_only"
+            };
+            if let Some(suppressed) = refusal_warn_log_due(
+                a.0,
+                a.1,
+                b.1,
+                what,
+                reason,
+                std::time::Instant::now(),
+            ) {
+                warn!(
+                    tenant_id = %a.0,
+                    a = ?a.1,
+                    b = ?b.1,
+                    what,
+                    reason,
+                    suppressed,
+                    "network zones: refusing direct/relay carrier across strict RouterOnly or unresolved zone"
+                );
+            } else {
+                debug!(
+                    tenant_id = %a.0,
+                    a = ?a.1,
+                    b = ?b.1,
+                    what,
+                    reason,
+                    "network zones: refusing direct/relay carrier across strict RouterOnly or unresolved zone (rate-limited)"
+                );
+            }
+            return true;
+        }
     }
     if mode == Mode::Off {
         return false;
@@ -858,6 +1025,83 @@ mod tests {
             unknown_role_log_due(tenant, "probe_targets", &devices, t0 + UNKNOWN_ROLE_LOG_GAP),
             Some(5),
             "after the gap: one line carrying the repeats it stood for"
+        );
+    }
+
+    #[test]
+    fn refusal_warn_log_rate_limiter_suppresses_repeats_within_600s_and_is_symmetric() {
+        let tenant = ObjectId::new();
+        let a = NodeRef::Agent {
+            agent_id: ObjectId::new(),
+        };
+        let b = NodeRef::Agent {
+            agent_id: ObjectId::new(),
+        };
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            refusal_warn_log_due(tenant, &a, &b, "turn grant", "router_only", t0),
+            Some(0),
+            "first cross-zone refusal WARN emits immediately"
+        );
+        // Reversed pair order maps to the exact same canonical key and is suppressed within 600s.
+        assert_eq!(
+            refusal_warn_log_due(
+                tenant,
+                &b,
+                &a,
+                "turn grant",
+                "router_only",
+                t0 + Duration::from_secs(10)
+            ),
+            None
+        );
+        for step in 1..=5 {
+            assert_eq!(
+                refusal_warn_log_due(
+                    tenant,
+                    &a,
+                    &b,
+                    "turn grant",
+                    "router_only",
+                    t0 + Duration::from_secs(step * 30)
+                ),
+                None
+            );
+        }
+        // Distinct reason or distinct carrier operation emits immediately without being muted.
+        assert_eq!(
+            refusal_warn_log_due(
+                tenant,
+                &a,
+                &b,
+                "turn grant",
+                "unresolved_zone",
+                t0 + Duration::from_secs(60)
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            refusal_warn_log_due(
+                tenant,
+                &a,
+                &b,
+                "tunnel",
+                "router_only",
+                t0 + Duration::from_secs(60)
+            ),
+            Some(0)
+        );
+        // After 600s quiet period, next refusal emits again with the exact suppressed repeat count.
+        assert_eq!(
+            refusal_warn_log_due(
+                tenant,
+                &a,
+                &b,
+                "turn grant",
+                "router_only",
+                t0 + REFUSAL_LOG_GAP
+            ),
+            Some(6)
         );
     }
 

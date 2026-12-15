@@ -19,7 +19,57 @@
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const PMTILES_KEY = 'mh-boundaries-v1';
+  const MAPLIBRE_VENDOR_SRC = 'vendor/maplibre-gl.js';
+  const PMTILES_VENDOR_SRC = 'vendor/pmtiles.js';
   const WORKER_URL = './vendor/maplibre-gl-csp-worker.js';
+
+  let vendorLoadPromise = null;
+  function loadLocalVendorScript(src) {
+    return new Promise((resolve, reject) => {
+      if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+        reject(new Error('DOM unavailable'));
+        return;
+      }
+      const existing =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('script[data-mh-vendor="' + src + '"]')
+          : null;
+      if (existing && existing.dataset && existing.dataset.mhLoaded === '1') {
+        resolve();
+        return;
+      }
+      const target = document.head || document.body || document.documentElement;
+      if (!target || typeof target.appendChild !== 'function') {
+        reject(new Error('No script mount target'));
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      if (script.dataset) script.dataset.mhVendor = src;
+      script.onload = () => {
+        if (script.dataset) script.dataset.mhLoaded = '1';
+        resolve();
+      };
+      script.onerror = () => reject(new Error('Failed to load ' + src));
+      target.appendChild(script);
+    });
+  }
+
+  function ensureMapVendorScripts() {
+    if (root && root.maplibregl && root.pmtiles) return Promise.resolve(true);
+    if (vendorLoadPromise) return vendorLoadPromise;
+    vendorLoadPromise = Promise.all([
+      root && root.maplibregl ? Promise.resolve() : loadLocalVendorScript(MAPLIBRE_VENDOR_SRC),
+      root && root.pmtiles ? Promise.resolve() : loadLocalVendorScript(PMTILES_VENDOR_SRC),
+    ])
+      .then(() => Boolean(root && root.maplibregl && root.pmtiles))
+      .catch(() => {
+        vendorLoadPromise = null;
+        return false;
+      });
+    return vendorLoadPromise;
+  }
   const BOUNDARY_SOURCE_ID = 'mhb';
   const LINKS_SOURCE_ID = 'mh-links';
   const MARKERS_SOURCE_ID = 'mh-markers';
@@ -2570,6 +2620,9 @@
       hoveredDeviceId: null,
       tilesError: false,
       sourcesDirty: false,
+      recomputeDirty: false,
+      vendorLoading: false,
+      destroyed: false,
       lastMarkersSig: '',
       lastLinksSig: '',
     };
@@ -3052,6 +3105,7 @@
     }
 
     function recompute() {
+      state.recomputeDirty = false;
       state.projected = projectDevices(state.rows, state.liveCtx);
       state.clusters = clusterLocatedDevices(state.projected.locatedItems);
       state.clusterById = new Map(state.clusters.map((c) => [c.id, c]));
@@ -3074,6 +3128,16 @@
       }
     }
 
+    function markOrRecompute() {
+      // Skip expensive projection/clustering/DOM updates while off-route or hidden.
+      if (!state.active || isDocHidden()) {
+        state.recomputeDirty = true;
+        state.sourcesDirty = true;
+        return;
+      }
+      recompute();
+    }
+
     function queryClusterAt(point) {
       if (!map || !mapLoaded || !point) return null;
       const pad = 12;
@@ -3094,17 +3158,51 @@
       return cid ? state.clusterById.get(cid) || null : null;
     }
 
+    function resizeAndFrameMap() {
+      if (!map) return;
+      const resizeNow = () => {
+        if (!map || state.destroyed) return;
+        map.resize();
+        if (!state.framed && state.projected.locatedItems.length > 0) {
+          state.framed = true;
+          frameInitialView(false);
+        } else {
+          syncFresnel();
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(resizeNow);
+      else resizeNow();
+    }
+
     function initMap() {
-      if (map || state.fallback || !canvasEl || !stageEl) return;
+      if (map || state.fallback || state.destroyed || !canvasEl || !stageEl) return;
       updateStageThemeClass();
       if (!isWebGL2Available()) {
         enterFallback();
         return;
       }
+      if (typeof invokeFn !== 'function') {
+        enterFallback();
+        return;
+      }
       const maplibregl = root.maplibregl;
       const pmtilesNs = root.pmtiles;
-      if (!maplibregl || !pmtilesNs || typeof invokeFn !== 'function') {
-        enterFallback();
+      if (!maplibregl || !pmtilesNs) {
+        if (state.vendorLoading) return;
+        state.vendorLoading = true;
+        void ensureMapVendorScripts().then((ok) => {
+          state.vendorLoading = false;
+          if (state.destroyed) return;
+          if (!ok) {
+            enterFallback();
+            return;
+          }
+          if (state.active && !isDocHidden() && !map && !state.fallback) {
+            if (state.recomputeDirty) recompute();
+            initMap();
+            if (map) resizeAndFrameMap();
+          }
+        });
         return;
       }
 
@@ -3350,8 +3448,15 @@
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       visChangeHandler = () => {
-        if (state.active && !isDocHidden() && state.sourcesDirty) {
+        if (!state.active || isDocHidden() || state.destroyed) return;
+        if (state.recomputeDirty) {
+          recompute();
+        } else if (state.sourcesDirty) {
           syncSourcesToMap();
+        }
+        if (!map && !state.fallback && !state.vendorLoading) {
+          initMap();
+          if (map) resizeAndFrameMap();
         }
       };
       document.addEventListener('visibilitychange', visChangeHandler);
@@ -3362,24 +3467,27 @@
     return {
       setDevices(rows) {
         state.rows = Array.isArray(rows) ? rows : [];
-        recompute();
+        markOrRecompute();
       },
       setLiveContext(ctx, peers) {
         state.liveCtx = ctx || null;
         state.livePeers = Array.isArray(peers) ? peers : [];
-        recompute();
+        markOrRecompute();
       },
       setMesh(meshView) {
         state.meshView = meshView || null;
         if (!state.fallback) {
           syncSourcesToMap();
-          if (state.spiderfyClusterId) renderSpiderfyInPlace();
+          if (state.active && !isDocHidden() && state.spiderfyClusterId) renderSpiderfyInPlace();
         }
       },
       setActive(isActive) {
         const nextActive = Boolean(isActive);
-        if (nextActive === state.active && (!nextActive || map || state.fallback)) {
-          if (nextActive && map && mapLoaded && state.sourcesDirty) syncSourcesToMap();
+        if (nextActive === state.active && (!nextActive || map || state.fallback || state.vendorLoading)) {
+          if (nextActive && !isDocHidden()) {
+            if (state.recomputeDirty) recompute();
+            else if (map && mapLoaded && state.sourcesDirty) syncSourcesToMap();
+          }
           return;
         }
         state.active = nextActive;
@@ -3389,24 +3497,20 @@
           state.pinnedClusterId = null;
           return;
         }
+        if (isDocHidden()) {
+          state.recomputeDirty = true;
+          state.sourcesDirty = true;
+          return;
+        }
+        if (state.recomputeDirty) {
+          recompute();
+        }
         if (!map && !state.fallback) {
           initMap();
         }
         if (map) {
           if (mapLoaded && state.sourcesDirty) syncSourcesToMap();
-          // Wait one animation frame after section becomes un-hidden so clientWidth/Height settle
-          const resizeNow = () => {
-            if (!map) return;
-            map.resize();
-            if (!state.framed && state.projected.locatedItems.length > 0) {
-              state.framed = true;
-              frameInitialView(false);
-            } else {
-              syncFresnel();
-            }
-          };
-          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(resizeNow);
-          else resizeNow();
+          resizeAndFrameMap();
         } else if (state.fallback) {
           renderFallbackList(fallbackEl, state.projected);
         }
@@ -3454,9 +3558,10 @@
         state.lastMarkersSig = '';
         state.lastLinksSig = '';
         hideTooltip();
-        recompute();
+        markOrRecompute();
       },
       destroy() {
+        state.destroyed = true;
         collapseSpiderfy({ skipSourceSync: true });
         if (
           docKeydownHandler &&

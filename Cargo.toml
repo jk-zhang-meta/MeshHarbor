@@ -26,6 +26,8 @@ members = [
 
     "crates/api",
     "crates/tests",
+    "crates/vpn-core",
+    "crates/mobile-core",
 
     "agents/meshharbord",
     "agents/meshharbor-desktop",
@@ -62,6 +64,9 @@ exclude = [
     # that preserve `handshake.last_handshake_timestamp` (TAI64N anti-replay
     # watermark) and active transport sessions (B6/B7).
     "crates/vendored/boringtun",
+    # Vendored upstream with nix bumped 0.26 -> 0.31 (default-features = false,
+    # net + socket) so aarch64-apple-ios compiles cleanly against libc 0.2.191+.
+    "crates/vendored/webrtc-util",
 ]
 
 # Patch webrtc-rs's rtp-0.12.0 dependency with our local vendored copy
@@ -158,17 +163,19 @@ rtp = { path = "crates/vendored/rtp" }
 webrtc-ice = { path = "crates/vendored/webrtc-ice" }
 webrtc = { path = "crates/vendored/webrtc" }
 webrtc-sctp = { path = "crates/vendored/webrtc-sctp" }
+webrtc-util = { path = "crates/vendored/webrtc-util" }
 smoltcp = { path = "crates/vendored/smoltcp" }
 boringtun = { path = "crates/vendored/boringtun" }
 wintun-bindings = { path = "crates/vendored/wintun-bindings" }
 scrap = { path = "crates/vendored/scrap" }
 
 [workspace.package]
-version = "0.7.2"
+version = "7.0.0"
 edition = "2024"
 authors = ["Goran Jovanov <goran.jovanov@gmail.com>"]
 
 [workspace.dependencies]
+meshharbor-vpn-core = { path = "crates/vpn-core" }
 # Async
 tokio = { version = "1", features = ["full"] }
 

@@ -295,7 +295,7 @@ pub async fn register(
                 .parse()
                 .unwrap(),
         );
-        let is_platform_admin = state.platform_admins.contains(&user_id);
+        let is_platform_admin = meshharbor_core::guards::is_platform_admin(&state, user_id);
         return Ok((
             StatusCode::CREATED,
             headers,
@@ -465,7 +465,7 @@ pub async fn login(
             .unwrap(),
     );
 
-    let is_platform_admin = state.platform_admins.contains(&user_id);
+    let is_platform_admin = meshharbor_core::guards::is_platform_admin(&state, user_id);
     let response = AuthResponse {
         access_token: tokens.access_token,
         refresh_token: tokens.refresh_token,
@@ -613,7 +613,7 @@ pub async fn logout(
 
 pub async fn me(State(state): State<Core>, auth: AuthUser) -> Result<Json<UserResponse>, ApiError> {
     let user = state.users.base.find_by_id(auth.user_id).await?;
-    let is_platform_admin = state.platform_admins.contains(&auth.user_id);
+    let is_platform_admin = meshharbor_core::guards::is_platform_admin(&state, auth.user_id);
 
     Ok(Json(UserResponse::of(user, is_platform_admin)))
 }
@@ -671,7 +671,7 @@ pub async fn refresh(
             .unwrap(),
     );
 
-    let is_platform_admin = state.platform_admins.contains(&user_id);
+    let is_platform_admin = meshharbor_core::guards::is_platform_admin(&state, user_id);
     let response = AuthResponse {
         access_token: tokens.access_token,
         refresh_token: tokens.refresh_token,

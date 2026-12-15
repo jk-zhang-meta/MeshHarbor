@@ -149,6 +149,13 @@
           data-testid="nav-gpu-servers"
         />
         <v-list-item
+          v-if="caps.has('network')"
+          :to="`/tenant/${tenantId}/vpn`"
+          prepend-icon="mdi-shield-lock-outline"
+          :title="t('nav.vpn')"
+          data-testid="nav-vpn"
+        />
+        <v-list-item
           v-if="showFleetNav && caps.has('network')"
           :to="`/tenant/${tenantId}/network/servers`"
           :active="isNetworkActive"

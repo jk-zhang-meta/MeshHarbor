@@ -144,29 +144,12 @@ pub fn clear_own_instance_record() {
     }
 }
 
-/// Watch the per-user cooperative handover file (`companion-handover.pid`) on
-/// Windows so a T11+ older companion exits cleanly (releasing its tray icon
-/// and sending `CompanionBye`) when a newer companion asks to take over.
+/// Path to the per-user cooperative handover file (`companion-handover.pid`) on
+/// Windows, watched by `main.rs::spawn_windows_exit_sentinel_watch` via
+/// OS directory-change notifications.
 #[cfg(windows)]
-pub async fn handover_watch_loop(app: tauri::AppHandle) {
-    let Some(path) = default_handover_pid_path() else {
-        return;
-    };
-    let own_pid = std::process::id();
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if let Ok(contents) = std::fs::read_to_string(&path)
-            && meshharbor_node_core::companion_handover::pid_file_requests_pid(&contents, own_pid)
-        {
-            tracing::info!(
-                pid = own_pid,
-                path = %path.display(),
-                "meshharbor-desktop observed cooperative handover request; exiting"
-            );
-            crate::companion_hello::notify_bye_and_exit(&app);
-            return;
-        }
-    }
+pub fn handover_pid_path() -> Option<PathBuf> {
+    default_handover_pid_path()
 }
 
 fn is_pid_alive(pid: u32) -> bool {

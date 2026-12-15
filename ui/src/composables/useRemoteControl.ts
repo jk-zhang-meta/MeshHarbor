@@ -7123,6 +7123,10 @@ export function useRemoteControl(
   let clipboardPushInFlight = false
   let clipboardSyncDirty = false
   let lastClipboardSyncAttempt = 0
+  // Cache the last raw clipboard text + hash so the 2 s auto-sync poll skips
+  // re-normalizing and re-hashing unchanged large clipboards with BigInt FNV.
+  let lastReadClipboardRaw: string | null = null
+  let lastReadClipboardHash: string | null = null
   async function syncLocalClipboardToRemote(
     reason: 'focus' | 'visible' | 'poll' | 'paste-intent' | 'connect',
   ): Promise<void> {
@@ -7158,8 +7162,15 @@ export function useRemoteControl(
         handleClipboardReadDenied(e)
         return
       }
-      if (normalizeClipboardText(text) !== '') {
-        const hash = hashClipboardText(text)
+      let hash: string | null
+      if (text === lastReadClipboardRaw) {
+        hash = lastReadClipboardHash
+      } else {
+        lastReadClipboardRaw = text
+        hash = normalizeClipboardText(text) !== '' ? hashClipboardText(text) : null
+        lastReadClipboardHash = hash
+      }
+      if (hash !== null) {
         if (clipboardEchoGate.shouldPush(hash)) {
           // v2.2 — richest available: when both ends can do native and
           // this machine has a local bridge, ship RTF (embedded
@@ -7248,12 +7259,34 @@ export function useRemoteControl(
     }
   }
 
+  function startClipboardPollTimer() {
+    if (clipboardSyncPollTimer || !clipboardSyncTriggersOn) return
+    if (globalThis.document?.hidden || globalThis.document?.visibilityState === 'hidden') return
+    clipboardSyncPollTimer = setInterval(() => {
+      if (
+        !globalThis.document?.hidden &&
+        globalThis.document?.visibilityState !== 'hidden' &&
+        globalThis.document.hasFocus()
+      ) {
+        void syncLocalClipboardToRemote('poll')
+      }
+    }, CLIPBOARD_SYNC_POLL_MS)
+  }
+  function stopClipboardPollTimer() {
+    if (clipboardSyncPollTimer) {
+      clearInterval(clipboardSyncPollTimer)
+      clipboardSyncPollTimer = null
+    }
+  }
   function onWindowFocusClipboard() {
     void maybeUnblockClipboardSync().then(() => syncLocalClipboardToRemote('focus'))
   }
   function onVisibilityClipboard() {
     if (globalThis.document.visibilityState === 'visible') {
+      startClipboardPollTimer()
       void syncLocalClipboardToRemote('visible')
+    } else {
+      stopClipboardPollTimer()
     }
   }
   let clipboardSyncPollTimer: ReturnType<typeof setInterval> | null = null
@@ -7263,19 +7296,16 @@ export function useRemoteControl(
     clipboardSyncTriggersOn = true
     globalThis.window.addEventListener('focus', onWindowFocusClipboard)
     globalThis.document.addEventListener('visibilitychange', onVisibilityClipboard)
-    clipboardSyncPollTimer = setInterval(() => {
-      if (globalThis.document.hasFocus()) void syncLocalClipboardToRemote('poll')
-    }, CLIPBOARD_SYNC_POLL_MS)
+    startClipboardPollTimer()
   }
   function stopClipboardSyncTriggers() {
     if (!clipboardSyncTriggersOn) return
     clipboardSyncTriggersOn = false
     globalThis.window.removeEventListener('focus', onWindowFocusClipboard)
     globalThis.document.removeEventListener('visibilitychange', onVisibilityClipboard)
-    if (clipboardSyncPollTimer) {
-      clearInterval(clipboardSyncPollTimer)
-      clipboardSyncPollTimer = null
-    }
+    stopClipboardPollTimer()
+    lastReadClipboardRaw = null
+    lastReadClipboardHash = null
   }
 
   function setClipboardAutoSyncEnabled(on: boolean) {
@@ -7896,6 +7926,17 @@ export function useRemoteControl(
     sendInput({ t: 'key_text', text })
   }
 
+  /** Target-side input eligibility: iOS targets (ReplayKit broadcast) and
+   *  agents reporting `has_input_permission === false` are strictly view-only
+   *  regardless of legacy/absent server permission bits. */
+  function targetAllowsInput(): boolean {
+    const a = agent?.value
+    if (!a) return true
+    if (a.os === 'ios') return false
+    if (a.capabilities && a.capabilities.has_input_permission === false) return false
+    return true
+  }
+
   /** Send a HID key event. Used by the mobile keyboard's special-
    *  key toolbar (Esc/Tab/Enter/Backspace/arrows + modifier keys).
    *  Mirrors the wire shape of the regular physical-key path. Pass
@@ -7907,6 +7948,14 @@ export function useRemoteControl(
    *  the codebase. */
   function sendKey(code: number, down: boolean, mods: number = 0) {
     sendInput({ t: 'key', code, down, mods })
+  }
+
+  /** Send an Android system navigation action (Back / Home / Recents) as a
+   *  well-defined HID Usage Page 0x07 press+release pair over the input DC. */
+  function sendAndroidNav(action: AndroidNavAction) {
+    const mapping = ANDROID_NAV_KEYS[action]
+    sendKey(mapping.code, true, mapping.mods)
+    sendKey(mapping.code, false, mapping.mods)
   }
 
   /**
@@ -9498,10 +9547,12 @@ export function useRemoteControl(
     attachCanvasToWorker(el)
   })
 
+  let statsInFlight = false
   function startStatsPoll() {
     if (statsTimer !== null) return
     statsTimer = setInterval(async () => {
-      if (!pc) return
+      if (!pc || statsInFlight) return
+      statsInFlight = true
       // FR-1 P7 — clock probe rides the stats cadence (no-op until the
       // control DC opens; old agents ignore the verb).
       sendClockProbe()
@@ -9516,6 +9567,8 @@ export function useRemoteControl(
         sendSessionQuality({ escaped: false })
       } catch {
         /* getStats() can reject during teardown — just wait for next tick */
+      } finally {
+        statsInFlight = false
       }
     }, STATS_POLL_MS)
   }
@@ -9572,6 +9625,7 @@ export function useRemoteControl(
       clearInterval(statsTimer)
       statsTimer = null
     }
+    statsInFlight = false
     statsPrevBytes = 0
     statsPrevTsMs = 0
     statsTransportBytes = 0
@@ -10202,7 +10256,7 @@ export function useRemoteControl(
     }
 
     const perms = s.permissions
-    inputGranted.value = perms === null || perms.includes('INPUT')
+    inputGranted.value = targetAllowsInput() && (perms === null || perms.includes('INPUT'))
     clipboardGranted.value = grantAllowsClipboard(perms)
     recordGranted.value = grantHoldsRecord(perms)
     recordRefused.value = s.recordRefused
@@ -10762,7 +10816,7 @@ export function useRemoteControl(
       // as-requested. `inputGranted=false` suppresses the input senders so
       // we never stream events the agent drops anyway.
       const perms = typeof msg.permissions === 'string' ? msg.permissions : null
-      inputGranted.value = perms === null || perms.includes('INPUT')
+      inputGranted.value = targetAllowsInput() && (perms === null || perms.includes('INPUT'))
       recordGranted.value = grantHoldsRecord(perms)
       recordRefused.value = typeof msg.record_refused === 'string' ? msg.record_refused : null
       // FR-85 P3c — the grant is known only now, so the `record` channel is
@@ -11918,7 +11972,7 @@ export function useRemoteControl(
     // flowed" again, otherwise one good session would excuse every frameless
     // one that followed it.
     mediaEverFlowed = false
-    inputGranted.value = true // until rc:session.created reports otherwise
+    inputGranted.value = targetAllowsInput() // until rc:session.created reports otherwise
     clipboardGranted.value = true // likewise
     // FR-85 P3c — a recording is granted per session, never carried over.
     recordGranted.value = false
@@ -18469,6 +18523,9 @@ export function useRemoteControl(
      *  keyboard's special-key toolbar). See [`sendKey`] for the
      *  bitfield encoding. */
     sendKey,
+    /** Wire a well-defined HID key press+release for Android navigation
+     *  (`back` = Esc 0x29, `home` = Meta+Enter 0x28|0x08, `recents` = Alt+Tab 0x2b|0x04). */
+    sendAndroidNav,
     /** Keyboard Lock (locked fullscreen): flag + engage/release.
      *  The view calls enable on fullscreenchange-enter (never awaited
      *  inline) and disable on exit/unmount. */
@@ -19261,6 +19318,21 @@ export function translateModifierForHost(
 export function isOverlayUiTarget(target: EventTarget | null): boolean {
   const el = target as Element | null
   return typeof el?.closest === 'function' && el.closest('.no-media-overlay, [data-rc-ui]') !== null
+}
+
+/** Well-defined USB HID Usage Page 0x07 mappings for the floating Android
+ *  navigation bar (`Back`, `Home`, `Recents`). Sent via `sendKey` as
+ *  `{ t: 'key', code, down, mods }` press+release pairs so Android hosts
+ *  map them 1:1 to `GLOBAL_ACTION_BACK` / `HOME` / `RECENTS`.
+ *  `mods` bitfield: `0x01`=Ctrl, `0x02`=Shift, `0x04`=Alt, `0x08`=Meta. */
+export type AndroidNavAction = 'back' | 'home' | 'recents'
+
+export const ANDROID_NAV_KEYS: Readonly<
+  Record<AndroidNavAction, Readonly<{ code: number; mods: number }>>
+> = {
+  back: { code: 0x29, mods: 0x00 }, // HID Escape
+  home: { code: 0x28, mods: 0x08 }, // HID Meta + Enter
+  recents: { code: 0x2b, mods: 0x04 }, // HID Alt + Tab
 }
 
 export { browserButton, kbdCodeToHid }

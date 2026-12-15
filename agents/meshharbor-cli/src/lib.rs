@@ -41,6 +41,8 @@ pub mod ssh_config;
 pub mod ssh_resume;
 pub mod sshcmd;
 pub mod update;
+/// Unified Smart Mesh VPN & Exit-Node CLI (`mh vpn`, `mh exit`) over LocalAPI.
+pub mod vpncmd;
 
 pub use tunnel_core::forward as core_forward;
 pub use tunnel_core::{auth, mux, policy, signaling, socks5, transport, udp};

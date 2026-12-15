@@ -347,16 +347,22 @@ pub fn run_child() -> anyhow::Result<()> {
         interval_ms: u32,
         include_procs: bool,
         stop: bool,
+        rev: u64,
     }
-    let ctrl = Arc::new(Mutex::new(ControlState {
-        interval_ms: 0,
-        include_procs: true,
-        stop: false,
-    }));
+    let ctrl = Arc::new((
+        Mutex::new(ControlState {
+            interval_ms: 0,
+            include_procs: true,
+            stop: false,
+            rev: 0,
+        }),
+        std::sync::Condvar::new(),
+    ));
     let ctrl_reader = ctrl.clone();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let reader = stdin.lock();
+        let (lock, cvar) = &*ctrl_reader;
         for line in reader.lines() {
             let Ok(line) = line else {
                 break;
@@ -366,18 +372,23 @@ pub fn run_child() -> anyhow::Result<()> {
                 continue;
             }
             if let Ok(cmd) = serde_json::from_str::<ControlLine>(trimmed)
-                && let Ok(mut g) = ctrl_reader.lock()
+                && let Ok(mut g) = lock.lock()
             {
                 g.interval_ms = cmd.interval_ms;
                 g.include_procs = cmd.include_procs;
+                g.rev = g.rev.wrapping_add(1);
                 if cmd.stop {
                     g.stop = true;
+                    cvar.notify_all();
                     break;
                 }
+                cvar.notify_all();
             }
         }
-        if let Ok(mut g) = ctrl_reader.lock() {
+        if let Ok(mut g) = lock.lock() {
             g.stop = true;
+            g.rev = g.rev.wrapping_add(1);
+            cvar.notify_all();
         }
     });
 
@@ -398,19 +409,27 @@ pub fn run_child() -> anyhow::Result<()> {
     let mut last_emit: Option<Instant> = None;
     let mut last_internal: Option<Instant> = None;
 
+    let (ctrl_lock, ctrl_cvar) = &*ctrl;
     loop {
-        let state = ctrl.lock().map(|g| g.clone()).unwrap_or(ControlState {
-            interval_ms: 0,
-            include_procs: true,
-            stop: true,
-        });
+        let state = match ctrl_lock.lock() {
+            Ok(mut g) => {
+                while !g.stop && g.interval_ms == 0 {
+                    g = match ctrl_cvar.wait(g) {
+                        Ok(guard) => guard,
+                        Err(e) => e.into_inner(),
+                    };
+                }
+                g.clone()
+            }
+            Err(_) => ControlState {
+                interval_ms: 0,
+                include_procs: true,
+                stop: true,
+                rev: 0,
+            },
+        };
         if state.stop {
             break;
-        }
-
-        if state.interval_ms == 0 {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
         }
 
         let emit_every = Duration::from_millis(u64::from(state.interval_ms.max(50)));
@@ -428,7 +447,14 @@ pub fn run_child() -> anyhow::Result<()> {
             let rem_int = last_internal
                 .map(|t| internal_every.saturating_sub(now_inst.duration_since(t)))
                 .unwrap_or(Duration::ZERO);
-            std::thread::sleep(rem_emit.min(rem_int).min(Duration::from_millis(100)));
+            let wait_for = rem_emit.min(rem_int);
+            if !wait_for.is_zero()
+                && let Ok(g) = ctrl_lock.lock()
+                && !g.stop
+                && g.rev == state.rev
+            {
+                let _ = ctrl_cvar.wait_timeout(g, wait_for);
+            }
             continue;
         }
 

@@ -797,6 +797,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if 1.0.4",
+ "constant_time_eq",
+ "cpufeatures 0.3.0",
+]
+
+[[package]]
 name = "block"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -884,7 +897,7 @@ dependencies = [
  "ip_network",
  "ip_network_table",
  "libc",
- "nix 0.31.3",
+ "nix",
  "parking_lot",
  "portable-atomic",
  "rand_core 0.6.4",
@@ -1429,6 +1442,15 @@ dependencies = [
  "getrandom 0.2.17",
  "once_cell",
  "tiny-keccak",
+]
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -2232,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "derp-relay"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2542,6 +2564,7 @@ version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
+ "pkcs8 0.10.2",
  "serde",
  "signature 2.2.0",
 ]
@@ -2574,10 +2597,12 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek 4.1.3",
  "ed25519 2.2.3",
+ "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
  "signature 2.2.0",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2905,7 +2930,7 @@ version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
 dependencies = [
- "memoffset 0.9.1",
+ "memoffset",
  "rustc_version",
 ]
 
@@ -3937,6 +3962,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots 1.0.7",
 ]
 
 [[package]]
@@ -5026,15 +5052,6 @@ dependencies = [
 
 [[package]]
 name = "memoffset"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5de893c32cde5f383baa4c04c5d6dbdd735cfd4a794b0debdb2bb1b421da5ff4"
-dependencies = [
- "autocfg",
-]
-
-[[package]]
-name = "memoffset"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
@@ -5044,7 +5061,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-api"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5093,7 +5110,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-cli"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5138,7 +5155,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-cli-shim"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "embed-resource",
  "libc",
@@ -5147,7 +5164,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-config"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "config",
  "serde",
@@ -5157,7 +5174,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-core"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5188,7 +5205,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-db"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "bson",
  "chrono",
@@ -5203,7 +5220,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-desktop"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "gethostname 0.5.0",
@@ -5226,12 +5243,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webkit2gtk",
+ "webview2-com",
+ "windows-core 0.61.2",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "meshharbor-localapi"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -5243,8 +5262,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshharbor-mobile-core"
+version = "7.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "boringtun",
+ "bson",
+ "bytes",
+ "chrono",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "hex",
+ "ipnet",
+ "jni 0.21.1",
+ "libc",
+ "meshharbor-remote-control",
+ "meshharbor-vpn-core",
+ "parking_lot",
+ "rand 0.9.4",
+ "rcgen",
+ "reqwest 0.12.28",
+ "ring",
+ "rtp",
+ "russh",
+ "russh-sftp",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "smoltcp",
+ "socket2 0.5.10",
+ "ssh-key",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "urlencoding",
+ "uuid",
+ "webpki-roots 0.26.11",
+ "webrtc",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "meshharbor-mod-fleet"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5277,16 +5345,18 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-mod-network"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "blake3",
  "bson",
  "chrono",
  "dashmap",
  "futures",
+ "hex",
  "ipnet",
  "meshharbor-config",
  "meshharbor-core",
@@ -5306,7 +5376,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-mod-remote"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5327,7 +5397,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-node-core"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5364,7 +5434,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-remote-control"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
@@ -5388,7 +5458,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-services"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -5431,7 +5501,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-tests"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5476,7 +5546,7 @@ dependencies = [
 
 [[package]]
 name = "meshharbor-tunnel-core"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5523,8 +5593,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshharbor-vpn-core"
+version = "7.0.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "base64 0.22.1",
+ "blake2 0.10.6",
+ "blake3",
+ "boringtun",
+ "bytes",
+ "chacha20poly1305",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "hex",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "ipnet",
+ "libc",
+ "md-5",
+ "parking_lot",
+ "quinn",
+ "rand 0.9.4",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1 0.10.6",
+ "sha2 0.10.9",
+ "smoltcp",
+ "socket2 0.5.10",
+ "subtle",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+ "url",
+ "urlencoding",
+ "uuid",
+ "webpki-roots 0.26.11",
+ "windows-sys 0.59.0",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "meshharbord"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5562,6 +5682,7 @@ dependencies = [
  "meshharbor-node-core",
  "meshharbor-remote-control",
  "meshharbor-tunnel-core",
+ "meshharbor-vpn-core",
  "mp4-atom",
  "nvml-wrapper",
  "objc2",
@@ -5571,6 +5692,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "openssl",
+ "parking_lot",
  "png 0.18.1",
  "rand 0.8.6",
  "rand 0.9.4",
@@ -5605,6 +5727,7 @@ dependencies = [
  "windows-service",
  "windows-sys 0.59.0",
  "x11rb",
+ "x25519-dalek",
  "zbus",
  "zeroize",
  "zip",
@@ -5926,19 +6049,6 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
-
-[[package]]
-name = "nix"
-version = "0.26.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "598beaf3cc6fdd9a5dfb1630c2800c7acd31df7aaf0f565796fba2b53ca1af1b"
-dependencies = [
- "bitflags 1.3.2",
- "cfg-if 1.0.4",
- "libc",
- "memoffset 0.7.1",
- "pin-utils",
-]
 
 [[package]]
 name = "nix"
@@ -7028,12 +7138,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
-name = "pin-utils"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
-
-[[package]]
 name = "piper"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7801,6 +7905,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams 0.4.2",
  "web-sys",
+ "webpki-roots 1.0.7",
 ]
 
 [[package]]
@@ -8055,7 +8160,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3aec6cb630dbe85d72ffd7bcd95f07e1bd69f9f270ee8adfa1afe443a6331438"
 dependencies = [
  "log",
- "nix 0.31.3",
+ "nix",
  "ssh-encoding",
  "windows-sys 0.61.2",
 ]
@@ -8640,6 +8745,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.4",
+]
+
+[[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap 2.14.0",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -9894,7 +10012,7 @@ dependencies = [
 
 [[package]]
 name = "tcp-turn-conn"
-version = "0.7.2"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "log",
@@ -10154,6 +10272,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite 0.28.0",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -10509,7 +10628,7 @@ dependencies = [
  "ipnet",
  "libc",
  "log",
- "nix 0.31.3",
+ "nix",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -10634,7 +10753,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
- "memoffset 0.9.1",
+ "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -10750,6 +10869,12 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
@@ -11416,8 +11541,6 @@ dependencies = [
 [[package]]
 name = "webrtc-util"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1438a8fd0d69c5775afb4a71470af92242dbd04059c61895163aa3c1ef933375"
 dependencies = [
  "async-trait",
  "bitflags 1.3.2",
@@ -11426,7 +11549,6 @@ dependencies = [
  "lazy_static",
  "libc",
  "log",
- "nix 0.26.4",
  "portable-atomic",
  "rand 0.8.6",
  "thiserror 1.0.69",

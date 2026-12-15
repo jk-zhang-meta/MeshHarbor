@@ -11,7 +11,12 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, isInvitedOnly, navigate, currentView } = window.MeshHarbor;
+  const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, isInvitedOnly, navigate, currentView, formatDisplayVersion } = window.MeshHarbor;
+  function fmtVer(raw) {
+    if (!raw) return '—';
+    const d = typeof formatDisplayVersion === 'function' ? formatDisplayVersion(raw) : String(raw);
+    return /^[1-9]\d*(\.[1-9]\d*)?$/.test(d) ? 'v' + d : d;
+  }
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
 
@@ -391,7 +396,7 @@
       setText('ov-ip', '—');
       setText('ov-link', t('ov.device.linkNotSignedIn', null, 'Not signed in'));
       if (s) {
-        setText('ov-app-version', s.agent_version || '—');
+        setText('ov-app-version', fmtVer(s.agent_version));
         setText('ov-service', serviceKindLabel(s));
       }
       paintCounts(null);
@@ -447,7 +452,7 @@
         if (!get('deviceView') || !get('deviceView').available) {
           setText('ov-name', s.device_name || '—');
         }
-        setText('ov-app-version', s.agent_version || '—');
+        setText('ov-app-version', fmtVer(s.agent_version));
         setText('ov-service', serviceKindLabel(s));
       }
       paintCounts(get('deviceView'));
@@ -486,7 +491,7 @@
     if (!get('deviceView') || !get('deviceView').available) {
       setText('ov-name', s.device_name || '—');
     }
-    setText('ov-app-version', s.agent_version || '—');
+    setText('ov-app-version', fmtVer(s.agent_version));
     setText('ov-service', serviceKindLabel(s));
     paintCounts(get('deviceView'));
     if (s.has_invitations) {

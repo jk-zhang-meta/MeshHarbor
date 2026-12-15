@@ -67,24 +67,27 @@ pub const LOW_WATER_MARK_BYTES: usize = 1024 * 1024;
 /// never filled a whole chunk worked fine. Was `64 * 1024` (= 65536).
 pub const CHUNK_BYTES: usize = u16::MAX as usize;
 
-// RETIRED-NAME-RECORD(24): a field observation, recorded under the name the
-// binary had when it was measured. Rewriting it would misreport history.
-/// Per-flow inbound mailbox capacity (in messages, not bytes). When
-/// the receiver is slow, the [`FlowDemux::on_message`] handler awaits
-/// `send` — cascading backpressure into the DC read loop and (via
-/// SCTP) the peer's sender.
-///
-/// rc.66 bump: 256 → 4096. Field-test 2026-05-27 with TDS bulk read
-/// stalled at ~50 KB/s effective throughput while SCTP was happily
-/// acknowledging at 1-2 MB/s; arwnd closed monotonically and
-/// `meshharbor-tunnel.exe` was at 0% CPU (so not busy-loop, not lock
-/// contention — purely I/O-bound waiting for the local app to
-/// drain). With 4096 × ~64 KiB chunks the per-flow buffer ceiling
-/// is ~256 MiB; a momentary slow consumer no longer cascades back
-/// to the SCTP receive window before the receiver app catches up.
-/// Memory cost per flow is tiny — the mpsc only allocates slots as
-/// messages arrive, not upfront.
-const FLOW_INBOX_CAP: usize = 4096;
+/// Per-flow inbound mailbox capacity (in messages). Bounded so a stalled
+/// consumer cannot blow up to 256 MiB/flow (the old `4096 * 64 KiB` cap):
+/// 64 slots × ~64 KiB = ~4 MiB worst case (matching [`HIGH_WATER_MARK_BYTES`]),
+/// halved to 32 slots (~2 MiB) on constrained/router hosts.
+/// Override via `OVERLAY_FORWARD_INBOX_CAP` (clamped to `16..=256`).
+const FLOW_INBOX_CAP: usize = 64;
+const FLOW_INBOX_CAP_CONSTRAINED: usize = 32;
+const FLOW_INBOX_CAP_MIN: usize = 16;
+const FLOW_INBOX_CAP_MAX: usize = 256;
+
+fn flow_inbox_cap() -> usize {
+    let default = if crate::env::is_constrained_memory_host() {
+        FLOW_INBOX_CAP_CONSTRAINED
+    } else {
+        FLOW_INBOX_CAP
+    };
+    crate::env::node_env("OVERLAY_FORWARD_INBOX_CAP")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(FLOW_INBOX_CAP_MIN, FLOW_INBOX_CAP_MAX))
+        .unwrap_or(default)
+}
 
 /// rc.66: per-flow byte counters surfaced by `run_flow` for
 /// instrumentation. Each flow records three cumulative atomics + the
@@ -447,7 +450,7 @@ impl FlowPoolRegistration {
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("pending DC forward capacity reached"))?;
-        let (tx, rx) = mpsc::channel(FLOW_INBOX_CAP);
+        let (tx, rx) = mpsc::channel(flow_inbox_cap());
         let stats = Arc::new(FlowStats {
             session: first.session.clone(),
             ..Default::default()
@@ -582,8 +585,9 @@ impl FlowDemux {
                     );
                     return;
                 };
+                let payload_len = payload.len();
                 if let Some((ingress, dc_index)) = pending
-                    && !ingress.admit(dc_index, payload.len())
+                    && !ingress.admit(dc_index, payload_len)
                 {
                     return; // bounded/incorrect pending flow is rejected on Accept
                 }
@@ -595,8 +599,11 @@ impl FlowDemux {
                 // the consumer" in the throughput log.
                 stats
                     .dc_recv_bytes
-                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                if let Err(e) = tx.send(Bytes::copy_from_slice(payload)).await {
+                    .fetch_add(payload_len as u64, Ordering::Relaxed);
+                // Zero-copy slice past the 4-byte flow_id header (avoids
+                // allocating & copying up to 64 KiB per DC message).
+                let payload_bytes = msg.data.slice(mux::FLOW_ID_HEADER_BYTES..);
+                if let Err(e) = tx.send(payload_bytes).await {
                     debug!(flow_id, %e, "tunnel flow mailbox closed; dropping payload");
                 }
             })
@@ -616,7 +623,7 @@ impl FlowDemux {
     /// pumps' counters share one set of atomics. The mailbox closes
     /// when [`unregister`] fires or the DC drops.
     pub async fn register(&self, flow_id: u32) -> (mpsc::Receiver<Bytes>, Arc<FlowStats>) {
-        let (tx, rx) = mpsc::channel(FLOW_INBOX_CAP);
+        let (tx, rx) = mpsc::channel(flow_inbox_cap());
         let stats = Arc::new(FlowStats {
             session: self.session.clone(),
             ..Default::default()
@@ -1270,7 +1277,8 @@ async fn pump_tcp_to_dc(
     on_local_eof: HalfCloseSink,
     stats: Arc<FlowStats>,
 ) -> CloseReason {
-    let mut buf = vec![0u8; CHUNK_BYTES - mux::FLOW_ID_HEADER_BYTES];
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    buf[..mux::FLOW_ID_HEADER_BYTES].copy_from_slice(&flow_id.to_le_bytes());
     loop {
         // Backpressure gate. Check current buffered_amount; if
         // above HIGH, wait on the notifier (which fires when SCTP
@@ -1335,7 +1343,7 @@ async fn pump_tcp_to_dc(
             }
         }
 
-        let n = match read_half.read(&mut buf).await {
+        let n = match read_half.read(&mut buf[mux::FLOW_ID_HEADER_BYTES..]).await {
             Ok(0) => {
                 // Local TCP read half hit EOF. Send the in-band
                 // sentinel on the DC so the peer's FlowDemux closes
@@ -1362,9 +1370,9 @@ async fn pump_tcp_to_dc(
         stats.tcp_read_bytes.fetch_add(n as u64, Ordering::Relaxed);
         stats.add_session_out(n as u64);
 
-        let framed = mux::encode(flow_id, &buf[..n]);
-        let framed_len = framed.len();
-        if let Err(e) = dc.send(&Bytes::from(framed)).await {
+        let framed_len = mux::FLOW_ID_HEADER_BYTES + n;
+        let framed = Bytes::copy_from_slice(&buf[..framed_len]);
+        if let Err(e) = dc.send(&framed).await {
             debug!(flow_id, %e, "tunnel pump DC send error");
             return CloseReason::IoError;
         }
@@ -2168,5 +2176,20 @@ mod tests {
             "echoed datagram must round-trip through the UDP pump"
         );
         pump.abort();
+    }
+
+    #[test]
+    fn flow_inbox_cap_is_strictly_bounded_below_legacy_256mb() {
+        let cap = flow_inbox_cap();
+        assert!(
+            (FLOW_INBOX_CAP_MIN..=FLOW_INBOX_CAP_MAX).contains(&cap),
+            "cap {cap} outside bounds"
+        );
+        // Default must never permit the legacy 4096 * 64 KiB = 256 MiB/flow blowup.
+        assert!(
+            cap * CHUNK_BYTES <= 16 * 1024 * 1024,
+            "per-flow worst-case inbox bytes too high: {}",
+            cap * CHUNK_BYTES
+        );
     }
 }

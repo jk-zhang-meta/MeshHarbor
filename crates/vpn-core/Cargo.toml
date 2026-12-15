@@ -1,0 +1,93 @@
+[package]
+name = "meshharbor-vpn-core"
+license = "MPL-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+description = "Shared pure-Rust, strictly WebRTC-free smart mesh VPN engine for MeshHarbor Mobile, Desktop, Daemon, and OpenWrt Router."
+
+[features]
+default = ["client-outbounds", "templates", "smart-route", "local-proxy"]
+# Client outbound transports (Direct, MeshFlowExit, SOCKS5/HTTP, Shadowsocks AEAD+SIP022, Trojan, VLESS+XTLS-REALITY, Hysteria2, WireGuard)
+client-outbounds = []
+# Clash YAML / Shadowrocket URI subscription parser (optional so OpenWrt router builds can omit serde_yaml)
+subscriptions = ["dep:serde_yaml"]
+# Built-in zero-subscription 40+ Service Template Group catalog
+templates = []
+# Smart multi-hop path selector + Admin transit policies
+smart-route = []
+# Local Mixed HTTP CONNECT + SOCKS5 proxy + Linux REDIRECT/TPROXY transparent acceptors + local Fake-IP DNS server
+local-proxy = []
+# Multi-protocol Entry/Exit ingress servers (MHVF1, VLESS+XTLS-REALITY, Hysteria2, Shadowsocks-2022 EIH)
+ingress-servers = ["dep:rcgen"]
+
+[dependencies]
+# Async & core
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+futures = { workspace = true }
+async-trait = { workspace = true }
+bytes = "1"
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+parking_lot = { workspace = true }
+arc-swap = "1.9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { version = "0.9", optional = true }
+uuid = { workspace = true }
+url = "2"
+urlencoding = { workspace = true }
+ipnet = "2"
+socket2 = { version = "0.5", features = ["all"] }
+
+# TLS & WebSocket (pure-Rust ring TLS + webpki-roots, ZERO OpenSSL/aws-lc-rs/webrtc)
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+
+# Userspace WireGuard + TCP/IP netstack + QUIC (workspace vendored boringtun & smoltcp)
+boringtun = "0.7"
+smoltcp = { version = "0.13", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-udp",
+    "socket-raw",
+] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+
+# Crypto primitives for MHVF1, Shadowsocks (AEAD + SIP022 EIH), Trojan, VLESS+REALITY, Hysteria2
+ring = "0.17"
+aes-gcm = "0.10"
+chacha20poly1305 = { workspace = true }
+blake2 = "0.10"
+blake3 = "1"
+sha2 = { workspace = true }
+sha1 = { workspace = true }
+md-5 = "0.10"
+hmac = { workspace = true }
+hkdf = "0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+subtle = { version = "2.6", default-features = false }
+zeroize = { workspace = true }
+
+# Optional self-signed TLS cert generator for Hysteria2 ingress server
+rcgen = { version = "0.13", default-features = false, features = ["ring"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }

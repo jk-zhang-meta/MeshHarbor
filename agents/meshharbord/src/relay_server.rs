@@ -375,6 +375,23 @@ enum PolicyRevisionDecision {
     ApplyNew,
 }
 
+/// Detailed result of reconciling a server `PeerRelayServe` directive so
+/// callers only log `info!` on actual state transitions and `debug!` on
+/// identical/stale directives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyApplyOutcome {
+    /// A strictly newer directive materially changed serving mode, backbone
+    /// endpoints, or listener state.
+    AppliedChanged,
+    /// A strictly newer directive carried no effective local state change.
+    AppliedUnchanged,
+    /// Duplicate-equal revision (e.g. reconnect). `recovered == true` iff a
+    /// previously failed/stopped listener was started or stopped.
+    IdempotentReconnect { recovered: bool },
+    /// Out-of-order stale or unversioned directive rejected.
+    RejectedStale,
+}
+
 fn classify_policy_revision(
     last_applied: &mut Option<u64>,
     runtime_serve: Option<bool>,
@@ -410,13 +427,30 @@ fn accept_policy_revision(last_applied: &mut Option<u64>, revision: Option<u64>)
 /// `SERVER_BACKBONE_ENDPOINTS`, and on strictly newer revisions update the
 /// runtime flag and server-authorized backbone endpoints, persist
 /// `relay_server_enabled = Some(serve)` to `config.toml`, and start/stop
-/// (or re-announce readiness on) the UDP relay listener.
+/// the UDP relay listener.
+///
+/// To avoid a readiness -> full-`OverlayJoin` feedback loop, the listener
+/// readiness watch only fires when the bound port, `serve` mode, or
+/// `relay_backbone_ready` boolean actually changes — NOT when only
+/// `backbone_endpoints` refreshes on an already-ready listener.
 pub async fn apply_server_policy(
     serve: bool,
     revision: Option<u64>,
     backbone_endpoints: &[String],
     remote_cfg: &crate::remote_config::RemoteConfigServices,
 ) -> bool {
+    !matches!(
+        apply_server_policy_detailed(serve, revision, backbone_endpoints, remote_cfg).await,
+        PolicyApplyOutcome::RejectedStale
+    )
+}
+
+pub async fn apply_server_policy_detailed(
+    serve: bool,
+    revision: Option<u64>,
+    backbone_endpoints: &[String],
+    remote_cfg: &crate::remote_config::RemoteConfigServices,
+) -> PolicyApplyOutcome {
     apply_server_policy_on_port(
         serve,
         revision,
@@ -433,7 +467,7 @@ async fn apply_server_policy_on_port(
     backbone_endpoints: &[String],
     remote_cfg: &crate::remote_config::RemoteConfigServices,
     port: u16,
-) -> bool {
+) -> PolicyApplyOutcome {
     let mut last_applied = last_applied_revision().lock().await;
     let current_serve = *runtime_serve_slot()
         .read()
@@ -446,24 +480,25 @@ async fn apply_server_policy_on_port(
                 last_applied = ?*last_applied,
                 "org-relay: ignoring stale peer-relay policy directive"
             );
-            return false;
+            return PolicyApplyOutcome::RejectedStale;
         }
         PolicyRevisionDecision::IdempotentReconnect(applied_serve) => {
+            let was_listening = listening_port();
             if applied_serve {
-                if listening_port().is_none() {
+                if was_listening.is_none() {
                     set_serving_on_port(true, port).await;
                 }
-                if let Some(bound_port) = listening_port() {
-                    readiness_sender().send_replace(Some(bound_port));
-                }
-            } else if listening_port().is_some() {
+            } else if was_listening.is_some() {
                 set_serving_on_port(false, port).await;
             }
-            return true;
+            let recovered = listening_port() != was_listening;
+            return PolicyApplyOutcome::IdempotentReconnect { recovered };
         }
         PolicyRevisionDecision::ApplyNew => {}
     }
 
+    let serve_changed = current_serve != Some(serve);
+    let was_backbone_ready = backbone::configured_local_policy().is_some();
     let next_endpoints = if serve {
         backbone_endpoints.to_vec()
     } else {
@@ -482,22 +517,33 @@ async fn apply_server_policy_on_port(
         .unwrap_or_else(|e| e.into_inner()) = Some(serve);
     let backbone_changed =
         backbone::set_runtime_server_backbone_endpoints(serve, backbone_endpoints);
+    tunnel_core::overlay::runtime::set_runtime_backbone_probe_endpoints(serve, backbone_endpoints);
+    let is_backbone_ready = backbone::configured_local_policy().is_some();
+    let backbone_readiness_changed = was_backbone_ready != is_backbone_ready;
     orgrelay::set_runtime_relay_server_enabled(Some(serve));
     if let Err(e) = remote_cfg.persist_relay_server_enabled(serve).await {
         tracing::debug!(serve, error = %e, "org-relay: config persistence skipped");
     }
     let was_listening = listening_port();
     set_serving_on_port(serve, port).await;
-    if serve
-        && (backbone_changed || endpoints_changed)
-        && was_listening.is_some()
-        && listening_port() == was_listening
+    let now_listening = listening_port();
+    let listener_changed = now_listening != was_listening;
+    if !listener_changed
+        && serve
+        && now_listening.is_some()
+        && (serve_changed || backbone_readiness_changed)
     {
-        // Re-fire the readiness watch so `OverlayRuntime` immediately rejoins
-        // with the updated `relay_backbone_ready` and refreshes probe targets.
-        readiness_sender().send_replace(was_listening);
+        // Only re-fire the readiness watch when `serve` or `relay_backbone_ready`
+        // actually flipped on an already-bound listener — NOT when only
+        // `backbone_endpoints` refreshed (which would otherwise trigger a full
+        // OverlayJoin feedback loop).
+        readiness_sender().send_replace(now_listening);
     }
-    true
+    if serve_changed || endpoints_changed || backbone_changed || listener_changed {
+        PolicyApplyOutcome::AppliedChanged
+    } else {
+        PolicyApplyOutcome::AppliedUnchanged
+    }
 }
 
 /// Separate per-instance seam so real bind/failure/teardown tests never change
@@ -1383,29 +1429,37 @@ machine_name = "box"
         let ep_updated = vec!["202.181.7.6:3478".to_string(), "8.8.4.4:3478".to_string()];
 
         // 1. Initial composite revision applies `serve = true` and `ep_initial`.
-        assert!(apply_server_policy_on_port(true, Some(rev_v1), &ep_initial, &remote_cfg, 0).await);
+        assert_eq!(
+            apply_server_policy_on_port(true, Some(rev_v1), &ep_initial, &remote_cfg, 0).await,
+            PolicyApplyOutcome::AppliedChanged
+        );
         let bound_port = listening_port().expect("ephemeral relay listener bound");
         assert!(orgrelay::relay_server_enabled());
         assert_eq!(*runtime_serve_slot().read().unwrap(), Some(true));
         assert_eq!(runtime_server_backbone_endpoints(), ep_initial);
 
-        // 2. Stale composite revision (`rev_stale < rev_v1`) is rejected (`false`) and preserves endpoints.
-        assert!(
-            !apply_server_policy_on_port(true, Some(rev_stale), &ep_obsolete, &remote_cfg, 0).await
+        // 2. Stale composite revision (`rev_stale < rev_v1`) is rejected and preserves endpoints.
+        assert_eq!(
+            apply_server_policy_on_port(true, Some(rev_stale), &ep_obsolete, &remote_cfg, 0).await,
+            PolicyApplyOutcome::RejectedStale
         );
         assert!(orgrelay::relay_server_enabled());
         assert_eq!(runtime_server_backbone_endpoints(), ep_initial);
 
-        // 3. Duplicate-equal revision (`rev_v1 == last_applied`) is treated as idempotent reconnect:
-        //    re-emits readiness for the running listener WITHOUT overwriting `RUNTIME_SERVE`
-        //    or `SERVER_BACKBONE_ENDPOINTS` even if a racing payload carried obsolete endpoints or serve=false!
+        // 3. Duplicate-equal revision (`rev_v1 == last_applied`) on an already-bound listener
+        //    is an idempotent reconnect: preserves `RUNTIME_SERVE` and `SERVER_BACKBONE_ENDPOINTS`
+        //    without triggering a spurious full-OverlayJoin readiness watch notification.
         let mut readiness_rx = readiness();
         let _ = readiness_rx.borrow_and_update();
-        assert!(
-            apply_server_policy_on_port(false, Some(rev_v1), &ep_obsolete, &remote_cfg, 0).await
+        assert_eq!(
+            apply_server_policy_on_port(false, Some(rev_v1), &ep_obsolete, &remote_cfg, 0).await,
+            PolicyApplyOutcome::IdempotentReconnect { recovered: false }
         );
-        assert!(readiness_rx.has_changed().unwrap());
-        assert_eq!(*readiness_rx.borrow_and_update(), Some(bound_port));
+        assert!(
+            !readiness_rx.has_changed().unwrap(),
+            "already-bound idempotent reconnect must not re-fire OverlayJoin readiness watch"
+        );
+        assert_eq!(listening_port(), Some(bound_port));
         assert!(orgrelay::relay_server_enabled());
         assert_eq!(*runtime_serve_slot().read().unwrap(), Some(true));
         assert_eq!(runtime_server_backbone_endpoints(), ep_initial);
@@ -1414,10 +1468,18 @@ machine_name = "box"
             Some(true)
         );
 
-        // 4. Strictly newer composite revision (`rev_v2 > rev_v1`) updates backbone endpoints and fires readiness.
+        // 4. Strictly newer composite revision (`rev_v2 > rev_v1`) refreshing ONLY
+        //    `backbone_endpoints` while `serve`, bound port, and readiness stay unchanged
+        //    updates endpoints WITHOUT re-firing the listener readiness watch.
         let _ = readiness_rx.borrow_and_update();
-        assert!(apply_server_policy_on_port(true, Some(rev_v2), &ep_updated, &remote_cfg, 0).await);
-        assert!(readiness_rx.has_changed().unwrap());
+        assert_eq!(
+            apply_server_policy_on_port(true, Some(rev_v2), &ep_updated, &remote_cfg, 0).await,
+            PolicyApplyOutcome::AppliedChanged
+        );
+        assert!(
+            !readiness_rx.has_changed().unwrap(),
+            "backbone-endpoint-only refresh must not re-trigger OverlayJoin readiness watch"
+        );
         assert_eq!(runtime_server_backbone_endpoints(), ep_updated);
 
         // 5. Failed initial bind followed by unchanged-revision reconnect recovers the listener
@@ -1427,9 +1489,10 @@ machine_name = "box"
         let occupied_port = occupied.local_addr().unwrap().port();
         let rev_v3 = (4_u64 << 24) | 1;
         let ep_v3 = vec!["10.42.2.114:3478".to_string()];
-        assert!(
+        assert_eq!(
             apply_server_policy_on_port(true, Some(rev_v3), &ep_v3, &remote_cfg, occupied_port)
-                .await
+                .await,
+            PolicyApplyOutcome::AppliedChanged
         );
         assert_eq!(
             listening_port(),
@@ -1440,7 +1503,7 @@ machine_name = "box"
 
         drop(occupied);
         let _ = readiness_rx.borrow_and_update();
-        assert!(
+        assert_eq!(
             apply_server_policy_on_port(
                 false,
                 Some(rev_v3),
@@ -1448,7 +1511,8 @@ machine_name = "box"
                 &remote_cfg,
                 occupied_port
             )
-            .await
+            .await,
+            PolicyApplyOutcome::IdempotentReconnect { recovered: true }
         );
         assert_eq!(
             listening_port(),
@@ -1466,6 +1530,83 @@ machine_name = "box"
         *runtime_serve_slot().write().unwrap() = None;
         server_backbone_endpoints_slot().write().unwrap().clear();
         backbone::set_runtime_server_backbone_endpoints(false, &[]);
+        orgrelay::set_runtime_relay_server_enabled(None);
+    }
+
+    #[tokio::test]
+    async fn backbone_endpoint_only_refresh_does_not_retrigger_readiness_watch() {
+        let _guard = global_state_test_lock().lock().await;
+        set_serving(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut init_cfg = crate::config::test_fixture();
+        init_cfg.relay_server_port = Some(0);
+        crate::config::save(&cfg_path, &init_cfg).unwrap();
+        let remote_cfg = crate::remote_config::RemoteConfigServices::new(
+            cfg_path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        );
+        *last_applied_revision().lock().await = None;
+        *runtime_serve_slot().write().unwrap() = None;
+        server_backbone_endpoints_slot().write().unwrap().clear();
+        backbone::set_runtime_server_backbone_endpoints(false, &[]);
+        tunnel_core::overlay::runtime::set_runtime_backbone_probe_endpoints(false, &[]);
+
+        let mut readiness_rx = readiness();
+        let _ = readiness_rx.borrow_and_update();
+
+        // 1. First serve=true with ep1 binds listener and fires readiness once.
+        let ep1 = vec!["202.181.7.6:3478".to_string()];
+        assert_eq!(
+            apply_server_policy_on_port(true, Some((1 << 24) | 1), &ep1, &remote_cfg, 0).await,
+            PolicyApplyOutcome::AppliedChanged
+        );
+        assert!(readiness_rx.has_changed().unwrap());
+        let bound_port = (*readiness_rx.borrow_and_update()).expect("listener bound");
+
+        // 2. Refreshing ONLY backbone_endpoints (`ep1 -> ep2`) while serve=true,
+        //    bound port, and readiness stay unchanged MUST NOT re-fire readiness watch.
+        let ep2 = vec!["202.181.7.6:3478".to_string(), "8.8.8.8:3478".to_string()];
+        assert_eq!(
+            apply_server_policy_on_port(true, Some((2 << 24) | 1), &ep2, &remote_cfg, 0).await,
+            PolicyApplyOutcome::AppliedChanged
+        );
+        assert_eq!(runtime_server_backbone_endpoints(), ep2);
+        assert_eq!(
+            tunnel_core::overlay::runtime::runtime_backbone_probe_endpoints(),
+            ep2,
+            "endpoint-only refresh must publish replacement endpoints to overlay runtime prober"
+        );
+        assert_eq!(listening_port(), Some(bound_port));
+        assert!(
+            !readiness_rx.has_changed().unwrap(),
+            "backbone-endpoint-only refresh must not trigger OverlayJoin readiness watch"
+        );
+
+        // 3. Strictly newer revision carrying identical endpoints is AppliedUnchanged + silent.
+        assert_eq!(
+            apply_server_policy_on_port(true, Some((3 << 24) | 1), &ep2, &remote_cfg, 0).await,
+            PolicyApplyOutcome::AppliedUnchanged
+        );
+        assert!(!readiness_rx.has_changed().unwrap());
+
+        // 4. Stopping serve=false DOES fire readiness watch (`None`).
+        assert_eq!(
+            apply_server_policy_on_port(false, Some((4 << 24) | 1), &[], &remote_cfg, 0).await,
+            PolicyApplyOutcome::AppliedChanged
+        );
+        assert!(readiness_rx.has_changed().unwrap());
+        assert_eq!(*readiness_rx.borrow_and_update(), None);
+
+        // Cleanup globals.
+        set_serving(false).await;
+        *last_applied_revision().lock().await = None;
+        *runtime_serve_slot().write().unwrap() = None;
+        server_backbone_endpoints_slot().write().unwrap().clear();
+        backbone::set_runtime_server_backbone_endpoints(false, &[]);
+        tunnel_core::overlay::runtime::set_runtime_backbone_probe_endpoints(false, &[]);
         orgrelay::set_runtime_relay_server_enabled(None);
     }
 }

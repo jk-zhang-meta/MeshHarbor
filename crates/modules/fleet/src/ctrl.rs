@@ -12,6 +12,46 @@ use tracing::{debug, info};
 
 use crate::Hub;
 
+/// Weak process-local registry mapping Mongo database name -> the network
+/// module's local `overlay_ctrl_tx` channel. Because Redis skips the publishing
+/// pod's own envelope (`self-echo guard`), fleet-initiated `overlay_policy_sync`
+/// events can deliver locally through this sink in addition to cross-pod Redis.
+static LOCAL_OVERLAY_CTRL_SINKS: std::sync::LazyLock<
+    dashmap::DashMap<String, tokio::sync::mpsc::WeakSender<serde_json::Value>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Register the local pod's overlay control applier sender for `db_name`.
+pub fn register_local_overlay_ctrl_sink(
+    db_name: impl Into<String>,
+    tx: &tokio::sync::mpsc::Sender<serde_json::Value>,
+) {
+    LOCAL_OVERLAY_CTRL_SINKS.insert(db_name.into(), tx.downgrade());
+}
+
+/// Best-effort local delivery of an overlay control event on this pod.
+/// Returns `true` if a live sink accepted the event.
+pub fn dispatch_local_overlay_ctrl(
+    db_name: &str,
+    evt: &str,
+    mut fields: serde_json::Value,
+) -> bool {
+    if let Some(obj) = fields.as_object_mut() {
+        obj.insert("class".into(), serde_json::json!("rc"));
+        obj.insert("evt".into(), serde_json::json!(evt));
+        obj.entry("db").or_insert_with(|| serde_json::json!(db_name));
+    }
+    let weak = LOCAL_OVERLAY_CTRL_SINKS
+        .get(db_name)
+        .map(|entry| entry.value().clone());
+    match weak.and_then(|w| w.upgrade()) {
+        Some(tx) => tx.try_send(fields).is_ok(),
+        None => {
+            LOCAL_OVERLAY_CTRL_SINKS.remove_if(db_name, |_, w| w.upgrade().is_none());
+            false
+        }
+    }
+}
+
 /// C-2 — publish an rc control event on the global channel. Control
 /// events are IDEMPOTENT hub operations every pod applies locally (the
 /// one holding the session/agent acts; the rest no-op), which makes
@@ -437,6 +477,40 @@ pub fn apply_rc_ctrl(hub: &Hub, ctrl: &serde_json::Value) {
             };
             if hub.send_to_agent_in_tenant(aid, tid, msg).is_ok() {
                 info!(agent = %aid, "rc ctrl: cross-org join delivered from another pod");
+            }
+        }
+        // Unified Smart Mesh VPN — cross-pod topology / node-auth / gateway
+        // sync notification. If an inline single-agent VPN frame is carried,
+        // deliver directly (gated by tenant + `vpn_caps`); otherwise forward
+        // to the network module's DB-backed `vpn_sync` applier so every pod
+        // refreshes its own locally connected agents from authoritative state.
+        Some("vpn_sync") => {
+            if let (Some(tid), Some(aid), Some(msg_val)) = (
+                ctrl.get("tenant_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| ObjectId::parse_str(s).ok()),
+                ctrl.get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| ObjectId::parse_str(s).ok()),
+                ctrl.get("message"),
+            ) {
+                if let Ok(
+                    msg @ (meshharbor_remote_control::signaling::ServerMsg::VpnTopology { .. }
+                    | meshharbor_remote_control::signaling::ServerMsg::VpnNodeAuthTable { .. }
+                    | meshharbor_remote_control::signaling::ServerMsg::VpnGatewayConfig { .. }),
+                ) = serde_json::from_value(msg_val.clone())
+                    && hub.send_vpn_to_agent_in_tenant(aid, tid, msg).is_ok()
+                {
+                    info!(tenant = %tid, agent = %aid, "rc ctrl: vpn_sync direct frame delivered from another pod");
+                }
+                return;
+            }
+            if hub.forward_vpn_sync(ctrl.clone()) {
+                debug!(
+                    tenant = ctrl.get("tenant_id").and_then(|v| v.as_str()).unwrap_or(""),
+                    scope = ctrl.get("scope").and_then(|v| v.as_str()).unwrap_or("all"),
+                    "rc ctrl: vpn_sync forwarded to network applier"
+                );
             }
         }
         // FR-130 P1b-2 — `resume_scope` is read from the store, which the hub

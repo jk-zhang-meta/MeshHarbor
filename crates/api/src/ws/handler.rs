@@ -176,11 +176,13 @@ async fn ws_upgrade_user(
     // membership — but it would poison the co-location guarantee).
     if let Some(t) = &tid {
         let tenant_ok = match ObjectId::parse_str(t) {
-            Ok(tenant_oid) => state
-                .tenants
-                .is_member(tenant_oid, user_id)
-                .await
-                .unwrap_or(false),
+            Ok(tenant_oid) => meshharbor_core::guards::require_member_or_platform_admin(
+                &state.core,
+                tenant_oid,
+                user_id,
+            )
+            .await
+            .is_ok(),
             Err(_) => false,
         };
         if !tenant_ok {

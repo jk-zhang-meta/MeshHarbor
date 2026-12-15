@@ -77,7 +77,7 @@ const listing = ref<Awaited<ReturnType<typeof rc.listDir>> | null>(null)
 let generation = 0, alive = true, detach: (() => void) | null = null
 watch(canvas, value => { rc.webcodecsCanvasEl.value = value }, { flush: 'post' })
 watch([rc.remoteStream, video], ([stream, el]) => { if (el) { el.srcObject = stream; if (stream) void el.play().catch(() => {}) } }, { flush: 'post' })
-watch([rc.phase, stage], ([phase, el]) => { detach?.(); detach = null; if (phase === 'connected' && el && metadata.value?.permissions.desktop_control) detach = rc.attachInput(el) }, { flush: 'post' })
+watch([rc.phase, stage, rc.inputGranted], ([phase, el, inputOk]) => { detach?.(); detach = null; if (phase === 'connected' && el && metadata.value?.permissions.desktop_control && metadata.value.os !== 'ios' && inputOk) detach = rc.attachInput(el) }, { flush: 'post' })
 watch(() => auth.user?.id, async () => {
   const attempt = ++generation; rc.disconnect(); detach?.(); detach = null; metadata.value = null; listing.value = null; error.value = ''; fileMessage.value = ''; fileBusy.value = false
   if (!auth.user?.id) return

@@ -56,6 +56,9 @@ static KEEP_BUSY_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_ne
 static UPDATE_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static GPU_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static GPU_ALERT_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Set to `true` once `spawn_gpu_watch` confirms the org has zero GPU hosts so
+/// `spawn_gpu_alert_watch` can back off from 15 s to 60 s while idle.
+static GPU_HOSTS_CONFIRMED_EMPTY: AtomicBool = AtomicBool::new(false);
 const TRAY_ACCOUNT_IDLE: u8 = 0;
 const TRAY_ACCOUNT_GUEST: u8 = 1;
 const TRAY_ACCOUNT_SIGNED_IN: u8 = 2;
@@ -141,11 +144,22 @@ pub fn refresh_language<R: Runtime>(app: &AppHandle<R>) {
 /// Wake the tray account and gated background watchers immediately after any
 /// account transition (sign-out, switch, login, cancel, or error).
 pub(crate) fn wake_account_watch() {
+    GPU_HOSTS_CONFIRMED_EMPTY.store(false, Ordering::Release);
     ACCOUNT_WATCH_WAKE.notify_one();
     RECORD_WATCH_WAKE.notify_one();
     KEEP_BUSY_WATCH_WAKE.notify_one();
     GPU_WATCH_WAKE.notify_one();
     GPU_ALERT_WATCH_WAKE.notify_one();
+    crate::commands::wake_consent_watch();
+}
+
+/// Wake idle-backed-off tray watchers immediately when the operator reveals the
+/// main window so menu state and UI stay tightly synced.
+pub(crate) fn wake_on_main_window_show() {
+    ACCOUNT_WATCH_WAKE.notify_one();
+    RECORD_WATCH_WAKE.notify_one();
+    KEEP_BUSY_WATCH_WAKE.notify_one();
+    crate::commands::wake_consent_watch();
 }
 
 /// Surface a non-fatal auth/viewer error in the tray status line immediately.
@@ -497,20 +511,21 @@ fn keep_busy_labels_in(
     }
 }
 
-/// FR-92 — keep the item in step with the device, every 3 s (the same
-/// cadence and connection pool as the recording item). Gated off in `IDLE` and
-/// `REAUTH_REQUIRED` so zero LocalAPI polling happens before admission.
+/// FR-92 — keep the item in step with the device over the pooled LocalAPI
+/// connection. Parks completely on [`KEEP_BUSY_WATCH_WAKE`] in `IDLE` and
+/// `REAUTH_REQUIRED`, and uses an adaptive 15 s cadence while OFF and hidden
+/// in the tray (3 s when active or window visible).
 fn spawn_keep_busy_watch<R: Runtime>(item: MenuItem<R>) {
     tauri::async_runtime::spawn(async move {
         let mut shown: Option<(String, bool)> = None;
         loop {
             let account_state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
             let signing_out = crate::commands::is_sign_out_in_progress();
-            let answer = if keep_busy_poll_allowed(account_state, signing_out) {
-                match meshharbor_localapi::connect().await {
-                    Ok(mut c) => c.keep_busy_status().await.ok(),
-                    Err(_) => None,
-                }
+            let allowed = keep_busy_poll_allowed(account_state, signing_out);
+            let answer = if allowed {
+                crate::localapi_pool::with_client(|c| Box::pin(c.keep_busy_status()))
+                    .await
+                    .ok()
             } else {
                 None
             };
@@ -534,8 +549,18 @@ fn spawn_keep_busy_watch<R: Runtime>(item: MenuItem<R>) {
                 }
                 shown = Some(labels);
             }
+            if !allowed_after {
+                KEEP_BUSY_WATCH_WAKE.notified().await;
+                continue;
+            }
+            let active_now = effective.as_ref().is_some_and(|s| s.on);
+            let sleep_secs = if active_now || !crate::is_main_window_hidden() {
+                3
+            } else {
+                15
+            };
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
                 _ = KEEP_BUSY_WATCH_WAKE.notified() => {}
             }
         }
@@ -581,6 +606,7 @@ fn toggle_keep_busy<R: Runtime>(_app: &AppHandle<R>) {
                 "tray: keep busy did not start"
             ),
         }
+        KEEP_BUSY_WATCH_WAKE.notify_one();
     });
 }
 
@@ -810,8 +836,10 @@ fn record_labels_in(
 }
 
 /// Keep the menu item, the tooltip and the icon in step with the recorder,
-/// started by this item, the Recordings view, `mh record` or a
-/// controller alike. Gated off in `IDLE`, `GUEST`, and `REAUTH_REQUIRED`.
+/// started by this item, the Recordings view, `mh record` or a controller
+/// alike. Uses the pooled LocalAPI connection, parks completely on
+/// [`RECORD_WATCH_WAKE`] in `IDLE`/`GUEST`/`REAUTH_REQUIRED`, and adapts its
+/// idle cadence (10 s while inactive & hidden, 3 s while recording or visible).
 fn spawn_recording_watch<R: Runtime>(app: AppHandle<R>, item: MenuItem<R>) {
     tauri::async_runtime::spawn(async move {
         let mut shown: Option<(String, bool, String)> = None;
@@ -824,8 +852,8 @@ fn spawn_recording_watch<R: Runtime>(app: AppHandle<R>, item: MenuItem<R>) {
             // `Some(Some(state))` answered; `Some(None)` there is no service
             // or recording is gated off; `None` the poll failed.
             let answer = if allowed {
-                match meshharbor_localapi::connect().await {
-                    Ok(mut c) => c.record_status().await.ok().map(Some),
+                match crate::localapi_pool::with_client(|c| Box::pin(c.record_status())).await {
+                    Ok(state) => Some(Some(state)),
                     Err(e) if no_service(&e) => Some(None),
                     Err(_) => None,
                 }
@@ -871,13 +899,20 @@ fn spawn_recording_watch<R: Runtime>(app: AppHandle<R>, item: MenuItem<R>) {
             }
             shown_gen = cur_gen;
             let was = RECORDER_RUNNING.load(Ordering::Acquire);
-            RECORDER_RUNNING.store(
-                recorder_running(answer.as_ref().map(Option::as_ref), was),
-                Ordering::Release,
-            );
+            let now_recording = recorder_running(answer.as_ref().map(Option::as_ref), was);
+            RECORDER_RUNNING.store(now_recording, Ordering::Release);
             apply_red(&app);
+            if !allowed_after {
+                RECORD_WATCH_WAKE.notified().await;
+                continue;
+            }
+            let sleep_secs = if now_recording || !crate::is_main_window_hidden() {
+                3
+            } else {
+                10
+            };
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
                 _ = RECORD_WATCH_WAKE.notified() => {}
             }
         }
@@ -948,6 +983,7 @@ fn toggle_recording<R: Runtime>(app: &AppHandle<R>) {
                 ));
             }
         }
+        RECORD_WATCH_WAKE.notify_one();
     });
 }
 
@@ -1031,17 +1067,16 @@ fn update_menu_label(
     tray_i18n::check_updates(lang).to_string()
 }
 
-/// Poll `LocalAPI::UpdateStatus` every 30 s (zero network I/O) so when the
-/// daemon silently pre-downloads a verified update in the background, the tray
-/// item gently advertises `"Update Ready (x.y.z) — Install"`.
+/// Poll `LocalAPI::UpdateStatus` every 30 s over the pooled LocalAPI (zero
+/// network I/O) so when the daemon silently pre-downloads a verified update in
+/// the background, the tray item gently advertises `"Update Ready (x.y.z) — Install"`.
 fn spawn_update_watch<R: Runtime>(item: MenuItem<R>) {
     tauri::async_runtime::spawn(async move {
         let mut shown: Option<String> = None;
         loop {
-            let answer = match meshharbor_localapi::connect().await {
-                Ok(mut c) => c.update_status().await.ok(),
-                Err(_) => None,
-            };
+            let answer = crate::localapi_pool::with_client(|c| Box::pin(c.update_status()))
+                .await
+                .ok();
             let label = update_menu_label(answer.as_ref(), tray_i18n::current_lang());
             if shown.as_deref() != Some(label.as_str()) {
                 let _ = item.set_text(&label);
@@ -1139,21 +1174,35 @@ fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
             let fetched = if gated_off {
                 None
             } else {
-                match meshharbor_localapi::connect().await {
-                    Ok(mut c) => match c.status().await {
-                        Ok(node) => {
-                            let cur_state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
-                            if !gpu_poll_allowed(Some(&node), cur_state)
-                                || crate::commands::current_auth_epoch() != epoch
-                            {
-                                gated_off = true;
-                                None
-                            } else {
-                                c.gpu_fleet("", false, 0, &[]).await.ok()
-                            }
+                match crate::localapi_pool::with_client(|c| {
+                    Box::pin(async move {
+                        let node = c.status().await?;
+                        let cur_state = TRAY_ACCOUNT_STATE.load(Ordering::Acquire);
+                        if !gpu_poll_allowed(Some(&node), cur_state)
+                            || crate::commands::current_auth_epoch() != epoch
+                        {
+                            return Ok((true, None));
                         }
-                        Err(_) => None,
-                    },
+                        let fleet = match c.gpu_fleet("", false, 0, &[]).await {
+                            Ok(page) => Some(page),
+                            Err(meshharbor_localapi::DirectoryError::Io(e))
+                                if crate::localapi_pool::is_transport_error(&e) =>
+                            {
+                                return Err(e);
+                            }
+                            Err(_) => None,
+                        };
+                        Ok((false, fleet))
+                    })
+                })
+                .await
+                {
+                    Ok((gate, fleet)) => {
+                        if gate {
+                            gated_off = true;
+                        }
+                        fleet
+                    }
                     Err(_) => None,
                 }
             };
@@ -1166,16 +1215,27 @@ fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
                 gated_off = true;
                 last_epoch = epoch_now;
             }
-            let sleep_secs = if gated_off {
+            if gated_off {
                 if inserted {
                     let _ = menu.remove(&item);
                     inserted = false;
                     last_label = None;
                 }
-                30
-            } else if let Some(page) = fetched {
+                GPU_HOSTS_CONFIRMED_EMPTY.store(false, Ordering::Release);
+                if epoch_now != epoch {
+                    continue;
+                }
+                // Park completely when gated off (signed out / guest / reauth).
+                GPU_WATCH_WAKE.notified().await;
+                continue;
+            }
+            let sleep_secs = if let Some(page) = fetched {
                 let (visible, label) = gpu_menu_state(Some(&page), tray_i18n::current_lang());
                 if visible {
+                    let was_empty = GPU_HOSTS_CONFIRMED_EMPTY.swap(false, Ordering::AcqRel);
+                    if was_empty {
+                        GPU_ALERT_WATCH_WAKE.notify_one();
+                    }
                     if last_label.as_deref() != Some(label.as_str()) {
                         let _ = item.set_text(&label);
                         last_label = Some(label);
@@ -1185,6 +1245,7 @@ fn spawn_gpu_watch<R: Runtime>(menu: Menu<R>, item: MenuItem<R>) {
                     }
                     30
                 } else {
+                    GPU_HOSTS_CONFIRMED_EMPTY.store(true, Ordering::Release);
                     if inserted {
                         let _ = menu.remove(&item);
                         inserted = false;
@@ -1250,14 +1311,27 @@ fn spawn_gpu_alert_watch() {
                 first_poll = true;
                 last_epoch = epoch;
             }
-            if !crate::commands::is_sign_out_in_progress()
-                && TRAY_ACCOUNT_STATE.load(Ordering::Acquire) == TRAY_ACCOUNT_SIGNED_IN
-                && let Ok(mut client) = meshharbor_localapi::connect().await
-                && let Ok(node) = client.status().await
-                && gpu_poll_allowed(Some(&node), TRAY_ACCOUNT_STATE.load(Ordering::Acquire))
-                && crate::commands::current_auth_epoch() == epoch
-                && let Ok(page) = client.gpu_alerts(last_seq).await
-            {
+            let gated_off = crate::commands::is_sign_out_in_progress()
+                || TRAY_ACCOUNT_STATE.load(Ordering::Acquire) != TRAY_ACCOUNT_SIGNED_IN;
+            if gated_off {
+                GPU_ALERT_WATCH_WAKE.notified().await;
+                continue;
+            }
+            let fetched_alerts = crate::localapi_pool::with_client(|client| {
+                Box::pin(async move {
+                    let node = client.status().await?;
+                    if !gpu_poll_allowed(Some(&node), TRAY_ACCOUNT_STATE.load(Ordering::Acquire))
+                        || crate::commands::current_auth_epoch() != epoch
+                    {
+                        return Ok(None);
+                    }
+                    crate::localapi_pool::opt_non_transport(client.gpu_alerts(last_seq).await)
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(page) = fetched_alerts {
                 // Recheck identity epoch IMMEDIATELY before advancing last_seq
                 // or raising any OS desktop notification.
                 let epoch_now = crate::commands::current_auth_epoch();
@@ -1306,8 +1380,13 @@ fn spawn_gpu_alert_watch() {
                     .await;
                 }
             }
+            let sleep_secs = if GPU_HOSTS_CONFIRMED_EMPTY.load(Ordering::Acquire) {
+                60
+            } else {
+                15
+            };
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
                 _ = GPU_ALERT_WATCH_WAKE.notified() => {}
             }
         }
@@ -2546,8 +2625,98 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 last_epoch = epoch;
             }
             let lang = tray_i18n::current_lang();
-            let (enrolled, active_invites, server) =
-                tokio::task::spawn_blocking(crate::commands::active_account_probe)
+            // P0-1 & P0-2: connect to the pooled LocalAPI FIRST and read status,
+            // peers, invitations, and saved profiles over ONE connection. Never
+            // spawn service-management subprocesses while the daemon is live!
+            let live_bundle = crate::localapi_pool::with_client(|c| {
+                Box::pin(async move {
+                    let node = c.status().await?;
+                    let peers = if crate::commands::is_personal_access_allowed(&node)
+                        && !crate::commands::daemon_needs_reauth(&node)
+                    {
+                        crate::localapi_pool::opt_non_transport(c.peers().await)?
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let daemon_invites =
+                        crate::localapi_pool::opt_non_transport(c.invitations_list().await)?
+                            .map(crate::commands::invitations_from_localapi);
+                    let daemon_profiles = crate::localapi_pool::opt_non_transport(
+                        crate::commands::load_profiles_state_from_client(c).await,
+                    )?
+                    .map(|(_, _, items)| items);
+                    Ok((node, peers, daemon_invites, daemon_profiles))
+                })
+            })
+            .await
+            .ok();
+
+            let (node, peers, daemon_invites, saved_profiles) = match live_bundle {
+                Some((node, peers, daemon_invites, daemon_profiles)) => {
+                    crate::commands::record_live_service_state(&node);
+                    let saved = match daemon_profiles {
+                        Some(items) => items,
+                        None => crate::commands::cmd_profiles_list()
+                            .await
+                            .unwrap_or_default(),
+                    };
+                    (Some(node), peers, daemon_invites, saved)
+                }
+                None => {
+                    crate::commands::invalidate_live_service_on_disconnect();
+                    let saved = crate::commands::cmd_profiles_list()
+                        .await
+                        .unwrap_or_default();
+                    (None, Vec::new(), None, saved)
+                }
+            };
+
+            // Derive enrollment / server / invites from live daemon metadata
+            // whenever complete (zero disk reads, zero subprocesses!). Fall back
+            // to disk config only when offline or when a legacy daemon omits
+            // server_url / invitations_list.
+            let (enrolled, active_invites, server) = match node.as_ref() {
+                Some(n) if crate::commands::is_daemon_standby(n) => (
+                    false,
+                    None,
+                    meshharbor_node_core::device_login::DEFAULT_SERVER.to_string(),
+                ),
+                Some(n) => {
+                    let daemon_enrolled = !n.node_id.is_empty()
+                        && n.tenant_id.as_deref().is_some_and(|t| !t.is_empty());
+                    let daemon_server = n
+                        .orgs
+                        .iter()
+                        .find(|o| o.primary)
+                        .map(|o| o.server_url.trim().trim_end_matches('/').to_string())
+                        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+                    if daemon_enrolled && daemon_invites.is_some() && daemon_server.is_some() {
+                        (
+                            true,
+                            None,
+                            daemon_server.unwrap_or_else(|| {
+                                meshharbor_node_core::device_login::DEFAULT_SERVER.to_string()
+                            }),
+                        )
+                    } else {
+                        let live_is_scm = crate::commands::service_kind_from_node_status(n)
+                            .map(|k| k == "scmService");
+                        tokio::task::spawn_blocking(move || match live_is_scm {
+                            Some(is_scm) => crate::commands::active_account_probe_for(is_scm),
+                            None => crate::commands::active_account_probe(),
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            (
+                                false,
+                                None,
+                                meshharbor_node_core::device_login::DEFAULT_SERVER.to_string(),
+                            )
+                        })
+                    }
+                }
+                None => tokio::task::spawn_blocking(crate::commands::active_account_probe)
                     .await
                     .unwrap_or_else(|_| {
                         (
@@ -2555,30 +2724,8 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                             None,
                             meshharbor_node_core::device_login::DEFAULT_SERVER.to_string(),
                         )
-                    });
-            let (node, peers, daemon_invites) = match meshharbor_localapi::connect().await {
-                Ok(mut c) => {
-                    let node = c.status().await.ok();
-                    let peers = if node
-                        .as_ref()
-                        .is_some_and(|n| {
-                            crate::commands::is_personal_access_allowed(n)
-                                && !crate::commands::daemon_needs_reauth(n)
-                        }) {
-                        c.peers().await.unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    let daemon_invites = c
-                        .invitations_list()
-                        .await
-                        .ok()
-                        .map(crate::commands::invitations_from_localapi);
-                    (node, peers, daemon_invites)
-                }
-                Err(_) => (None, Vec::new(), None),
+                    }),
             };
-            let saved_profiles = crate::commands::cmd_profiles_list().await.unwrap_or_default();
             let active_profile = saved_profiles.iter().find(|p| p.active);
             let active_profile_email = active_profile.and_then(|p| p.email.clone());
             let reauth_org = active_profile.and_then(|p| {
@@ -2859,9 +3006,17 @@ fn spawn_account_watch<R: Runtime>(app: AppHandle<R>, items: AccountMenuItems<R>
                 shown = Some(view);
                 shown_lang = Some(lang);
             }
-            let busy = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy;
+            let busy = LOGIN_UI.lock().unwrap_or_else(|e| e.into_inner()).busy
+                || crate::commands::active_auth_operation().is_some();
+            let sleep_secs = if busy {
+                1
+            } else if !crate::is_main_window_hidden() || crate::commands::is_reload_pending() {
+                4
+            } else {
+                10
+            };
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(if busy { 1 } else { 4 })) => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
                 _ = ACCOUNT_WATCH_WAKE.notified() => {}
             }
         }

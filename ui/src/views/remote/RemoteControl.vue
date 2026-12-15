@@ -112,15 +112,15 @@
         {{ t('remote.viewer.takeover.chip') }}
       </v-chip>
       <v-chip
-        v-if="rc.phase.value === 'connected' && !rc.inputGranted.value && !rc.adminTakenOver.value"
+        v-if="rc.phase.value === 'connected' && (!rc.inputGranted.value || isReadOnlyMobile) && !rc.adminTakenOver.value"
         size="small"
         color="info"
         variant="tonal"
-        prepend-icon="mdi-eye-outline"
+        :prepend-icon="isIosTarget ? 'mdi-apple-ios' : 'mdi-eye-outline'"
         class="mr-2 rc-tb-status"
         data-testid="rc-view-only-chip"
       >
-        {{ t('remote.viewer.tb.viewOnly') }}
+        {{ isIosTarget ? t('remote.viewer.tb.viewOnlyIos') : t('remote.viewer.tb.viewOnly') }}
       </v-chip>
       <v-chip
         v-if="rc.phase.value === 'connected' && rc.hostLocked.value"
@@ -734,7 +734,7 @@
             <v-list-item
               v-if="sasOffered"
               prepend-icon="mdi-keyboard-outline"
-              :disabled="rc.adminTakenOver.value"
+              :disabled="rc.adminTakenOver.value || !canSendInput"
               :title="t('remote.viewer.tb.sendCad')"
               :aria-label="t('remote.viewer.tb.sendCad')"
               data-testid="rc-ctrl-alt-del"
@@ -742,7 +742,8 @@
             />
             <v-list-item
               prepend-icon="mdi-keyboard"
-              :active="mobileKeyboardOpen"
+              :active="mobileKeyboardOpen && canSendInput"
+              :disabled="rc.adminTakenOver.value || !canSendInput"
               :title="mobileKeyboardOpen ? t('remote.viewer.tb.hideKeyboard') : t('remote.viewer.tb.showKeyboard')"
               :aria-label="mobileKeyboardOpen ? t('remote.viewer.tb.hideKeyboard') : t('remote.viewer.tb.showKeyboard')"
               @click="mobileKeyboardOpen = !mobileKeyboardOpen; moreToolsOpen = false"
@@ -751,7 +752,7 @@
               v-if="relativeMouseOffered"
               prepend-icon="mdi-cursor-move"
               :active="rc.relativeMouse.value"
-              :disabled="rc.adminTakenOver.value"
+              :disabled="rc.adminTakenOver.value || !canSendInput"
               :title="t('remote.viewer.tb.relativeMouse')"
               :aria-label="t('remote.viewer.tb.relativeMouse')"
               data-testid="rc-relative-mouse"
@@ -761,6 +762,7 @@
               v-if="touchModeOffered"
               :prepend-icon="rc.touchMode.value === 'trackpad' ? 'mdi-gesture-swipe' : 'mdi-gesture-tap'"
               :active="rc.touchMode.value === 'trackpad'"
+              :disabled="rc.adminTakenOver.value || !canSendInput"
               :title="rc.touchMode.value === 'trackpad' ? t('remote.viewer.touch.ariaTrackpad') : t('remote.viewer.touch.ariaDirect')"
               :aria-label="rc.touchMode.value === 'trackpad' ? t('remote.viewer.touch.ariaTrackpad') : t('remote.viewer.touch.ariaDirect')"
               data-testid="rc-touch-mode"
@@ -772,6 +774,7 @@
                   v-bind="menuProps"
                   prepend-icon="mdi-gamepad-variant-outline"
                   :active="!!touchControlsPreset"
+                  :disabled="rc.adminTakenOver.value || !canSendInput"
                   :title="touchControlsPreset ? t('remote.viewer.touch.controlsNamed', { name: presetName(touchControlsPreset) }) : t('remote.viewer.touch.controls')"
                   append-icon="mdi-chevron-right"
                   data-testid="rc-touch-controls-menu"
@@ -1544,6 +1547,56 @@
         >
           <v-icon size="x-small" class="mr-1">mdi-gesture-swipe</v-icon>
           <span>{{ t('remote.viewer.touch.panHint') }}</span>
+        </div>
+        <!-- Floating Android navigation bar (Back / Home / Recents). Shown
+             only for connected Android targets with active INPUT permission.
+             Marked `data-rc-ui` so stage pointer listeners ignore taps here. -->
+        <div
+          v-if="isAndroidTarget && canSendInput && !rc.adminTakenOver.value"
+          class="rc-android-nav"
+          data-rc-ui
+          role="toolbar"
+          :aria-label="t('remote.viewer.androidNav.label')"
+          data-testid="rc-android-nav"
+          @pointerdown.stop
+          @click.stop
+        >
+          <v-btn
+            size="small"
+            variant="text"
+            color="white"
+            prepend-icon="mdi-arrow-left"
+            :aria-label="t('remote.viewer.androidNav.back')"
+            :title="t('remote.viewer.androidNav.back')"
+            data-testid="rc-android-back"
+            @click="rc.sendAndroidNav('back')"
+          >
+            {{ t('remote.viewer.androidNav.back') }}
+          </v-btn>
+          <v-btn
+            size="small"
+            variant="text"
+            color="white"
+            prepend-icon="mdi-circle-outline"
+            :aria-label="t('remote.viewer.androidNav.home')"
+            :title="t('remote.viewer.androidNav.home')"
+            data-testid="rc-android-home"
+            @click="rc.sendAndroidNav('home')"
+          >
+            {{ t('remote.viewer.androidNav.home') }}
+          </v-btn>
+          <v-btn
+            size="small"
+            variant="text"
+            color="white"
+            prepend-icon="mdi-square-outline"
+            :aria-label="t('remote.viewer.androidNav.recents')"
+            :title="t('remote.viewer.androidNav.recents')"
+            data-testid="rc-android-recents"
+            @click="rc.sendAndroidNav('recents')"
+          >
+            {{ t('remote.viewer.androidNav.recents') }}
+          </v-btn>
         </div>
       </div>
     </div>
@@ -2527,7 +2580,7 @@
          helpers — the agent's enigo backend types Unicode natively
          (no browser-side HID mapping needed for letter input). -->
     <MobileKeyboard
-      :open="mobileKeyboardOpen"
+      :open="mobileKeyboardOpen && canSendInput && !rc.adminTakenOver.value"
       @close="mobileKeyboardOpen = false"
       @key-text="rc.sendKeyText"
       @key="rc.sendKey"
@@ -2708,6 +2761,14 @@ const rc = useRemoteControl(agent, {
   external: isExternal,
   userId: () => authStore.user?.id ?? null,
 })
+const isIosTarget = computed(() => agent.value?.os === 'ios')
+const isAndroidTarget = computed(() => agent.value?.os === 'android')
+const isReadOnlyMobile = computed(
+  () =>
+    isIosTarget.value ||
+    agent.value?.capabilities?.has_input_permission === false,
+)
+const canSendInput = computed(() => rc.inputGranted.value && !isReadOnlyMobile.value)
 const { t, locale } = useI18n()
 const { showSuccess, showError, showSnackbar } = useSnackbar()
 /** FR-120 P1b — a greyed toolbar control's reason, on a tap. A disabled v-btn takes no
@@ -6363,5 +6424,21 @@ onBeforeUnmount(() => {
 .rc-record-detail {
   font-size: 0.7rem;
   line-height: 1.3;
+}
+.rc-android-nav {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(18, 20, 26, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
 }
 </style>

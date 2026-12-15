@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { createVuetify } from 'vuetify'
+import * as components from 'vuetify/components'
+import * as directives from 'vuetify/directives'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { ADMINISTRATOR, DEFAULT_MEMBER } from '@/utils/permissions'
+import { useAuthStore } from '@/stores/auth'
+import { useTenantStore } from '@/stores/tenant'
+import { useAgentStore } from '@/stores/agents'
+import { useCapabilitiesStore } from '@/stores/capabilities'
+import type { DeviceListFacets, DeviceRow } from '@/stores/devices'
+import AgentsSection from '@/components/admin/AgentsSection.vue'
+import en from '@/locales/en.json'
+import zhCN from '@/locales/zh-CN.json'
+import { setLocale } from '@/plugins/i18n'
+
+vi.mock('@/api/client', () => ({
+  api: {
+    get: vi.fn(),
+    post: vi.fn(),
+    put: vi.fn(),
+    delete: vi.fn(),
+    upload: vi.fn(),
+  },
+}))
+
+import { api } from '@/api/client'
+const mockApi = api as unknown as {
+  get: ReturnType<typeof vi.fn>
+  post: ReturnType<typeof vi.fn>
+  put: ReturnType<typeof vi.fn>
+  delete: ReturnType<typeof vi.fn>
+}
+
+const vuetify = createVuetify({ components, directives })
+const TID = '66f000000000000000000001'
+
+beforeAll(() => {
+  const g = globalThis as unknown as Record<string, unknown>
+  if (!('ResizeObserver' in g)) {
+    g.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  }
+  if (!('visualViewport' in g)) {
+    g.visualViewport = {
+      width: 1440,
+      height: 900,
+      offsetLeft: 0,
+      offsetTop: 0,
+      pageLeft: 0,
+      pageTop: 0,
+      scale: 1,
+      addEventListener() {},
+      removeEventListener() {},
+    }
+  }
+})
+
+let wrapper: VueWrapper | null = null
+afterEach(() => {
+  wrapper?.unmount()
+  wrapper = null
+  document.body.innerHTML = ''
+})
+
+function makeFacets(overrides: Partial<DeviceListFacets> = {}): DeviceListFacets {
+  return {
+    total: 4,
+    online: 2,
+    stale: 1,
+    offline: 1,
+    owned: 2,
+    invited: 1,
+    ephemeral: 1,
+    vpn_nodes: 2,
+    vpn_exits: 1,
+    vpn_entries: 1,
+    relay_nodes: 1,
+    gpu_servers: 1,
+    outdated: 2,
+    with_overlay: 3,
+    without_overlay: 1,
+    os_counts: [
+      { value: 'linux', count: 2 },
+      { value: 'windows', count: 1 },
+      { value: 'macos', count: 1 },
+    ],
+    country_counts: [
+      { value: 'JP', label: 'Japan', count: 2 },
+      { value: 'CN', label: 'China', count: 2 },
+    ],
+    zone_counts: [
+      { value: 'ap-jp', label: 'Tokyo', count: 2 },
+      { value: 'cn-gz', label: 'Guangzhou', count: 2 },
+    ],
+    tag_counts: [
+      { value: 'prod', count: 2 },
+      { value: 'gpu', count: 1 },
+    ],
+    ...overrides,
+  }
+}
+
+function makeRow(overrides: Partial<DeviceRow> = {}): DeviceRow {
+  return {
+    kind: 'agent',
+    id: '66f000000000000000000101',
+    tenant_id: TID,
+    owner_user_id: 'u-admin',
+    name: 'tokyo-exit',
+    machine_id: 'm-tokyo',
+    os: 'linux',
+    version: '0.7.2',
+    status: 'online',
+    presence: 'online',
+    is_online: true,
+    last_seen_at: '2026-12-14T00:00:00Z',
+    created_at: '2026-12-01T00:00:00Z',
+    tags: ['prod'],
+    vpn_role: 'exit',
+    is_relay: true,
+    gpu_server: true,
+    is_outdated: true,
+    ...overrides,
+  }
+}
+
+async function mountAgentsSection(opts: {
+  admin?: boolean
+  platformAdmin?: boolean
+  initialQuery?: Record<string, string>
+  rows?: DeviceRow[]
+  facets?: DeviceListFacets
+}) {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const auth = useAuthStore()
+  auth.user = {
+    id: 'u-admin',
+    username: 'admin',
+    email: 'admin@example.com',
+    display_name: 'Admin',
+    is_platform_admin: Boolean(opts.platformAdmin),
+  } as never
+
+  const tenantStore = useTenantStore()
+  tenantStore.myPermissions = opts.admin ? ADMINISTRATOR : DEFAULT_MEMBER
+  tenantStore.isOwner = Boolean(opts.admin)
+  vi.spyOn(tenantStore, 'ensureMyMembership').mockResolvedValue()
+
+  const caps = useCapabilitiesStore()
+  caps.modules = ['fleet', 'network', 'remote'] as never
+
+  const rows = opts.rows ?? [
+    makeRow({ id: '66f000000000000000000101', name: 'tokyo-exit', is_online: true, tags: ['prod'] }),
+    makeRow({
+      id: '66f000000000000000000102',
+      name: 'invited-laptop',
+      is_online: false,
+      presence: 'offline',
+      tags: ['guest'],
+      invite: { joined_at: '2026-12-01T00:00:00Z', access_until: '2026-12-31T00:00:00Z' },
+    }),
+  ]
+  const facets = opts.facets ?? makeFacets()
+
+  mockApi.get.mockImplementation(async (url: string) => {
+    if (url.startsWith(`/tenant/${TID}/device?`)) {
+      return {
+        items: rows,
+        total: rows.length,
+        page: 1,
+        per_page: 50,
+        total_pages: 1,
+        owners: [{ user_id: 'u-admin', email: 'admin@example.com', count: rows.length }],
+        facets,
+      }
+    }
+    if (url === `/tenant/${TID}/device-invite`) {
+      return {
+        items: [
+          { id: 'inv-102', agent_id: '66f000000000000000000102', state: 'active' },
+          { id: 'inv-ended', agent_id: '66f000000000000000000102', state: 'ended' },
+        ],
+      }
+    }
+    return { items: [], total: 0 }
+  })
+  mockApi.post.mockResolvedValue({ delivered: true })
+  mockApi.put.mockResolvedValue({ updated: true })
+  mockApi.delete.mockResolvedValue({ ok: true })
+
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/tenant/:tenantId/devices', name: 'devices', component: { template: '<div />' } },
+      { path: '/tenant/:tenantId/agent/:agentId/remote', name: 'agent-remote', component: { template: '<div />' } },
+      { path: '/tenant/:tenantId/gpu', name: 'gpu', component: { template: '<div />' } },
+    ],
+  })
+  await router.push({
+    path: `/tenant/${TID}/devices`,
+    query: opts.initialQuery ?? {},
+  })
+  await router.isReady()
+
+  const agentStore = useAgentStore()
+  vi.spyOn(agentStore, 'fetchAgents').mockResolvedValue()
+
+  wrapper = mount(AgentsSection, {
+    props: { tenantId: TID },
+    global: { plugins: [pinia, vuetify, router] },
+    attachTo: document.body,
+  })
+  await flushPromises()
+  return { wrapper, router }
+}
+
+describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () => {
+  beforeEach(() => {
+    setLocale('en')
+    vi.clearAllMocks()
+  })
+
+  it('keeps 100% EN / ZH-CN i18n key parity for mh.dev.filters and mh.dev.batch', () => {
+    const enFilters = Object.keys(en.mh.dev.filters).sort()
+    const zhFilters = Object.keys(zhCN.mh.dev.filters).sort()
+    expect(enFilters.length).toBeGreaterThan(20)
+    expect(enFilters).toEqual(zhFilters)
+
+    const enBatch = Object.keys(en.mh.dev.batch).sort()
+    const zhBatch = Object.keys(zhCN.mh.dev.batch).sort()
+    expect(enBatch.length).toBeGreaterThan(10)
+    expect(enBatch).toEqual(zhBatch)
+  })
+
+  it('hides admin quick facet chips for non-admin members and shows them for admins with live counts', async () => {
+    const memberMount = await mountAgentsSection({ admin: false })
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-all"]').text()).toContain('4')
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-online"]').text()).toContain('2')
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-unhealthy"]').text()).toContain('2')
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-owned"]').text()).toContain('2')
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-invited"]').text()).toContain('1')
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-ephemeral"]').exists()).toBe(true)
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-outdated"]').exists()).toBe(false)
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-vpn"]').exists()).toBe(false)
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-gpu"]').exists()).toBe(false)
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-relay"]').exists()).toBe(false)
+    memberMount.wrapper.unmount()
+
+    const adminMount = await mountAgentsSection({ admin: true, platformAdmin: true })
+    expect(adminMount.wrapper.find('[data-testid="facet-chip-outdated"]').text()).toContain('2')
+    expect(adminMount.wrapper.find('[data-testid="facet-chip-vpn"]').text()).toContain('2')
+    expect(adminMount.wrapper.find('[data-testid="facet-chip-gpu"]').text()).toContain('1')
+    expect(adminMount.wrapper.find('[data-testid="facet-chip-relay"]').text()).toContain('1')
+  })
+
+  it('hydrates filters from URL query, toggles quick chips, updates URL query, and resets cleanly', async () => {
+    const { wrapper: w, router } = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      initialQuery: {
+        presence: 'online',
+        os: 'linux',
+        role: 'vpn',
+        version_state: 'outdated',
+        country: 'JP',
+        zone: 'ap-jp',
+        tag: 'prod',
+        scope: 'tenant',
+      },
+    })
+
+    const initialDeviceUrl = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(initialDeviceUrl).toContain('presence=online')
+    expect(initialDeviceUrl).toContain('os=linux')
+    expect(initialDeviceUrl).toContain('role=vpn')
+    expect(initialDeviceUrl).toContain('version_state=outdated')
+    expect(initialDeviceUrl).toContain('country=JP')
+    expect(initialDeviceUrl).toContain('zone=ap-jp')
+    expect(initialDeviceUrl).toContain('tag=prod')
+    expect(initialDeviceUrl).toContain('scope=tenant')
+
+    // Filters button displays active count and Reset button clears everything.
+    expect(w.find('[data-testid="device-more-filters-btn"]').text()).toContain('(8)')
+    await w.find('[data-testid="device-filters-reset-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.presence).toBeUndefined()
+      expect(router.currentRoute.value.query.role).toBeUndefined()
+      expect(router.currentRoute.value.query.scope).toBeUndefined()
+    })
+
+    // Clicking GPU chip sets ?role=gpu and fetches with role=gpu.
+    mockApi.get.mockClear()
+    await w.find('[data-testid="facet-chip-gpu"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.role).toBe('gpu')
+    })
+    await flushPromises()
+    const gpuCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(gpuCall).toContain('role=gpu')
+  })
+
+  it('executes Admin Batch Actions (Update Selected, Edit Tags, Revoke Selected Invites)', async () => {
+    const { wrapper: w } = await mountAgentsSection({ admin: true, platformAdmin: true })
+
+    // Select both rows via table checkboxes (first checkbox is select-all).
+    const checkboxes = w.findAll('table input[type="checkbox"]')
+    expect(checkboxes.length).toBeGreaterThanOrEqual(3)
+    await checkboxes[1]!.trigger('click')
+    await checkboxes[2]!.trigger('click')
+    await flushPromises()
+
+    const bar = w.find('[data-testid="device-batch-bar"]')
+    expect(bar.exists()).toBe(true)
+    expect(bar.text()).toContain('2 selected')
+
+    // 1. Update Selected -> triggers update ONLY on the 1 online agent.
+    await w.find('[data-testid="batch-update-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.post).toHaveBeenCalledWith(
+      `/tenant/${TID}/agent/66f000000000000000000101/update`,
+      expect.anything(),
+    )
+    expect(mockApi.post).not.toHaveBeenCalledWith(
+      `/tenant/${TID}/agent/66f000000000000000000102/update`,
+      expect.anything(),
+    )
+
+    // 2. Re-select both rows -> Batch Edit Tags (add 'canary', remove 'guest').
+    const checkboxes2 = w.findAll('table input[type="checkbox"]')
+    await checkboxes2[1]!.trigger('click')
+    await checkboxes2[2]!.trigger('click')
+    await flushPromises()
+
+    await w.find('[data-testid="batch-tags-btn"]').trigger('click')
+    await flushPromises()
+    const vm = w.vm as unknown as {
+      batchTagsToAdd: string[]
+      batchTagsToRemove: string[]
+      applyBatchTags: () => Promise<void>
+    }
+    vm.batchTagsToAdd = ['canary']
+    vm.batchTagsToRemove = ['guest']
+    await vm.applyBatchTags()
+    await flushPromises()
+
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TID}/agent/66f000000000000000000101`,
+      { tags: ['prod', 'canary'] },
+    )
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TID}/agent/66f000000000000000000102`,
+      { tags: ['canary'] },
+    )
+
+    // 3. Re-select invited row -> Revoke Selected Invites (confirmation + DELETE active invite only).
+    const checkboxes3 = w.findAll('table input[type="checkbox"]')
+    await checkboxes3[2]!.trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="batch-revoke-invites-btn"]').trigger('click')
+    await flushPromises()
+    const vm2 = w.vm as unknown as { confirmBatchRevokeInvites: () => Promise<void> }
+    await vm2.confirmBatchRevokeInvites()
+    await flushPromises()
+
+    expect(mockApi.get).toHaveBeenCalledWith(`/tenant/${TID}/device-invite`)
+    expect(mockApi.delete).toHaveBeenCalledWith(`/tenant/${TID}/device-invite/inv-102`)
+    expect(mockApi.delete).not.toHaveBeenCalledWith(`/tenant/${TID}/device-invite/inv-ended`)
+  })
+})

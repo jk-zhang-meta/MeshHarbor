@@ -102,8 +102,18 @@ const OUTBOUND_QUEUE: usize = 1024;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
-const SVC_TCP_RX_BUF: usize = 256 * 1024;
-const SVC_TCP_TX_BUF: usize = 256 * 1024;
+const SVC_TCP_RX_BUF: usize = 128 * 1024;
+const SVC_TCP_TX_BUF: usize = 128 * 1024;
+const SVC_TCP_CONSTRAINED_BUF: usize = 64 * 1024;
+const SVC_TCP_BUF_MIN: usize = 16 * 1024;
+const SVC_MAX_TOTAL_TCP_BUF: usize = 32 * 1024 * 1024;
+const SVC_MAX_TOTAL_TCP_BUF_CONSTRAINED: usize = 8 * 1024 * 1024;
+const SVC_PKT_QUEUE_CAP: usize = 512;
+const SVC_PKT_QUEUE_CAP_CONSTRAINED: usize = 256;
+/// Pre-arm 1 compact idle listener per port (`poll_step` processes ingress
+/// packets one-by-one and replenishes immediately on `SocketStateChanged`, so
+/// burst SYNs still accept cleanly without 4 MiB/port idle preallocation).
+const SVC_IDLE_LISTENER_BACKLOG: usize = 1;
 const SVC_CHAN_CAP: usize = 64;
 const SVC_CHUNK: usize = 16 * 1024;
 const SVC_ACCEPT_QUEUE: usize = 256;
@@ -113,6 +123,12 @@ const SVC_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SVC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SVC_CLOSE_LINGER: Duration = Duration::from_secs(5);
 const SVC_DROP_LOG_THROTTLE_MS: u64 = 10_000;
+
+/// Internal rule table storing `Arc<ServiceInterceptRule>` so the hot packet
+/// path never deep-clones `ServiceInterceptRule` / `HashSet<Ipv4Addr>`.
+type SharedServiceRuleMap = HashMap<ServiceInterceptKey, Arc<ServiceInterceptRule>>;
+
+static NEXT_SVC_NS_ID: AtomicU64 = AtomicU64::new(1);
 
 struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop {
@@ -181,9 +197,9 @@ pub struct ServiceUdpSessionKey {
 /// Shared dynamic Service VIP intercept state accessed by both `SplitTun::write_packet`
 /// (inbound WireGuard traffic) and Pump A (local host outbound self-consumption).
 struct ServiceDispatch {
-    service_rules: Arc<RwLock<ServiceInterceptTable>>,
+    service_rules: Arc<RwLock<SharedServiceRuleMap>>,
     has_services: AtomicBool,
-    service_ns: std::sync::Mutex<Option<Arc<ServiceNetstack>>>,
+    service_ns: Arc<std::sync::Mutex<Option<Arc<ServiceNetstack>>>>,
     service_tcp_tx: mpsc::Sender<ServiceTcpAccept>,
     udp_mux: Arc<ServiceUdpMux>,
     use_external_udp: AtomicBool,
@@ -208,41 +224,64 @@ impl ServiceDispatch {
             proto: parsed.proto,
             listen_port: parsed.dst_port,
         };
-        let rule_opt = {
-            let guard = self.service_rules.read().unwrap_or_else(|e| e.into_inner());
-            guard.get(&key).cloned()
-        };
-        let Some(rule) = rule_opt else {
-            return false;
-        };
-        if !rule.allowed_source_ips.contains(&parsed.src_v4) {
-            let drops = self.unauthorized_drops.fetch_add(1, Ordering::Relaxed) + 1;
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let last = self.drop_logged_at_ms.load(Ordering::Relaxed);
-            if (last == 0 || now_ms.saturating_sub(last) >= SVC_DROP_LOG_THROTTLE_MS)
-                && self
-                    .drop_logged_at_ms
-                    .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                warn!(
-                    service = %rule.name,
-                    vip = %rule.vip_v4,
-                    port = rule.listen_port,
-                    src = %parsed.src_v4,
-                    unauthorized_drops = drops,
-                    "split-tun: DROPPED unauthorized packet targeting Service VIP"
-                );
-            }
-            return true;
+        enum DispatchDecision {
+            PassThrough,
+            Unauthorized,
+            Tcp,
+            Udp(Arc<ServiceInterceptRule>),
         }
+        let decision = {
+            let guard = self.service_rules.read().unwrap_or_else(|e| e.into_inner());
+            match guard.get(&key) {
+                None => DispatchDecision::PassThrough,
+                Some(rule) => {
+                    if !rule.allowed_source_ips.contains(&parsed.src_v4) {
+                        let drops = self.unauthorized_drops.fetch_add(1, Ordering::Relaxed) + 1;
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let last = self.drop_logged_at_ms.load(Ordering::Relaxed);
+                        if (last == 0 || now_ms.saturating_sub(last) >= SVC_DROP_LOG_THROTTLE_MS)
+                            && self
+                                .drop_logged_at_ms
+                                .compare_exchange(
+                                    last,
+                                    now_ms,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            warn!(
+                                service = %rule.name,
+                                vip = %rule.vip_v4,
+                                port = rule.listen_port,
+                                src = %parsed.src_v4,
+                                unauthorized_drops = drops,
+                                "split-tun: DROPPED unauthorized packet targeting Service VIP"
+                            );
+                        }
+                        DispatchDecision::Unauthorized
+                    } else {
+                        match parsed.proto {
+                            // TCP never needs the rule cloned per packet — only
+                            // accepted connections look up the rule once.
+                            ServiceProto::Tcp => DispatchDecision::Tcp,
+                            // O(1) Arc refcount clone instead of deep-cloning
+                            // ServiceInterceptRule + HashSet<Ipv4Addr>.
+                            ServiceProto::Udp => DispatchDecision::Udp(Arc::clone(rule)),
+                        }
+                    }
+                }
+            }
+        };
 
-        self.intercepted.fetch_add(1, Ordering::Relaxed);
-        match parsed.proto {
-            ServiceProto::Tcp => {
+        match decision {
+            DispatchDecision::PassThrough => false,
+            DispatchDecision::Unauthorized => true,
+            DispatchDecision::Tcp => {
+                self.intercepted.fetch_add(1, Ordering::Relaxed);
                 self.service_tcp_intercepted.fetch_add(1, Ordering::Relaxed);
                 let svc_ns = {
                     self.service_ns
@@ -251,26 +290,36 @@ impl ServiceDispatch {
                         .clone()
                 };
                 if let Some(svc_ns) = svc_ns {
-                    svc_ns.feed_packet(packet.to_vec());
+                    svc_ns.feed_packet(packet);
                     return true;
                 }
                 false
             }
-            ServiceProto::Udp => {
+            DispatchDecision::Udp(rule) => {
+                self.intercepted.fetch_add(1, Ordering::Relaxed);
                 self.service_udp_intercepted.fetch_add(1, Ordering::Relaxed);
-                let udp_pkt = ServiceUdpPacket {
-                    rule,
-                    vip_v4: parsed.dst_v4,
-                    listen_port: parsed.dst_port,
-                    src_v4: parsed.src_v4,
-                    src_port: parsed.src_port,
-                    is_v6: parsed.is_v6,
-                    payload: parsed.l4_payload.to_vec(),
-                };
                 if self.use_external_udp.load(Ordering::Acquire) {
-                    let _ = self.service_udp_tx.try_send(udp_pkt);
+                    if let Ok(permit) = self.service_udp_tx.try_reserve() {
+                        permit.send(ServiceUdpPacket {
+                            rule: (*rule).clone(),
+                            vip_v4: parsed.dst_v4,
+                            listen_port: parsed.dst_port,
+                            src_v4: parsed.src_v4,
+                            src_port: parsed.src_port,
+                            is_v6: parsed.is_v6,
+                            payload: parsed.l4_payload.to_vec(),
+                        });
+                    }
                 } else {
-                    self.udp_mux.enqueue(udp_pkt);
+                    self.udp_mux.enqueue_shared(SharedServiceUdpPacket {
+                        rule,
+                        vip_v4: parsed.dst_v4,
+                        listen_port: parsed.dst_port,
+                        src_v4: parsed.src_v4,
+                        src_port: parsed.src_port,
+                        is_v6: parsed.is_v6,
+                        payload: parsed.l4_payload.to_vec(),
+                    });
                 }
                 true
             }
@@ -399,7 +448,7 @@ impl SplitTun {
         let svc = Arc::new(ServiceDispatch {
             service_rules: Arc::new(RwLock::new(HashMap::new())),
             has_services: AtomicBool::new(false),
-            service_ns: std::sync::Mutex::new(None),
+            service_ns: Arc::new(std::sync::Mutex::new(None)),
             service_tcp_tx,
             udp_mux,
             use_external_udp: AtomicBool::new(false),
@@ -411,21 +460,27 @@ impl SplitTun {
             drop_logged_at_ms: AtomicU64::new(0),
         });
 
-        // Pump A — the real device's egress. Diverts outbound packets from the local
-        // host targeting a locally hosted Service VIP straight into `ServiceDispatch`
+        // Pump A — the real device's egress. Uses batched `read_packets` so
+        // Linux `VnetIo` TSO bursts stay intact instead of splitting into
+        // single-packet reads. Diverts outbound packets from the local host
+        // targeting a locally hosted Service VIP straight into `ServiceDispatch`
         // (self-consumption loopback), forwarding everything else to `out_tx` -> WG.
         let a_dev = inner.clone();
         let a_tx = out_tx.clone();
         let a_svc = svc.clone();
         pumps.push(tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(64);
             loop {
-                match a_dev.read_packet().await {
-                    Ok(pkt) => {
-                        if a_svc.try_intercept_packet(&pkt) {
-                            continue;
-                        }
-                        if a_tx.send(pkt).await.is_err() {
-                            break;
+                batch.clear();
+                match a_dev.read_packets(&mut batch).await {
+                    Ok(()) => {
+                        for pkt in batch.drain(..) {
+                            if a_svc.try_intercept_packet(&pkt) {
+                                continue;
+                            }
+                            if a_tx.send(pkt).await.is_err() {
+                                return;
+                            }
                         }
                     }
                     Err(e) => {
@@ -460,11 +515,15 @@ impl SplitTun {
             let b_ns = ns.clone();
             let b_tx = out_tx.clone();
             pumps.push(tokio::spawn(async move {
+                let mut batch = Vec::with_capacity(64);
                 loop {
-                    match b_ns.tun.read_packet().await {
-                        Ok(pkt) => {
-                            if b_tx.send(pkt).await.is_err() {
-                                break;
+                    batch.clear();
+                    match b_ns.tun.read_packets(&mut batch).await {
+                        Ok(()) => {
+                            for pkt in batch.drain(..) {
+                                if b_tx.send(pkt).await.is_err() {
+                                    return;
+                                }
                             }
                         }
                         Err(e) => {
@@ -513,9 +572,16 @@ impl SplitTun {
             .map(|r| r.listen_port)
             .collect();
         let has_any = !rules.is_empty();
+        let shared: SharedServiceRuleMap = rules
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect();
 
         let svc_ns = {
             let mut ns_guard = self.svc.service_ns.lock().unwrap_or_else(|e| e.into_inner());
+            if ns_guard.as_ref().is_some_and(|ns| !ns.is_alive()) {
+                *ns_guard = None;
+            }
             if ns_guard.is_none() && !tcp_ports.is_empty() {
                 let (svc_ns, pump) = ServiceNetstack::start(
                     self.self_ip,
@@ -524,11 +590,11 @@ impl SplitTun {
                     self.svc_egress_tx.clone(),
                     self.svc.service_rules.clone(),
                     self.svc.service_tcp_tx.clone(),
+                    self.svc.service_ns.clone(),
                 );
-                self.pumps
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(pump);
+                let mut pumps = self.pumps.lock().unwrap_or_else(|e| e.into_inner());
+                pumps.retain(|h| !h.is_finished());
+                pumps.push(pump);
                 *ns_guard = Some(svc_ns);
             }
             ns_guard.clone()
@@ -536,10 +602,10 @@ impl SplitTun {
 
         {
             let mut guard = self.svc.service_rules.write().unwrap_or_else(|e| e.into_inner());
-            *guard = rules.clone();
+            *guard = shared.clone();
         }
         self.svc.has_services.store(has_any, Ordering::Release);
-        self.svc.udp_mux.sync_rules_blocking(rules);
+        self.svc.udp_mux.sync_shared_rules_blocking(shared);
 
         if let Some(svc_ns) = svc_ns {
             svc_ns.sync_ports_and_rules(tcp_ports);
@@ -552,7 +618,9 @@ impl SplitTun {
             .service_rules
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .iter()
+            .map(|(&k, v)| (k, (**v).clone()))
+            .collect()
     }
 
     /// Take the receiver for accepted Service VIP TCP streams (callable once,
@@ -860,9 +928,20 @@ pub fn encode_udp_reply_packet(
     }
 }
 
+/// Internal zero-clone UDP packet envelope carrying `Arc<ServiceInterceptRule>`.
+struct SharedServiceUdpPacket {
+    rule: Arc<ServiceInterceptRule>,
+    vip_v4: Ipv4Addr,
+    listen_port: u16,
+    src_v4: Ipv4Addr,
+    src_port: u16,
+    is_v6: bool,
+    payload: Vec<u8>,
+}
+
 enum UdpMuxMsg {
-    Packet(ServiceUdpPacket),
-    SyncRules(ServiceInterceptTable),
+    SharedPacket(SharedServiceUdpPacket),
+    SyncSharedRules(SharedServiceRuleMap),
 }
 
 struct UdpSessionEntry {
@@ -900,12 +979,13 @@ impl ServiceUdpMux {
         let worker = tokio::spawn(async move {
             let mut prune_tick = tokio::time::interval(Duration::from_secs(5));
             prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut has_sessions = false;
             loop {
                 tokio::select! {
                     msg = msg_rx.recv() => {
                         let Some(msg) = msg else { break; };
                         match msg {
-                            UdpMuxMsg::Packet(pkt) => {
+                            UdpMuxMsg::SharedPacket(pkt) => {
                                 Self::handle_packet_inner(
                                     &sessions_w,
                                     &out_tx,
@@ -915,14 +995,20 @@ impl ServiceUdpMux {
                                     start,
                                     pkt,
                                 ).await;
+                                has_sessions = !sessions_w.lock().await.is_empty();
+                                if has_sessions {
+                                    prune_tick.reset();
+                                }
                             }
-                            UdpMuxMsg::SyncRules(rules) => {
-                                Self::apply_sync_rules(&sessions_w, &rules).await;
+                            UdpMuxMsg::SyncSharedRules(rules) => {
+                                Self::apply_sync_shared_rules(&sessions_w, &rules).await;
+                                has_sessions = !sessions_w.lock().await.is_empty();
                             }
                         }
                     }
-                    _ = prune_tick.tick() => {
+                    _ = prune_tick.tick(), if has_sessions => {
                         Self::prune_idle(&sessions_w, idle_timeout, start).await;
+                        has_sessions = !sessions_w.lock().await.is_empty();
                     }
                 }
             }
@@ -944,26 +1030,57 @@ impl ServiceUdpMux {
         start.elapsed().as_millis().max(1) as u64
     }
 
-    /// Non-blocking enqueue from `SplitTun::write_packet` (never stalls TUN I/O).
-    pub fn enqueue(&self, pkt: ServiceUdpPacket) {
-        if self.msg_tx.try_send(UdpMuxMsg::Packet(pkt)).is_err() {
+    fn to_shared_packet(pkt: ServiceUdpPacket) -> SharedServiceUdpPacket {
+        SharedServiceUdpPacket {
+            rule: Arc::new(pkt.rule),
+            vip_v4: pkt.vip_v4,
+            listen_port: pkt.listen_port,
+            src_v4: pkt.src_v4,
+            src_port: pkt.src_port,
+            is_v6: pkt.is_v6,
+            payload: pkt.payload,
+        }
+    }
+
+    fn enqueue_shared(&self, pkt: SharedServiceUdpPacket) {
+        if self.msg_tx.try_send(UdpMuxMsg::SharedPacket(pkt)).is_err() {
             self.dropped_sessions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
+    /// Non-blocking enqueue from `SplitTun::write_packet` (never stalls TUN I/O).
+    pub fn enqueue(&self, pkt: ServiceUdpPacket) {
+        self.enqueue_shared(Self::to_shared_packet(pkt));
+    }
+
     /// Direct async dispatch for callers/tests driving UDP packets directly.
     pub async fn dispatch(&self, pkt: ServiceUdpPacket) {
-        let _ = self.msg_tx.send(UdpMuxMsg::Packet(pkt)).await;
+        let _ = self
+            .msg_tx
+            .send(UdpMuxMsg::SharedPacket(Self::to_shared_packet(pkt)))
+            .await;
+    }
+
+    fn sync_shared_rules_blocking(&self, rules: SharedServiceRuleMap) {
+        if self
+            .msg_tx
+            .try_send(UdpMuxMsg::SyncSharedRules(rules.clone()))
+            .is_err()
+        {
+            let sessions = self.sessions.clone();
+            tokio::spawn(async move {
+                Self::apply_sync_shared_rules(&sessions, &rules).await;
+            });
+        }
     }
 
     /// Synchronously schedule rule pruning (safe inside non-async `set_service_rules`).
     pub fn sync_rules_blocking(&self, rules: ServiceInterceptTable) {
-        if self.msg_tx.try_send(UdpMuxMsg::SyncRules(rules.clone())).is_err() {
-            let sessions = self.sessions.clone();
-            tokio::spawn(async move {
-                Self::apply_sync_rules(&sessions, &rules).await;
-            });
-        }
+        let shared: SharedServiceRuleMap = rules
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect();
+        self.sync_shared_rules_blocking(shared);
     }
 
     /// Immediately cancel UDP NAT sessions whose service, target, or source IP
@@ -998,6 +1115,27 @@ impl ServiceUdpMux {
         });
     }
 
+    async fn apply_sync_shared_rules(
+        sessions: &Arc<Mutex<HashMap<ServiceUdpSessionKey, UdpSessionEntry>>>,
+        rules: &SharedServiceRuleMap,
+    ) {
+        let mut guard = sessions.lock().await;
+        guard.retain(|skey, entry| {
+            let key = ServiceInterceptKey {
+                vip_v4: skey.dst_vip,
+                proto: ServiceProto::Udp,
+                listen_port: skey.listen_port,
+            };
+            let allowed = rules.get(&key).is_some_and(|rule| {
+                rule.allowed_source_ips.contains(&skey.src_v4) && rule.target == entry.target
+            });
+            if !allowed {
+                entry.task.abort();
+            }
+            allowed
+        });
+    }
+
     async fn apply_sync_rules(
         sessions: &Arc<Mutex<HashMap<ServiceUdpSessionKey, UdpSessionEntry>>>,
         rules: &ServiceInterceptTable,
@@ -1026,7 +1164,7 @@ impl ServiceUdpMux {
         max_sessions: usize,
         idle_timeout: Duration,
         start: Instant,
-        pkt: ServiceUdpPacket,
+        pkt: SharedServiceUdpPacket,
     ) {
         let key = ServiceUdpSessionKey {
             src_v4: pkt.src_v4,
@@ -1268,6 +1406,8 @@ impl ServiceTcpStream {
 
 impl Drop for ServiceTcpStream {
     fn drop(&mut self) {
+        self.from_stack.close();
+        self.to_stack = None;
         self.wake.notify_one();
     }
 }
@@ -1312,16 +1452,27 @@ impl AsyncWrite for ServiceTcpStream {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         };
         let n = buf.len().min(SVC_CHUNK);
-        match tx.try_send(buf[..n].to_vec()) {
-            Ok(()) => {
+        match tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(buf[..n].to_vec());
                 this.wake.notify_one();
                 Poll::Ready(Ok(n))
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::error::TrySendError::Full(())) => {
                 this.write_waker.register(cx.waker());
-                Poll::Pending
+                match tx.try_reserve() {
+                    Ok(permit) => {
+                        permit.send(buf[..n].to_vec());
+                        this.wake.notify_one();
+                        Poll::Ready(Ok(n))
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => Poll::Pending,
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+                    }
+                }
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(mpsc::error::TrySendError::Closed(())) => {
                 Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
             }
         }
@@ -1341,12 +1492,30 @@ impl AsyncWrite for ServiceTcpStream {
 
 struct ServiceDevice {
     rx: VecDeque<Vec<u8>>,
-    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    out_backpressured: Arc<AtomicBool>,
     mtu: usize,
 }
 
+impl ServiceDevice {
+    fn try_reserve_tx(&self) -> Option<mpsc::Permit<'_, Vec<u8>>> {
+        match self.out_tx.try_reserve() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.out_backpressured.store(true, Ordering::SeqCst);
+                self.out_tx.try_reserve().ok()
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => None,
+        }
+    }
+
+    fn is_tx_full(&self) -> bool {
+        self.out_tx.capacity() == 0
+    }
+}
+
 struct SvcRxToken(Vec<u8>);
-struct SvcTxToken(mpsc::UnboundedSender<Vec<u8>>);
+struct SvcTxToken<'a>(mpsc::Permit<'a, Vec<u8>>);
 
 impl RxToken for SvcRxToken {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -1354,26 +1523,43 @@ impl RxToken for SvcRxToken {
     }
 }
 
-impl TxToken for SvcTxToken {
+impl TxToken for SvcTxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf);
-        let _ = self.0.send(buf);
+        self.0.send(buf);
         r
     }
 }
 
 impl Device for ServiceDevice {
     type RxToken<'a> = SvcRxToken;
-    type TxToken<'a> = SvcTxToken;
+    type TxToken<'a> = SvcTxToken<'a>;
 
     fn receive(&mut self, _t: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.rx.pop_front()?;
-        Some((SvcRxToken(pkt), SvcTxToken(self.out_tx.clone())))
+        if self.rx.is_empty() {
+            return None;
+        }
+        match self.out_tx.try_reserve() {
+            Ok(permit) => {
+                let pkt = self.rx.pop_front()?;
+                Some((SvcRxToken(pkt), SvcTxToken(permit)))
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.out_backpressured.store(true, Ordering::SeqCst);
+                let permit = self.out_tx.try_reserve().ok()?;
+                let pkt = self.rx.pop_front()?;
+                Some((SvcRxToken(pkt), SvcTxToken(permit)))
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                let _ = self.rx.pop_front();
+                None
+            }
+        }
     }
 
     fn transmit(&mut self, _t: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(SvcTxToken(self.out_tx.clone()))
+        self.try_reserve_tx().map(SvcTxToken)
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -1383,10 +1569,6 @@ impl Device for ServiceDevice {
         caps.checksum = ChecksumCapabilities::default();
         caps
     }
-}
-
-enum ServiceCtl {
-    SyncPorts(HashSet<u16>),
 }
 
 struct PendingSvcListen {
@@ -1414,9 +1596,17 @@ struct SvcConnState {
 /// so 100+ Service VIPs terminate cleanly inside `SplitTun` without OS binds
 /// or hitting `IFACE_MAX_ADDR_COUNT`.
 struct ServiceNetstack {
-    in_tx: mpsc::UnboundedSender<Vec<u8>>,
-    ctl_tx: mpsc::UnboundedSender<ServiceCtl>,
+    id: u64,
+    in_tx: mpsc::Sender<Vec<u8>>,
+    in_drops: AtomicU64,
+    ctl_tx: watch::Sender<(u64, HashSet<u16>)>,
+    ctl_gen: AtomicU64,
     wake: Arc<Notify>,
+    alive: Arc<AtomicBool>,
+    #[cfg(test)]
+    poll_ticks: Arc<AtomicU64>,
+    #[cfg(test)]
+    total_tcp_buf_bytes: Arc<AtomicU64>,
     _poll: AbortOnDrop,
 }
 
@@ -1426,16 +1616,51 @@ impl ServiceNetstack {
         prefix: u8,
         mtu: u16,
         split_out_tx: mpsc::Sender<Vec<u8>>,
-        service_rules: Arc<RwLock<ServiceInterceptTable>>,
+        service_rules: Arc<RwLock<SharedServiceRuleMap>>,
         accept_tx: mpsc::Sender<ServiceTcpAccept>,
+        owner_slot: Arc<std::sync::Mutex<Option<Arc<ServiceNetstack>>>>,
     ) -> (Arc<Self>, JoinHandle<()>) {
-        let (dev_out_tx, mut dev_out_rx) = mpsc::unbounded_channel();
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-        let wake = Arc::new(Notify::new());
+        let constrained = crate::env::is_constrained_memory_host();
+        let pkt_cap = if constrained {
+            SVC_PKT_QUEUE_CAP_CONSTRAINED
+        } else {
+            SVC_PKT_QUEUE_CAP
+        };
+        let tcp_rx_buf = if constrained {
+            SVC_TCP_CONSTRAINED_BUF
+        } else {
+            SVC_TCP_RX_BUF
+        };
+        let tcp_tx_buf = if constrained {
+            SVC_TCP_CONSTRAINED_BUF
+        } else {
+            SVC_TCP_TX_BUF
+        };
+        let max_total_tcp_buf_bytes = if constrained {
+            SVC_MAX_TOTAL_TCP_BUF_CONSTRAINED
+        } else {
+            SVC_MAX_TOTAL_TCP_BUF
+        };
 
+        let id = NEXT_SVC_NS_ID.fetch_add(1, Ordering::Relaxed);
+        let (dev_out_tx, mut dev_out_rx) = mpsc::channel(pkt_cap);
+        let (in_tx, in_rx) = mpsc::channel(pkt_cap);
+        let (ctl_tx, ctl_rx) = watch::channel((0u64, HashSet::new()));
+        let wake = Arc::new(Notify::new());
+        let out_backpressured = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        #[cfg(test)]
+        let poll_ticks = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let total_tcp_buf_bytes = Arc::new(AtomicU64::new(0));
+
+        let pump_wake = wake.clone();
+        let pump_bp = out_backpressured.clone();
         let pump = tokio::spawn(async move {
             while let Some(pkt) = dev_out_rx.recv().await {
+                if pump_bp.swap(false, Ordering::SeqCst) {
+                    pump_wake.notify_one();
+                }
                 if split_out_tx.send(pkt).await.is_err() {
                     break;
                 }
@@ -1445,6 +1670,7 @@ impl ServiceNetstack {
         let mut device = ServiceDevice {
             rx: VecDeque::new(),
             out_tx: dev_out_tx,
+            out_backpressured,
             mtu: mtu as usize,
         };
         let base = Instant::now();
@@ -1466,14 +1692,28 @@ impl ServiceNetstack {
         });
 
         let poll_loop = ServicePollLoop {
+            id,
             iface,
             sockets: SocketSet::new(Vec::new()),
             device,
             in_rx,
             ctl_rx,
             wake: wake.clone(),
+            alive: alive.clone(),
+            owner_slot,
             service_rules,
             accept_tx,
+            rx_cap: pkt_cap,
+            tcp_rx_buf,
+            tcp_tx_buf,
+            max_total_tcp_buf_bytes,
+            socket_buf_bytes: HashMap::new(),
+            total_tcp_buf_bytes: 0,
+            #[cfg(test)]
+            poll_ticks: poll_ticks.clone(),
+            #[cfg(test)]
+            total_tcp_buf_gauge: total_tcp_buf_bytes.clone(),
+            seen_sync: false,
             desired_ports: HashSet::new(),
             pending_listen: HashMap::new(),
             conns: HashMap::new(),
@@ -1483,35 +1723,71 @@ impl ServiceNetstack {
 
         (
             Arc::new(Self {
+                id,
                 in_tx,
+                in_drops: AtomicU64::new(0),
                 ctl_tx,
+                ctl_gen: AtomicU64::new(0),
                 wake,
+                alive,
+                #[cfg(test)]
+                poll_ticks,
+                #[cfg(test)]
+                total_tcp_buf_bytes,
                 _poll: AbortOnDrop(poll_handle),
             }),
             pump,
         )
     }
 
-    fn feed_packet(&self, pkt: Vec<u8>) {
-        let _ = self.in_tx.send(pkt);
-        self.wake.notify_one();
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn feed_packet(&self, pkt: &[u8]) {
+        match self.in_tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(pkt.to_vec());
+                self.wake.notify_one();
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.in_drops.fetch_add(1, Ordering::Relaxed);
+                self.wake.notify_one();
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {}
+        }
     }
 
     fn sync_ports_and_rules(&self, ports: HashSet<u16>) {
-        let _ = self.ctl_tx.send(ServiceCtl::SyncPorts(ports));
+        let seq = self.ctl_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.ctl_tx.send_replace((seq, ports));
         self.wake.notify_one();
     }
 }
 
 struct ServicePollLoop {
+    id: u64,
     iface: Interface,
     sockets: SocketSet<'static>,
     device: ServiceDevice,
-    in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    ctl_rx: mpsc::UnboundedReceiver<ServiceCtl>,
+    in_rx: mpsc::Receiver<Vec<u8>>,
+    ctl_rx: watch::Receiver<(u64, HashSet<u16>)>,
     wake: Arc<Notify>,
-    service_rules: Arc<RwLock<ServiceInterceptTable>>,
+    alive: Arc<AtomicBool>,
+    owner_slot: Arc<std::sync::Mutex<Option<Arc<ServiceNetstack>>>>,
+    service_rules: Arc<RwLock<SharedServiceRuleMap>>,
     accept_tx: mpsc::Sender<ServiceTcpAccept>,
+    rx_cap: usize,
+    tcp_rx_buf: usize,
+    tcp_tx_buf: usize,
+    max_total_tcp_buf_bytes: usize,
+    socket_buf_bytes: HashMap<SocketHandle, usize>,
+    total_tcp_buf_bytes: usize,
+    #[cfg(test)]
+    poll_ticks: Arc<AtomicU64>,
+    #[cfg(test)]
+    total_tcp_buf_gauge: Arc<AtomicU64>,
+    seen_sync: bool,
     desired_ports: HashSet<u16>,
     pending_listen: HashMap<SocketHandle, PendingSvcListen>,
     conns: HashMap<SocketHandle, SvcConnState>,
@@ -1537,10 +1813,10 @@ impl ServicePollLoop {
         SmolInstant::from_micros(self.base.elapsed().as_micros() as i64)
     }
 
-    fn new_tcp_socket() -> tcp::Socket<'static> {
+    fn new_tcp_socket_sized(rx: usize, tx: usize) -> tcp::Socket<'static> {
         let mut sock = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; SVC_TCP_RX_BUF]),
-            tcp::SocketBuffer::new(vec![0u8; SVC_TCP_TX_BUF]),
+            tcp::SocketBuffer::new(vec![0u8; rx]),
+            tcp::SocketBuffer::new(vec![0u8; tx]),
         );
         sock.set_nagle_enabled(false);
         sock.set_congestion_control(tcp::CongestionControl::Cubic);
@@ -1551,8 +1827,64 @@ impl ServicePollLoop {
         sock
     }
 
-    fn arm_listener(&mut self, port: u16) {
-        let mut sock = Self::new_tcp_socket();
+    fn plan_tcp_socket_bufs(&self) -> Option<(usize, usize)> {
+        let remaining = self
+            .max_total_tcp_buf_bytes
+            .saturating_sub(self.total_tcp_buf_bytes);
+        if remaining < 2 * SVC_TCP_BUF_MIN {
+            return None;
+        }
+        let target_cap = if self.total_tcp_buf_bytes >= self.max_total_tcp_buf_bytes / 2 {
+            (remaining / 2).max(2 * SVC_TCP_BUF_MIN).min(remaining)
+        } else {
+            remaining
+        };
+        let mut rx = self.tcp_rx_buf.max(SVC_TCP_BUF_MIN);
+        let mut tx = self.tcp_tx_buf.max(SVC_TCP_BUF_MIN);
+        while rx.saturating_add(tx) > target_cap && (rx > SVC_TCP_BUF_MIN || tx > SVC_TCP_BUF_MIN) {
+            rx = (rx / 2).max(SVC_TCP_BUF_MIN);
+            tx = (tx / 2).max(SVC_TCP_BUF_MIN);
+        }
+        if rx.saturating_add(tx) > remaining {
+            let half = (remaining / 2).max(SVC_TCP_BUF_MIN);
+            rx = half;
+            tx = remaining.saturating_sub(half).max(SVC_TCP_BUF_MIN);
+            if rx.saturating_add(tx) > remaining {
+                return None;
+            }
+        }
+        Some((rx, tx))
+    }
+
+    fn track_socket(&mut self, h: SocketHandle, bytes: usize) {
+        self.socket_buf_bytes.insert(h, bytes);
+        self.total_tcp_buf_bytes = self.total_tcp_buf_bytes.saturating_add(bytes);
+        #[cfg(test)]
+        self.total_tcp_buf_gauge
+            .store(self.total_tcp_buf_bytes as u64, Ordering::Release);
+    }
+
+    fn remove_socket(&mut self, h: SocketHandle) {
+        if let Some(bytes) = self.socket_buf_bytes.remove(&h) {
+            self.total_tcp_buf_bytes = self.total_tcp_buf_bytes.saturating_sub(bytes);
+            #[cfg(test)]
+            self.total_tcp_buf_gauge
+                .store(self.total_tcp_buf_bytes as u64, Ordering::Release);
+        }
+        self.sockets.remove(h);
+    }
+
+    fn arm_listener(&mut self, port: u16) -> bool {
+        let Some((rx, tx)) = self.plan_tcp_socket_bufs() else {
+            debug!(
+                %port,
+                total_tcp_buf_bytes = self.total_tcp_buf_bytes,
+                cap = self.max_total_tcp_buf_bytes,
+                "split-tun: service TCP buffer cap reached; skipping extra listener"
+            );
+            return false;
+        };
+        let mut sock = Self::new_tcp_socket_sized(rx, tx);
         if sock
             .listen(IpListenEndpoint {
                 addr: None,
@@ -1560,14 +1892,17 @@ impl ServicePollLoop {
             })
             .is_err()
         {
-            return;
+            return false;
         }
         let h = self.sockets.add(sock);
+        self.track_socket(h, rx + tx);
         self.pending_listen
             .insert(h, PendingSvcListen { port, syn_seen_at: None });
+        true
     }
 
     fn sync_ports_and_enforce_revocations(&mut self, ports: HashSet<u16>) {
+        self.seen_sync = true;
         self.desired_ports = ports;
         // Abort idle `Listen` sockets for removed ports.
         let remove_listens: Vec<SocketHandle> = self
@@ -1585,7 +1920,7 @@ impl ServicePollLoop {
         for h in remove_listens {
             self.pending_listen.remove(&h);
             self.sockets.get_mut::<tcp::Socket>(h).abort();
-            self.sockets.remove(h);
+            self.remove_socket(h);
         }
 
         // Enforce immediate revocation on any established ServiceNetstack connection
@@ -1614,9 +1949,10 @@ impl ServicePollLoop {
     }
 
     fn replenish_listeners(&mut self) {
-        // Pre-arm a bounded per-port handshake backlog AND count idle listeners
-        // in one pass so single-packet ingress replenishment stays O(listeners).
-        let target_backlog = if self.desired_ports.len() > 32 { 4 } else { 8 };
+        if self.desired_ports.is_empty() {
+            return;
+        }
+        let target_backlog = SVC_IDLE_LISTENER_BACKLOG;
         let mut idle_counts: HashMap<u16, usize> = HashMap::with_capacity(self.desired_ports.len());
         for (&h, pl) in &self.pending_listen {
             if self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen {
@@ -1627,7 +1963,9 @@ impl ServicePollLoop {
         for port in ports {
             let idle_count = idle_counts.get(&port).copied().unwrap_or(0);
             for _ in idle_count..target_backlog {
-                self.arm_listener(port);
+                if !self.arm_listener(port) {
+                    return;
+                }
             }
         }
     }
@@ -1656,11 +1994,11 @@ impl ServicePollLoop {
         for h in stale {
             self.pending_listen.remove(&h);
             self.sockets.get_mut::<tcp::Socket>(h).abort();
-            self.sockets.remove(h);
+            self.remove_socket(h);
         }
         for h in closed {
             self.pending_listen.remove(&h);
-            self.sockets.remove(h);
+            self.remove_socket(h);
         }
 
         for h in ready {
@@ -1673,7 +2011,7 @@ impl ServicePollLoop {
             };
             let (Some(local_ep), Some(remote_ep)) = (local_ep, remote_ep) else {
                 self.sockets.get_mut::<tcp::Socket>(h).abort();
-                self.sockets.remove(h);
+                self.remove_socket(h);
                 continue;
             };
             let local_addr = ep_to_sockaddr(local_ep);
@@ -1683,7 +2021,7 @@ impl ServicePollLoop {
                 ip_to_overlay_v4(peer_addr.ip()),
             ) else {
                 self.sockets.get_mut::<tcp::Socket>(h).abort();
-                self.sockets.remove(h);
+                self.remove_socket(h);
                 continue;
             };
 
@@ -1761,7 +2099,7 @@ impl ServicePollLoop {
             let target = rule.target.clone();
             let _ = self.accept_tx.try_send(ServiceTcpAccept {
                 stream,
-                rule,
+                rule: (*rule).clone(),
                 vip_v4,
                 listen_port: local_addr.port(),
                 src_v4,
@@ -1773,6 +2111,9 @@ impl ServicePollLoop {
     }
 
     fn service_conns(&mut self) -> bool {
+        if self.conns.is_empty() {
+            return false;
+        }
         let mut progressed = false;
         let mut dead = Vec::new();
         let now = Instant::now();
@@ -1891,10 +2232,53 @@ impl ServicePollLoop {
 
         for h in dead {
             self.conns.remove(&h);
-            self.sockets.remove(h);
+            self.remove_socket(h);
             progressed = true;
         }
+        if progressed {
+            self.replenish_listeners();
+        }
         progressed
+    }
+
+    fn next_sleep_delay(&mut self) -> Option<Duration> {
+        let mut best = self
+            .iface
+            .poll_delay(self.now(), &self.sockets)
+            .map(|d| Duration::from_micros(d.total_micros()).max(Duration::from_millis(1)));
+
+        let mut fold = |candidate: Duration| {
+            best = Some(match best {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
+        };
+
+        if self
+            .pending_listen
+            .values()
+            .any(|pl| pl.syn_seen_at.is_some())
+            || self
+                .conns
+                .values()
+                .any(|c| c.app_drop_linger_since.is_some())
+        {
+            let now = Instant::now();
+            for pl in self.pending_listen.values() {
+                if let Some(seen) = pl.syn_seen_at {
+                    fold(
+                        SVC_HANDSHAKE_TIMEOUT
+                            .saturating_sub(now.saturating_duration_since(seen)),
+                    );
+                }
+            }
+            for conn in self.conns.values() {
+                if let Some(since) = conn.app_drop_linger_since {
+                    fold(SVC_CLOSE_LINGER.saturating_sub(now.saturating_duration_since(since)));
+                }
+            }
+        }
+        best
     }
 
     fn poll_step(&mut self) -> bool {
@@ -1948,15 +2332,23 @@ impl ServicePollLoop {
     }
 
     async fn run(mut self) {
+        let mut last_ctl_gen = 0u64;
         loop {
-            while let Ok(ctl) = self.ctl_rx.try_recv() {
-                match ctl {
-                    ServiceCtl::SyncPorts(ports) => {
-                        self.sync_ports_and_enforce_revocations(ports);
-                    }
+            #[cfg(test)]
+            self.poll_ticks.fetch_add(1, Ordering::Release);
+            let pending_ports = {
+                let latest = self.ctl_rx.borrow_and_update();
+                if latest.0 != last_ctl_gen {
+                    last_ctl_gen = latest.0;
+                    Some(latest.1.clone())
+                } else {
+                    None
                 }
+            };
+            if let Some(ports) = pending_ports {
+                self.sync_ports_and_enforce_revocations(ports);
             }
-            for _ in 0..128 {
+            while self.device.rx.len() < self.rx_cap {
                 match self.in_rx.try_recv() {
                     Ok(pkt) => self.device.rx.push_back(pkt),
                     Err(_) => break,
@@ -1967,32 +2359,51 @@ impl ServicePollLoop {
             loop {
                 let progressed = self.poll_step();
                 spin += 1;
-                if (!progressed && self.device.rx.is_empty()) || spin >= 16 {
+                if (!progressed && (self.device.rx.is_empty() || self.device.is_tx_full()))
+                    || spin >= 16
+                {
                     break;
                 }
             }
 
-            let delay = self
-                .iface
-                .poll_delay(self.now(), &self.sockets)
-                .map(|d| Duration::from_micros(d.total_micros()).max(Duration::from_millis(1)))
-                .unwrap_or(Duration::from_millis(50));
+            // Shut down cleanly once the last TCP service was removed and all
+            // revoked connections have flushed their RSTs and been reaped.
+            if self.seen_sync
+                && self.desired_ports.is_empty()
+                && self.pending_listen.is_empty()
+                && self.conns.is_empty()
+                && self.device.rx.is_empty()
+            {
+                break;
+            }
+
+            let delay = self.next_sleep_delay();
+            let can_recv_in = self.device.rx.len() < self.rx_cap;
 
             tokio::select! {
                 biased;
-                Some(ctl) = self.ctl_rx.recv() => {
-                    match ctl {
-                        ServiceCtl::SyncPorts(ports) => {
-                            self.sync_ports_and_enforce_revocations(ports);
-                        }
+                res = self.ctl_rx.changed() => {
+                    if res.is_err() {
+                        break;
                     }
                 }
                 _ = self.wake.notified() => {}
-                Some(pkt) = self.in_rx.recv() => {
-                    self.device.rx.push_back(pkt);
-                }
-                _ = tokio::time::sleep(delay) => {}
+                pkt = self.in_rx.recv(), if can_recv_in => match pkt {
+                    Some(pkt) => self.device.rx.push_back(pkt),
+                    None => break,
+                },
+                _ = async {
+                    if let Some(d) = delay {
+                        tokio::time::sleep(d).await;
+                    }
+                }, if delay.is_some() => {}
             }
+        }
+        self.alive.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.owner_slot.lock()
+            && slot.as_ref().is_some_and(|ns| ns.id == self.id)
+        {
+            *slot = None;
         }
     }
 }
@@ -2066,6 +2477,37 @@ impl TunIo for SplitTun {
         }
     }
 
+    async fn read_packets(&self, out: &mut Vec<Vec<u8>>) -> std::io::Result<()> {
+        let mut rx = self.out_rx.lock().await;
+        let mut dead_rx = self.inner_dead_rx.clone();
+        if *dead_rx.borrow() {
+            return Err(std::io::Error::other(
+                "split-tun: inner device read ended",
+            ));
+        }
+        let first = tokio::select! {
+            biased;
+            maybe = rx.recv() => maybe.ok_or_else(|| {
+                std::io::Error::other("split-tun: both egress pumps ended")
+            })?,
+            _ = dead_rx.wait_for(|&dead| dead) => {
+                return Err(std::io::Error::other(
+                    "split-tun: inner device read ended",
+                ));
+            }
+        };
+        out.push(first);
+        // Drain any immediately ready queued packets into the same batch so
+        // `WgDevice::send_ip_batch` can GSO-coalesce the run in one lock.
+        for _ in 0..63 {
+            match rx.try_recv() {
+                Ok(pkt) => out.push(pkt),
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
     async fn write_packet(&self, packet: &[u8]) -> std::io::Result<()> {
         if let Some(ns) = &self.ns
             && let Some(port) = tcp_dport_to(packet, self.self_ip).filter(|p| self.ports.contains(p))
@@ -2085,6 +2527,53 @@ impl TunIo for SplitTun {
         }
 
         self.inner.write_packet(packet).await
+    }
+
+    async fn write_packets(&self, packets: &mut Vec<Vec<u8>>) -> std::io::Result<()> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        let has_ns = self.ns.is_some();
+        let has_svc = self.svc.has_services.load(Ordering::Acquire);
+        if !has_ns && !has_svc {
+            return self.inner.write_packets(packets).await;
+        }
+
+        // Partition pass-through packets in place (preserving order, zero extra
+        // Vec allocation) so all non-intercepted packets reach `inner.write_packets`
+        // in one batch and preserve Linux `VnetIo` GRO coalescing.
+        let mut write_idx = 0usize;
+        for read_idx in 0..packets.len() {
+            let intercepted = if let Some(ns) = &self.ns
+                && let Some(port) =
+                    tcp_dport_to(&packets[read_idx], self.self_ip).filter(|p| self.ports.contains(p))
+            {
+                self.svc.intercepted.fetch_add(1, Ordering::Relaxed);
+                if !self.announced.swap(true, Ordering::Relaxed) {
+                    info!(
+                        self_ip = %self.self_ip, port,
+                        "split-tun: first intercepted connection — serving it in-process"
+                    );
+                }
+                ns.tun.write_packet(&packets[read_idx]).await?;
+                true
+            } else if has_svc && self.svc.try_intercept_packet(&packets[read_idx]) {
+                true
+            } else {
+                false
+            };
+            if !intercepted {
+                if write_idx != read_idx {
+                    packets.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
+        }
+        packets.truncate(write_idx);
+        if !packets.is_empty() {
+            self.inner.write_packets(packets).await?;
+        }
+        Ok(())
     }
 
     // ── Everything below is pure delegation. The route guard, the block-floor
@@ -3147,5 +3636,199 @@ mod tests {
         .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(mux.dropped_sessions(), before_drops + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_netstack_compact_listeners_zero_hz_idle_and_shuts_down_when_empty() {
+        let (mock, _seen) = mock_os_tun();
+        let split = SplitTun::wrap_services(
+            mock as Arc<dyn TunIo>,
+            Ipv4Addr::new(100, 64, 0, 1),
+            10,
+            1280,
+        );
+
+        // Install 25 distinct TCP listening ports (previously 25 * 4 MiB = 100 MiB!).
+        let mut table = ServiceInterceptTable::new();
+        let mut allowed = HashSet::new();
+        allowed.insert(Ipv4Addr::new(100, 64, 0, 2));
+        for i in 0..25u16 {
+            let port = 8000 + i;
+            let vip = Ipv4Addr::new(100, 64, 10, (i + 1) as u8);
+            table.insert(
+                ServiceInterceptKey {
+                    vip_v4: vip,
+                    proto: ServiceProto::Tcp,
+                    listen_port: port,
+                },
+                ServiceInterceptRule {
+                    service_id: format!("svc-{i}"),
+                    name: format!("svc-{i}"),
+                    vip_v4: vip,
+                    listen_port: port,
+                    proto: ServiceProto::Tcp,
+                    target: ServiceTargetWire::Loopback {
+                        port,
+                        bind_ip: None,
+                    },
+                    allowed_source_ips: allowed.clone(),
+                    revision: 1,
+                },
+            );
+        }
+        split.set_service_rules(table);
+
+        // Wait for SyncPorts to arm listeners.
+        let ns = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let maybe = split.svc.service_ns.lock().unwrap().clone();
+                if let Some(ns) = maybe
+                    && ns.total_tcp_buf_bytes.load(Ordering::Acquire) > 0
+                {
+                    break ns;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ServiceNetstack must arm listeners");
+
+        // 25 ports * 1 listener * <=256 KiB = <=6.4 MiB (16x-32x below legacy 100 MiB).
+        let allocated = ns.total_tcp_buf_bytes.load(Ordering::Acquire);
+        assert!(
+            allocated <= 25 * (SVC_TCP_RX_BUF + SVC_TCP_TX_BUF) as u64,
+            "25 ports should preallocate at most 1 compact listener/port, got {allocated} bytes"
+        );
+
+        // Settle, then assert 0 idle timer wakeups over 250ms (was 20 Hz = ~5 ticks).
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let before_ticks = ns.poll_ticks.load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after_ticks = ns.poll_ticks.load(Ordering::Acquire);
+        assert_eq!(
+            after_ticks, before_ticks,
+            "idle ServiceNetstack must park at 0 Hz (saw {} wakeups)",
+            after_ticks - before_ticks
+        );
+
+        // Removing all services must shut down ServiceNetstack and clear its slot.
+        split.set_service_rules(ServiceInterceptTable::new());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ns.is_alive() || split.svc.service_ns.lock().unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ServiceNetstack must shut down cleanly when desired_ports is empty");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_tun_preserves_write_packets_and_read_packets_batching() {
+        struct RecordingBatchTun {
+            read_batches: Mutex<VecDeque<Vec<Vec<u8>>>>,
+            write_calls: std::sync::Mutex<Vec<Vec<Vec<u8>>>>,
+        }
+
+        #[async_trait]
+        impl TunIo for RecordingBatchTun {
+            async fn read_packet(&self) -> io::Result<Vec<u8>> {
+                std::future::pending().await
+            }
+            async fn read_packets(&self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+                if let Some(batch) = self.read_batches.lock().await.pop_front() {
+                    out.extend(batch);
+                    return Ok(());
+                }
+                std::future::pending().await
+            }
+            async fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
+                self.write_calls
+                    .lock()
+                    .unwrap()
+                    .push(vec![packet.to_vec()]);
+                Ok(())
+            }
+            async fn write_packets(&self, packets: &mut Vec<Vec<u8>>) -> io::Result<()> {
+                self.write_calls
+                    .lock()
+                    .unwrap()
+                    .push(packets.drain(..).collect());
+                Ok(())
+            }
+        }
+
+        let self_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 2);
+        let vip_ip = Ipv4Addr::new(100, 64, 99, 1);
+
+        let p0 = tcp_packet_v4(peer_ip, 50000, self_ip, 8080, smoltcp::wire::TcpControl::Syn, 1, None, &[]);
+        let p1 = tcp_packet_v4(peer_ip, 50001, self_ip, 8081, smoltcp::wire::TcpControl::Syn, 1, None, &[]);
+        let p2 = tcp_packet_v4(peer_ip, 50002, self_ip, 8082, smoltcp::wire::TcpControl::Syn, 1, None, &[]);
+        // Unauthorized packet to Service VIP: intercepted and dropped by SplitTun.
+        let intercepted_svc = tcp_packet_v4(
+            Ipv4Addr::new(100, 64, 0, 99),
+            51000,
+            vip_ip,
+            443,
+            smoltcp::wire::TcpControl::Syn,
+            1,
+            None,
+            &[],
+        );
+
+        let inner = Arc::new(RecordingBatchTun {
+            read_batches: Mutex::new(VecDeque::from([vec![p0.clone(), p1.clone(), p2.clone()]])),
+            write_calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let split = SplitTun::wrap_services(inner.clone() as Arc<dyn TunIo>, self_ip, 10, 1280);
+
+        let mut table = ServiceInterceptTable::new();
+        table.insert(
+            ServiceInterceptKey {
+                vip_v4: vip_ip,
+                proto: ServiceProto::Tcp,
+                listen_port: 443,
+            },
+            ServiceInterceptRule {
+                service_id: "svc-batch".into(),
+                name: "svc-batch".into(),
+                vip_v4: vip_ip,
+                listen_port: 443,
+                proto: ServiceProto::Tcp,
+                target: ServiceTargetWire::Loopback {
+                    port: 8443,
+                    bind_ip: None,
+                },
+                allowed_source_ips: [peer_ip].into_iter().collect(),
+                revision: 1,
+            },
+        );
+        split.set_service_rules(table);
+
+        // Inbound write_packets with mixed pass-through + intercepted packet must
+        // coalesce all pass-through packets into ONE inner.write_packets call in order.
+        let mut burst = vec![p0.clone(), intercepted_svc, p1.clone(), p2.clone()];
+        split.write_packets(&mut burst).await.unwrap();
+        assert_eq!(split.unauthorized_drops(), 1);
+        {
+            let calls = inner.write_calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "pass-through packets must reach inner.write_packets in a single GRO batch"
+            );
+            assert_eq!(calls[0], vec![p0.clone(), p1.clone(), p2.clone()]);
+        }
+
+        // Outbound read_packets must drain the batched egress run from Pump A.
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while got.len() < 3 {
+                split.read_packets(&mut got).await.unwrap();
+            }
+        })
+        .await
+        .expect("read_packets must yield batched egress packets");
+        assert_eq!(got, vec![p0, p1, p2]);
     }
 }

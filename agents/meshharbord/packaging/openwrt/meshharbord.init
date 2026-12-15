@@ -22,3 +22,28 @@ start_service() {
 	procd_set_param stderr 1
 	procd_close_instance
 }
+
+cleanup_gateway_rules() {
+	if [ -x "$RUN/gateway-cleanup.sh" ]; then
+		"$RUN/gateway-cleanup.sh" >/dev/null 2>&1 || true
+	fi
+	# AvailabilityFirst fallback: always flush mh_vpn_* chains and policy
+	# routing so household LAN Internet recovers immediately even if
+	# meshharbord crashed or was OOM-killed before writing cleanup scripts.
+	iptables -t nat -D PREROUTING -j mh_vpn_tcp 2>/dev/null || true
+	iptables -t nat -D PREROUTING -j mh_vpn_dns 2>/dev/null || true
+	iptables -t nat -F mh_vpn_tcp 2>/dev/null || true
+	iptables -t nat -X mh_vpn_tcp 2>/dev/null || true
+	iptables -t nat -F mh_vpn_dns 2>/dev/null || true
+	iptables -t nat -X mh_vpn_dns 2>/dev/null || true
+	iptables -t mangle -D PREROUTING -j mh_vpn_udp 2>/dev/null || true
+	iptables -t mangle -F mh_vpn_udp 2>/dev/null || true
+	iptables -t mangle -X mh_vpn_udp 2>/dev/null || true
+	while ip rule del fwmark 0x1ed4/0x1ed4 table 100 2>/dev/null; do :; done
+	ip route flush table 100 2>/dev/null || true
+	ipset destroy mh_cn_ip 2>/dev/null || true
+}
+
+stop_service() {
+	cleanup_gateway_rules
+}

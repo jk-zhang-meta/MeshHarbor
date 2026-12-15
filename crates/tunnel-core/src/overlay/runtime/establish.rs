@@ -1020,9 +1020,11 @@ impl OverlayRuntime {
                 changed = true;
                 let waited_ms = waited.as_millis() as u64;
                 // A peer that answers slower than the window (not a dead one)
-                // lands here on every exchange, so say it once per holdoff.
+                // lands here on every exchange, so emit INFO at most once per
+                // 5 minutes per carrier and DEBUG in between.
+                const EARLY_STANDBY_INFO_LOG_GAP: Duration = Duration::from_secs(300);
                 if e.early_standby_logged.is_none_or(|t| {
-                    now.saturating_duration_since(t) >= super::EARLY_STANDBY_HOLDOFF
+                    now.saturating_duration_since(t) >= EARLY_STANDBY_INFO_LOG_GAP
                 }) {
                     e.early_standby_logged = Some(now);
                     info!(peer = %nid, tier = ?e.tier, waited_ms,
@@ -1837,12 +1839,19 @@ impl OverlayRuntime {
                 // `drop_dead_org_session` above already cleared the stale
                 // `s.conn`, so falling through to `coord.request` cleanly runs
                 // the normal ladder instead of wedging on a no-op bind.
+                let peer_supports_org = current_peers
+                    .get(&nid)
+                    .is_some_and(|p| p.supports_org_relay);
                 if rehomed {
                     if !coord.strategy_is_derp(&nid, &cfg) {
-                        coord.request(nid, cfg).await;
+                        coord
+                            .request_for_peer(nid, cfg, peer_supports_org, now)
+                            .await;
                     }
                 } else if !(dead_org && coord.request_org_fallback(nid, now).await) {
-                    coord.request(nid, cfg).await;
+                    coord
+                        .request_for_peer(nid, cfg, peer_supports_org, now)
+                        .await;
                 }
             }
         }
@@ -2277,6 +2286,9 @@ impl OverlayRuntime {
         // accumulated an entry per peer that ever churned (the monitor's
         // per-peer state is dropped by `on_peer_removed` above).
         relay_refresh_cooldown.remove(&node_id);
+        if let Some(r) = relay.as_mut() {
+            r.reset_generic_request_backoff(&node_id);
+        }
         self.path_trial_managed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3364,12 +3376,17 @@ impl OverlayRuntime {
                             self.install_ready(wg, by_node, tun, link, relay_bq).await;
                             warn_if_slow("install_ready(maybe_complete)", t0);
                         } else if !coord.is_tracking(&np.node_id) {
-                            // Both ends pick the same coturn worker from the
-                            // server's symmetric pair_key (in the grant), so no
-                            // initiator/responder asymmetry is needed here — see
-                            // relay_link.rs. The WG handshake still tie-breaks
-                            // the dialer by pubkey in `install_ready`.
-                            coord.request(np.node_id, cfg).await;
+                            // Prefer dedicated ORG-only fallback for confirmed
+                            // ORG-capable `backbone_only` peers; otherwise use
+                            // the standard symmetric pair_key coordination path.
+                            coord
+                                .request_for_peer(
+                                    np.node_id,
+                                    cfg,
+                                    np.supports_org_relay,
+                                    Instant::now(),
+                                )
+                                .await;
                         }
                     }
                 }

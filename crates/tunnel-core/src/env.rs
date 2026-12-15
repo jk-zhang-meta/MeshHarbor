@@ -34,6 +34,72 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic generation bumped whenever `register_config_fallbacks` or
+/// `test_env` mutates process-wide configuration. Hot-path readers can cache
+/// resolved boolean flags keyed by this epoch and stay lock-free/zero-alloc
+/// without going stale across startup fallback registration or unit tests.
+static ENV_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "overlay")]
+#[inline]
+pub(crate) fn env_epoch() -> u64 {
+    ENV_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_env_epoch() {
+    ENV_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Detect whether this process runs on a constrained-memory / router-class host
+/// (OpenWrt musl targets, hosts with <= 512 MiB physical RAM, or explicit
+/// `OVERLAY_NETSTACK_LOW_MEM=1`). Cached for the OS memory probe so callers
+/// avoid repeated `/proc/meminfo` reads.
+pub(crate) fn is_constrained_memory_host() -> bool {
+    if let Some(v) = node_env("OVERLAY_NETSTACK_LOW_MEM") {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("1")
+            || t.eq_ignore_ascii_case("true")
+            || t.eq_ignore_ascii_case("yes")
+            || t.eq_ignore_ascii_case("on")
+        {
+            return true;
+        }
+        if t.eq_ignore_ascii_case("0")
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("no")
+            || t.eq_ignore_ascii_case("off")
+        {
+            return false;
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        return true;
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    {
+        static LOW_RAM: OnceLock<bool> = OnceLock::new();
+        *LOW_RAM.get_or_init(|| {
+            const CONSTRAINED_RAM_KIB: u64 = 512 * 1024;
+            std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|contents| {
+                    contents.lines().find_map(|line| {
+                        let rest = line.strip_prefix("MemTotal:")?;
+                        rest.split_whitespace().next()?.parse::<u64>().ok()
+                    })
+                })
+                .is_some_and(|kb| kb > 0 && kb <= CONSTRAINED_RAM_KIB)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 /// S2 — config-backed fallback values (suffix → env-equivalent string),
 /// registered once by the daemon right after its config loads and BEFORE any
@@ -47,7 +113,9 @@ static CONFIG_FALLBACKS: OnceLock<HashMap<String, String>> = OnceLock::new();
 /// Register the config-backed fallback map. Call once, before spawning the
 /// overlay/tunnel runtimes; later calls are ignored.
 pub fn register_config_fallbacks(map: HashMap<String, String>) {
-    let _ = CONFIG_FALLBACKS.set(map);
+    if CONFIG_FALLBACKS.set(map).is_ok() {
+        bump_env_epoch();
+    }
 }
 
 fn config_fallback(suffix: &str) -> Option<String> {
@@ -99,6 +167,7 @@ pub mod test_env {
         for p in PREFIXES.iter().chain(RETIRED_PREFIXES.iter()) {
             unsafe { std::env::remove_var(format!("{p}{suffix}")) };
         }
+        super::bump_env_epoch();
     }
 
     /// Set `suffix` under `prefix` ONLY, clearing the other spellings first, so
@@ -113,6 +182,7 @@ pub mod test_env {
         );
         unsafe { clear(suffix) };
         unsafe { std::env::set_var(format!("{prefix}{suffix}"), value.as_ref()) };
+        super::bump_env_epoch();
     }
 
     /// Set `suffix` under the CURRENT prefix, clearing the others.
@@ -163,6 +233,7 @@ pub mod test_env {
                     None => unsafe { std::env::remove_var(name) },
                 }
             }
+            super::bump_env_epoch();
         }
     }
 }

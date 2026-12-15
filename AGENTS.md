@@ -20,3 +20,7 @@ Read [CLAUDE.md](./CLAUDE.md) for the full product mission, architecture, and fi
 4. **Remote Control & Headless Linux Guardrails**:
    - Preserve the built-in headless Linux virtual desktop (`agents/meshharbord/src/virtual_desktop.rs`, XorgDummy/Xvfb + bundled desktop) and its coexistence with external seatless `xrdp` sessions.
    - Do not reintroduce standalone Windows RDP buttons/launchers (`mh rdp`, `rdp_client`, Desktop split-button, `RdpFallbackCard`).
+5. **Generation-Style Versioning (Starting at MeshHarbor 7)**:
+   - Starting from the release after `0.7.2`, iterate MeshHarbor by integer generations like iPhone (`7` → `8` → `9` → `10`).
+   - **User-facing display** (Desktop/Web/Android/iOS UI, CLI, release notes): collapse trailing `.0.0` / `.0` so `7.0.0` displays as `v7` / `MeshHarbor 7` (or `v7.1` if a hotfix minor `7.1.0` is ever cut).
+   - **Packaging & semver metadata** (`Cargo.toml`, `package.json`, Android `versionName`, iOS `CFBundleShortVersionString`, Windows MSI `ProductVersion`, macOS `.pkg`, Debian `.deb`, self-updater `agent-v<version>`, and PersonalWeb download filenames): map generation `N` to `N.0.0` (`7.0.0`, `8.0.0`, `9.0.0`, staying within Windows MSI `Major <= 255`) so Cargo/MSI/semver upgrade checks remain natively compatible.

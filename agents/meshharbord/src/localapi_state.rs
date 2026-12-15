@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use tokio::sync::{Notify, watch};
 use tunnel_core::localapi::{
     ConnectionType, ConsentRequest, DaemonMode, ExternalPasswordState, FlowInfo, LocalApiState,
-    NodeStatus, OverlayView, PeerInfo, Response, Secret, ServiceEndpointStatus, ServiceView,
-    WhyCheckState, WhyDiagCheck, WhyDiagReport, WhyMode,
+    LocalVpnApplyReq, LocalVpnStatus, NodeStatus, OverlayView, PeerInfo, Response, Secret,
+    ServiceEndpointStatus, ServiceView, WhyCheckState, WhyDiagCheck, WhyDiagReport, WhyMode,
 };
 
 /// How often the RTT prober ICMP-pings each carrier-reachable peer (P3b-3).
@@ -256,6 +256,8 @@ pub struct DaemonState {
     /// in lockstep with disk while cross-process disk replacements remain
     /// distinguishable as stale.
     primary_http_registry: Option<crate::self_view::OrgHttpRegistry>,
+    /// Unified Smart Mesh VPN runtime manager backing the `Vpn*` LocalAPI verbs.
+    vpn: Option<Arc<crate::vpn::VpnRuntimeManager>>,
 }
 
 /// FR-84 D3 — what the `RestartDaemon` verb needs from `run_cmd`: who
@@ -549,7 +551,15 @@ impl DaemonState {
             primary_rc_session_ids: None,
             startup_config_generation: None,
             primary_http_registry: None,
+            vpn: None,
         }
+    }
+
+    /// Attach the unified Smart Mesh VPN runtime manager so the LocalAPI
+    /// `VpnStatus` / `VpnApply` / `VpnSelectGroup` / `VpnProbe` verbs work.
+    pub fn with_vpn(mut self, vpn: Arc<crate::vpn::VpnRuntimeManager>) -> Self {
+        self.vpn = Some(vpn);
+        self
     }
 
     /// Attach the overlay view sender so [`Self::retire_primary_runtime`] can
@@ -914,6 +924,7 @@ impl DaemonState {
             acl_mode: "unknown".into(),
             self_node_id: None,
             org_name: None,
+            facets: None,
         }
     }
 
@@ -1136,6 +1147,7 @@ impl DaemonState {
             acl_mode: crate::p2pctl::tenant_acl_mode(&org_key).unwrap_or_else(|| "unknown".into()),
             self_node_id: None,
             org_name: None,
+            facets: None,
         })
     }
 
@@ -3344,6 +3356,11 @@ impl LocalApiState for DaemonState {
             q: query.q.clone(),
             sort: query.sort.clone(),
             dir: query.dir.clone(),
+            presence: query.presence.clone(),
+            access: query.access.clone(),
+            os: query.os.clone(),
+            role: query.role.clone(),
+            tag: query.tag.clone(),
         };
         crate::person_socket::or_machine_view(own, req).await
     }
@@ -4660,6 +4677,60 @@ impl LocalApiState for DaemonState {
             }
             Err(e) => Response::Error {
                 message: format!("archiving {} failed: {e}", stale_path.display()),
+            },
+        }
+    }
+
+    async fn vpn_status(&self) -> Response {
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::VpnStatus(Box::new(LocalVpnStatus {
+                gateway_mode: "off".into(),
+                route_mode: "rule".into(),
+                apply_state: "idle".into(),
+                ..Default::default()
+            }));
+        };
+        Response::VpnStatus(Box::new(vpn.local_status().await))
+    }
+
+    async fn vpn_apply(&self, req: LocalVpnApplyReq) -> Response {
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "Smart VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_apply(req).await {
+            Ok(status) => Response::VpnStatus(Box::new(status)),
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_select_group(&self, group: &str, member: &str) -> Response {
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "Smart VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_select_group(group, member).await {
+            Ok(status) => Response::VpnStatus(Box::new(status)),
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_probe(&self, group: &str) -> Response {
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "Smart VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_probe(group).await {
+            Ok(items) => Response::VpnProbe(items),
+            Err(e) => Response::Error {
+                message: e.to_string(),
             },
         }
     }
@@ -8993,6 +9064,7 @@ mod tests {
             q: Some("100.64.0.42".into()),
             sort: None,
             dir: None,
+            ..Default::default()
         };
         let started = Instant::now();
         let resp = st.devices("", &q).await;

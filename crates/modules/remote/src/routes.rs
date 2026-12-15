@@ -57,9 +57,8 @@ pub async fn get_session(
     let sid = ObjectId::parse_str(&session_id)
         .map_err(|_| ApiError::BadRequest("Invalid session_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
     let session = state.remote_sessions.find_in_tenant(tid, sid).await?;
     Ok(Json(to_session_response(session)))
@@ -75,9 +74,8 @@ pub async fn terminate_session(
     let sid = ObjectId::parse_str(&session_id)
         .map_err(|_| ApiError::BadRequest("Invalid session_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
     // P3 security — bare tenant membership no longer suffices: only the
     // session's OWN controller or a member holding REMOTE_CONTROL may
@@ -266,9 +264,8 @@ async fn feedback_inner(
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     let sid = ObjectId::parse_str(session_id)
         .map_err(|_| ApiError::BadRequest("Invalid session_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     // Within the tenant: a foreign session is a 404 and leaks nothing.
     let session = state.remote_sessions.find_in_tenant(tid, sid).await?;
     let party =
@@ -480,7 +477,10 @@ async fn charge_org(
 ) -> Option<ObjectId> {
     let tid = ObjectId::parse_str(q.tenant_id.as_deref()?).ok()?;
     let aid = ObjectId::parse_str(q.agent_id.as_deref()?).ok()?;
-    if !state.tenants.is_member(tid, user_id).await.ok()? {
+    if meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, user_id)
+        .await
+        .is_err()
+    {
         return None;
     }
     state

@@ -28,6 +28,159 @@
 //! X11 / Wayland / Cocoa implementation.
 
 use anyhow::Result;
+use meshharbor_remote_control::signaling::{AnnotationKind, AnnotationMsg};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Maximum concurrent active annotations kept across all sessions.
+const MAX_ACTIVE_ANNOTATIONS: usize = 64;
+/// Maximum concurrent active annotations kept per session.
+const MAX_PER_SESSION_ANNOTATIONS: usize = 16;
+
+/// One validated, auto-expiring meeting annotation waiting to be drawn on the
+/// host's click-through overlay.
+#[derive(Clone, Debug)]
+pub struct ActiveAnnotation {
+    pub session_id: bson::oid::ObjectId,
+    pub kind: AnnotationKind,
+    pub rgb: (u8, u8, u8),
+    pub points: Vec<[f32; 2]>,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+}
+
+impl ActiveAnnotation {
+    /// Smoothly fades from `1.0` to `0.0` over the final 35% of its TTL.
+    pub fn alpha(&self, now: Instant) -> f32 {
+        if now >= self.expires_at {
+            return 0.0;
+        }
+        let total = self
+            .expires_at
+            .saturating_duration_since(self.created_at)
+            .as_secs_f32()
+            .max(0.001);
+        let remaining = self
+            .expires_at
+            .saturating_duration_since(now)
+            .as_secs_f32();
+        let fade_window = (total * 0.35).min(0.6);
+        if remaining >= fade_window {
+            1.0
+        } else {
+            (remaining / fade_window).clamp(0.0, 1.0)
+        }
+    }
+}
+
+#[derive(Default)]
+struct AnnotationQueue {
+    items: Vec<ActiveAnnotation>,
+}
+
+impl AnnotationQueue {
+    fn prune(&mut self, now: Instant) {
+        self.items.retain(|a| a.expires_at > now);
+    }
+
+    fn push(&mut self, session_id: bson::oid::ObjectId, msg: AnnotationMsg, now: Instant) {
+        self.prune(now);
+        let Ok(clean) = msg.validate_and_normalize() else {
+            return;
+        };
+        if clean.kind == AnnotationKind::Clear {
+            self.items.retain(|a| a.session_id != session_id);
+            return;
+        }
+        // Replace an earlier live laser dot from the same session so pointer
+        // tracking stays crisp instead of leaving a trail of stale dots.
+        if clean.kind == AnnotationKind::Laser {
+            self.items
+                .retain(|a| !(a.session_id == session_id && a.kind == AnnotationKind::Laser));
+        }
+        let per_session = self
+            .items
+            .iter()
+            .filter(|a| a.session_id == session_id)
+            .count();
+        if per_session >= MAX_PER_SESSION_ANNOTATIONS
+            && let Some(pos) = self.items.iter().position(|a| a.session_id == session_id)
+        {
+            self.items.remove(pos);
+        }
+        while self.items.len() >= MAX_ACTIVE_ANNOTATIONS {
+            self.items.remove(0);
+        }
+        let rgb = clean.parse_rgb();
+        let ttl = Duration::from_millis(u64::from(clean.ttl_ms));
+        self.items.push(ActiveAnnotation {
+            session_id,
+            kind: clean.kind,
+            rgb,
+            points: clean.points,
+            created_at: now,
+            expires_at: now + ttl,
+        });
+    }
+
+    fn clear_session(&mut self, session_id: bson::oid::ObjectId) {
+        self.items.retain(|a| a.session_id != session_id);
+    }
+}
+
+fn annotation_queue() -> &'static Mutex<AnnotationQueue> {
+    static QUEUE: OnceLock<Mutex<AnnotationQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(AnnotationQueue::default()))
+}
+
+fn notify_platform_annotations() {
+    #[cfg(all(target_os = "windows", feature = "viewer-indicator"))]
+    win::notify_annotations();
+    #[cfg(all(target_os = "macos", feature = "viewer-indicator-macos"))]
+    mac::notify_annotations();
+    #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+    x11::notify_annotations();
+}
+
+/// Enqueue a validated meeting-style annotation for rendering on the host's
+/// transparent click-through overlay (no-op on headless/non-GUI hosts).
+pub fn push_annotation(session_id: bson::oid::ObjectId, msg: AnnotationMsg) {
+    if let Ok(mut q) = annotation_queue().lock() {
+        q.push(session_id, msg, Instant::now());
+    }
+    notify_platform_annotations();
+}
+
+/// Remove all active annotations owned by `session_id` (explicit `clear` or
+/// session disconnect).
+pub fn clear_annotations(session_id: bson::oid::ObjectId) {
+    if let Ok(mut q) = annotation_queue().lock() {
+        q.clear_session(session_id);
+    }
+    notify_platform_annotations();
+}
+
+/// Snapshot all non-expired annotations at `now`, pruning expired ones first.
+pub fn snapshot_annotations(now: Instant) -> Vec<ActiveAnnotation> {
+    match annotation_queue().lock() {
+        Ok(mut q) => {
+            q.prune(now);
+            q.items.clone()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// True iff at least one non-expired annotation exists at `now` (prunes expired).
+pub fn has_annotations(now: Instant) -> bool {
+    match annotation_queue().lock() {
+        Ok(mut q) => {
+            q.prune(now);
+            !q.items.is_empty()
+        }
+        Err(_) => false,
+    }
+}
 
 /// Channel the overlay's "Disconnect" control uses to ask the signaling
 /// loop to tear down a session, identified by its `ObjectId`. Created
@@ -316,6 +469,7 @@ impl ViewerIndicator {
             notify::viewing_ended(&oid);
         }
         if let Ok(oid) = bson::oid::ObjectId::parse_str(&session_id) {
+            clear_annotations(oid);
             // FR-99 P3 — the session is over whether or not a recording keeps
             // its banner: the last end locks, when the decisions say so.
             crate::lock_on_end::session_ended(oid);
@@ -653,5 +807,77 @@ mod tests {
         assert!(!listed[0].recording && !listed[0].reconnecting);
         ind.hide_session(a.to_hex());
         assert!(reg.list().is_empty());
+    }
+
+    #[test]
+    fn annotation_queue_replaces_laser_expires_by_ttl_and_clears_per_session() {
+        use super::{AnnotationQueue, MAX_PER_SESSION_ANNOTATIONS};
+        use meshharbor_remote_control::signaling::{AnnotationKind, AnnotationMsg};
+        use std::time::{Duration, Instant};
+
+        let mut q = AnnotationQueue::default();
+        let s1 = bson::oid::ObjectId::new();
+        let s2 = bson::oid::ObjectId::new();
+        let t0 = Instant::now();
+
+        // Laser replaces previous laser for the same session.
+        q.push(
+            s1,
+            AnnotationMsg {
+                kind: AnnotationKind::Laser,
+                color: "#FF3B30".into(),
+                points: vec![[0.1, 0.2]],
+                ttl_ms: 1000,
+            },
+            t0,
+        );
+        q.push(
+            s1,
+            AnnotationMsg {
+                kind: AnnotationKind::Laser,
+                color: "#00FF00".into(),
+                points: vec![[0.8, 0.9]],
+                ttl_ms: 1000,
+            },
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.items[0].points, vec![[0.8, 0.9]]);
+        assert_eq!(q.items[0].rgb, (0, 255, 0));
+
+        // Second session's circle coexists; clear for s1 only removes s1.
+        q.push(
+            s2,
+            AnnotationMsg {
+                kind: AnnotationKind::Circle,
+                color: "#007AFF".into(),
+                points: vec![[0.5, 0.5], [0.6, 0.5]],
+                ttl_ms: 500,
+            },
+            t0,
+        );
+        assert_eq!(q.items.len(), 2);
+        q.clear_session(s1);
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.items[0].session_id, s2);
+
+        // Expires cleanly after TTL.
+        q.prune(t0 + Duration::from_millis(500));
+        assert!(q.items.is_empty());
+
+        // Per-session cap bounds memory cleanly.
+        for i in 0..(MAX_PER_SESSION_ANNOTATIONS + 5) {
+            q.push(
+                s1,
+                AnnotationMsg {
+                    kind: AnnotationKind::Stroke,
+                    color: "#FFCC00".into(),
+                    points: vec![[0.1, 0.1], [(i as f32) / 100.0, 0.2]],
+                    ttl_ms: 4000,
+                },
+                t0,
+            );
+        }
+        assert_eq!(q.items.len(), MAX_PER_SESSION_ANNOTATIONS);
     }
 }

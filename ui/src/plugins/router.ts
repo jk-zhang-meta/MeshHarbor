@@ -131,6 +131,13 @@ const routes: RouteRecordRaw[] = [
         meta: { titleKey: 'mh.nav.myDevices' },
       },
       {
+        // Smart Mesh VPN shortcut route — renders using the active tenant or tenant param.
+        path: 'vpn',
+        name: 'vpn-shortcut',
+        component: () => import('@/views/vpn/VpnView.vue'),
+        meta: { module: 'network', titleKey: 'nav.vpn' },
+      },
+      {
         // `mh login` / the tray's sign-in lands here (`?code=XXXXX-XXXXX`).
         path: 'device-login',
         name: 'device-login',
@@ -210,6 +217,13 @@ const routes: RouteRecordRaw[] = [
             name: 'gpu-servers',
             component: () => import('@/views/gpu/GpuServersView.vue'),
             meta: { module: 'fleet', titleKey: 'nav.gpuServers' },
+          },
+          {
+            // Unified Smart Mesh VPN & Proxy (zero-subscription template groups, remote router gateways, admin RBAC/transit).
+            path: 'vpn',
+            name: 'vpn',
+            component: () => import('@/views/vpn/VpnView.vue'),
+            meta: { module: 'network', titleKey: 'nav.vpn' },
           },
           {
             // T8b — full-page interactive 3D device globe; supports `?embed=1&lang=&theme=`

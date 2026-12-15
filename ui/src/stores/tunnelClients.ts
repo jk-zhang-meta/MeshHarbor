@@ -7,7 +7,7 @@ import { useCapabilitiesStore } from '@/stores/capabilities'
 
 // Snake-case to match the Rust wire shape — see
 // `crates/api/src/routes/tunnel.rs::TunnelClientResponse`.
-export type TunnelClientOs = 'linux' | 'macos' | 'windows'
+export type TunnelClientOs = 'linux' | 'macos' | 'windows' | 'android' | 'ios'
 export type TunnelClientStatus = 'online' | 'offline' | 'unenrolled' | 'quarantined'
 
 export interface TunnelClient {

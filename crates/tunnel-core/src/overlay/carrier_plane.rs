@@ -729,12 +729,23 @@ impl CarrierPlane {
             // rebuilds the whole plane — that must not be invisible).
             let mut last_stun_drop_log: Option<Instant> = None;
             // Linux: up to RECV_BATCH messages per syscall, GRO-joined runs
-            // split back into datagrams (`udp_batch`). A socket that refuses
-            // the setup keeps the one-datagram reads below.
+            // split back into datagrams (`udp_batch`). Skip for birthday spray
+            // sockets (up to 256 sockets that only exchange tiny punch frames)
+            // so enabling `OVERLAY_BIRTHDAY` never preallocates 512 MiB of GRO
+            // scratch buffers. A socket that refuses the setup keeps the
+            // one-datagram reads below.
             #[cfg(target_os = "linux")]
-            let mut batch = super::udp_batch::BatchRecv::new(&sock)
-                .inspect_err(|e| debug!(%e, %local, "carrier plane: batched receive unavailable"))
-                .ok();
+            let mut batch = (!spray_socket)
+                .then(|| {
+                    super::udp_batch::BatchRecv::new(&sock)
+                        .inspect_err(|e| {
+                            debug!(%e, %local, "carrier plane: batched receive unavailable")
+                        })
+                        .ok()
+                })
+                .flatten();
+            #[cfg(target_os = "linux")]
+            let mut cached_reply: Option<(SocketAddr, Arc<Carrier>)> = None;
             loop {
                 #[cfg(target_os = "linux")]
                 {
@@ -758,6 +769,7 @@ impl CarrierPlane {
                                     &mut recent_unknown,
                                     &mut last_stun_drop_log,
                                     spray_socket,
+                                    &mut cached_reply,
                                 )
                                 .await;
                         }
@@ -815,6 +827,7 @@ impl CarrierPlane {
         recent_unknown: &mut HashMap<SocketAddr, (Instant, u32)>,
         last_stun_drop_log: &mut Option<Instant>,
         spray_socket: bool,
+        cached_reply: &mut Option<(SocketAddr, Arc<Carrier>)>,
     ) {
         #[cfg(test)]
         if self.blackhole.load(Ordering::Relaxed) {
@@ -869,12 +882,20 @@ impl CarrierPlane {
                     .await;
                     continue;
                 };
+                let reply = match cached_reply.as_ref() {
+                    Some((cached_src, c)) if *cached_src == src => Arc::clone(c),
+                    _ => {
+                        let c = Carrier::direct(sock.clone(), src);
+                        *cached_reply = Some((src, Arc::clone(&c)));
+                        c
+                    }
+                };
                 run = Some(InboundRun {
                     idx,
                     tunn: tunn.lock_owned().await,
                     ingress,
                     tun_tx,
-                    reply: Carrier::direct(sock.clone(), src),
+                    reply,
                     packets: Vec::new(),
                 });
             }

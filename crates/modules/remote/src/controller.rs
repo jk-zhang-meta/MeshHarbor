@@ -1047,7 +1047,14 @@ async fn resolve_session_authz_with_origin(
     // rather than failing the session — it must not, however, be read as
     // "not archived" on a row we could not see, so only a successful read
     // can refuse.
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id);
+
     let tenant = state.tenants.base.find_by_id(agent.tenant_id).await.ok();
+    if tenant.as_ref().is_some_and(|t| t.deleted_at.is_some())
+        || (is_padmin && tenant.is_none())
+    {
+        return Err("this organization is gone; new sessions are blocked".to_string());
+    }
     if tenant.as_ref().is_some_and(|t| t.is_archived) {
         return Err("this organization is archived; new sessions are blocked".to_string());
     }
@@ -1093,21 +1100,26 @@ async fn resolve_session_authz_with_origin(
     // operators remain subject to the device's access allowlist, and temporary
     // device invites stay bound to their inviter/allowed roles.
     if silent_monitor {
-        let perms = state
-            .tenants
-            .get_member_permissions(agent.tenant_id, controller_user_id)
-            .await
-            .unwrap_or(0);
-        let is_org_admin = permissions::has(perms, permissions::ADMINISTRATOR);
+        let perms = if is_padmin {
+            permissions::ADMINISTRATOR
+        } else {
+            state
+                .tenants
+                .get_member_permissions(agent.tenant_id, controller_user_id)
+                .await
+                .unwrap_or(0)
+        };
+        let is_org_admin = is_padmin || permissions::has(perms, permissions::ADMINISTRATOR);
         let allowed = is_org_admin
             || (permissions::has(perms, permissions::VIEW_REMOTE_AUDIT)
                 && permissions::has(perms, permissions::REMOTE_CONTROL));
         if !allowed {
             return Err("you don't have permission to monitor remote sessions".to_string());
         }
-        // Respect temporary-device invite bounds (even for ADMINISTRATOR,
-        // matching the regular path below).
-        if state.settings.auth.native_device_invite_enabled
+        // Respect temporary-device invite bounds for regular org admins/members;
+        // platform admins retain full cross-account oversight on active tenants.
+        if !is_padmin
+            && state.settings.auth.native_device_invite_enabled
             && agent.owner_user_id != controller_user_id
         {
             match meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id).await
@@ -1196,9 +1208,10 @@ async fn resolve_session_authz_with_origin(
 
     // Temporary devices — past the inviter (the device's owner, above), only
     // a member holding one of the invitation's extra roles may control it,
-    // and an ADMINISTRATOR is no exception: "only the person who invited it"
-    // is the promise the invitation made. Fails CLOSED on an unreadable store.
-    if state.settings.auth.native_device_invite_enabled {
+    // and an org ADMINISTRATOR is no exception: "only the person who invited
+    // it" is the promise the invitation made. Platform admins retain full
+    // control over active tenants. Fails CLOSED on an unreadable store.
+    if !is_padmin && state.settings.auth.native_device_invite_enabled {
         match meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id).await {
             Ok(None) => {}
             Ok(Some(grant)) => {
@@ -1230,11 +1243,15 @@ async fn resolve_session_authz_with_origin(
     .await
     .map_err(|e| e.to_string())?;
 
-    let perms = state
-        .tenants
-        .get_member_permissions(agent.tenant_id, controller_user_id)
-        .await
-        .unwrap_or(0);
+    let perms = if is_padmin {
+        permissions::ADMINISTRATOR
+    } else {
+        state
+            .tenants
+            .get_member_permissions(agent.tenant_id, controller_user_id)
+            .await
+            .unwrap_or(0)
+    };
     if permissions::has(perms, permissions::ADMINISTRATOR) {
         // Phase 5 break-glass: an ADMINISTRATOR may SKIP consent, but only with a
         // non-empty reason. A blank/absent reason ⇒ the admin gets the device's
@@ -1366,9 +1383,13 @@ async fn resolve_file_child_policy_snapshot(
             return None;
         }
         let tenant = state.tenants.base.find_by_id(tenant_id).await.ok()?;
-        if tenant.is_archived || tenant.settings.rc_session.files == RcFeaturePolicy::Off {
+        if tenant.deleted_at.is_some()
+            || tenant.is_archived
+            || tenant.settings.rc_session.files == RcFeaturePolicy::Off
+        {
             return None;
         }
+        let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id);
         let effective_mode = if agent.owner_user_id == controller_user_id {
             agent.access_policy.owner_consent_mode()
         } else {
@@ -1386,7 +1407,7 @@ async fn resolve_file_child_policy_snapshot(
         {
             return None;
         }
-        if agent.owner_user_id != controller_user_id {
+        if agent.owner_user_id != controller_user_id && !is_padmin {
             let perms = state
                 .tenants
                 .get_member_permissions(tenant_id, controller_user_id)
@@ -1655,6 +1676,9 @@ pub(crate) async fn resume_gate(
         Ok(t) => t,
         Err(gate) => return gate,
     };
+    if tenant.deleted_at.is_some() {
+        return ResumeGate::Deny("the organization is gone".to_string());
+    }
     if tenant.is_archived {
         return ResumeGate::Deny("the organization is archived".to_string());
     }
@@ -1670,7 +1694,9 @@ pub(crate) async fn resume_gate(
             None
         },
     };
-    if agent.owner_user_id == controller_user_id {
+    if agent.owner_user_id == controller_user_id
+        || meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id)
+    {
         return allow;
     }
     // A temporary device: only the people its invitation allows, as at a

@@ -4,6 +4,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '@/api/client'
 import i18n from '@/plugins/i18n'
+import { useAuthStore } from '@/stores/auth'
 import { useNetworkZonesStore } from '@/stores/networkZones'
 import { usePeerRelaysStore } from '@/stores/peerRelays'
 import { useTenantStore } from '@/stores/tenant'
@@ -37,12 +38,13 @@ import type { ZoneSource } from '@/utils/deviceLocation'
  * console and a 403 in the server log that make the REAL ones harder to see.
  */
 async function mayReadOrgSettings(tenantId: string): Promise<boolean> {
+  if (useAuthStore().user?.is_platform_admin) return true
   const tenants = useTenantStore()
   await tenants.ensureMyMembership(tenantId)
   return canManageOrgSettings(tenants.myPermissions, tenants.isOwner)
 }
 
-export type AgentOs = 'linux' | 'macos' | 'windows'
+export type AgentOs = 'linux' | 'macos' | 'windows' | 'android' | 'ios'
 export type AgentStatusValue = 'online' | 'offline' | 'unenrolled' | 'quarantined'
 
 /** How consent is obtained before a controller may drive a device. Mirrors the
@@ -1015,7 +1017,16 @@ export const useAgentStore = defineStore('agents', () => {
   const loading = ref(false)
   const error = ref<string | null>(null)
 
-  async function fetchAgents(tenantId: string) {
+  /** Resolve the owning tenant for per-agent calls so platform-admin
+   *  cross-account actions always target the device's actual tenant. */
+  function targetTenantId(fallbackTenantId: string, agentId: string): string {
+    return agents.value.find((a) => a.id === agentId)?.tenant_id || fallbackTenantId
+  }
+
+  async function fetchAgents(
+    tenantId: string,
+    opts: { scope?: 'all' | 'tenant'; ownerUserId?: string } = {},
+  ) {
     loading.value = true
     error.value = null
     try {
@@ -1024,7 +1035,16 @@ export const useAgentStore = defineStore('agents', () => {
       // the devices grid's menus, the dashboard tile, the pickers. Above 100
       // agents the rich-store lookups degrade again; the unified /device
       // endpoint is the paginated path for that scale.
-      const resp = await api.get<AgentListResponse>(`/tenant/${tenantId}/agent?per_page=100`)
+      const params = new URLSearchParams()
+      params.set('per_page', '100')
+      const scope =
+        opts.scope ?? (useAuthStore().user?.is_platform_admin ? 'all' : undefined)
+      if (scope) params.set('scope', scope)
+      const ownerUserId = opts.ownerUserId?.trim()
+      if (ownerUserId) params.set('owner_user_id', ownerUserId)
+      const resp = await api.get<AgentListResponse>(
+        `/tenant/${tenantId}/agent?${params.toString()}`,
+      )
       agents.value = resp.items.map((incoming) => {
         const current = agents.value.find((a) => a.id === incoming.id && a.tenant_id === incoming.tenant_id)
         return current ? mergeNameSync(current, incoming) : incoming
@@ -1117,7 +1137,8 @@ export const useAgentStore = defineStore('agents', () => {
 
   /** FR-139 — mark or unmark an agent (permanent or invited) as a GPU server. */
   async function setGpuServer(tenantId: string, agentId: string, gpuServer: boolean) {
-    await api.put(`/tenant/${tenantId}/agent/${agentId}/gpu-server`, { gpu_server: gpuServer })
+    const tid = targetTenantId(tenantId, agentId)
+    await api.put(`/tenant/${tid}/agent/${agentId}/gpu-server`, { gpu_server: gpuServer })
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) {
       agents.value[idx]!.gpu_server = gpuServer
@@ -1139,14 +1160,15 @@ export const useAgentStore = defineStore('agents', () => {
     agentId: string,
     fields: { name?: string; display_name?: string; tags?: string[] },
   ): Promise<{ dnsRenamed?: boolean; dnsName?: string; nameSync?: NameSync; nameSyncUnverified?: boolean }> {
-    const beforeSync = agents.value.find(a => a.id === agentId && a.tenant_id === tenantId)?.name_sync
+    const tid = targetTenantId(tenantId, agentId)
+    const beforeSync = agents.value.find(a => a.id === agentId && a.tenant_id === tid)?.name_sync
     const resp = await api.put<{
       updated?: boolean
       agent?: Agent
       dns_renamed?: boolean | null
       dns_name?: string | null
       name_sync?: NameSync
-    }>(`/tenant/${tenantId}/agent/${agentId}`, fields)
+    }>(`/tenant/${tid}/agent/${agentId}`, fields)
     const idx = agents.value.findIndex((a) => a.id === agentId)
     let nameSyncUnverified = fields.name !== undefined && !resp?.name_sync && !resp?.agent?.name_sync
     if (idx !== -1) {
@@ -1186,7 +1208,8 @@ export const useAgentStore = defineStore('agents', () => {
     agentId: string,
     policy: AccessPolicy,
   ) {
-    await api.put(`/tenant/${tenantId}/agent/${agentId}`, { access_policy: policy })
+    const tid = targetTenantId(tenantId, agentId)
+    await api.put(`/tenant/${tid}/agent/${agentId}`, { access_policy: policy })
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.access_policy = policy
   }
@@ -1197,7 +1220,8 @@ export const useAgentStore = defineStore('agents', () => {
    *  optimistically patch local state with the caller's already-canonicalized
    *  list. */
   async function updateRoutes(tenantId: string, agentId: string, routes: string[]) {
-    await api.put(`/tenant/${tenantId}/agent/${agentId}`, { routes })
+    const tid = targetTenantId(tenantId, agentId)
+    await api.put(`/tenant/${tid}/agent/${agentId}`, { routes })
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.routes = routes
   }
@@ -1205,7 +1229,8 @@ export const useAgentStore = defineStore('agents', () => {
   /** Reassign the device owner (a MANAGE_AGENTS admin action). The owner is who
    *  self-controls without an allowlist entry + who consent routes to. */
   async function updateOwner(tenantId: string, agentId: string, ownerUserId: string) {
-    await api.put(`/tenant/${tenantId}/agent/${agentId}`, { owner_user_id: ownerUserId })
+    const tid = targetTenantId(tenantId, agentId)
+    await api.put(`/tenant/${tid}/agent/${agentId}`, { owner_user_id: ownerUserId })
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.owner_user_id = ownerUserId
   }
@@ -1226,8 +1251,9 @@ export const useAgentStore = defineStore('agents', () => {
    *  Returns whether the message reached a live agent WS; offline agents
    *  pick the release up on their own periodic check. MANAGE_AGENTS. */
   async function triggerUpdate(tenantId: string, agentId: string): Promise<boolean> {
+    const tid = targetTenantId(tenantId, agentId)
     const resp = await api.post<{ agent_id: string; delivered: boolean }>(
-      `/tenant/${tenantId}/agent/${agentId}/update`,
+      `/tenant/${tid}/agent/${agentId}/update`,
       {},
     )
     return resp.delivered
@@ -1243,8 +1269,9 @@ export const useAgentStore = defineStore('agents', () => {
     tenantId: string,
     agentId: string,
   ): Promise<{ request_id: string; dispatch: 'pushed' | 'queued'; delivered: boolean }> {
+    const tid = targetTenantId(tenantId, agentId)
     return api.post<{ request_id: string; dispatch: 'pushed' | 'queued'; delivered: boolean }>(
-      `/tenant/${tenantId}/agent/${agentId}/overlay-key/rotate`,
+      `/tenant/${tid}/agent/${agentId}/overlay-key/rotate`,
       {},
     )
   }
@@ -1280,7 +1307,8 @@ export const useAgentStore = defineStore('agents', () => {
     mesh_ready?: boolean
     online: boolean
   }> {
-    return api.get(`/tenant/${tenantId}/agent/${agentId}/join-targets`)
+    const tid = targetTenantId(tenantId, agentId)
+    return api.get(`/tenant/${tid}/agent/${agentId}/join-targets`)
   }
 
   /** Multi-org — add this device to another organization. Requires
@@ -1289,7 +1317,7 @@ export const useAgentStore = defineStore('agents', () => {
   async function joinOrg(
     tenantId: string,
     agentId: string,
-    targetTenantId: string,
+    targetTenantIdParam: string,
     opts: { label?: string; overlayMode?: string } = {},
   ): Promise<{
     label: string
@@ -1298,15 +1326,17 @@ export const useAgentStore = defineStore('agents', () => {
     /** A `tun` join whose mesh only comes up after a daemon restart. */
     restart_required?: boolean
   }> {
-    return api.post(`/tenant/${tenantId}/agent/${agentId}/join-org`, {
-      target_tenant_id: targetTenantId,
+    const tid = targetTenantId(tenantId, agentId)
+    return api.post(`/tenant/${tid}/agent/${agentId}/join-org`, {
+      target_tenant_id: targetTenantIdParam,
       ...(opts.label ? { label: opts.label } : {}),
       ...(opts.overlayMode ? { overlay_mode: opts.overlayMode } : {}),
     })
   }
 
   async function deleteAgent(tenantId: string, agentId: string) {
-    await api.delete(`/tenant/${tenantId}/agent/${agentId}`)
+    const tid = targetTenantId(tenantId, agentId)
+    await api.delete(`/tenant/${tid}/agent/${agentId}`)
     agents.value = agents.value.filter((a) => a.id !== agentId)
     total.value = Math.max(0, total.value - 1)
   }
@@ -1320,8 +1350,9 @@ export const useAgentStore = defineStore('agents', () => {
     tenantId: string,
     agentId: string,
   ): Promise<AgentCrash[]> {
+    const tid = targetTenantId(tenantId, agentId)
     const resp = await api.get<AgentCrashListResponse>(
-      `/tenant/${tenantId}/agent/${agentId}/crash`,
+      `/tenant/${tid}/agent/${agentId}/crash`,
     )
     return resp.items
   }
@@ -1337,8 +1368,9 @@ export const useAgentStore = defineStore('agents', () => {
     agentId: string,
     limit = 50,
   ): Promise<AgentLogBatch[]> {
+    const tid = targetTenantId(tenantId, agentId)
     const resp = await api.get<AgentLogsListResponse>(
-      `/tenant/${tenantId}/agent/${agentId}/logs?limit=${limit}`,
+      `/tenant/${tid}/agent/${agentId}/logs?limit=${limit}`,
     )
     return resp.batches
   }
@@ -1406,7 +1438,8 @@ export const useAgentStore = defineStore('agents', () => {
 
   /** Replace a device's exec policy (gate 3). MANAGE_AGENTS server-side. */
   async function updateExecPolicy(tenantId: string, agentId: string, policy: ExecPolicy) {
-    await api.put(`/tenant/${tenantId}/agent/${agentId}/exec-policy`, policy)
+    const tid = targetTenantId(tenantId, agentId)
+    await api.put(`/tenant/${tid}/agent/${agentId}/exec-policy`, policy)
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.exec_policy = policy
   }
@@ -1415,7 +1448,8 @@ export const useAgentStore = defineStore('agents', () => {
    *  device: its commands go to the worker again, or are refused where the
    *  org requires SYSTEM. MANAGE_AGENTS server-side. */
   async function unanchorDevice(tenantId: string, agentId: string) {
-    await api.delete(`/tenant/${tenantId}/agent/${agentId}/exec-anchor`)
+    const tid = targetTenantId(tenantId, agentId)
+    await api.delete(`/tenant/${tid}/agent/${agentId}/exec-anchor`)
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.exec_anchor = null
   }
@@ -1696,7 +1730,8 @@ export const useAgentStore = defineStore('agents', () => {
     agentId: string,
     policy: ExternalAccessPolicy,
   ) {
-    await api.put(`/tenant/${tenantId}/agent/${agentId}/external-access-policy`, policy)
+    const tid = targetTenantId(tenantId, agentId)
+    await api.put(`/tenant/${tid}/agent/${agentId}/external-access-policy`, policy)
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.external_access_policy = policy
   }
@@ -1704,8 +1739,9 @@ export const useAgentStore = defineStore('agents', () => {
   /** Mint or rotate a device's connect code. One call for both, because
    *  rotation IS the revocation story for a leaked code. */
   async function rotateConnectCode(tenantId: string, agentId: string): Promise<string> {
+    const tid = targetTenantId(tenantId, agentId)
     const resp = await api.post<{ connect_code: string; rotated_at: string }>(
-      `/tenant/${tenantId}/agent/${agentId}/connect-code`,
+      `/tenant/${tid}/agent/${agentId}/connect-code`,
       {},
     )
     const dev = externalDevices.value.find((d) => d.id === agentId)
@@ -1838,7 +1874,8 @@ export const useAgentStore = defineStore('agents', () => {
    *  policy. That refusal surfaces here as a thrown error, deliberately: the
    *  caller must not report "saved". */
   async function updateSshPolicy(tenantId: string, agentId: string, policy: SshPolicy) {
-    await api.put(`/tenant/${tenantId}/agent/${agentId}/ssh-policy`, policy)
+    const tid = targetTenantId(tenantId, agentId)
+    await api.put(`/tenant/${tid}/agent/${agentId}/ssh-policy`, policy)
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.ssh_policy = policy
   }
@@ -1858,6 +1895,7 @@ export const useAgentStore = defineStore('agents', () => {
     effective_zone_name: string | null
     zone_source?: ZoneSource | null
   }> {
+    const tid = targetTenantId(tenantId, agentId)
     const resp = await api.put<{
       agent_id: string
       pinned_zone_id: string | null
@@ -1865,12 +1903,12 @@ export const useAgentStore = defineStore('agents', () => {
       effective_zone_id: string | null
       effective_zone_name: string | null
       zone_source?: ZoneSource | null
-    }>(`/tenant/${tenantId}/agent/${agentId}/zone-assignment`, {
+    }>(`/tenant/${tid}/agent/${agentId}/zone-assignment`, {
       pinned_zone_id: pinnedZoneId,
     })
     const zonesStore = useNetworkZonesStore()
     const autoZoneForCountry = (rawCc?: string | null): string | null => {
-      if (zonesStore.loadedTenantId !== tenantId || zonesStore.zones.length === 0) return null
+      if (zonesStore.loadedTenantId !== tid || zonesStore.zones.length === 0) return null
       const cc = (rawCc || '').trim().toUpperCase()
       if (cc) {
         const matched = zonesStore.zones.find((z) => z.auto_countries.includes(cc))
@@ -1886,7 +1924,7 @@ export const useAgentStore = defineStore('agents', () => {
       resp.country_code === undefined &&
       !resp.pinned_zone_id &&
       !!cachedCc &&
-      zonesStore.loadedTenantId === tenantId &&
+      zonesStore.loadedTenantId === tid &&
       zonesStore.zones.length > 0 &&
       autoZoneForCountry(cachedCc) !== resp.effective_zone_id
     const autoZoneHint = contradictedAutoCountry
@@ -1931,8 +1969,9 @@ export const useAgentStore = defineStore('agents', () => {
     agentId: string,
     desired: Omit<DesiredConfig, 'revision'>,
   ): Promise<{ revision: number }> {
+    const tid = targetTenantId(tenantId, agentId)
     const resp = await api.put<{ revision: number; desired: DesiredConfig }>(
-      `/tenant/${tenantId}/agent/${agentId}/desired-config`,
+      `/tenant/${tid}/agent/${agentId}/desired-config`,
       desired,
     )
     const idx = agents.value.findIndex((a) => a.id === agentId)
@@ -1965,7 +2004,8 @@ export const useAgentStore = defineStore('agents', () => {
     agentId: string,
     body: { shell?: string; command: string; timeout_ms?: number; two_factor_code?: string },
   ): Promise<ExecResult> {
-    return await api.post<ExecResult>(`/tenant/${tenantId}/agent/${agentId}/exec`, body)
+    const tid = targetTenantId(tenantId, agentId)
+    return await api.post<ExecResult>(`/tenant/${tid}/agent/${agentId}/exec`, body)
   }
 
   /** FR-129 — one step of switching a device's two-factor on or off. The
@@ -1979,8 +2019,9 @@ export const useAgentStore = defineStore('agents', () => {
     agentId: string,
     body: TwoFactorStepRequest,
   ): Promise<TwoFactorStepResult> {
+    const tid = targetTenantId(tenantId, agentId)
     const resp = await api.post<TwoFactorStepResult>(
-      `/tenant/${tenantId}/agent/${agentId}/two-factor`,
+      `/tenant/${tid}/agent/${agentId}/two-factor`,
       body,
     )
     const caps = agents.value.find((a) => a.id === agentId)?.capabilities
@@ -2005,7 +2046,8 @@ export const useAgentStore = defineStore('agents', () => {
   /** Kill an in-flight command. The device still answers, so the pending
    *  request resolves with an error rather than hanging. */
   async function cancelExec(tenantId: string, agentId: string, requestId: string) {
-    await api.post(`/tenant/${tenantId}/agent/${agentId}/exec/${requestId}/cancel`, {})
+    const tid = targetTenantId(tenantId, agentId)
+    await api.post(`/tenant/${tid}/agent/${agentId}/exec/${requestId}/cancel`, {})
   }
 
   /** The attempt log. `agentId` narrows to one device's console history;

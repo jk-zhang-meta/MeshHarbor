@@ -43,10 +43,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meshharbor_node_core::management_path::Candidate;
-use meshharbor_remote_control::models::{OsKind, VisibleDeviceRow, VisibleDevicesPage};
+use meshharbor_remote_control::models::{
+    DeviceListFacets, FacetBucket, OsKind, VisibleDeviceRow, VisibleDevicesPage,
+};
 use tunnel_core::localapi::{
-    DeviceInviteWindow, DeviceRowLite, DevicesPage, DevicesQuery, GpuFleetPage, GpuUsersPage,
-    MeshView, Response,
+    DeviceFacetBucket, DeviceInviteWindow, DeviceListFacetsLite, DeviceRowLite, DevicesPage,
+    DevicesQuery, GpuFleetPage, GpuUsersPage, MeshView, Response,
 };
 
 use crate::config::{AgentConfig, OrgEntry, PRIMARY_ORG_LABEL};
@@ -985,7 +987,14 @@ fn query_params(q: &DevicesQuery) -> Result<Vec<(&'static str, String)>, Upstrea
         }
         out.push(("q", text.to_string()));
     }
-    for (name, value) in [("sort", &q.sort), ("dir", &q.dir)] {
+    for (name, value) in [
+        ("sort", &q.sort),
+        ("dir", &q.dir),
+        ("presence", &q.presence),
+        ("access", &q.access),
+        ("os", &q.os),
+        ("role", &q.role),
+    ] {
         if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
             if v.len() > MAX_KEY_LEN {
                 return Err(Upstream::new(
@@ -995,6 +1004,15 @@ fn query_params(q: &DevicesQuery) -> Result<Vec<(&'static str, String)>, Upstrea
             }
             out.push((name, v.to_string()));
         }
+    }
+    if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if tag.chars().count() > MAX_QUERY_LEN {
+            return Err(Upstream::new(
+                "bad_request",
+                format!("`tag` is longer than {MAX_QUERY_LEN} characters"),
+            ));
+        }
+        out.push(("tag", tag.to_string()));
     }
     Ok(out)
 }
@@ -1199,6 +1217,73 @@ pub(crate) fn parse_mesh(body: &[u8], org: &str) -> Result<MeshView, Upstream> {
     Ok(view)
 }
 
+fn facet_bucket_from_server(b: FacetBucket) -> DeviceFacetBucket {
+    let FacetBucket {
+        value,
+        label,
+        count,
+    } = b;
+    DeviceFacetBucket {
+        value,
+        label,
+        count,
+    }
+}
+
+fn facets_from_server(f: DeviceListFacets) -> DeviceListFacetsLite {
+    let DeviceListFacets {
+        total,
+        online,
+        stale,
+        offline,
+        owned,
+        invited,
+        ephemeral,
+        vpn_nodes,
+        vpn_exits,
+        vpn_entries,
+        relay_nodes,
+        gpu_servers,
+        outdated,
+        with_overlay,
+        without_overlay,
+        os_counts,
+        country_counts,
+        zone_counts,
+        tag_counts,
+    } = f;
+    DeviceListFacetsLite {
+        total,
+        online,
+        stale,
+        offline,
+        owned,
+        invited,
+        ephemeral,
+        vpn_nodes,
+        vpn_exits,
+        vpn_entries,
+        relay_nodes,
+        gpu_servers,
+        outdated,
+        with_overlay,
+        without_overlay,
+        os_counts: os_counts.into_iter().map(facet_bucket_from_server).collect(),
+        country_counts: country_counts
+            .into_iter()
+            .map(facet_bucket_from_server)
+            .collect(),
+        zone_counts: zone_counts
+            .into_iter()
+            .map(facet_bucket_from_server)
+            .collect(),
+        tag_counts: tag_counts
+            .into_iter()
+            .map(facet_bucket_from_server)
+            .collect(),
+    }
+}
+
 /// `VisibleDevicesPage` → [`DevicesPage`], field by field.
 pub(crate) fn devices_page_from_server(page: VisibleDevicesPage, org: &str) -> DevicesPage {
     // Exhaustive on purpose (no `..`): a field added to the server's page must
@@ -1213,6 +1298,7 @@ pub(crate) fn devices_page_from_server(page: VisibleDevicesPage, org: &str) -> D
         acl_mode,
         self_node_id,
         org_name,
+        facets,
     } = page;
     DevicesPage {
         org: org.to_string(),
@@ -1225,6 +1311,7 @@ pub(crate) fn devices_page_from_server(page: VisibleDevicesPage, org: &str) -> D
         acl_mode,
         self_node_id,
         org_name,
+        facets: facets.map(facets_from_server),
     }
 }
 
@@ -1269,6 +1356,10 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         effective_zone_name,
         zone_source,
         default_route_vpn,
+        vpn_role,
+        is_relay,
+        gpu_server,
+        is_outdated,
     } = row;
     DeviceRowLite {
         kind,
@@ -1308,6 +1399,10 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         effective_zone_name,
         zone_source: zone_source.map(|s| s.as_str().to_string()),
         default_route_vpn,
+        vpn_role,
+        is_relay,
+        gpu_server,
+        is_outdated,
     }
 }
 
@@ -1318,6 +1413,8 @@ fn os_wire(os: OsKind) -> &'static str {
         OsKind::Linux => "linux",
         OsKind::Macos => "macos",
         OsKind::Windows => "windows",
+        OsKind::Android => "android",
+        OsKind::Ios => "ios",
     }
 }
 
@@ -1366,6 +1463,10 @@ mod tests {
             effective_zone_name: Some("SIAT Campus".into()),
             zone_source: Some(meshharbor_remote_control::models::ZoneSource::AutoPhysical),
             default_route_vpn: true,
+            vpn_role: Some("exit".into()),
+            is_relay: true,
+            gpu_server: true,
+            is_outdated: true,
         }
     }
 
@@ -1417,6 +1518,10 @@ mod tests {
                 effective_zone_name: Some("SIAT Campus".into()),
                 zone_source: Some("auto_physical".into()),
                 default_route_vpn: true,
+                vpn_role: Some("exit".into()),
+                is_relay: true,
+                gpu_server: true,
+                is_outdated: true,
             }
         );
         assert_eq!(
@@ -1435,6 +1540,43 @@ mod tests {
             acl_mode: "enforce".into(),
             self_node_id: Some("aaaaaaaaaaaaaaaaaaaaaaaa".into()),
             org_name: Some("Example Org".into()),
+            facets: Some(DeviceListFacets {
+                total: 17,
+                online: 10,
+                stale: 2,
+                offline: 5,
+                owned: 15,
+                invited: 1,
+                ephemeral: 1,
+                vpn_nodes: 3,
+                vpn_exits: 2,
+                vpn_entries: 1,
+                relay_nodes: 2,
+                gpu_servers: 1,
+                outdated: 4,
+                with_overlay: 16,
+                without_overlay: 1,
+                os_counts: vec![FacetBucket {
+                    value: "linux".into(),
+                    label: None,
+                    count: 10,
+                }],
+                country_counts: vec![FacetBucket {
+                    value: "CN".into(),
+                    label: Some("中国".into()),
+                    count: 8,
+                }],
+                zone_counts: vec![FacetBucket {
+                    value: "siat".into(),
+                    label: Some("SIAT Campus".into()),
+                    count: 5,
+                }],
+                tag_counts: vec![FacetBucket {
+                    value: "prod".into(),
+                    label: None,
+                    count: 6,
+                }],
+            }),
         };
         let lite = devices_page_from_server(page.clone(), "acme");
         assert_eq!(lite.org_name.as_deref(), Some("Example Org"));
@@ -1444,7 +1586,13 @@ mod tests {
         assert_eq!(server, serde_json::to_value(&lite).unwrap());
 
         // Every OS the server can name maps to its own serde spelling.
-        for os in [OsKind::Linux, OsKind::Macos, OsKind::Windows] {
+        for os in [
+            OsKind::Linux,
+            OsKind::Macos,
+            OsKind::Windows,
+            OsKind::Android,
+            OsKind::Ios,
+        ] {
             assert_eq!(
                 serde_json::to_value(os).unwrap(),
                 serde_json::json!(os_wire(os))
@@ -1458,7 +1606,7 @@ mod tests {
     #[test]
     fn a_newer_server_page_falls_back_to_the_tolerant_parse() {
         let body = br#"{"items":[
-            {"kind":"agent","id":"a","name":"phone","os":"android","presence":"online","is_self":false},
+            {"kind":"agent","id":"a","name":"router","os":"freebsd","presence":"online","is_self":false},
             {"kind":"agent","id":"b","name":"box","os":"linux","presence":"offline","is_self":true}
           ],"total":2,"page":1,"per_page":25,"total_pages":1,"overlay":"ok","acl_mode":"off",
           "some_future_field":true}"#;
@@ -1466,7 +1614,7 @@ mod tests {
         let page = parse_devices_page(body, "primary").unwrap();
         assert_eq!(page.org, "primary");
         assert_eq!(page.items.len(), 2);
-        assert_eq!(page.items[0].os, "android");
+        assert_eq!(page.items[0].os, "freebsd");
         assert!(page.items[1].is_self);
 
         let err = parse_devices_page(b"<html>gateway</html>", "primary").unwrap_err();
@@ -1581,10 +1729,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(query_params(&long_sort).unwrap_err().code, "bad_request");
+        let long_role = DevicesQuery {
+            role: Some("r".repeat(MAX_KEY_LEN + 1)),
+            ..Default::default()
+        };
+        assert_eq!(query_params(&long_role).unwrap_err().code, "bad_request");
+        let long_tag = DevicesQuery {
+            tag: Some("t".repeat(MAX_QUERY_LEN + 1)),
+            ..Default::default()
+        };
+        assert_eq!(query_params(&long_tag).unwrap_err().code, "bad_request");
         // Blank parts are simply not sent.
         let blank = DevicesQuery {
             q: Some("   ".into()),
             sort: Some(String::new()),
+            presence: Some(" ".into()),
+            tag: Some("  ".into()),
             ..Default::default()
         };
         assert!(query_params(&blank).unwrap().is_empty());
@@ -1701,6 +1861,7 @@ mod tests {
             acl_mode: "off".into(),
             self_node_id: Some("aaaaaaaaaaaaaaaaaaaaaaaa".into()),
             org_name: None,
+            facets: None,
         })
         .unwrap()
     }
@@ -1730,6 +1891,11 @@ mod tests {
             q: Some("Kilo box".into()),
             sort: Some("name".into()),
             dir: Some("desc".into()),
+            presence: Some("online".into()),
+            access: Some("owned".into()),
+            os: Some("linux".into()),
+            role: Some("vpn".into()),
+            tag: Some("prod".into()),
         };
         // The primary, asked for by its empty label.
         match view.devices("", &q).await {
@@ -1744,7 +1910,7 @@ mod tests {
         let first = head.lines().next().unwrap();
         assert_eq!(
             first,
-            "GET /api/agent/self/devices?page=2&per_page=10&q=Kilo+box&sort=name&dir=desc HTTP/1.1"
+            "GET /api/agent/self/devices?page=2&per_page=10&q=Kilo+box&sort=name&dir=desc&presence=online&access=owned&os=linux&role=vpn&tag=prod HTTP/1.1"
         );
         let lower = head.to_ascii_lowercase();
         assert!(

@@ -1,0 +1,93 @@
+[package]
+name = "meshharbor-mobile-core"
+license = "MPL-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+description = "Lean cross-platform mobile core for MeshHarbor Android & iOS: dual-identity auth, WireGuard/DERP overlay, Clash/Shadowrocket-compatible VPN & split-routing engine, SSH/SFTP, and optional feature-gated WebRTC remote-view/host."
+
+[lib]
+name = "meshharbor_mobile"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+# Default stays strictly WebRTC-free so iOS NEPacketTunnelProvider never links
+# webrtc-rs or its media/ICE/SCTP stack (staying well under iOS Jetsam limits).
+default = ["vpn-core"]
+vpn-core = []
+android-jni = ["vpn-core", "dep:jni"]
+# Enable ONLY for Android app cdylib and iOS Main App / Broadcast Extension.
+# NEVER enable in iOS MeshHarborTunnel (NEPacketTunnelProvider).
+rc-webrtc = ["vpn-core", "dep:webrtc", "dep:rtp"]
+
+[dependencies]
+# Shared wire types only (default-features = false drops server/mongodb).
+meshharbor-remote-control = { path = "../remote_control", default-features = false }
+# Shared WebRTC-free Smart Mesh VPN Engine (strictly zero webrtc deps).
+meshharbor-vpn-core = { workspace = true, features = ["client-outbounds", "subscriptions", "templates", "smart-route", "local-proxy"] }
+
+# Async & core
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+futures = { workspace = true }
+bytes = "1"
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = "0.9"
+bson = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+url = "2"
+urlencoding = { workspace = true }
+ipnet = "2"
+socket2 = { version = "0.5", features = ["all"] }
+
+# HTTP & WebSocket (pure-Rust ring TLS + webpki roots for clean Android/iOS cross-compile)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "stream"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+
+# Overlay WireGuard + userspace TCP dialer (workspace vendored boringtun & smoltcp; strictly WebRTC-free)
+boringtun = "0.7"
+smoltcp = { version = "0.13", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+] }
+
+# Crypto primitives for overlay WireGuard, PKCE, SSH
+ring = "0.17"
+sha2 = { workspace = true }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+zeroize = { workspace = true }
+
+# Passwordless MeshHarbor SSH + SFTP (pure-Rust ring, no aws-lc-rs/openssl)
+russh = { version = "0.62", default-features = false, features = ["ring"] }
+russh-sftp = "=2.1.1"
+ssh-key = { workspace = true }
+
+# Optional Android JNI bridge
+jni = { version = "0.21", optional = true }
+
+# Optional WebRTC stack (NEVER enabled for iOS NEPacketTunnelProvider)
+webrtc = { workspace = true, optional = true }
+rtp = { version = "0.12", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tempfile = { workspace = true }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }

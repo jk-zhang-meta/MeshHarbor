@@ -443,6 +443,7 @@ import {
   type FormattedDeviceZone,
 } from '@/utils/deviceLocation'
 import { supportsTwoFactor, twoFactorOn } from '@/utils/twoFactor'
+import { formatDisplayVersion } from '@/utils/format'
 import DeviceAccessPolicyFields from './DeviceAccessPolicyFields.vue'
 
 const props = withDefaults(
@@ -520,7 +521,7 @@ const versionText = computed(() => props.agent?.agent_version || props.row?.vers
 
 const osVersionLabel = computed(() => {
   const os = osName(props.agent?.os ?? props.row?.os ?? '')
-  return versionText.value ? `${os} · v${versionText.value}` : os
+  return versionText.value ? `${os} · v${formatDisplayVersion(versionText.value)}` : os
 })
 
 const twoFactorIsOn = computed(() => twoFactorOn(props.agent?.capabilities))
@@ -533,6 +534,8 @@ function osIcon(os: string): string {
     case 'linux': return 'mdi-linux'
     case 'macos': return 'mdi-apple'
     case 'windows': return 'mdi-microsoft-windows'
+    case 'android': return 'mdi-android'
+    case 'ios': return 'mdi-apple-ios'
     default: return 'mdi-desktop-classic'
   }
 }

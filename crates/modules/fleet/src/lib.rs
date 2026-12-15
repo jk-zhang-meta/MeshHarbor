@@ -43,7 +43,7 @@ use dashmap::DashMap;
 use meshharbor_config::Settings;
 use meshharbor_core::{Capabilities, Core, Module, TenantCtx, rate_limit::RateLimiter};
 use meshharbor_db::indexes::{
-    IndexSet, index, index_text, index_ttl, index_unique, index_unique_partial,
+    IndexOp, IndexSet, index, index_ttl, index_unique, index_unique_partial,
 };
 use meshharbor_remote_control::{audit::AuditSink, models::AgentStatus};
 use meshharbor_services::dao::{
@@ -880,12 +880,18 @@ impl Module for FleetState {
             },
             IndexSet {
                 collection: "exec_audit",
-                pre_ops: Vec::new(),
+                pre_ops: vec![IndexOp::UpdateTtlIfPresent {
+                    expected_name: "at_1",
+                    keys: bson::doc! { "at": 1 },
+                    expected_legacy_ttls_secs: &[90 * 24 * 60 * 60],
+                    expire_after_secs: 30 * 24 * 60 * 60,
+                    why: "shorten exec_audit TTL from 90d to 30d via collMod",
+                }],
                 indexes: vec![
                     index(bson::doc! { "tenant_id": 1, "at": -1 }),
                     index(bson::doc! { "agent_id": 1, "at": -1 }),
                     index(bson::doc! { "tenant_id": 1, "user_id": 1, "at": -1 }),
-                    index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                    index_ttl(bson::doc! { "at": 1 }, 30 * 24 * 60 * 60),
                 ],
             },
             // FR-94 — commands waiting for a Windows device's SYSTEM service.
@@ -928,14 +934,26 @@ impl Module for FleetState {
             },
             IndexSet {
                 collection: "agent_logs",
-                pre_ops: Vec::new(),
+                pre_ops: vec![
+                    IndexOp::DropTextIndexIfPresent {
+                        index: "lines.msg_text",
+                        field: "lines.msg",
+                        why: "drop unused full-text index to cut write amplification and WiredTiger cache pressure",
+                    },
+                    IndexOp::UpdateTtlIfPresent {
+                        expected_name: "created_at_1",
+                        keys: bson::doc! { "created_at": 1 },
+                        expected_legacy_ttls_secs: &[7 * 24 * 60 * 60],
+                        expire_after_secs: 3 * 24 * 60 * 60,
+                        why: "shorten agent_logs TTL from 7d to 3d via collMod",
+                    },
+                ],
                 indexes: vec![
                     index(bson::doc! { "tenant_id": 1, "agent_id": 1, "created_at": -1 }),
                     index(bson::doc! { "tenant_id": 1, "user_id": 1, "created_at": -1 }),
                     index(bson::doc! { "tenant_id": 1, "source": 1, "created_at": -1 }),
                     index(bson::doc! { "tenant_id": 1, "session_id": 1 }),
-                    index_text(bson::doc! { "lines.msg": "text" }),
-                    index_ttl(bson::doc! { "created_at": 1 }, 7 * 24 * 60 * 60),
+                    index_ttl(bson::doc! { "created_at": 1 }, 3 * 24 * 60 * 60),
                 ],
             },
             // FR-92 P7 — the keep-busy history. ⚠️ Deliberately NO TTL,
@@ -996,10 +1014,16 @@ impl Module for FleetState {
                 pre_ops: Vec::new(),
                 indexes: vec![index(bson::doc! { "tenant_id": 1 })],
             },
-            // FR-139 — 1-minute GPU history buckets (7-day TTL).
+            // FR-139 — 1-minute GPU history buckets (3-day TTL).
             IndexSet {
                 collection: gpu::history::COLL_1M,
-                pre_ops: Vec::new(),
+                pre_ops: vec![IndexOp::UpdateTtlIfPresent {
+                    expected_name: "ts_1",
+                    keys: bson::doc! { "ts": 1 },
+                    expected_legacy_ttls_secs: &[7 * 24 * 60 * 60],
+                    expire_after_secs: gpu::history::TTL_1M_SECS,
+                    why: "shorten stats_gpu 1m bucket TTL from 7d to 3d via collMod",
+                }],
                 indexes: vec![
                     index_unique(bson::doc! { "tenant_id": 1, "agent_id": 1, "uuid": 1, "ts": 1 }),
                     index(bson::doc! { "tenant_id": 1, "ts": 1 }),

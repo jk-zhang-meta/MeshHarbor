@@ -134,7 +134,7 @@ const done = ref<'' | 'approved' | 'denied'>('')
 const normalized = computed(() => code.value.replace(/[\s-]/g, '').toUpperCase())
 const validCode = computed(() => /^[BCDFGHJKLMNPQRSTVWXZ]{10}$/.test(normalized.value))
 const displayCode = computed(() => `${normalized.value.slice(0, 5)}-${normalized.value.slice(5)}`)
-const osLabel = computed(() => ({ windows: 'Windows', macos: 'macOS', linux: 'Linux' })[preview.value?.device.os ?? ''] ?? preview.value?.device.os ?? '')
+const osLabel = computed(() => ({ windows: 'Windows', macos: 'macOS', linux: 'Linux', android: 'Android', ios: 'iOS' })[preview.value?.device.os ?? ''] ?? preview.value?.device.os ?? '')
 const tenantItems = computed(() => tenants.tenants.map((x) => ({ title: x.name, value: x.id })))
 
 async function load() {

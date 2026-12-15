@@ -51,7 +51,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
-use super::{ConsentSender, PromptView};
+use super::{ActiveAnnotation, ConsentSender, PromptView};
+use meshharbor_remote_control::signaling::AnnotationKind;
 
 const W: f64 = 480.0;
 const H: f64 = 240.0;
@@ -82,6 +83,11 @@ fn shared() -> &'static Mutex<Shared> {
 /// be parked and never drawn — so `prompt` must report `false` and let the
 /// caller fall back to the companion.
 static PUMPING: AtomicBool = AtomicBool::new(false);
+static ANNOTATE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn notify_annotations() {
+    ANNOTATE_DIRTY.store(true, Ordering::Release);
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Inner;
@@ -155,8 +161,10 @@ pub fn run_main_loop() -> ! {
     app.finishLaunching();
 
     let mut panel: Option<Panel> = None;
+    let mut overlay: Option<AnnotationOverlay> = None;
     loop {
         pump(mtm, &mut panel);
+        pump_annotations(mtm, &mut overlay);
         unsafe {
             let until = NSDate::dateWithTimeIntervalSinceNow(0.12);
             if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
@@ -447,6 +455,139 @@ impl Drop for Panel {
     fn drop(&mut self) {
         // Main thread by construction: `Panel` is only ever held by `pump`.
         self.window.close();
+    }
+}
+
+/// Transparent click-through full-screen overlay for meeting annotations
+/// (`ignoresMouseEvents = true`). Created only while active annotations exist
+/// and closed immediately once they expire.
+struct AnnotationOverlay {
+    window: Retained<NSWindow>,
+}
+
+impl AnnotationOverlay {
+    fn render(mtm: MainThreadMarker, items: &[ActiveAnnotation], now: Instant) -> Result<Self> {
+        unsafe {
+            let frame = NSScreen::mainScreen(mtm)
+                .map(|s| s.frame())
+                .unwrap_or(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(1440.0, 900.0),
+                ));
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setLevel(NSScreenSaverWindowLevel);
+            window.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::Stationary
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+            window.setOpaque(false);
+            window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.0, 0.0, 0.0, 0.0,
+            )));
+            window.setIgnoresMouseEvents(true);
+            window.setHidesOnDeactivate(false);
+
+            let content = window
+                .contentView()
+                .ok_or_else(|| anyhow!("annotation NSWindow has no content view"))?;
+            let w = frame.size.width;
+            let h = frame.size.height;
+
+            for ann in items {
+                let alpha = f64::from(ann.alpha(now));
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                    f64::from(ann.rgb.0) / 255.0,
+                    f64::from(ann.rgb.1) / 255.0,
+                    f64::from(ann.rgb.2) / 255.0,
+                    alpha,
+                );
+                match ann.kind {
+                    AnnotationKind::Laser => {
+                        if let Some(&[nx, ny]) = ann.points.last() {
+                            add_marker(mtm, &content, "\u{25CF}", nx, ny, w, h, 24.0, &color);
+                        }
+                    }
+                    AnnotationKind::Circle => {
+                        if let Some(&[nx, ny]) = ann.points.first() {
+                            let size = if let Some(&[ex, ey]) = ann.points.get(1) {
+                                let dx = f64::from(ex - nx) * w;
+                                let dy = f64::from(ey - ny) * h;
+                                (dx.hypot(dy) * 2.0).clamp(28.0, 220.0)
+                            } else {
+                                64.0
+                            };
+                            add_marker(mtm, &content, "\u{25EF}", nx, ny, w, h, size, &color);
+                        }
+                    }
+                    AnnotationKind::Stroke => {
+                        for &[nx, ny] in &ann.points {
+                            add_marker(mtm, &content, "\u{2022}", nx, ny, w, h, 14.0, &color);
+                        }
+                    }
+                    AnnotationKind::Clear => {}
+                }
+            }
+
+            window.orderFrontRegardless();
+            Ok(Self { window })
+        }
+    }
+}
+
+impl Drop for AnnotationOverlay {
+    fn drop(&mut self) {
+        self.window.close();
+    }
+}
+
+fn pump_annotations(mtm: MainThreadMarker, overlay: &mut Option<AnnotationOverlay>) {
+    let now = Instant::now();
+    let dirty = ANNOTATE_DIRTY.swap(false, Ordering::AcqRel);
+    let items = super::snapshot_annotations(now);
+    if items.is_empty() {
+        overlay.take();
+        return;
+    }
+    if dirty || overlay.is_some() {
+        *overlay = AnnotationOverlay::render(mtm, &items, now).ok();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_marker(
+    mtm: MainThreadMarker,
+    parent: &NSView,
+    glyph: &str,
+    nx: f32,
+    ny: f32,
+    screen_w: f64,
+    screen_h: f64,
+    font_size: f64,
+    color: &NSColor,
+) {
+    unsafe {
+        let box_sz = font_size * 1.4;
+        let cx = f64::from(nx.clamp(0.0, 1.0)) * screen_w;
+        // AppKit Y origin is bottom-left; wire coordinates are top-left.
+        let cy = (1.0 - f64::from(ny.clamp(0.0, 1.0))) * screen_h;
+        let label = NSTextField::labelWithString(&NSString::from_str(glyph), mtm);
+        label.setFrame(NSRect::new(
+            NSPoint::new(cx - box_sz / 2.0, cy - box_sz / 2.0),
+            NSSize::new(box_sz, box_sz),
+        ));
+        label.setFont(Some(&NSFont::boldSystemFontOfSize(font_size)));
+        label.setTextColor(Some(color));
+        parent.addSubview(&label);
     }
 }
 

@@ -1731,7 +1731,7 @@
 
     document.addEventListener('meshharbor:view', (ev) => {
       if (ev.detail === 'gpu') {
-        if (!syncAccessGate(false)) return;
+        if (!syncAccessGate(false) || document.hidden) return;
         ensureTickTimer();
         if (st.tab === 'users') void fetchUsers();
         else void fetchFleet(true);
@@ -1746,6 +1746,7 @@
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         clearTimer();
+        stopTickTimer();
       } else if (currentView() === 'gpu' && syncAccessGate(false)) {
         ensureTickTimer();
         if (st.tab === 'users') void fetchUsers();

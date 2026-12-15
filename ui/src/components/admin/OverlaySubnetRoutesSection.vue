@@ -229,8 +229,14 @@ const advertisingNodes = computed(() =>
 )
 
 // FR-97 P0b — the backing agent's OS, as the admin reads it.
-function osLabel(os: 'linux' | 'macos' | 'windows'): string {
-  return os === 'macos' ? 'macOS' : os === 'windows' ? 'Windows' : 'Linux'
+function osLabel(os: 'linux' | 'macos' | 'windows' | 'android' | 'ios'): string {
+  switch (os) {
+    case 'macos': return 'macOS'
+    case 'windows': return 'Windows'
+    case 'android': return 'Android'
+    case 'ios': return 'iOS'
+    default: return 'Linux'
+  }
 }
 
 function seedDraft() {

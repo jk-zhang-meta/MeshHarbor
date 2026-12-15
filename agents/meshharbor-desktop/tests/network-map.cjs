@@ -82,8 +82,10 @@ assert.ok(indexHtml.includes('id="dv-map-canvas"'), 'index.html missing #dv-map-
 assert.ok(indexHtml.includes('id="dv-map-fallback"'), 'index.html missing #dv-map-fallback');
 assert.ok(indexHtml.includes('id="dv-open-globe"'), 'index.html missing #dv-open-globe Enlarge button');
 assert.ok(indexHtml.includes('href="vendor/maplibre-gl.css"'), 'index.html missing local vendor/maplibre-gl.css');
-assert.ok(indexHtml.includes('src="vendor/maplibre-gl.js"'), 'index.html missing local vendor/maplibre-gl.js');
-assert.ok(indexHtml.includes('src="vendor/pmtiles.js"'), 'index.html missing local vendor/pmtiles.js');
+assert.equal(indexHtml.includes('src="vendor/maplibre-gl.js"'), false, 'index.html must lazy-load vendor/maplibre-gl.js (not eager at hidden boot)');
+assert.equal(indexHtml.includes('src="vendor/pmtiles.js"'), false, 'index.html must lazy-load vendor/pmtiles.js (not eager at hidden boot)');
+assert.ok(networkMapSrc.includes('vendor/maplibre-gl.js'), 'network-map.js must lazy-load local vendor/maplibre-gl.js');
+assert.ok(networkMapSrc.includes('vendor/pmtiles.js'), 'network-map.js must lazy-load local vendor/pmtiles.js');
 assert.ok(indexHtml.includes('src="network-map.js"'), 'index.html missing network-map.js');
 
 assert.equal(i18n.MESSAGES.en['dv.globe.title'], 'Network map');
@@ -608,6 +610,7 @@ async function testVizModeToggle() {
   const nmActiveCalls = [];
   let graphRerenders = 0;
   let meshRenders = 0;
+  let nmSetMeshCalls = 0;
 
   const dvState = {
     available: true,
@@ -702,7 +705,9 @@ async function testVizModeToggle() {
           setActive: (v) => nmActiveCalls.push(v),
           setDevices: () => {},
           setLiveContext: () => {},
-          setMesh: () => {},
+          setMesh: (v) => {
+            if (v) nmSetMeshCalls += 1;
+          },
           setLang: () => {},
           resetOrg: () => {},
         }),
@@ -729,10 +734,11 @@ async function testVizModeToggle() {
   assert.equal(byId['dv-viz-title'].textContent, 'Network map');
   assert.equal(byId['dv-viz-globe'].getAttribute('aria-pressed'), 'true');
   assert.equal(byId['dv-viz-mesh'].getAttribute('aria-pressed'), 'false');
-  assert.ok(meshRenders >= 1, 'mesh view fetched in background for globe links');
+  assert.ok(nmSetMeshCalls >= 1, 'mesh view fetched in background for globe links');
+  assert.equal(meshRenders, 0, 'hidden 2D mesh SVG must not render while 3D Globe mode is active');
 
-  // Click 2D Ring: alternates card to mesh ring, pauses globe, persists choice, re-measures SVG.
-  const rerendersBefore = graphRerenders;
+  // Click 2D Ring: alternates card to mesh ring, pauses globe, persists choice, renders SVG on demand.
+  const rendersBefore = meshRenders;
   await byId['dv-viz-mesh'].trigger('click');
   assert.equal(byId['dv-globe-card'].dataset.viz, 'mesh');
   assert.equal(byId['dv-panel-globe'].hidden, true);
@@ -741,7 +747,10 @@ async function testVizModeToggle() {
   assert.equal(byId['dv-viz-globe'].getAttribute('aria-pressed'), 'false');
   assert.equal(byId['dv-viz-mesh'].getAttribute('aria-pressed'), 'true');
   assert.equal(nmActiveCalls[nmActiveCalls.length - 1], false);
-  assert.ok(graphRerenders > rerendersBefore, 'switching to 2D Ring must trigger SVG rerender');
+  assert.ok(
+    meshRenders > rendersBefore || graphRerenders > 0,
+    'switching to 2D Ring must render/rerender SVG on demand',
+  );
   assert.equal(storage.get('meshharbor-desktop:devices-viz-mode'), 'mesh');
 
   // Switch language to zh-CN while on 2D Ring -> title updates to 组网拓扑.

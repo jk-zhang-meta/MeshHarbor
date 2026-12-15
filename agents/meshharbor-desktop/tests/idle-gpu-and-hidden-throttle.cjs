@@ -89,11 +89,34 @@ function checkCssAndRustContracts() {
   assert.match(mainRs, /AsRef::<tauri::Webview>::as_ref\(&window\)\.hide\(\)/, 'main.rs setup must hide webview on hidden tray startup');
   assert.match(mainRs, /for\s+wv\s+in\s+window\.webviews\(\)/, 'main.rs CloseRequested/minimize must hide attached webviews');
   assert.match(mainRs, /HIDDEN_WEBVIEW_LABELS/, 'main.rs must track per-window hidden webviews across all windows');
+  assert.match(mainRs, /SetMemoryUsageTargetLevel/, 'main.rs must set WebView2 low-memory target on hide');
+  assert.match(mainRs, /TrySuspend/, 'main.rs must suspend hidden WebView2 after grace period');
+  assert.match(mainRs, /FindFirstChangeNotificationW/, 'main.rs must use event-driven OS directory watch for Windows exit sentinels');
+  assert.match(mainRs, /consent_watch_wake\(\)\.notified\(\)\.await/, 'main.rs consent_watch_loop must park on Notify when gated off');
 
   const panelsRs = fs.readFileSync(path.join(desktopDir, 'src/panels.rs'), 'utf8');
   assert.match(panelsRs, /crate::hide_webview_window\(&w\)/, 'panels::hide must hide webview too');
   assert.match(panelsRs, /crate::hide_webview_window\(&win\)/, 'panels reveal_watch hide must hide webview too');
   assert.match(panelsRs, /crate::show_embedded_webview\(win\)/, 'panels::present must reveal embedded webview');
+  assert.match(panelsRs, /Condvar/, 'panels.rs reveal_watch must park on Condvar when banner is inactive');
+  assert.doesNotMatch(panelsRs, /std::thread::sleep\(TICK\)/, 'panels.rs reveal_watch must not spin with unconditional 120ms sleep');
+
+  const commandsRs = fs.readFileSync(path.join(desktopDir, 'src/commands.rs'), 'utf8');
+  assert.match(commandsRs, /SERVICE_PROBE_CACHE/, 'commands.rs must cache service-state probes');
+  assert.match(commandsRs, /SERVER_ORIGIN_CACHE/, 'commands.rs must cache server_origin lookups');
+  assert.match(commandsRs, /service_kind_from_node_status/, 'commands.rs must derive service flavor from live LocalAPI NodeStatus');
+
+  const pmtilesRs = fs.readFileSync(path.join(desktopDir, 'src/pmtiles_proxy.rs'), 'utf8');
+  assert.match(pmtilesRs, /cached_server_origin\(\)/, 'pmtiles_proxy.rs must read cached server_origin per tile range');
+
+  const trayRs = fs.readFileSync(path.join(desktopDir, 'src/tray.rs'), 'utf8');
+  assert.match(trayRs, /localapi_pool::with_client/, 'tray.rs watchers must reuse pooled persistent LocalAPI connections');
+
+  const gpuJs = fs.readFileSync(path.join(frontDir, 'gpu.js'), 'utf8');
+  assert.match(gpuJs, /if\s*\(document\.hidden\)\s*\{\s*clearTimer\(\);\s*stopTickTimer\(\);/, 'gpu.js must stop tickTimer when document is hidden');
+
+  const recJs = fs.readFileSync(path.join(frontDir, 'recordings.js'), 'utf8');
+  assert.doesNotMatch(recJs, /setInterval\(\s*tick\s*,\s*1000\s*\)/, 'recordings.js must not arm an unconditional global 1s interval at boot');
 
   const accountWinRs = fs.readFileSync(path.join(desktopDir, 'src/account_window.rs'), 'utf8');
   assert.match(accountWinRs, /crate::show_webview_window\(&window\)/, 'account_window reuse must unminimize and reveal webview');

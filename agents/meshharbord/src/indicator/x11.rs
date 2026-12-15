@@ -147,6 +147,16 @@ const DENY: u32 = 0x00FF3333;
 /// mean a prompt could not be raised from another thread.
 const TICK: Duration = Duration::from_millis(120);
 
+/// Wakes the X11 loop when meeting annotations change. Because `x11rb` in this
+/// build omits the `shape` extension (`Cargo.toml`), X11 never maps a
+/// full-screen non-click-through window that could steal pointer events; the
+/// queue still prunes expired items cleanly on each tick.
+static ANNOTATE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn notify_annotations() {
+    ANNOTATE_DIRTY.store(true, Ordering::Release);
+}
+
 #[derive(Default)]
 struct Shared {
     prompt: Option<PromptView>,
@@ -455,6 +465,10 @@ fn run<C: Connection + Send + 'static>(
                 }
                 conn.flush()?;
             }
+        }
+
+        if ANNOTATE_DIRTY.swap(false, Ordering::AcqRel) {
+            let _ = super::has_annotations(Instant::now());
         }
 
         std::thread::sleep(TICK);

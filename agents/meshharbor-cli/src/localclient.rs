@@ -597,6 +597,7 @@ pub async fn devices(args: DevicesArgs) -> Result<()> {
         q: args.q.clone(),
         sort: args.sort.clone(),
         dir: args.desc.then(|| "desc".to_string()),
+        ..Default::default()
     };
     let org = resolve_default_org(&mut client, args.org.as_deref()).await;
     let page = client
@@ -3752,6 +3753,43 @@ fn route_state_word(s: &RouteState) -> String {
         // A newer daemon's state word — shown, never an error.
         RouteState::Unknown => "unknown (a newer daemon — update this CLI)".into(),
     }
+}
+
+/// Raw `NodeStatus` helper used by `mh exit status`.
+pub(crate) async fn node_status_raw() -> Result<NodeStatus> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client.status().await.map_err(daemon_err)
+}
+
+/// Raw `LocalVpnStatus` helper for `mh vpn status` / `mh exit status`.
+pub(crate) async fn vpn_status_raw() -> Result<tunnel_core::localapi::LocalVpnStatus> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client.vpn_status().await.map_err(daemon_err)
+}
+
+/// Apply Smart VPN gateway changes over LocalAPI (`mh vpn on|off|mode|transport`).
+pub(crate) async fn vpn_apply_raw(
+    req: tunnel_core::localapi::LocalVpnApplyReq,
+) -> Result<tunnel_core::localapi::LocalVpnStatus> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client.vpn_apply(req).await.map_err(daemon_err)
+}
+
+/// Select a policy group member over LocalAPI (`mh vpn select`).
+pub(crate) async fn vpn_select_group_raw(
+    group: String,
+    member: String,
+) -> Result<tunnel_core::localapi::LocalVpnStatus> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client.vpn_select_group(group, member).await.map_err(daemon_err)
+}
+
+/// Probe policy group latencies over LocalAPI (`mh vpn probe`).
+pub(crate) async fn vpn_probe_raw(
+    group: String,
+) -> Result<Vec<tunnel_core::localapi::LocalVpnProbeItem>> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client.vpn_probe(group).await.map_err(daemon_err)
 }
 
 #[cfg(test)]

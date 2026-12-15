@@ -499,23 +499,48 @@
   const isDocHidden = () =>
     typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')
 
+  let panelPollTimer = null
+  let panelCountdownTimer = null
+  function stopPanelTimers() {
+    if (panelPollTimer !== null) {
+      clearInterval(panelPollTimer)
+      panelPollTimer = null
+    }
+    if (panelCountdownTimer !== null) {
+      clearInterval(panelCountdownTimer)
+      panelCountdownTimer = null
+    }
+  }
+  function startPanelTimers() {
+    if (isDocHidden()) return
+    if (panelPollTimer === null) {
+      panelPollTimer = setInterval(() => {
+        if (!isDocHidden()) void poll()
+      }, 750)
+    }
+    if (panelCountdownTimer === null) {
+      panelCountdownTimer = setInterval(() => {
+        if (!isDocHidden()) paintCountdown()
+      }, 1000)
+    }
+  }
+
   clearPrompt()
   void initAppearance()
   void initAuth()
-  setInterval(() => {
-    if (!isDocHidden()) void poll()
-  }, 750)
-  setInterval(() => {
-    if (!isDocHidden()) paintCountdown()
-  }, 1000)
   document.addEventListener('visibilitychange', () => {
     if (isDocHidden()) {
+      stopPanelTimers()
       pollSeq += 1
       clearPrompt()
     } else {
+      startPanelTimers()
       void poll()
       paintCountdown()
     }
   })
-  if (!isDocHidden()) poll()
+  if (!isDocHidden()) {
+    startPanelTimers()
+    poll()
+  }
 })()

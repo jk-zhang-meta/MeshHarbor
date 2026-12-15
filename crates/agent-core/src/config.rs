@@ -2122,6 +2122,48 @@ pub struct AgentConfig {
     /// secondary enrollments do not survive an auto-rollback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orgs: Vec<OrgEntry>,
+
+    // ─── Unified Smart Mesh VPN & Desktop/Router Gateway ─────────────────
+    /// Opt-in Smart Mesh VPN local/gateway runtime. Default `false` so headless
+    /// servers never alter routing or proxies unless explicitly configured.
+    #[serde(default)]
+    pub vpn_enabled: bool,
+    /// Smart Mesh VPN gateway mode: `"off"` | `"proxy"` | `"tun"` | `"router_mix"`.
+    #[serde(default = "default_vpn_gateway_mode")]
+    pub vpn_gateway_mode: String,
+    /// Smart Mesh VPN rule engine mode: `"rule"` | `"global"` | `"direct"`.
+    #[serde(default = "default_vpn_route_mode")]
+    pub vpn_route_mode: String,
+    /// Local Mixed HTTP CONNECT + SOCKS5 listen port (default `7890`).
+    #[serde(default = "default_vpn_listen_port")]
+    pub vpn_listen_port: u16,
+    /// Bind the local Mixed proxy on `0.0.0.0` (LAN) instead of `127.0.0.1` (default `false`).
+    #[serde(default)]
+    pub vpn_allow_lan: bool,
+    /// Set OS desktop system proxy while VPN proxy mode is running (default `false`).
+    #[serde(default)]
+    pub vpn_system_proxy: bool,
+    /// Local Fake-IP Split-DNS listen port (default `1053`, OpenWrt `dnsmasq` coexistence).
+    #[serde(default = "default_vpn_dns_port")]
+    pub vpn_dns_port: u16,
+    /// Native zero-subscription service template preset: `"full"` | `"essential"` | `"minimal"`.
+    #[serde(default = "default_vpn_template_preset")]
+    pub vpn_template_preset: String,
+    /// Bypass mainland China domains/IPs direct when in `rule` mode (default `true`).
+    #[serde(default = "default_true")]
+    pub vpn_cn_bypass: bool,
+    /// Reject ad/tracker domains via built-in AdBlock rules (default `true`).
+    #[serde(default = "default_true")]
+    pub vpn_adblock: bool,
+    /// Router LAN failure posture: `"availability_first"` | `"strict_vpn"`.
+    #[serde(default = "default_vpn_lan_fail_policy")]
+    pub vpn_lan_fail_policy: String,
+    /// Manual per-policy-group selections (`group_name -> target`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vpn_group_selections: BTreeMap<String, String>,
+    /// User custom routing rules evaluated ahead of built-in template rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vpn_custom_rules: Vec<String>,
 }
 
 /// Multi-org P1 — one SECONDARY enrollment (see [`AgentConfig::orgs`]).
@@ -2668,6 +2710,30 @@ pub const DEFAULT_SSH_PORT: u16 = 2222;
 /// serde default for `advertise_local_subnets` — auto-detect is ON by default.
 fn default_true() -> bool {
     true
+}
+
+pub(crate) fn default_vpn_gateway_mode() -> String {
+    "off".to_string()
+}
+
+pub(crate) fn default_vpn_route_mode() -> String {
+    "rule".to_string()
+}
+
+pub(crate) fn default_vpn_listen_port() -> u16 {
+    7890
+}
+
+pub(crate) fn default_vpn_dns_port() -> u16 {
+    1053
+}
+
+pub(crate) fn default_vpn_template_preset() -> String {
+    "full".to_string()
+}
+
+pub(crate) fn default_vpn_lan_fail_policy() -> String {
+    "availability_first".to_string()
 }
 
 /// Current schema version. Bumped whenever [`migrate`] gains a new
@@ -3361,6 +3427,19 @@ pub fn test_fixture() -> AgentConfig {
         advertise_local_subnets: true,
         tunnel_routes: Vec::new(),
         orgs: Vec::new(),
+        vpn_enabled: false,
+        vpn_gateway_mode: default_vpn_gateway_mode(),
+        vpn_route_mode: default_vpn_route_mode(),
+        vpn_listen_port: default_vpn_listen_port(),
+        vpn_allow_lan: false,
+        vpn_system_proxy: false,
+        vpn_dns_port: default_vpn_dns_port(),
+        vpn_template_preset: default_vpn_template_preset(),
+        vpn_cn_bypass: true,
+        vpn_adblock: true,
+        vpn_lan_fail_policy: default_vpn_lan_fail_policy(),
+        vpn_group_selections: BTreeMap::new(),
+        vpn_custom_rules: Vec::new(),
     }
 }
 

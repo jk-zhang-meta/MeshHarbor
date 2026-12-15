@@ -151,6 +151,7 @@
   let lastGood = null; // the last view that rendered
   let inFlight = 0; // refreshes outstanding — a count, not a flag (FR-84 D1)
   let lastRefreshAt = 0;
+  let pollTimer = null;
   let busy = false; // a start / stop / folder change in flight
   let busyOpSeq = 0;
   let remoteOpSeq = 0;
@@ -166,7 +167,15 @@
     return !!s && !s.hidden;
   }
 
+  function stopPollTimer() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
   function resetRecordingsState() {
+    stopPollTimer();
     busyOpSeq += 1;
     remoteOpSeq += 1;
     refreshOpSeq += 1;
@@ -558,10 +567,30 @@
 
   /* ── refresh ────────────────────────────────────────────────────── */
 
+  function scheduleNextPoll() {
+    stopPollTimer();
+    if (!isSignedInNow() || !visible()) return;
+    // Fast 1 s cadence while actively recording; gentle 15 s cadence when
+    // viewing Recordings idle (actions/view-entry/visibility still refresh immediately).
+    const period = isActive(lastGood) ? 1000 : 15000;
+    const elapsed = Math.max(0, Date.now() - lastRefreshAt);
+    const delay = Math.max(250, period - elapsed);
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (!isSignedInNow() || !visible()) return;
+      if (inFlight > 0) {
+        scheduleNextPoll();
+        return;
+      }
+      void refresh();
+    }, delay);
+  }
+
   async function refresh(opts) {
     if (!isSignedInNow()) return;
     const force = !!(opts && opts.force);
     if (!force && (!visible() || inFlight > 0)) return;
+    stopPollTimer();
     const epoch = epochNow();
     const myRefresh = refreshOpSeq;
     inFlight += 1;
@@ -576,14 +605,9 @@
     } finally {
       if (epoch === epochNow() && myRefresh === refreshOpSeq) {
         inFlight = Math.max(0, inFlight - 1);
+        scheduleNextPoll();
       }
     }
-  }
-
-  function tick() {
-    if (!isSignedInNow() || !visible() || inFlight > 0) return;
-    const period = isActive(lastGood) ? 1000 : 5000;
-    if (Date.now() - lastRefreshAt >= period) void refresh();
   }
 
   /* ── actions ────────────────────────────────────────────────────── */
@@ -750,14 +774,22 @@
       });
     }
     document.addEventListener('meshharbor:view', (ev) => {
-      if (ev.detail === 'recordings' && isSignedInNow() && visible()) void refresh({ force: true });
+      if (ev.detail === 'recordings' && isSignedInNow() && visible()) {
+        void refresh({ force: true });
+      } else {
+        stopPollTimer();
+      }
     });
     document.addEventListener('visibilitychange', () => {
-      if (visible() && isSignedInNow()) tick();
+      if (visible() && isSignedInNow()) {
+        void refresh({ force: true });
+      } else {
+        stopPollTimer();
+      }
     });
     // An export lands in the folder: the list shows it on the way back.
     document.addEventListener('meshharbor:editor-closed', () => {
-      if (isSignedInNow()) void refresh({ force: true });
+      if (isSignedInNow() && visible()) void refresh({ force: true });
     });
     document.addEventListener('meshharbor:lang', () => {
       if (isSignedInNow() && lastGood) render(lastGood);
@@ -766,8 +798,8 @@
       resetRecordingsState();
     } else {
       askEngine();
+      if (visible()) void refresh({ force: true });
     }
-    setInterval(tick, 1000);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

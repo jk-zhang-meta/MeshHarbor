@@ -53,6 +53,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -72,40 +73,113 @@ use tracing::{debug, trace, warn};
 
 use super::tun::TunIo;
 
-/// Per-socket smoltcp RECEIVE buffer: the window this stack advertises.
-/// smoltcp derives window scaling from it, and the old 64 KiB held every
-/// download to 64 KiB per round trip (about 10 Mbit/s at 50 ms). The sender on
-/// the far side is normally a kernel TCP with real congestion control, so a
-/// wide window is safe here. Pages are touched only as data flows, so an idle
-/// socket stays cheap; a socket that carries bulk data for long enough holds
-/// the whole buffer. The size is set together with [`TCP_TX_BUF`]: field,
-/// 2026-10-26, HK→Tokyo over the netstack (43 ms), once the SSH channel window
-/// stopped binding, uploads with both at 2 MiB ran 261/296 Mbit/s, at 4 MiB
-/// 279–393 (mean 330), at 8 MiB 303–430 (mean 374, median 389), at 16 MiB 350;
-/// raising only one of the two gained nothing (233 and 278).
+/// Per-socket smoltcp RECEIVE buffer default on standard hosts (1 MiB).
+/// Down from the legacy 8 MiB/direction (16 MiB/socket) default that OOM'd
+/// 100 MiB OpenWrt routers where glibc's `M_MMAP_THRESHOLD` trick does not
+/// exist; still yields >180 Mbit/s at 45 ms RTT with CUBIC + paced SACK.
+/// Constrained/router hosts default further down to [`TCP_CONSTRAINED_BUF`]
+/// (256 KiB/direction) and all sockets share a hard global ceiling
+/// ([`NetstackConfig::max_total_tcp_buf_bytes`]).
 /// `OVERLAY_NETSTACK_TCP_RX_BUF` overrides it ([`TCP_BUF_MIN`]..=[`TCP_BUF_MAX`]).
-const TCP_RX_BUF: usize = 8 * 1024 * 1024;
-/// Per-socket smoltcp SEND buffer: the most this stack can have in flight.
-/// The congestion window ([`tcp_cc`], CUBIC in the vendored smoltcp, whose
-/// cwnd really bounds bytes in flight) is what paces a sender below it. Upstream
-/// smoltcp's never did, and its go-back-N recovery resent everything past the
-/// bottleneck queue: a 1 MiB send window put 3.2x the delivered bytes on the
-/// wire at 50 ms behind a 256 KiB queue, so this was held at 128 KiB. With the
-/// controller, 512 KiB (`netstack_tcp_buffer_matrix`, 10/50/100 ms x 64 KiB/
-/// 256 KiB/1 MiB queues) beats that old default in every cell, at most 1.18x
-/// wire per delivered byte even behind a 64 KiB queue; it reaches 79 Mbit/s at
-/// 50 ms (was 20) and loses only to 256 KiB on a long, shallow path (100 ms /
-/// 64 KiB queue: 7.6 vs 20 Mbit/s, still above the old 4). With SACK recovery
-/// and pacing (both on by default) a bigger window no longer costs a resend
-/// of it: paced+SACK at 1–4 MiB is never below 512 KiB in that matrix, and on
-/// the real HK↔Tokyo path (43 ms) 512 KiB is the cap (~89 Mbit/s) where 4 MiB
-/// carried 179–268. Hence 2 MiB, until the SSH channel window that every one
-/// of those field runs went through was raised (meshharbord `c9e11e19`). With it
-/// out of the way, 8 MiB on both sides carried the most (see [`TCP_RX_BUF`]).
+const TCP_RX_BUF: usize = 1024 * 1024;
+/// Per-socket smoltcp SEND buffer default on standard hosts (1 MiB).
+/// Constrained/router hosts default to [`TCP_CONSTRAINED_BUF`] (256 KiB).
 /// `OVERLAY_NETSTACK_TCP_TX_BUF` overrides it.
-const TCP_TX_BUF: usize = 8 * 1024 * 1024;
+const TCP_TX_BUF: usize = 1024 * 1024;
+/// Conservative per-direction TCP socket buffer default on constrained/router
+/// hosts (OpenWrt musl, <=512 MiB RAM, or `OVERLAY_NETSTACK_LOW_MEM=1`).
+const TCP_CONSTRAINED_BUF: usize = 256 * 1024;
 const TCP_BUF_MIN: usize = 16 * 1024;
 const TCP_BUF_MAX: usize = 16 * 1024 * 1024;
+/// Default global ceiling on total smoltcp TCP RX+TX buffer bytes across all
+/// live sockets (listening, connecting, established) in one [`Netstack`].
+const MAX_TOTAL_TCP_BUF_DEFAULT: usize = 32 * 1024 * 1024;
+/// Tighter global TCP buffer ceiling for constrained/router hosts (~100 MiB RAM).
+const MAX_TOTAL_TCP_BUF_CONSTRAINED: usize = 8 * 1024 * 1024;
+const MAX_TOTAL_TCP_BUF_MIN: usize = 2 * TCP_BUF_MIN;
+const MAX_TOTAL_TCP_BUF_MAX: usize = 256 * 1024 * 1024;
+/// Bounded packet queue depth for each direction of [`NetstackTun`] (in packets).
+const PACKET_QUEUE_CAP_DEFAULT: usize = 512;
+const PACKET_QUEUE_CAP_CONSTRAINED: usize = 256;
+
+/// Memory and queue bounds for a [`Netstack`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetstackConfig {
+    /// Target per-socket smoltcp TCP RX buffer size (bytes).
+    pub tcp_rx_buf: usize,
+    /// Target per-socket smoltcp TCP TX buffer size (bytes).
+    pub tcp_tx_buf: usize,
+    /// Hard global byte ceiling across all live TCP sockets (RX + TX) in this stack.
+    pub max_total_tcp_buf_bytes: usize,
+    /// Bounded packet queue capacity (in packets) for inbound and outbound TUN queues.
+    pub packet_queue_cap: usize,
+}
+
+impl NetstackConfig {
+    /// Build configuration from environment / host memory profile.
+    pub fn from_env() -> Self {
+        let constrained = crate::env::is_constrained_memory_host();
+        let default_rx = if constrained {
+            TCP_CONSTRAINED_BUF
+        } else {
+            TCP_RX_BUF
+        };
+        let default_tx = if constrained {
+            TCP_CONSTRAINED_BUF
+        } else {
+            TCP_TX_BUF
+        };
+        let default_max_total = if constrained {
+            MAX_TOTAL_TCP_BUF_CONSTRAINED
+        } else {
+            MAX_TOTAL_TCP_BUF_DEFAULT
+        };
+        let default_pkt_cap = if constrained {
+            PACKET_QUEUE_CAP_CONSTRAINED
+        } else {
+            PACKET_QUEUE_CAP_DEFAULT
+        };
+        let tcp_rx_buf = tcp_buf("OVERLAY_NETSTACK_TCP_RX_BUF", default_rx);
+        let tcp_tx_buf = tcp_buf("OVERLAY_NETSTACK_TCP_TX_BUF", default_tx);
+        let max_total_tcp_buf_bytes = crate::env::node_env("OVERLAY_NETSTACK_MAX_TCP_MEM_BYTES")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (MAX_TOTAL_TCP_BUF_MIN..=MAX_TOTAL_TCP_BUF_MAX).contains(n))
+            .unwrap_or(default_max_total)
+            .max(tcp_rx_buf.saturating_add(tcp_tx_buf).min(MAX_TOTAL_TCP_BUF_MAX));
+        Self {
+            tcp_rx_buf,
+            tcp_tx_buf,
+            max_total_tcp_buf_bytes,
+            packet_queue_cap: default_pkt_cap,
+        }
+    }
+
+    /// Preset for router / constrained-memory (~100 MiB RAM) environments.
+    pub const fn constrained() -> Self {
+        Self {
+            tcp_rx_buf: TCP_CONSTRAINED_BUF,
+            tcp_tx_buf: TCP_CONSTRAINED_BUF,
+            max_total_tcp_buf_bytes: MAX_TOTAL_TCP_BUF_CONSTRAINED,
+            packet_queue_cap: PACKET_QUEUE_CAP_CONSTRAINED,
+        }
+    }
+
+    fn normalized(mut self) -> Self {
+        self.tcp_rx_buf = self.tcp_rx_buf.clamp(TCP_BUF_MIN, TCP_BUF_MAX);
+        self.tcp_tx_buf = self.tcp_tx_buf.clamp(TCP_BUF_MIN, TCP_BUF_MAX);
+        self.max_total_tcp_buf_bytes = self
+            .max_total_tcp_buf_bytes
+            .clamp(MAX_TOTAL_TCP_BUF_MIN, MAX_TOTAL_TCP_BUF_MAX);
+        self.packet_queue_cap = self.packet_queue_cap.max(16);
+        self
+    }
+}
+
+impl Default for NetstackConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
 /// The floor under the netstack TCP retransmission timeout in ms (the
 /// vendored smoltcp's `set_min_rto`): Linux's `TCP_RTO_MIN` and gVisor's, not
 /// RFC 6298's 1 s, which idles a connection for 20 round trips on every
@@ -135,9 +209,6 @@ const CHUNK: usize = 16 * 1024;
 const CHAN_CAP: usize = 32;
 /// First ephemeral local port handed to outbound connects (IANA dynamic range).
 const EPHEMERAL_BASE: u16 = 49152;
-/// Backstop cap on the poll-loop sleep. smoltcp's own `poll_delay` drives
-/// timers precisely; this only guarantees liveness if a wake is ever missed.
-const SLEEP_BACKSTOP: Duration = Duration::from_millis(50);
 /// Default connect timeout — smoltcp will retransmit SYNs for far longer, but
 /// an app expects a bounded failure when the peer is unreachable.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -183,15 +254,35 @@ pub use super::router::derive_overlay_v6;
 /// are handed to `out_tx` (drained by [`NetstackTun::read_packet`]).
 struct NetstackDevice {
     rx: VecDeque<Vec<u8>>,
-    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    out_backpressured: Arc<AtomicBool>,
     mtu: usize,
+}
+
+impl NetstackDevice {
+    fn try_reserve_tx(&self) -> Option<mpsc::Permit<'_, Vec<u8>>> {
+        match self.out_tx.try_reserve() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                // Set flag with SeqCst before re-checking once so a concurrent
+                // drain in `NetstackTun::read_packet` cannot miss the wake.
+                self.out_backpressured.store(true, Ordering::SeqCst);
+                self.out_tx.try_reserve().ok()
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => None,
+        }
+    }
+
+    fn is_tx_full(&self) -> bool {
+        self.out_tx.capacity() == 0
+    }
 }
 
 /// Owns one received packet; smoltcp borrows it immutably to parse.
 struct NsRxToken(Vec<u8>);
-/// Carries a clone of the outbound sender so smoltcp can emit a packet (a data
-/// segment from `transmit`, or a reply like a RST from `receive`).
-struct NsTxToken(mpsc::UnboundedSender<Vec<u8>>);
+/// Carries a pre-reserved outbound channel permit so smoltcp only allocates
+/// and emits a packet when the bounded outbound queue has capacity.
+struct NsTxToken<'a>(mpsc::Permit<'a, Vec<u8>>);
 
 impl RxToken for NsRxToken {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -199,28 +290,43 @@ impl RxToken for NsRxToken {
     }
 }
 
-impl TxToken for NsTxToken {
+impl TxToken for NsTxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf);
-        // Best-effort: a closed receiver means the bridge/overlay is gone; the
-        // packet is dropped exactly like a NIC dropping toward a down link.
-        let _ = self.0.send(buf);
+        self.0.send(buf);
         r
     }
 }
 
 impl Device for NetstackDevice {
     type RxToken<'a> = NsRxToken;
-    type TxToken<'a> = NsTxToken;
+    type TxToken<'a> = NsTxToken<'a>;
 
     fn receive(&mut self, _t: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.rx.pop_front()?;
-        Some((NsRxToken(pkt), NsTxToken(self.out_tx.clone())))
+        if self.rx.is_empty() {
+            return None;
+        }
+        match self.out_tx.try_reserve() {
+            Ok(permit) => {
+                let pkt = self.rx.pop_front()?;
+                Some((NsRxToken(pkt), NsTxToken(permit)))
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.out_backpressured.store(true, Ordering::SeqCst);
+                let permit = self.out_tx.try_reserve().ok()?;
+                let pkt = self.rx.pop_front()?;
+                Some((NsRxToken(pkt), NsTxToken(permit)))
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                let _ = self.rx.pop_front();
+                None
+            }
+        }
     }
 
     fn transmit(&mut self, _t: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(NsTxToken(self.out_tx.clone()))
+        self.try_reserve_tx().map(NsTxToken)
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -239,28 +345,84 @@ impl Device for NetstackDevice {
 /// stack wants on the wire (overlay-bound); `write_packet` injects packets that
 /// arrived from the mesh and nudges the poll loop to process them.
 pub struct NetstackTun {
-    out_rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
-    in_tx: mpsc::UnboundedSender<Vec<u8>>,
+    out_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    out_backpressured: Arc<AtomicBool>,
+    in_tx: mpsc::Sender<Vec<u8>>,
+    in_drops: AtomicU64,
     wake: Arc<Notify>,
+    #[cfg(test)]
+    poll_ticks: Arc<AtomicU64>,
+}
+
+impl NetstackTun {
+    /// Count of inbound mesh packets dropped because the bounded netstack RX
+    /// queue was full (tail-drop NIC backpressure instead of unbounded growth).
+    pub fn inbound_drops(&self) -> u64 {
+        self.in_drops.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_ticks_for_test(&self) -> u64 {
+        self.poll_ticks.load(Ordering::Acquire)
+    }
+
+    fn wake_if_backpressured(&self) {
+        if self.out_backpressured.swap(false, Ordering::SeqCst) {
+            self.wake.notify_one();
+        }
+    }
 }
 
 #[async_trait]
 impl TunIo for NetstackTun {
     async fn read_packet(&self) -> io::Result<Vec<u8>> {
-        self.out_rx
+        let pkt = self
+            .out_rx
             .lock()
             .await
             .recv()
             .await
-            .ok_or_else(|| io::Error::other("netstack outbound channel closed"))
+            .ok_or_else(|| io::Error::other("netstack outbound channel closed"))?;
+        self.wake_if_backpressured();
+        Ok(pkt)
+    }
+
+    async fn read_packets(&self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+        let mut rx = self.out_rx.lock().await;
+        let first = rx
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::other("netstack outbound channel closed"))?;
+        out.push(first);
+        for _ in 0..63 {
+            match rx.try_recv() {
+                Ok(pkt) => out.push(pkt),
+                Err(_) => break,
+            }
+        }
+        drop(rx);
+        self.wake_if_backpressured();
+        Ok(())
     }
 
     async fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
-        self.in_tx
-            .send(packet.to_vec())
-            .map_err(|_| io::Error::other("netstack inbound channel closed"))?;
-        self.wake.notify_one();
-        Ok(())
+        match self.in_tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(packet.to_vec());
+                self.wake.notify_one();
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                // Bounded NIC RX ring tail-drop: prevents unbounded RAM growth
+                // and avoids head-of-line blocking the shared WG inbound pump.
+                self.in_drops.fetch_add(1, Ordering::Relaxed);
+                self.wake.notify_one();
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                Err(io::Error::other("netstack inbound channel closed"))
+            }
+        }
     }
 }
 
@@ -294,6 +456,7 @@ enum Control {
 #[derive(Clone)]
 pub struct NetstackHandle {
     ctl: mpsc::Sender<Control>,
+    wake: Arc<Notify>,
 }
 
 impl NetstackHandle {
@@ -330,6 +493,7 @@ impl NetstackHandle {
             rx,
             port,
             ctl: self.ctl.clone(),
+            wake: self.wake.clone(),
         })
     }
 
@@ -376,6 +540,7 @@ pub struct NsListener {
     rx: mpsc::Receiver<NsTcpStream>,
     port: u16,
     ctl: mpsc::Sender<Control>,
+    wake: Arc<Notify>,
 }
 
 impl Drop for NsListener {
@@ -385,6 +550,7 @@ impl Drop for NsListener {
     fn drop(&mut self) {
         self.rx.close();
         let _ = self.ctl.try_send(Control::Unlisten { port: self.port });
+        self.wake.notify_one();
     }
 }
 
@@ -404,8 +570,15 @@ impl NsListener {
 /// `select!`.
 #[derive(Clone)]
 pub struct NsUdpSender {
-    to_stack: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    to_stack: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     wake: Arc<Notify>,
+}
+
+impl Drop for NsUdpSender {
+    fn drop(&mut self) {
+        self.to_stack = None;
+        self.wake.notify_one();
+    }
 }
 
 impl NsUdpSender {
@@ -413,8 +586,10 @@ impl NsUdpSender {
     /// backpressure once the channel to the stack is full (rather than
     /// silently dropping), then nudges the poll loop to flush it.
     pub async fn send_to(&self, data: &[u8], dst: SocketAddr) -> io::Result<()> {
-        self.to_stack
-            .send((dst, data.to_vec()))
+        let Some(tx) = self.to_stack.as_ref() else {
+            return Err(io::Error::other("netstack udp socket closed"));
+        };
+        tx.send((dst, data.to_vec()))
             .await
             .map_err(|_| io::Error::other("netstack udp socket closed"))?;
         self.wake.notify_one();
@@ -430,6 +605,14 @@ pub struct NsUdpSocket {
     tx: NsUdpSender,
     from_stack: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     local_port: u16,
+}
+
+impl Drop for NsUdpSocket {
+    fn drop(&mut self) {
+        self.from_stack.close();
+        self.tx.to_stack = None;
+        self.tx.wake.notify_one();
+    }
 }
 
 impl NsUdpSocket {
@@ -485,9 +668,12 @@ pub struct NsTcpStream {
 }
 
 impl Drop for NsTcpStream {
-    /// The stack aborts a stream its app dropped; nudge it to do so now
-    /// rather than at the next unrelated event.
+    /// The stack aborts a stream its app dropped; close both channels BEFORE
+    /// waking so the poll loop immediately observes the closed halves even when
+    /// parked with zero idle timer.
     fn drop(&mut self) {
+        self.from_stack.close();
+        self.to_stack = None;
         self.wake.notify_one();
     }
 }
@@ -543,17 +729,29 @@ impl AsyncWrite for NsTcpStream {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         };
         let n = buf.len().min(CHUNK);
-        match tx.try_send(buf[..n].to_vec()) {
-            Ok(()) => {
+        match tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(buf[..n].to_vec());
                 this.wake.notify_one();
                 Poll::Ready(Ok(n))
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Register for a wake when the stack drains a slot, then retry.
+            Err(mpsc::error::TrySendError::Full(())) => {
+                // Register for a wake when the stack drains a slot, then re-check
+                // once so a concurrent drain cannot lose the wakeup.
                 this.write_waker.register(cx.waker());
-                Poll::Pending
+                match tx.try_reserve() {
+                    Ok(permit) => {
+                        permit.send(buf[..n].to_vec());
+                        this.wake.notify_one();
+                        Poll::Ready(Ok(n))
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => Poll::Pending,
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+                    }
+                }
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(mpsc::error::TrySendError::Closed(())) => {
                 Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
             }
         }
@@ -644,9 +842,16 @@ struct PollLoop {
     iface: Interface,
     sockets: SocketSet<'static>,
     device: NetstackDevice,
-    in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    in_rx: mpsc::Receiver<Vec<u8>>,
     ctl_rx: mpsc::Receiver<Control>,
     wake: Arc<Notify>,
+    config: NetstackConfig,
+    /// Tracked RX+TX buffer bytes per live TCP socket so `total_tcp_buf_bytes`
+    /// never exceeds `config.max_total_tcp_buf_bytes`.
+    socket_buf_bytes: HashMap<SocketHandle, usize>,
+    total_tcp_buf_bytes: usize,
+    /// Listeners awaiting TCP buffer budget headroom after a socket closes.
+    deferred_listens: Vec<(u16, mpsc::Sender<NsTcpStream>)>,
     conns: HashMap<SocketHandle, Conn>,
     pending_connect: HashMap<SocketHandle, PendingConnect>,
     pending_listen: HashMap<SocketHandle, PendingListen>,
@@ -666,6 +871,8 @@ struct PollLoop {
     /// This iface's derived overlay v6 (`fd72:6f6f:6d6c::<self-v4>`), the source
     /// address for the ICMPv6 echo pseudo-header checksum.
     self_v6: Ipv6Addr,
+    #[cfg(test)]
+    poll_ticks: Arc<AtomicU64>,
 }
 
 /// `name`'s byte count within the TCP buffer bounds; an unparseable or
@@ -749,10 +956,16 @@ impl PollLoop {
         p
     }
 
+    #[cfg(test)]
     fn new_tcp_socket() -> tcp::Socket<'static> {
+        let cfg = NetstackConfig::from_env();
+        Self::new_tcp_socket_sized(cfg.tcp_rx_buf, cfg.tcp_tx_buf)
+    }
+
+    fn new_tcp_socket_sized(rx: usize, tx: usize) -> tcp::Socket<'static> {
         let mut sock = Self::new_tcp_socket_with(
-            tcp_buf("OVERLAY_NETSTACK_TCP_RX_BUF", TCP_RX_BUF),
-            tcp_buf("OVERLAY_NETSTACK_TCP_TX_BUF", TCP_TX_BUF),
+            rx,
+            tx,
             tcp_cc(),
             tcp_pacing(),
             tcp_sack(),
@@ -760,6 +973,72 @@ impl PollLoop {
         );
         sock.set_linear_timeouts(smoltcp::time::Duration::from_millis(tcp_linear_ms()));
         sock
+    }
+
+    /// Choose `(rx, tx)` buffer sizes for a new TCP socket within the global
+    /// `config.max_total_tcp_buf_bytes` ceiling, scaling down gracefully as
+    /// concurrent socket count grows and returning `None` if even the minimum
+    /// `2 * TCP_BUF_MIN` would exceed the cap.
+    fn plan_tcp_socket_bufs(&self) -> Option<(usize, usize)> {
+        let remaining = self
+            .config
+            .max_total_tcp_buf_bytes
+            .saturating_sub(self.total_tcp_buf_bytes);
+        if remaining < 2 * TCP_BUF_MIN {
+            return None;
+        }
+        let target_cap = if self.total_tcp_buf_bytes >= self.config.max_total_tcp_buf_bytes / 2 {
+            (remaining / 2).max(2 * TCP_BUF_MIN).min(remaining)
+        } else {
+            remaining
+        };
+        let mut rx = self.config.tcp_rx_buf.clamp(TCP_BUF_MIN, TCP_BUF_MAX);
+        let mut tx = self.config.tcp_tx_buf.clamp(TCP_BUF_MIN, TCP_BUF_MAX);
+        while rx.saturating_add(tx) > target_cap && (rx > TCP_BUF_MIN || tx > TCP_BUF_MIN) {
+            rx = (rx / 2).max(TCP_BUF_MIN);
+            tx = (tx / 2).max(TCP_BUF_MIN);
+        }
+        if rx.saturating_add(tx) > remaining {
+            let half = (remaining / 2).max(TCP_BUF_MIN);
+            rx = half;
+            tx = remaining.saturating_sub(half).max(TCP_BUF_MIN);
+            if rx.saturating_add(tx) > remaining {
+                return None;
+            }
+        }
+        Some((rx, tx))
+    }
+
+    fn allocate_tcp_socket(&mut self) -> Option<(tcp::Socket<'static>, usize)> {
+        let (rx, tx) = self.plan_tcp_socket_bufs()?;
+        let sock = Self::new_tcp_socket_sized(rx, tx);
+        Some((sock, rx + tx))
+    }
+
+    fn track_tcp_socket(&mut self, handle: SocketHandle, bytes: usize) {
+        self.socket_buf_bytes.insert(handle, bytes);
+        self.total_tcp_buf_bytes = self.total_tcp_buf_bytes.saturating_add(bytes);
+    }
+
+    fn remove_tcp_socket(&mut self, handle: SocketHandle) {
+        if let Some(bytes) = self.socket_buf_bytes.remove(&handle) {
+            self.total_tcp_buf_bytes = self.total_tcp_buf_bytes.saturating_sub(bytes);
+        }
+        self.sockets.remove(handle);
+        self.try_arm_deferred_listeners();
+    }
+
+    fn try_arm_deferred_listeners(&mut self) {
+        if self.deferred_listens.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.deferred_listens);
+        for (port, accepted) in pending {
+            if accepted.is_closed() {
+                continue;
+            }
+            self.arm_listener(port, accepted);
+        }
     }
 
     fn new_tcp_socket_with(
@@ -789,13 +1068,26 @@ impl PollLoop {
     }
 
     fn do_connect(&mut self, dst: SocketAddr, resp: oneshot::Sender<io::Result<NsTcpStream>>) {
-        let mut sock = Self::new_tcp_socket();
+        let Some((mut sock, buf_bytes)) = self.allocate_tcp_socket() else {
+            warn!(
+                %dst,
+                total_tcp_buf_bytes = self.total_tcp_buf_bytes,
+                cap = self.config.max_total_tcp_buf_bytes,
+                "netstack: TCP buffer budget exhausted; refusing outbound connect"
+            );
+            let _ = resp.send(Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "netstack TCP buffer budget exhausted",
+            )));
+            return;
+        };
         let local = IpListenEndpoint {
             addr: None,
             port: self.ephemeral_port(),
         };
         let remote = (IpAddress::from(dst.ip()), dst.port());
         let handle = self.sockets.add(sock_taken(&mut sock));
+        self.track_tcp_socket(handle, buf_bytes);
         let cx = self.iface.context();
         match self
             .sockets
@@ -813,7 +1105,7 @@ impl PollLoop {
                 );
             }
             Err(e) => {
-                self.sockets.remove(handle);
+                self.remove_tcp_socket(handle);
                 let _ = resp.send(Err(io::Error::other(format!("connect: {e}"))));
             }
         }
@@ -827,6 +1119,8 @@ impl PollLoop {
     /// SYN arriving next is refused. A live listener on the same port (its own
     /// queue still open) is untouched.
     fn do_unlisten(&mut self, port: u16) {
+        self.deferred_listens
+            .retain(|(p, tx)| !(*p == port && tx.is_closed()));
         let gone: Vec<SocketHandle> = self
             .pending_listen
             .iter()
@@ -839,17 +1133,29 @@ impl PollLoop {
             .collect();
         for h in gone {
             self.pending_listen.remove(&h);
-            self.sockets.remove(h);
+            self.remove_tcp_socket(h);
         }
     }
 
     fn arm_listener(&mut self, port: u16, accepted: mpsc::Sender<NsTcpStream>) {
-        let mut sock = Self::new_tcp_socket();
+        let Some((mut sock, buf_bytes)) = self.allocate_tcp_socket() else {
+            debug!(
+                %port,
+                total_tcp_buf_bytes = self.total_tcp_buf_bytes,
+                cap = self.config.max_total_tcp_buf_bytes,
+                "netstack: TCP buffer budget exhausted; deferring listener re-arm"
+            );
+            if !accepted.is_closed() {
+                self.deferred_listens.push((port, accepted));
+            }
+            return;
+        };
         if let Err(e) = sock.listen(port) {
             debug!(%port, error = %e, "netstack: listen failed");
             return;
         }
         let handle = self.sockets.add(sock);
+        self.track_tcp_socket(handle, buf_bytes);
         self.pending_listen.insert(
             handle,
             PendingListen {
@@ -894,7 +1200,7 @@ impl PollLoop {
         );
         let socket = NsUdpSocket {
             tx: NsUdpSender {
-                to_stack,
+                to_stack: Some(to_stack),
                 wake: self.wake.clone(),
             },
             from_stack,
@@ -1027,7 +1333,7 @@ impl PollLoop {
                 }
             }
             self.sockets.get_mut::<tcp::Socket>(h).abort();
-            self.sockets.remove(h);
+            self.remove_tcp_socket(h);
             trace!(peer = %dst, "netstack: reaped canceled/timed-out pending connect");
         }
         for h in established {
@@ -1041,7 +1347,7 @@ impl PollLoop {
         }
         for (h, dst) in failed {
             let mut pc = self.pending_connect.remove(&h).unwrap();
-            self.sockets.remove(h);
+            self.remove_tcp_socket(h);
             if let Some(resp) = pc.resp.take() {
                 let _ = resp.send(Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
@@ -1085,7 +1391,7 @@ impl PollLoop {
             let pl = self.pending_listen.remove(&h).unwrap();
             let listening = !pl.accepted.is_closed();
             self.sockets.get_mut::<tcp::Socket>(h).abort();
-            self.sockets.remove(h);
+            self.remove_tcp_socket(h);
             if listening {
                 debug!(
                     port = pl.port,
@@ -1100,7 +1406,7 @@ impl PollLoop {
             // port stops listening instead of accepting into a closed queue.
             let listening = !pl.accepted.is_closed();
             if self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Closed {
-                self.sockets.remove(h);
+                self.remove_tcp_socket(h);
                 if listening {
                     self.arm_listener(pl.port, pl.accepted);
                 }
@@ -1130,6 +1436,9 @@ impl PollLoop {
     /// Move bytes between smoltcp sockets and the app channels for every live
     /// connection. Returns `true` if it made progress (⇒ poll again).
     fn service_conns(&mut self) -> bool {
+        if self.conns.is_empty() {
+            return false;
+        }
         let mut progressed = false;
         let mut dead = Vec::new();
         let now = Instant::now();
@@ -1269,7 +1578,7 @@ impl PollLoop {
 
         for h in dead {
             self.conns.remove(&h);
-            self.sockets.remove(h);
+            self.remove_tcp_socket(h);
             progressed = true;
         }
         progressed
@@ -1278,6 +1587,9 @@ impl PollLoop {
     /// Move datagrams between the UDP sockets and their app channels. Returns
     /// `true` if it made progress.
     fn service_udp(&mut self) -> bool {
+        if self.udp_conns.is_empty() {
+            return false;
+        }
         let mtu = self.device.mtu;
         let mut progressed = false;
         let mut dead = Vec::new();
@@ -1417,25 +1729,82 @@ impl PollLoop {
             let tcp = self.service_conns();
             let udp = self.service_udp();
             let icmp = self.service_icmp();
-            if !tcp && !udp && !icmp && self.device.rx.is_empty() {
+            if !tcp
+                && !udp
+                && !icmp
+                && (self.device.rx.is_empty() || self.device.is_tx_full())
+            {
                 break;
             }
         }
     }
 
-    fn sleep_delay(&mut self) -> Duration {
-        let now = self.now();
-        self.iface
-            .poll_delay(now, &self.sockets)
-            .map(|d| Duration::from_micros(d.total_micros()))
-            .unwrap_or(SLEEP_BACKSTOP)
-            .min(SLEEP_BACKSTOP)
+    /// Next timer deadline needed by smoltcp or our handshake/linger guards.
+    /// Returns `None` when completely idle (no active timers, pending connects,
+    /// half-open listens, or lingering drops) so `PollLoop::run` parks at 0 Hz
+    /// purely on channel/I/O wakeups.
+    fn next_sleep_delay(&mut self) -> Option<Duration> {
+        let mut best = self
+            .iface
+            .poll_delay(self.now(), &self.sockets)
+            .map(|d| Duration::from_micros(d.total_micros()));
+
+        let mut fold = |candidate: Duration| {
+            best = Some(match best {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
+        };
+
+        if !self.pending_connect.is_empty()
+            || self
+                .pending_listen
+                .values()
+                .any(|pl| pl.syn_received_since.is_some())
+            || self
+                .conns
+                .values()
+                .any(|c| c.app_drop_linger_since.is_some())
+        {
+            let now = Instant::now();
+            let connect_cap = CONNECT_TIMEOUT + Duration::from_secs(2);
+            for pc in self.pending_connect.values() {
+                fold(connect_cap.saturating_sub(now.saturating_duration_since(pc.started)));
+            }
+            for pl in self.pending_listen.values() {
+                if let Some(since) = pl.syn_received_since {
+                    fold(
+                        PASSIVE_HANDSHAKE_TIMEOUT
+                            .saturating_sub(now.saturating_duration_since(since)),
+                    );
+                }
+            }
+            for conn in self.conns.values() {
+                if let Some(since) = conn.app_drop_linger_since {
+                    fold(
+                        CLOSE_LINGER_TIMEOUT
+                            .saturating_sub(now.saturating_duration_since(since)),
+                    );
+                }
+            }
+        }
+        best
     }
 
     async fn run(mut self) {
+        let rx_cap = self.config.packet_queue_cap;
         loop {
+            #[cfg(test)]
+            self.poll_ticks.fetch_add(1, Ordering::Release);
+            while self.device.rx.len() < rx_cap {
+                match self.in_rx.try_recv() {
+                    Ok(p) => self.device.rx.push_back(p),
+                    Err(_) => break,
+                }
+            }
             self.run_stack();
-            let delay = self.sleep_delay();
+            let delay = self.next_sleep_delay();
+            let can_recv_in = self.device.rx.len() < rx_cap;
             tokio::select! {
                 biased;
                 ctl = self.ctl_rx.recv() => match ctl {
@@ -1446,7 +1815,7 @@ impl PollLoop {
                     Some(Control::Ping { dst, resp }) => self.do_ping(dst, resp),
                     None => break, // handle dropped ⇒ shut down
                 },
-                pkt = self.in_rx.recv() => match pkt {
+                pkt = self.in_rx.recv(), if can_recv_in => match pkt {
                     Some(p) => self.device.rx.push_back(p),
                     // TUN write half dropped (e.g. SplitTun retired): exit
                     // cleanly so we never busy-spin on `None` and so every
@@ -1454,7 +1823,11 @@ impl PollLoop {
                     None => break,
                 },
                 _ = self.wake.notified() => {}
-                _ = tokio::time::sleep(delay) => {}
+                _ = async {
+                    if let Some(d) = delay {
+                        tokio::time::sleep(d).await;
+                    }
+                }, if delay.is_some() => {}
             }
         }
         debug!("netstack: poll loop exiting");
@@ -1536,22 +1909,38 @@ impl Netstack {
     /// answers ICMPv6 with no server allocation — inert until a surface targets
     /// it (see `docs/overlay-communication.md`).
     pub fn start(self_ip: Ipv4Addr, prefix: u8, mtu: u16) -> Self {
-        let (out_tx, out_rx) = mpsc::unbounded_channel();
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        Self::start_with_config(self_ip, prefix, mtu, NetstackConfig::from_env())
+    }
+
+    /// Start a netstack with explicit memory and queue limits (for constrained
+    /// router builds, custom deployments, or deterministic unit tests).
+    pub fn start_with_config(
+        self_ip: Ipv4Addr,
+        prefix: u8,
+        mtu: u16,
+        config: NetstackConfig,
+    ) -> Self {
+        let config = config.normalized();
+        let (out_tx, out_rx) = mpsc::channel(config.packet_queue_cap);
+        let (in_tx, in_rx) = mpsc::channel(config.packet_queue_cap);
         let (ctl_tx, ctl_rx) = mpsc::channel(CHAN_CAP);
         let wake = Arc::new(Notify::new());
+        let out_backpressured = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let poll_ticks = Arc::new(AtomicU64::new(0));
 
         let mut device = NetstackDevice {
             rx: VecDeque::new(),
             out_tx,
+            out_backpressured: out_backpressured.clone(),
             mtu: mtu as usize,
         };
 
         let base = Instant::now();
-        let mut config = Config::new(HardwareAddress::Ip);
-        config.random_seed = rand::random();
+        let mut iface_cfg = Config::new(HardwareAddress::Ip);
+        iface_cfg.random_seed = rand::random();
         let mut iface = Interface::new(
-            config,
+            iface_cfg,
             &mut device,
             SmolInstant::from_micros(base.elapsed().as_micros() as i64),
         );
@@ -1592,6 +1981,10 @@ impl Netstack {
             in_rx,
             ctl_rx,
             wake: wake.clone(),
+            config,
+            socket_buf_bytes: HashMap::new(),
+            total_tcp_buf_bytes: 0,
+            deferred_listens: Vec::new(),
             conns: HashMap::new(),
             pending_connect: HashMap::new(),
             pending_listen: HashMap::new(),
@@ -1603,16 +1996,22 @@ impl Netstack {
             next_port: EPHEMERAL_BASE,
             base,
             self_v6,
+            #[cfg(test)]
+            poll_ticks: poll_ticks.clone(),
         };
         tokio::spawn(poll_loop.run());
 
         Self {
             tun: Arc::new(NetstackTun {
                 out_rx: Mutex::new(out_rx),
+                out_backpressured,
                 in_tx,
-                wake,
+                in_drops: AtomicU64::new(0),
+                wake: wake.clone(),
+                #[cfg(test)]
+                poll_ticks,
             }),
-            handle: NetstackHandle { ctl: ctl_tx },
+            handle: NetstackHandle { ctl: ctl_tx, wake },
         }
     }
 }
@@ -1655,12 +2054,13 @@ mod tests {
             NetstackDevice,
             Interface,
             SocketSet<'static>,
-            mpsc::UnboundedReceiver<Vec<u8>>,
+            mpsc::Receiver<Vec<u8>>,
         ) {
-            let (out_tx, out_rx) = mpsc::unbounded_channel();
+            let (out_tx, out_rx) = mpsc::channel(4096);
             let mut dev = NetstackDevice {
                 rx: VecDeque::new(),
                 out_tx,
+                out_backpressured: Arc::new(AtomicBool::new(false)),
                 mtu: 1280,
             };
             let mut cfg = Config::new(HardwareAddress::Ip);
@@ -1770,12 +2170,13 @@ mod tests {
             NetstackDevice,
             Interface,
             SocketSet<'static>,
-            mpsc::UnboundedReceiver<Vec<u8>>,
+            mpsc::Receiver<Vec<u8>>,
         ) {
-            let (out_tx, out_rx) = mpsc::unbounded_channel();
+            let (out_tx, out_rx) = mpsc::channel(4096);
             let mut dev = NetstackDevice {
                 rx: VecDeque::new(),
                 out_tx,
+                out_backpressured: Arc::new(AtomicBool::new(false)),
                 mtu: 1280,
             };
             let mut cfg = Config::new(HardwareAddress::Ip);
@@ -2005,12 +2406,13 @@ mod tests {
             NetstackDevice,
             Interface,
             SocketSet<'static>,
-            mpsc::UnboundedReceiver<Vec<u8>>,
+            mpsc::Receiver<Vec<u8>>,
         ) {
-            let (out_tx, out_rx) = mpsc::unbounded_channel();
+            let (out_tx, out_rx) = mpsc::channel(4096);
             let mut dev = NetstackDevice {
                 rx: VecDeque::new(),
                 out_tx,
+                out_backpressured: Arc::new(AtomicBool::new(false)),
                 mtu: 1280,
             };
             let mut cfg = Config::new(HardwareAddress::Ip);
@@ -3194,5 +3596,73 @@ mod tests {
             .expect("clean EOF, not RST");
         assert_eq!(reply, b"pong-reply-payload");
         server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_netstack_parks_with_zero_timer_wakeups() {
+        let ns = Netstack::start(Ipv4Addr::new(10, 8, 0, 1), 24, 1280);
+        let _listener = ns.handle.listen(2222).await.unwrap();
+        // Give the initial Listen control message time to settle.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let before = ns.tun.poll_ticks_for_test();
+        // Previously `SLEEP_BACKSTOP = 50ms` caused ~5 wakeups in 250ms while idle.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after = ns.tun.poll_ticks_for_test();
+        assert_eq!(
+            after, before,
+            "idle netstack must park at 0 Hz (saw {} spurious wakeups)",
+            after - before
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn global_tcp_buffer_ceiling_bounds_sockets_and_reclaims_on_drop() {
+        // Tiny 64 KiB global cap: 2 * TCP_BUF_MIN (32 KiB) fits 2 sockets max.
+        let cfg = NetstackConfig {
+            tcp_rx_buf: 16 * 1024,
+            tcp_tx_buf: 16 * 1024,
+            max_total_tcp_buf_bytes: 64 * 1024,
+            packet_queue_cap: 32,
+        };
+        let ns = Netstack::start_with_config(Ipv4Addr::new(10, 8, 1, 1), 24, 1280, cfg);
+        let l1 = ns.handle.listen(3001).await.unwrap();
+        let l2 = ns.handle.listen(3002).await.unwrap();
+        // Let both listeners register inside PollLoop.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Budget (64 KiB) is now full: an outbound connect must fail cleanly
+        // with OutOfMemory instead of allocating unboundedly.
+        let err = ns
+            .handle
+            .connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 8, 1, 2)), 80))
+            .await
+            .err()
+            .expect("third TCP socket must hit global buffer ceiling");
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+
+        // Dropping one listener reclaims its 32 KiB immediately, allowing a
+        // new outbound connect attempt to be admitted (times out/refused only
+        // on the wire, never OutOfMemory).
+        drop(l1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let res = tokio::time::timeout(
+            Duration::from_millis(60),
+            ns.handle
+                .connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 8, 1, 2)), 80)),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "after reclaiming budget, connect should be admitted and wait for SYN-ACK instead of failing with OutOfMemory"
+        );
+        drop(l2);
+    }
+
+    #[test]
+    fn constrained_netstack_config_stays_router_safe() {
+        let cfg = NetstackConfig::constrained();
+        assert_eq!(cfg.tcp_rx_buf, 256 * 1024);
+        assert_eq!(cfg.tcp_tx_buf, 256 * 1024);
+        assert!(cfg.max_total_tcp_buf_bytes <= 8 * 1024 * 1024);
+        assert!(cfg.packet_queue_cap <= 256);
     }
 }

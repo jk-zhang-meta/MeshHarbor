@@ -252,6 +252,9 @@ pub struct ConnectedAgent {
     /// FR-138 — whether this connection currently reports its OS default route on a
     /// VPN/virtual interface (`AgentCaps::default_route_vpn`).
     pub default_route_vpn: bool,
+    /// Unified Smart Mesh VPN capabilities announced by this agent (`None` on older
+    /// agents that do not parse `rc:vpn.*` frames).
+    pub vpn_caps: Option<meshharbor_remote_control::models::VpnCaps>,
     /// FR-130 — the device advertises `rc-resume` on this connection: it can
     /// read `rc:agent.resume_window`, the only frame an announce sends. An
     /// older agent drops the unknown tag, so it is never sent one.
@@ -738,6 +741,15 @@ pub struct HubInner {
     /// id. Same-pod only, like [`Self::exec_waiters`].
     account_waiters: DashMap<String, oneshot::Sender<LocalAccountsAnswer>>,
 
+    /// Unified Smart Mesh VPN — callers parked on a `rc:vpn.gateway_probe_result`,
+    /// keyed by `request_id`. Same-pod only, exact pattern of `exec_waiters`/`account_waiters`.
+    vpn_probe_waiters:
+        DashMap<String, oneshot::Sender<meshharbor_remote_control::models::VpnGatewayProbeAnswer>>,
+
+    /// Unified Smart Mesh VPN — post-construction channel registered by
+    /// `meshharbor-mod-network` to apply cross-pod Redis `ctrl` `"vpn_sync"` events.
+    vpn_sync_tx: std::sync::OnceLock<mpsc::Sender<serde_json::Value>>,
+
     /// FR-115 P3b — the cluster-wide slot record, set once at startup when
     /// the deployment has Redis (`meshharbor_core::cluster::session_slots`).
     session_slots: std::sync::OnceLock<SessionSlots>,
@@ -1008,6 +1020,8 @@ impl Hub {
                 consent_tx,
                 exec_waiters: DashMap::new(),
                 account_waiters: DashMap::new(),
+                vpn_probe_waiters: DashMap::new(),
+                vpn_sync_tx: std::sync::OnceLock::new(),
                 session_slots: std::sync::OnceLock::new(),
                 slotted: DashMap::new(),
                 file_child_download_disabled: std::sync::atomic::AtomicBool::new(download_disabled),
@@ -1929,6 +1943,7 @@ impl Hub {
             management_entry_port: None,
             via_management_entry: None,
             default_route_vpn: false,
+            vpn_caps: None,
             // FR-130 — whether the device keeps its peers at all, the window
             // this connection is announced, and the claims it holds a place
             // for until they are answered.
@@ -2674,6 +2689,25 @@ impl Hub {
         // 0.5.0 — optional specific active regular session bound to this silent monitor.
         monitor_target_session_id: Option<ObjectId>,
     ) -> Result<ObjectId> {
+        // Codex P0-4 — hard server-side mobile ceilings.
+        // Mobile targets (iOS and Android) MUST never allow silent monitoring
+        // or unattended admin override: sessions are always explicitly attended
+        // and consented on-device. Checked both here (before silent_monitor
+        // clamps override_reason) and under the mutable agent entry lock below.
+        let early_agent_os = self.inner.agents.get(&agent_id).map(|a| a.os);
+        if matches!(early_agent_os, Some(OsKind::Ios | OsKind::Android)) {
+            if silent_monitor {
+                return Err(Error::PermissionDenied(
+                    "silent monitoring is not permitted on mobile devices",
+                ));
+            }
+            if override_reason.is_some() {
+                return Err(Error::PermissionDenied(
+                    "unattended admin override is not permitted on mobile devices",
+                ));
+            }
+        }
+
         // 0.5.0 — clamp silent monitoring parameters defensively inside the Hub:
         // silent monitors never record, never lock on end, never idle-out, never
         // carry audio/clipboard/files, never escalate VIEW-only into INPUT, and
@@ -2751,10 +2785,12 @@ impl Hub {
             permissions
         };
         let device_share_scope = share_grant_id.map(|grant_id| {
-            meshharbor_remote_control::session::DeviceShareSessionScope {
-                grant_id,
-                ceiling: permissions,
-            }
+            let ceiling = if early_agent_os == Some(OsKind::Ios) {
+                permissions - Permissions::INPUT
+            } else {
+                permissions
+            };
+            meshharbor_remote_control::session::DeviceShareSessionScope { grant_id, ceiling }
         });
 
         // rc.185 — self-heal the fast connect→disconnect race. A controller
@@ -3003,6 +3039,7 @@ impl Hub {
 
         let (
             agent_org,
+            agent_os,
             agent_arbitrates,
             agent_records,
             agent_privacy,
@@ -3019,6 +3056,20 @@ impl Hub {
                 .agents
                 .get_mut(&agent_id)
                 .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            // Codex P0-4 — re-check against the EXACT connected agent handle
+            // under lock so a reconnect race cannot bypass mobile ceilings.
+            if matches!(agent.os, OsKind::Ios | OsKind::Android) {
+                if silent_monitor {
+                    return Err(Error::PermissionDenied(
+                        "silent monitoring is not permitted on mobile devices",
+                    ));
+                }
+                if override_reason.is_some() {
+                    return Err(Error::PermissionDenied(
+                        "unattended admin override is not permitted on mobile devices",
+                    ));
+                }
+            }
             // 0.5.0 — Bind the silent-monitor capability check to the EXACT
             // connected agent handle (`agent.tx`) that will receive `Request`
             // so a replacement connection can never receive a silent request
@@ -3042,6 +3093,7 @@ impl Hub {
             }
             (
                 agent.tenant_id,
+                agent.os,
                 agent.input_arbiter,
                 agent.record_support,
                 agent.privacy_support,
@@ -3076,6 +3128,21 @@ impl Hub {
         } else {
             permissions
         };
+
+        // Codex P0-4 — immutable server-side read-only ceiling for iOS targets.
+        // Unconditionally strip INPUT regardless of caller role, policy, or
+        // legacy defaults: iOS ReplayKit is broadcast-only.
+        let permissions = if agent_os == OsKind::Ios {
+            permissions - Permissions::INPUT
+        } else {
+            permissions
+        };
+        let device_share_scope = device_share_scope.map(|mut scope| {
+            if agent_os == OsKind::Ios {
+                scope.ceiling -= Permissions::INPUT;
+            }
+            scope
+        });
 
         // Multi-user P3 → P6 — the single-INPUT-holder rule is now
         // CONDITIONAL on the agent's capabilities. A P6 agent advertises the
@@ -4322,7 +4389,9 @@ impl Hub {
     /// `silent-monitor` in `AgentCaps.input` (fail-closed for older agents).
     pub fn set_agent_silent_monitor(&self, agent_id: ObjectId, supported: bool) {
         if let Some(mut entry) = self.inner.agents.get_mut(&agent_id) {
-            entry.supports_silent_monitor = supported;
+            // Codex P0-4 — mobile agents can never advertise silent monitoring.
+            entry.supports_silent_monitor =
+                supported && !matches!(entry.os, OsKind::Ios | OsKind::Android);
         }
     }
 
@@ -4633,6 +4702,91 @@ impl Hub {
             return prev != vpn;
         }
         false
+    }
+
+    /// Unified Smart Mesh VPN — cache the agent's advertised [`VpnCaps`] on its
+    /// live Hub connection. `None` marks an older agent that MUST NEVER receive
+    /// `rc:vpn.*` frames.
+    pub fn set_agent_vpn_caps(
+        &self,
+        agent_id: ObjectId,
+        vpn: Option<meshharbor_remote_control::models::VpnCaps>,
+    ) -> bool {
+        if let Some(mut entry) = self.inner.agents.get_mut(&agent_id) {
+            let changed = entry.vpn_caps != vpn;
+            entry.vpn_caps = vpn;
+            return changed;
+        }
+        false
+    }
+
+    /// Return the live [`VpnCaps`] cached on `agent_id`'s connection, if connected
+    /// and VPN-capable.
+    pub fn agent_vpn_caps(
+        &self,
+        agent_id: ObjectId,
+    ) -> Option<meshharbor_remote_control::models::VpnCaps> {
+        self.inner
+            .agents
+            .get(&agent_id)
+            .and_then(|e| e.vpn_caps.clone())
+    }
+
+    /// Snapshot all locally-connected agents in `tenant_id` that advertise `vpn_caps: Some(_)`.
+    pub fn connected_vpn_agents_in_tenant(
+        &self,
+        tenant_id: ObjectId,
+    ) -> Vec<(ObjectId, meshharbor_remote_control::models::VpnCaps)> {
+        self.inner
+            .agents
+            .iter()
+            .filter_map(|entry| {
+                if entry.tenant_id == tenant_id {
+                    entry.vpn_caps.clone().map(|caps| (*entry.key(), caps))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Register the post-construction `"vpn_sync"` applier channel owned by
+    /// `meshharbor-mod-network` so cross-pod Redis `ctrl` events wake local fan-out.
+    pub fn register_vpn_sync_sender(&self, tx: mpsc::Sender<serde_json::Value>) {
+        let _ = self.inner.vpn_sync_tx.set(tx);
+    }
+
+    /// Forward a cross-pod `"vpn_sync"` Redis ctrl envelope to the network module applier.
+    pub fn forward_vpn_sync(&self, ctrl: serde_json::Value) -> bool {
+        self.inner
+            .vpn_sync_tx
+            .get()
+            .is_some_and(|tx| tx.try_send(ctrl).is_ok())
+    }
+
+    /// Send a `rc:vpn.*` frame to `agent_id` in `tenant_id` ONLY when the live
+    /// connection advertises `vpn_caps: Some(_)`. Older agents with `vpn: None`
+    /// never receive unsupported `rc:vpn.*` frames.
+    pub fn send_vpn_to_agent_in_tenant(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        msg: ServerMsg,
+    ) -> Result<()> {
+        {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if entry.tenant_id != tenant_id {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+            if entry.vpn_caps.is_none() {
+                return Err(Error::ExecUnsupported(agent_id.to_hex()));
+            }
+        }
+        self.send_to_agent(agent_id, msg)
     }
 
     /// FR-134 — push `rc:agent.management_path` to a live agent on this pod when it
@@ -5227,6 +5381,74 @@ impl Hub {
     /// Hand a `rc:accounts.result` to the owner parked on it. `false` = nobody was.
     pub fn deliver_local_accounts(&self, request_id: &str, answer: LocalAccountsAnswer) -> bool {
         match self.inner.account_waiters.remove(request_id) {
+            Some((_, tx)) => tx.send(answer).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Unified Smart Mesh VPN — run a bounded correlated latency probe RPC
+    /// (`rc:vpn.gateway_probe` → `rc:vpn.gateway_probe_result`) against a
+    /// VPN-capable agent connected to this pod. Exact pattern of `local_accounts`
+    /// and `exec_on_agent`.
+    pub async fn probe_vpn_gateway(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        group_or_exits: Vec<String>,
+        timeout_ms: u32,
+    ) -> Result<meshharbor_remote_control::models::VpnGatewayProbeAnswer> {
+        {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if entry.tenant_id != tenant_id {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+            let Some(vpn) = entry.vpn_caps.as_ref() else {
+                return Err(Error::ExecUnsupported(agent_id.to_hex()));
+            };
+            if !vpn.gateway && !vpn.client {
+                return Err(Error::ExecUnsupported(agent_id.to_hex()));
+            }
+        }
+        let clamped_ms = timeout_ms.clamp(1_000, 15_000);
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner.vpn_probe_waiters.insert(request_id.clone(), tx);
+        struct Unpark<'a>(&'a Hub, String);
+        impl Drop for Unpark<'_> {
+            fn drop(&mut self) {
+                self.0.inner.vpn_probe_waiters.remove(&self.1);
+            }
+        }
+        let _unpark = Unpark(self, request_id.clone());
+        self.send_to_agent(
+            agent_id,
+            ServerMsg::VpnGatewayProbe {
+                request_id,
+                group_or_exits,
+                timeout_ms: clamped_ms,
+            },
+        )?;
+        // Allow small network margin beyond the agent's internal probe budget.
+        let deadline = std::time::Duration::from_millis((clamped_ms as u64) + 2_000);
+        match tokio::time::timeout(deadline, rx).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => Err(Error::AgentOffline(agent_id.to_hex())),
+            Err(_) => Err(Error::ExecTimeout(agent_id.to_hex())),
+        }
+    }
+
+    /// Deliver a `rc:vpn.gateway_probe_result` frame to the parked HTTP caller.
+    /// Returns `false` if no waiter is registered (late or duplicate reply).
+    pub fn deliver_vpn_gateway_probe_result(
+        &self,
+        request_id: &str,
+        answer: meshharbor_remote_control::models::VpnGatewayProbeAnswer,
+    ) -> bool {
+        match self.inner.vpn_probe_waiters.remove(request_id) {
             Some((_, tx)) => tx.send(answer).is_ok(),
             None => false,
         }
@@ -12304,5 +12526,400 @@ mod ice_zone_gate_tests {
             },
         )
         .expect("SessionQuality accepted cleanly");
+    }
+
+    /// Codex P0-4 — Hard server-side mobile permission ceilings:
+    /// - iOS unconditionally strips `Permissions::INPUT` (immutable read-only ceiling).
+    /// - Both iOS and Android reject `silent_monitor` (even if an agent tries to
+    ///   advertise support and an active session exists) and reject unattended
+    ///   admin `override_reason`.
+    /// - Normal attended Android sessions may still hold `VIEW | INPUT`.
+    #[tokio::test]
+    async fn mobile_targets_enforce_ios_read_only_and_reject_silent_and_override() {
+        let (audit, _ev) = AuditSink::channel_for_tests();
+        let hub = Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let admin = ObjectId::new();
+        let ios_agent = ObjectId::new();
+        let android_agent = ObjectId::new();
+
+        let (_ios_tx, _ios_cancel, mut ios_rx) =
+            hub.register_agent(ios_agent, tenant, owner, OsKind::Ios, 3, true, false);
+        let (_and_tx, _and_cancel, mut android_rx) =
+            hub.register_agent(android_agent, tenant, owner, OsKind::Android, 3, true, false);
+
+        // Even if a client claims silent-monitor support, mobile refuses to record it.
+        hub.set_agent_silent_monitor(ios_agent, true);
+        hub.set_agent_silent_monitor(android_agent, true);
+
+        // 1. iOS unconditionally strips INPUT even when VIEW|INPUT|CLIPBOARD|FILES is requested.
+        let (ios_ctrl_tx, mut ios_ctrl_rx) = mpsc::channel(16);
+        let ios_sid = hub
+            .create_session_full_scoped(
+                ios_agent,
+                admin,
+                "Admin".into(),
+                ios_ctrl_tx,
+                Permissions::VIEW | Permissions::INPUT | Permissions::CLIPBOARD | Permissions::FILES,
+                vec![],
+                None,
+                None,
+                None,
+                false,
+                ConsentMode::Prompt,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                OrgPolicy::Read(SessionPolicy::default()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SessionCreationOrigin::Unknown,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .expect("iOS attended session should succeed as view-only");
+
+        match ios_ctrl_rx.try_recv().expect("SessionCreated") {
+            ServerMsg::SessionCreated {
+                session_id,
+                permissions: Some(perms),
+                ..
+            } => {
+                assert_eq!(session_id, ios_sid);
+                assert!(perms.contains(Permissions::VIEW));
+                assert!(
+                    !perms.contains(Permissions::INPUT),
+                    "iOS SessionCreated must strip INPUT, got {perms:?}"
+                );
+            }
+            other => panic!("unexpected controller msg: {other:?}"),
+        }
+        match ios_rx.try_recv().expect("Request to iOS agent") {
+            ServerMsg::Request {
+                session_id,
+                permissions,
+                silent_monitor,
+                ..
+            } => {
+                assert_eq!(session_id, ios_sid);
+                assert!(!silent_monitor);
+                assert!(permissions.contains(Permissions::VIEW));
+                assert!(
+                    !permissions.contains(Permissions::INPUT),
+                    "iOS Request must strip INPUT, got {permissions:?}"
+                );
+            }
+            other => panic!("unexpected agent msg: {other:?}"),
+        }
+
+        // Transition iOS session to Active to prove silent_monitor is still rejected.
+        hub.with_session(ios_sid, |s| {
+            s.phase = SessionPhase::Active;
+            Ok(())
+        })
+        .unwrap();
+
+        // 2. iOS rejects silent_monitor and unattended override_reason.
+        let (ctrl_tx2, _ctrl_rx2) = mpsc::channel(8);
+        assert!(matches!(
+            hub.create_session_full_scoped(
+                ios_agent,
+                admin,
+                "Admin".into(),
+                ctrl_tx2.clone(),
+                Permissions::VIEW,
+                vec![],
+                None,
+                None,
+                None,
+                false,
+                ConsentMode::Auto,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                OrgPolicy::Read(SessionPolicy::default()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SessionCreationOrigin::Unknown,
+                None,
+                None,
+                None,
+                true,
+                Some(ios_sid),
+            ),
+            Err(Error::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            hub.create_session(
+                ios_agent,
+                admin,
+                "Admin".into(),
+                ctrl_tx2,
+                Permissions::VIEW | Permissions::INPUT,
+                vec![],
+                None,
+                None,
+                None,
+                false,
+                ConsentMode::Auto,
+                Some("emergency break-glass".into()),
+                None,
+                None,
+                None,
+            ),
+            Err(Error::PermissionDenied(_))
+        ));
+
+        // 3. Android attended session retains VIEW | INPUT.
+        let (and_ctrl_tx, mut and_ctrl_rx) = mpsc::channel(16);
+        let and_sid = hub
+            .create_session(
+                android_agent,
+                owner,
+                "Owner".into(),
+                and_ctrl_tx,
+                Permissions::VIEW | Permissions::INPUT,
+                vec![],
+                None,
+                None,
+                None,
+                false,
+                ConsentMode::Prompt,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("Android attended session should succeed");
+        match and_ctrl_rx.try_recv().expect("SessionCreated") {
+            ServerMsg::SessionCreated {
+                permissions: Some(perms),
+                ..
+            } => {
+                assert!(perms.contains(Permissions::VIEW | Permissions::INPUT));
+            }
+            other => panic!("unexpected Android controller msg: {other:?}"),
+        }
+        let _ = android_rx.try_recv().expect("Request to Android agent");
+        hub.with_session(and_sid, |s| {
+            s.phase = SessionPhase::Active;
+            Ok(())
+        })
+        .unwrap();
+
+        // 4. Android rejects silent_monitor and unattended override_reason.
+        let (ctrl_tx3, _ctrl_rx3) = mpsc::channel(8);
+        assert!(matches!(
+            hub.create_session_full_scoped(
+                android_agent,
+                admin,
+                "Admin".into(),
+                ctrl_tx3.clone(),
+                Permissions::VIEW | Permissions::INPUT,
+                vec![],
+                None,
+                None,
+                None,
+                false,
+                ConsentMode::Auto,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                OrgPolicy::Read(SessionPolicy::default()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SessionCreationOrigin::Unknown,
+                None,
+                None,
+                None,
+                true,
+                Some(and_sid),
+            ),
+            Err(Error::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            hub.create_session(
+                android_agent,
+                admin,
+                "Admin".into(),
+                ctrl_tx3,
+                Permissions::VIEW | Permissions::INPUT,
+                vec![],
+                None,
+                None,
+                None,
+                false,
+                ConsentMode::Auto,
+                Some("unattended admin override".into()),
+                None,
+                None,
+                None,
+            ),
+            Err(Error::PermissionDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn vpn_caps_gate_probe_waiters_and_ctrl_sync() {
+        use meshharbor_remote_control::models::{
+            VpnCaps, VpnGatewayProbeAnswer, VpnGatewayProbeItem, VpnNodeAuthTablePayload,
+            VpnNodeRole,
+        };
+
+        let (audit, _ev) = AuditSink::channel_for_tests();
+        let hub = Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let other_tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let legacy_agent = ObjectId::new();
+        let vpn_agent = ObjectId::new();
+
+        let (_legacy_tx, _legacy_cancel, _legacy_rx) =
+            hub.register_agent(legacy_agent, tenant, owner, OsKind::Linux, 1, false, false);
+
+        let (_vpn_tx, _vpn_cancel, mut vpn_rx) =
+            hub.register_agent(vpn_agent, tenant, owner, OsKind::Linux, 1, false, false);
+        hub.set_agent_vpn_caps(
+            vpn_agent,
+            Some(VpnCaps {
+                protocol_version: 1,
+                client: true,
+                entry: false,
+                exit: false,
+                gateway: true,
+                transports: vec!["wireguard".into(), "vless_reality".into()],
+                udp: true,
+                ipv6: true,
+                firewall_backend: Some("nftables".into()),
+                gateway_modes: vec!["off".into(), "router_mix".into()],
+                chain_mhvf: true,
+            }),
+        );
+
+        // Older agent with vpn_caps: None MUST NOT receive rc:vpn.* frames or probes.
+        let auth_msg = ServerMsg::VpnNodeAuthTable {
+            payload: Box::new(VpnNodeAuthTablePayload {
+                tenant_id: tenant.to_hex(),
+                node_id: ObjectId::new().to_hex(),
+                role: VpnNodeRole::Exit,
+                revision: 1,
+                generated_at_ms: 1,
+                entries: vec![],
+                node_secret_config: None,
+                transit_routes: vec![],
+            }),
+        };
+        assert!(matches!(
+            hub.send_vpn_to_agent_in_tenant(legacy_agent, tenant, auth_msg.clone()),
+            Err(Error::ExecUnsupported(_))
+        ));
+        assert!(matches!(
+            hub.probe_vpn_gateway(legacy_agent, tenant, vec!["jp".into()], 2000)
+                .await,
+            Err(Error::ExecUnsupported(_))
+        ));
+        // Wrong tenant is rejected as offline.
+        assert!(matches!(
+            hub.send_vpn_to_agent_in_tenant(vpn_agent, other_tenant, auth_msg.clone()),
+            Err(Error::AgentOffline(_))
+        ));
+
+        // Correlated probe RPC round-trip via vpn_probe_waiters.
+        let hub_bg = hub.clone();
+        let probe_task = tokio::spawn(async move {
+            hub_bg
+                .probe_vpn_gateway(vpn_agent, tenant, vec!["n1".into()], 2000)
+                .await
+        });
+        let req_id = match vpn_rx.recv().await {
+            Some(ServerMsg::VpnGatewayProbe {
+                request_id,
+                group_or_exits,
+                timeout_ms,
+            }) => {
+                assert_eq!(group_or_exits, vec!["n1".to_string()]);
+                assert_eq!(timeout_ms, 2000);
+                request_id
+            }
+            other => panic!("expected VpnGatewayProbe, got {other:?}"),
+        };
+        assert!(hub.deliver_vpn_gateway_probe_result(
+            &req_id,
+            VpnGatewayProbeAnswer {
+                request_id: req_id.clone(),
+                results: vec![VpnGatewayProbeItem {
+                    target_id: "n1".into(),
+                    entry_node_id: None,
+                    transport: Some("wireguard".into()),
+                    rtt_ms: Some(18),
+                    ok: true,
+                    error: None,
+                }],
+                error: None,
+            },
+        ));
+        let answer = probe_task.await.unwrap().unwrap();
+        assert_eq!(answer.results.len(), 1);
+        assert_eq!(answer.results[0].rtt_ms, Some(18));
+
+        // Cross-pod ctrl `vpn_sync` forwards tenant triggers to registered applier
+        // and delivers inline VPN messages directly with tenant + vpn_caps enforcement.
+        let (sync_tx, mut sync_rx) = mpsc::channel(8);
+        hub.register_vpn_sync_sender(sync_tx);
+        crate::ctrl::apply_rc_ctrl(
+            &hub,
+            &serde_json::json!({
+                "evt": "vpn_sync",
+                "tenant_id": tenant.to_hex(),
+                "scope": "all",
+            }),
+        );
+        let forwarded = sync_rx.try_recv().expect("vpn_sync forwarded to applier");
+        assert_eq!(forwarded["scope"], "all");
+
+        crate::ctrl::apply_rc_ctrl(
+            &hub,
+            &serde_json::json!({
+                "evt": "vpn_sync",
+                "tenant_id": tenant.to_hex(),
+                "agent_id": vpn_agent.to_hex(),
+                "message": serde_json::to_value(&auth_msg).unwrap(),
+            }),
+        );
+        assert!(matches!(
+            vpn_rx.try_recv(),
+            Ok(ServerMsg::VpnNodeAuthTable { .. })
+        ));
     }
 }

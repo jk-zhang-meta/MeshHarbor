@@ -291,7 +291,7 @@ lifetime, the members re-request, and a fresh mint issues a fresh VNI.
 
 ### Every decision is audited
 
-`peer_relay_audit` (90-day TTL) holds one row shape for all three actions: `approve`,
+`peer_relay_audit` (14-day TTL) holds one row shape for all three actions: `approve`,
 `mint` (granted or refused) and `revoke`. That makes the question an incident review
 asks, "who made this device a relay, and what has gone through it since?", a single
 query on `agent_id`.

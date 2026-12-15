@@ -47,6 +47,7 @@ use std::time::Duration;
 
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::StaticSecret;
+use tokio::sync::Notify;
 
 /// Maximum number of packets `boringtun::noise::Tunn::queue_packet` buffers
 /// while a handshake is in flight (`MAX_QUEUE_DEPTH = 256`).
@@ -354,6 +355,12 @@ pub(crate) struct PeerOnDemand {
     /// packets across a dead-carrier fallback when a direct NAT pinhole expired
     /// during dormancy.
     wake_queue: Mutex<Vec<Vec<u8>>>,
+    /// Wakes a parked per-peer `spawn_carrier_timer` task whenever the peer
+    /// leaves `Dormant` (outbound packet, inbound handshake/data, external or
+    /// local hold, or config disable) so dormant peers consume 0 timer ticks/s.
+    timer_wake: Notify,
+    #[cfg(test)]
+    timer_wakeups: AtomicU64,
 }
 
 impl Default for PeerOnDemand {
@@ -388,11 +395,29 @@ impl Default for PeerOnDemand {
             background_rx_packets: AtomicU64::new(0),
             background_rx_bytes: AtomicU64::new(0),
             wake_queue: Mutex::new(Vec::new()),
+            timer_wake: Notify::new(),
+            #[cfg(test)]
+            timer_wakeups: AtomicU64::new(0),
         }
     }
 }
 
 impl PeerOnDemand {
+    /// Future that resolves when the peer exits `Dormant` (or acquires a hold).
+    #[inline]
+    pub(crate) fn timer_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.timer_wake.notified()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_timer_wakeup_for_test(&self) {
+        self.timer_wakeups.fetch_add(1, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timer_wakeups_for_test(&self) -> u64 {
+        self.timer_wakeups.load(Ordering::Acquire)
+    }
     /// Record the peer's immutable cryptographic identity and 24-bit session
     /// index at `Peer` construction time (`make_carrier_peer` /
     /// `make_direct_peer`).
@@ -482,6 +507,7 @@ impl PeerOnDemand {
                 .store(OnDemandPhase::Disabled as u8, Ordering::Release);
             if was_dormant {
                 self.needs_timer_sync.store(true, Ordering::Release);
+                self.timer_wake.notify_one();
             }
             return false;
         }
@@ -496,6 +522,7 @@ impl PeerOnDemand {
                 .store(OnDemandPhase::Active as u8, Ordering::Release);
             if was_dormant {
                 self.needs_timer_sync.store(true, Ordering::Release);
+                self.timer_wake.notify_one();
             }
             false
         }
@@ -593,6 +620,7 @@ impl PeerOnDemand {
             self.pending_flushed_tx_credit
                 .store(count, Ordering::Release);
             *self.wake_queue.lock().unwrap_or_else(|e| e.into_inner()) = packets;
+            self.timer_wake.notify_one();
         }
     }
 
@@ -621,6 +649,7 @@ impl PeerOnDemand {
                 .is_ok()
             {
                 self.needs_timer_sync.store(true, Ordering::Release);
+                self.timer_wake.notify_one();
             }
         }
     }
@@ -641,6 +670,7 @@ impl PeerOnDemand {
             .is_ok()
         {
             self.needs_timer_sync.store(true, Ordering::Release);
+            self.timer_wake.notify_one();
         }
     }
 
@@ -731,6 +761,7 @@ impl PeerOnDemand {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             self.reset_tunn_under_lock(t);
+            self.timer_wake.notify_one();
             return true;
         }
         false
@@ -857,6 +888,7 @@ impl PeerOnDemand {
                 self.wake_count.fetch_add(1, Ordering::Relaxed);
                 self.wake_started_ns.store(0, Ordering::Release);
                 self.wake_timed_out.store(false, Ordering::Release);
+                self.timer_wake.notify_one();
             }
             Err(cur) if cur == OnDemandPhase::Waking as u8 => {
                 self.last_business_ns.store(stamp, Ordering::Release);
@@ -920,6 +952,9 @@ impl PeerOnDemand {
                 self.max_wake_latency_ns.fetch_max(lat, Ordering::Relaxed);
             }
             self.wake_count.fetch_add(1, Ordering::Relaxed);
+            if prev == OnDemandPhase::Dormant as u8 {
+                self.timer_wake.notify_one();
+            }
         }
         consumed
     }
@@ -942,6 +977,7 @@ impl PeerOnDemand {
             self.wake_count.fetch_add(1, Ordering::Relaxed);
             self.wake_started_ns.store(0, Ordering::Release);
             self.wake_timed_out.store(false, Ordering::Release);
+            self.timer_wake.notify_one();
         } else if prev == OnDemandPhase::Waking as u8 {
             self.pending_flushed_tx_credit.store(0, Ordering::Release);
             self.wake_timed_out.store(false, Ordering::Release);

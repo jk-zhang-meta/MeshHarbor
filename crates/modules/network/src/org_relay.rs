@@ -908,8 +908,8 @@ pub mod candidate_test_support {
         b: ObjectId,
     ) -> Option<serde_json::Value> {
         state.org_relay.last_mint_audit.get(&pair_key(a,b)).map(|entry| {
-            serde_json::json!({"denied":format!("{:?}",entry.0.0),"warn_only":entry.0.1,
-                "age_ms":entry.1.elapsed().as_millis(),"eligibility_epoch":state.org_relay.eligibility_generation()})
+            serde_json::json!({"denied":format!("{:?}",entry.kind.0),"warn_only":entry.kind.1,
+                "age_ms":entry.at.elapsed().as_millis(),"eligibility_epoch":state.org_relay.eligibility_generation()})
         })
     }
 
@@ -1373,10 +1373,11 @@ pub struct OrgRelayState {
     /// bind window while a member was still asking for a link: ranked last
     /// for that pair until when (see [`Self::demote_unbound`]).
     unbound: DashMap<(String, ObjectId), Instant>,
-    /// Each pair's last mint row (its refusal, if any, and whether `warn`),
-    /// and when it was written: a repeat of it is not written again within
-    /// [`REPEAT_REFUSAL_AUDIT_GAP`] (see [`audit_mint`]).
-    last_mint_audit: DashMap<String, ((Option<PeerRelayDenyReason>, bool), Instant)>,
+    /// Each pair's last mint row reservation (tenant, refusal/warn-only kind,
+    /// timestamp, and sequence id): a repeat of an identical refusal is
+    /// suppressed within [`REPEAT_REFUSAL_AUDIT_GAP`] via atomic reservation
+    /// released on persistence failure (see [`audit_mint`]).
+    last_mint_audit: DashMap<String, MintAuditReservation>,
     /// Per-pair cooldown for continuous bound single-relay `PathTrial` upgrades.
     bound_upgrade_cooldown: DashMap<String, Instant>,
     /// FR-125 — when each pair was last weighed for a bound upgrade. One pass
@@ -1399,6 +1400,38 @@ pub struct OrgRelayState {
     relay_agent_nodes: DashMap<ObjectId, ObjectId>,
 }
 
+/// Outcome of an ORG-relay mint attempt from [`maybe_mint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MintOutcome {
+    /// Pair was conclusively handled by an active or freshly minted ORG relay
+    /// session (`!warn_only`).
+    Handled,
+    /// ORG relay could not handle the pair right now (mode `Off`, warn-only,
+    /// forced DERP, transient unavailable/repush error, no suitable relay,
+    /// rate limited, or unreadable policy).
+    Unavailable,
+    /// ORG relay conclusively denied the pair on authorization/policy grounds.
+    Denied,
+}
+
+fn classify_deny_outcome(reason: PeerRelayDenyReason) -> MintOutcome {
+    match reason {
+        PeerRelayDenyReason::NoRelay
+        | PeerRelayDenyReason::RateLimited
+        | PeerRelayDenyReason::PolicyUnreadable => MintOutcome::Unavailable,
+        _ => MintOutcome::Denied,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MintAuditReservation {
+    tenant_id: ObjectId,
+    kind: (Option<PeerRelayDenyReason>, bool),
+    at: Instant,
+    seq: u64,
+}
+
+const LAST_MINT_AUDIT_MAX: usize = 4096;
 /// A node whose control connection closed: what it held, and which process
 /// it was, so a rejoin of the same process keeps them ([`node_rejoined`]).
 struct PendingLeave {
@@ -1587,16 +1620,83 @@ impl OrgRelayState {
         extras.relay_withdrawn = extras.relay_port.is_none()
             && (previous.relay_port.is_some() || previous.relay_withdrawn);
         *entry = extras;
+        drop(entry);
+        meshharbor_mod_fleet::socket::record_relay_listener_port(node_id, extras.relay_port);
         changed_listener
     }
 
     pub fn forget_node(&self, node_id: ObjectId) {
         self.invalidate_eligibility();
         self.join_extras.remove(&node_id);
+        meshharbor_mod_fleet::socket::record_relay_listener_port(node_id, None);
         self.probe_join_at.remove(&node_id);
         self.probe_endpoint_at.remove(&node_id);
         self.node_buckets.remove(&node_id);
         self.probes.retain(|(reporter, _), _| *reporter != node_id);
+    }
+
+    /// Atomically reserve a refusal-audit slot for `(tenant_id, requester, peer, kind)`
+    /// without holding any DashMap guard across async DB IO.
+    ///
+    /// Returns `Some(seq)` when an audit row should be persisted, or `None` when
+    /// an identical refusal for this pair was already reserved/written within
+    /// [`REPEAT_REFUSAL_AUDIT_GAP`]. Any changed decision (or non-denial) resets
+    /// suppression and acquires a fresh reservation.
+    fn reserve_mint_audit(
+        &self,
+        tenant_id: ObjectId,
+        requester: ObjectId,
+        peer: ObjectId,
+        kind: (Option<PeerRelayDenyReason>, bool),
+        now: Instant,
+    ) -> Option<u64> {
+        let pk = pair_key(requester, peer);
+        if !self.last_mint_audit.contains_key(&pk)
+            && self.last_mint_audit.len() >= LAST_MINT_AUDIT_MAX
+        {
+            self.last_mint_audit
+                .retain(|_, e| now.saturating_duration_since(e.at) < REPEAT_REFUSAL_AUDIT_GAP);
+            if self.last_mint_audit.len() >= LAST_MINT_AUDIT_MAX {
+                self.last_mint_audit.clear();
+            }
+        }
+        match self.last_mint_audit.entry(pk) {
+            dashmap::mapref::entry::Entry::Occupied(mut e) => {
+                let prev = *e.get();
+                if kind.0.is_some()
+                    && prev.tenant_id == tenant_id
+                    && prev.kind == kind
+                    && now.saturating_duration_since(prev.at) < REPEAT_REFUSAL_AUDIT_GAP
+                {
+                    return None;
+                }
+                let seq = self.lamport.fetch_add(1, Ordering::Relaxed) + 1;
+                e.insert(MintAuditReservation {
+                    tenant_id,
+                    kind,
+                    at: now,
+                    seq,
+                });
+                Some(seq)
+            }
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                let seq = self.lamport.fetch_add(1, Ordering::Relaxed) + 1;
+                e.insert(MintAuditReservation {
+                    tenant_id,
+                    kind,
+                    at: now,
+                    seq,
+                });
+                Some(seq)
+            }
+        }
+    }
+
+    /// Release a reservation after a failed audit persistence so subsequent
+    /// real refusals are not suppressed without a durable row.
+    fn release_mint_audit_reservation(&self, requester: ObjectId, peer: ObjectId, seq: u64) {
+        let pk = pair_key(requester, peer);
+        self.last_mint_audit.remove_if(&pk, |_, v| v.seq == seq);
     }
 
     pub(crate) fn note_relay_agent_node(&self, agent_id: ObjectId, relay_node_id: ObjectId) {
@@ -2451,32 +2551,7 @@ pub(crate) fn relay_endpoints(
     port: u16,
     static_endpoints: &[String],
 ) -> Result<Vec<String>, ()> {
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |s: String| {
-        if !out.contains(&s) {
-            out.push(s);
-        }
-    };
-    for cand in node
-        .srflx_endpoints
-        .iter()
-        .chain(node.lan_endpoints.iter())
-        .chain(node.endpoints.iter())
-    {
-        if let Ok(sa) = cand.parse::<SocketAddr>()
-            && is_global_unicast(&sa.ip())
-        {
-            push(SocketAddr::new(sa.ip(), port).to_string());
-        }
-    }
-    for s in static_endpoints {
-        let sa: SocketAddr = s.parse().map_err(|_| ())?;
-        if !is_global_unicast(&sa.ip()) {
-            return Err(());
-        }
-        push(sa.to_string());
-    }
-    Ok(out)
+    meshharbor_mod_fleet::socket::canonical_relay_node_endpoints(node, port, static_endpoints)
 }
 
 /// Is `s` a public `ip:port` literal? The approval route's validator — a
@@ -2571,11 +2646,14 @@ pub(crate) async fn node_zone(state: &NetworkState, node: &OverlayNode) -> Optio
 /// (`mode != Off`). Reads only live projected identity facts for nodes that
 /// have a live connection on this pod in at most one `$in` query per device
 /// kind (never populates a global cache).
-pub(crate) async fn node_zones_batch(
+///
+/// Propagates transient MongoDB errors so authoritative enforcement rebuilds
+/// (e.g. `derp_acl::rebuild`) can abort before installing an incomplete table.
+pub(crate) async fn try_node_zones_batch(
     state: &NetworkState,
     tenant_id: ObjectId,
     nodes: &[OverlayNode],
-) -> std::collections::HashMap<ObjectId, Option<BusinessZone>> {
+) -> Result<std::collections::HashMap<ObjectId, Option<BusinessZone>>, meshharbor_services::base::DaoError> {
     use meshharbor_core::business_authority::DeviceKind;
     use std::collections::HashMap;
 
@@ -2611,8 +2689,7 @@ pub(crate) async fn node_zones_batch(
             .fleet
             .agents
             .find_live_zone_facts_in_tenant(tenant_id, &live_agent_ids)
-            .await
-            .unwrap_or_default()
+            .await?
     };
     let clients = if live_client_ids.is_empty() {
         HashMap::new()
@@ -2620,8 +2697,7 @@ pub(crate) async fn node_zones_batch(
         state
             .tunnel_clients
             .find_live_zone_facts_in_tenant(tenant_id, &live_client_ids)
-            .await
-            .unwrap_or_default()
+            .await?
     };
 
     let mut out = HashMap::with_capacity(nodes.len());
@@ -2658,7 +2734,7 @@ pub(crate) async fn node_zones_batch(
         let resolved = observed.and_then(|z| addresses_agree(state, node, z).then_some(z));
         out.insert(node_id, resolved);
     }
-    out
+    Ok(out)
 }
 
 /// [`node_zone`] for a session party, known by its tenant and reference.
@@ -3022,23 +3098,36 @@ pub(crate) async fn backbone_probe_targets(
     relay: &OverlayNode,
     preloaded_lines: Option<&crate::business_isolation::Lines>,
 ) -> Vec<RelayProbeTargetWire> {
-    let targets = backbone_probe_targets_inner(state, relay, preloaded_lines).await;
-    if let Some(id) = relay.id {
-        state.org_relay.offer_backbone_probes(id, &targets);
-    }
-    targets
+    try_backbone_probe_targets(state, relay, preloaded_lines)
+        .await
+        .unwrap_or_default()
 }
 
-async fn backbone_probe_targets_inner(
+/// Checked variant of [`backbone_probe_targets`] that propagates transient
+/// MongoDB/policy read failures as `Err(())` WITHOUT clobbering existing
+/// `offer_backbone_probes` state, so callers can keep previous offers and retry.
+pub(crate) async fn try_backbone_probe_targets(
     state: &NetworkState,
     relay: &OverlayNode,
     preloaded_lines: Option<&crate::business_isolation::Lines>,
-) -> Vec<RelayProbeTargetWire> {
+) -> Result<Vec<RelayProbeTargetWire>, ()> {
+    let targets = try_backbone_probe_targets_inner(state, relay, preloaded_lines).await?;
+    if let Some(id) = relay.id {
+        state.org_relay.offer_backbone_probes(id, &targets);
+    }
+    Ok(targets)
+}
+
+async fn try_backbone_probe_targets_inner(
+    state: &NetworkState,
+    relay: &OverlayNode,
+    preloaded_lines: Option<&crate::business_isolation::Lines>,
+) -> Result<Vec<RelayProbeTargetWire>, ()> {
     let Some(relay_id) = relay.id else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if !state.org_relay.join_extras(relay_id).relay_backbone_ready {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let iso_mode = crate::business_isolation::mode(state);
     let owned_topo;
@@ -3052,13 +3141,13 @@ async fn backbone_probe_targets_inner(
     if topo.restricted_read_failed
         || (iso_mode == crate::business_isolation::Mode::Enforce && topo.roles_read_failed)
     {
-        return Vec::new();
+        return Err(());
     }
     if !topo.node_role_known(relay) {
         if iso_mode == crate::business_isolation::Mode::Enforce
             && topo.unknown_role == crate::business_isolation::Mode::Enforce
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if topo.unknown_role != crate::business_isolation::Mode::Off {
             let unknown_devices = vec![crate::business_isolation::Lines::node_label(relay)];
@@ -3070,20 +3159,22 @@ async fn backbone_probe_targets_inner(
         }
     }
     let Ok(relays) = list_relay_approved_cached(state, relay.tenant_id).await else {
-        return Vec::new();
+        return Err(());
     };
     let Some(own) = relays.iter().find(|a| a.machine_id == relay.machine_id) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(network) = state.overlay_networks.get_or_create(relay.tenant_id).await else {
-        return Vec::new();
+        return Err(());
     };
     let relay_machine_ids: Vec<String> = relays.iter().map(|a| a.machine_id.clone()).collect();
-    let relay_nodes_by_machine = state
+    let Ok(relay_nodes_by_machine) = state
         .overlay_nodes
         .find_live_by_tenant_and_machines(relay.tenant_id, &relay_machine_ids)
         .await
-        .unwrap_or_default();
+    else {
+        return Err(());
+    };
     let mut out: Vec<RelayProbeTargetWire> = Vec::new();
     for edge in own
         .peer_relay_policy
@@ -3248,7 +3339,7 @@ async fn backbone_probe_targets_inner(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// At most this many endpoints per probe target (the wire's stated bound).
@@ -4524,29 +4615,30 @@ async fn maybe_mint_line(
     peer: &OverlayNode,
     zones: (BusinessZone, BusinessZone),
     warn_only: bool,
-) {
+) -> MintOutcome {
     let tenant_id = requester.tenant_id;
     let (Some(req_id), Some(peer_id)) = (requester.id, peer.id) else {
-        return;
+        return MintOutcome::Unavailable;
     };
     let pk = pair_key(req_id, peer_id);
     if !warn_only && let Some(s) = state.org_relay.active_session(&pk) {
         if s.member_index(req_id).is_none() {
-            return;
+            return MintOutcome::Unavailable;
         }
         let zones_fit = if s.hops.is_empty() {
             false
         } else {
             match session_zone::check(state, &s).await {
-                session_zone::Decision::Uncertain { .. } => return,
+                session_zone::Decision::Uncertain { .. } => return MintOutcome::Unavailable,
                 session_zone::Decision::Fits => true,
                 session_zone::Decision::Invalid => false,
             }
         };
         if zones_fit && Instant::now() + BIND_REUSE_MARGIN < s.bind_by {
             match path_mint::repush(state, requester, peer, &s).await {
-                path_mint::RepushOutcome::Sent | path_mint::RepushOutcome::Unavailable => return,
-                path_mint::RepushOutcome::Denied => {}
+                path_mint::RepushOutcome::Sent => return MintOutcome::Handled,
+                path_mint::RepushOutcome::Unavailable => return MintOutcome::Unavailable,
+                path_mint::RepushOutcome::BindWindowExpired | path_mint::RepushOutcome::Denied => {}
             }
         }
         revoke_where(state, "org-line-rebind", |c| {
@@ -4556,7 +4648,13 @@ async fn maybe_mint_line(
     }
     let mut charged_relay = None;
     match path_mint::mint(state, requester, peer, warn_only, false, &mut charged_relay).await {
-        Ok(true) => return,
+        Ok(true) => {
+            return if warn_only {
+                MintOutcome::Unavailable
+            } else {
+                MintOutcome::Handled
+            };
+        }
         Ok(false) => {}
         Err(reason) => {
             // A failed long path is not evidence that a freshly authorized
@@ -4593,6 +4691,7 @@ async fn maybe_mint_line(
                 Some(reason),
             )
             .await;
+            classify_deny_outcome(reason)
         }
     }
 }
@@ -4611,14 +4710,14 @@ async fn mint_line(
     warn_only: bool,
     plan_epoch: u64,
     charged_relay: Option<ObjectId>,
-) {
+) -> MintOutcome {
     let tenant_id = requester.tenant_id;
     let (Some(req_id), Some(peer_id)) = (requester.id, peer.id) else {
-        return;
+        return MintOutcome::Unavailable;
     };
     let pk = pair_key(req_id, peer_id);
     let (Some(ingress_id), Some(exit_id)) = (plan.ingress.relay.id, plan.exit.relay.id) else {
-        return;
+        return MintOutcome::Unavailable;
     };
     state
         .org_relay
@@ -4645,7 +4744,7 @@ async fn mint_line(
             .check(req_id, ingress_id, limits::MINT_RATE_LIMIT_PER_MINUTE)
     {
         refuse(PeerRelayDenyReason::RateLimited).await;
-        return;
+        return MintOutcome::Unavailable;
     }
     // Warn uses tentative values only for its audit; a real mint allocates
     // under the shared claim lock below. The placeholder is never sent.
@@ -4655,7 +4754,7 @@ async fn mint_line(
             state.org_relay.alloc_vni(exit_id),
         ) else {
             refuse(PeerRelayDenyReason::NoRelay).await;
-            return;
+            return MintOutcome::Unavailable;
         };
         (vni, exit_vni)
     } else {
@@ -4712,21 +4811,21 @@ async fn mint_line(
     // This established entry point handles precisely one bridge; longer paths
     // use path_mint and must not enter this two-relay message flow.
     if session.hops.len() != 1 {
-        return;
+        return MintOutcome::Unavailable;
     }
     match path_delivery::build(&session, Instant::now()) {
         Ok(_) => {}
         Err(error) => {
             warn!(?error, "org-relay: invalid line delivery shape");
             refuse(PeerRelayDenyReason::PolicyUnreadable).await;
-            return;
+            return MintOutcome::Unavailable;
         }
     };
     if warn_only {
         let _ = audit_line(state, &session, true).await;
         info!(%tenant_id, requester = %req_id, peer = %peer_id, ingress = %ingress_id,
             exit = %exit_id, "org-relay [warn]: would mint a cross-border line; pushing nothing");
-        return;
+        return MintOutcome::Unavailable;
     }
     #[cfg(feature = "path-planner-test-support")]
     candidate_test_support::pause_line_preclaim_if_armed(&pk).await;
@@ -4749,26 +4848,28 @@ async fn mint_line(
         trial::MintClaim::Inserted => None,
         trial::MintClaim::Full => {
             refuse(PeerRelayDenyReason::NoRelay).await;
-            return;
+            return MintOutcome::Unavailable;
         }
         trial::MintClaim::Rejected => {
             if !epoch_stale {
                 refuse(PeerRelayDenyReason::PolicyUnreadable).await;
             }
-            return;
+            return MintOutcome::Unavailable;
         }
     };
     if let Some(current) = current {
         if !current.hops.is_empty() {
-            reauthorize_concurrent_winner(state, requester, peer, &current).await;
-            return;
+            return reauthorize_concurrent_winner(state, requester, peer, &current).await;
         }
         if let Some(i) = current.member_index(req_id) {
             push_member(state, &current, i).await;
+            return MintOutcome::Handled;
         }
-        return;
+        return MintOutcome::Unavailable;
     }
-    let Some(delivery) = delivery else { return };
+    let Some(delivery) = delivery else {
+        return MintOutcome::Unavailable;
+    };
     let (vni, exit_vni) = (session.vni, session.hops[0].vni);
     if !audit_line(state, &session, false).await {
         // A concurrent retry could have received the just-claimed session;
@@ -4780,12 +4881,12 @@ async fn mint_line(
         })
         .await;
         refuse(PeerRelayDenyReason::PolicyUnreadable).await;
-        return;
+        return MintOutcome::Unavailable;
     }
     if !state.org_relay.active_session(&pk).is_some_and(|current| {
         current.vni == session.vni && current.generation == session.generation
     }) {
-        return;
+        return MintOutcome::Unavailable;
     }
     info!(%tenant_id, requester = %req_id, peer = %peer_id, ingress = %ingress_id, vni,
         exit = %exit_id, exit_vni, line = %session.hops[0].private_endpoint,
@@ -4798,6 +4899,7 @@ async fn mint_line(
     }
     push_member(state, &session, 0).await;
     push_member(state, &session, 1).await;
+    MintOutcome::Handled
 }
 
 /// Rule 5: one `mint` row per leg of a line, each naming its relay and VNI,
@@ -5455,46 +5557,63 @@ fn random_secret() -> String {
 }
 
 /// The entry point, called from `handle_overlay_relay_request` after its own
-/// cross-tenant and ACL-enforce checks. Never blocks the TURN grant: the
-/// client cascade (P4) picks Org over Turn/Derp when a session arrives.
+/// cross-tenant and ACL-enforce checks. Never blocks same-zone TURN grants:
+/// returns [`MintOutcome`] so `handle_overlay_relay_request` can skip TURN
+/// issuance cleanly when a resolved `backbone_only` pair was handled here.
 async fn reauthorize_concurrent_winner(
     state: &NetworkState,
     requester: &OverlayNode,
     peer: &OverlayNode,
     current: &OrgRelaySession,
-) {
-    if path_mint::repush(state, requester, peer, current).await == path_mint::RepushOutcome::Denied
-    {
-        revoke_where(state, "nhop_reauthorization_failed", |entry| {
-            entry.pair_key == current.pair_key
-                && entry.vni == current.vni
-                && entry.generation == current.generation
-        })
-        .await;
+) -> MintOutcome {
+    match path_mint::repush(state, requester, peer, current).await {
+        path_mint::RepushOutcome::Sent => MintOutcome::Handled,
+        path_mint::RepushOutcome::Unavailable => MintOutcome::Unavailable,
+        path_mint::RepushOutcome::BindWindowExpired => {
+            revoke_where(state, "nhop_bind_window_expired", |entry| {
+                entry.pair_key == current.pair_key
+                    && entry.vni == current.vni
+                    && entry.generation == current.generation
+            })
+            .await;
+            MintOutcome::Unavailable
+        }
+        path_mint::RepushOutcome::Denied => {
+            revoke_where(state, "nhop_reauthorization_failed", |entry| {
+                entry.pair_key == current.pair_key
+                    && entry.vni == current.vni
+                    && entry.generation == current.generation
+            })
+            .await;
+            MintOutcome::Denied
+        }
     }
 }
 
-pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &OverlayNode) {
+pub async fn maybe_mint(
+    state: &NetworkState,
+    requester: &OverlayNode,
+    peer: &OverlayNode,
+) -> MintOutcome {
     let tenant_id = requester.tenant_id;
     let mode = peer_relay_mode(state, tenant_id).await;
     if mode == PeerRelayMode::Off {
         // Gate 1 — zero rows, zero further reads.
-        return;
+        return MintOutcome::Unavailable;
     }
     let (Some(req_id), Some(peer_id)) = (requester.id, peer.id) else {
-        return;
+        return MintOutcome::Unavailable;
     };
     let warn_only = mode == PeerRelayMode::Warn;
     let pk = pair_key(req_id, peer_id);
     // A pair pinned to DERP (TURN churn, or a lossy ORG carrier) rides DERP
     // whatever is minted, so a session now would never bind.
     if crate::overlay::org_fallback_forced_derp(state, &pk) {
-        return;
+        return MintOutcome::Unavailable;
     }
     // #21 — a pair in two zones rides a cross-border line or nothing.
     if let Some(zones) = cross_border_zones(state, requester, peer).await {
-        maybe_mint_line(state, requester, peer, zones, warn_only).await;
-        return;
+        return maybe_mint_line(state, requester, peer, zones, warn_only).await;
     }
 
     // Idempotent per pair: a live session is re-pushed to the ASKER only —
@@ -5503,13 +5622,25 @@ pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &Ov
     if !warn_only && let Some(s) = state.org_relay.active_session(&pk) {
         if !s.hops.is_empty() {
             match path_mint::repush(state, requester, peer, &s).await {
-                path_mint::RepushOutcome::Sent | path_mint::RepushOutcome::Unavailable => return,
-                path_mint::RepushOutcome::Denied => {}
+                path_mint::RepushOutcome::Sent => return MintOutcome::Handled,
+                path_mint::RepushOutcome::Unavailable => return MintOutcome::Unavailable,
+                path_mint::RepushOutcome::BindWindowExpired => {
+                    revoke_where(state, "nhop_bind_window_expired", |current| {
+                        current.pair_key == pk
+                            && current.vni == s.vni
+                            && current.generation == s.generation
+                    })
+                    .await;
+                }
+                path_mint::RepushOutcome::Denied => {
+                    revoke_where(state, "nhop_reauthorization_failed", |current| {
+                        current.pair_key == pk
+                            && current.vni == s.vni
+                            && current.generation == s.generation
+                    })
+                    .await;
+                }
             }
-            revoke_where(state, "nhop_reauthorization_failed", |current| {
-                current.pair_key == pk && current.vni == s.vni && current.generation == s.generation
-            })
-            .await;
         } else {
             let keys_current = [(req_id, requester), (peer_id, peer)]
                 .iter()
@@ -5533,7 +5664,7 @@ pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &Ov
                 {
                     match tenant_has_network_zones(state, s.tenant_id).await {
                         Ok(r) => r,
-                        Err(()) => return,
+                        Err(()) => return MintOutcome::Unavailable,
                     }
                 } else {
                     false
@@ -5544,7 +5675,7 @@ pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &Ov
                     || single_hop_restricted
                 {
                     match session_zone::check(state, &s).await {
-                        session_zone::Decision::Uncertain { .. } => return,
+                        session_zone::Decision::Uncertain { .. } => return MintOutcome::Unavailable,
                         session_zone::Decision::Fits => {}
                         session_zone::Decision::Invalid => {
                             revoke_where(state, "session_region_changed", |current| {
@@ -5553,7 +5684,7 @@ pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &Ov
                                     && current.generation == s.generation
                             })
                             .await;
-                            return;
+                            return MintOutcome::Denied;
                         }
                     }
                 }
@@ -5568,8 +5699,9 @@ pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &Ov
                     if let Some(i) = s.member_index(req_id) {
                         push_member(state, &s, i).await;
                         debug!(%tenant_id, %pk, vni = s.vni, "org-relay: re-pushed the live session to a re-requesting member");
+                        return MintOutcome::Handled;
                     }
-                    return;
+                    return MintOutcome::Unavailable;
                 }
                 // Mirror `maybe_mint_fallback`: the member is asking again past
                 // the bind window, so this single-hop relay never gave it a
@@ -5592,7 +5724,13 @@ pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &Ov
 
     let mut charged_relay = None;
     match path_mint::mint(state, requester, peer, warn_only, true, &mut charged_relay).await {
-        Ok(true) => return,
+        Ok(true) => {
+            return if warn_only {
+                MintOutcome::Unavailable
+            } else {
+                MintOutcome::Handled
+            };
+        }
         Ok(false) => {}
         Err(reason) => {
             debug!(%tenant_id, %pk, ?reason, "org-relay: multi-hop attempt failed; replan")
@@ -5632,7 +5770,7 @@ pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &Ov
                 Some(reason),
             )
             .await;
-            return;
+            return classify_deny_outcome(reason);
         }
     };
     let fence = plan.implicit.then_some(epoch);
@@ -5646,7 +5784,7 @@ pub async fn maybe_mint(state: &NetworkState, requester: &OverlayNode, peer: &Ov
         fence,
         charged_relay,
     )
-    .await;
+    .await
 }
 
 /// Time a re-pushed session needs to bind before the relay's bind deadline:
@@ -5686,7 +5824,7 @@ pub async fn maybe_mint_fallback(
         return;
     }
     if let Some(zones) = cross_border_zones(state, requester, peer).await {
-        maybe_mint_line(state, requester, peer, zones, mode == PeerRelayMode::Warn).await;
+        let _ = maybe_mint_line(state, requester, peer, zones, mode == PeerRelayMode::Warn).await;
         return;
     }
     let mut cached = state.org_relay.active_session(&pk);
@@ -5694,14 +5832,23 @@ pub async fn maybe_mint_fallback(
         let session = cached.take().expect("checked above");
         match path_mint::repush(state, requester, peer, &session).await {
             path_mint::RepushOutcome::Sent | path_mint::RepushOutcome::Unavailable => return,
-            path_mint::RepushOutcome::Denied => {}
+            path_mint::RepushOutcome::BindWindowExpired => {
+                revoke_where(state, "nhop_bind_window_expired", |current| {
+                    current.pair_key == pk
+                        && current.vni == session.vni
+                        && current.generation == session.generation
+                })
+                .await;
+            }
+            path_mint::RepushOutcome::Denied => {
+                revoke_where(state, "nhop_reauthorization_failed", |current| {
+                    current.pair_key == pk
+                        && current.vni == session.vni
+                        && current.generation == session.generation
+                })
+                .await;
+            }
         }
-        revoke_where(state, "nhop_reauthorization_failed", |current| {
-            current.pair_key == pk
-                && current.vni == session.vni
-                && current.generation == session.generation
-        })
-        .await;
     }
     if let Some(session) = cached.as_ref() {
         let single_hop_restricted = if session.hops.is_empty()
@@ -5852,7 +5999,7 @@ pub async fn maybe_mint_fallback(
         verdict.and_then(|plans| plans.into_iter().next().ok_or(PeerRelayDenyReason::NoRelay));
     match verdict {
         Ok(plan) => {
-            mint_plan(
+            let _ = mint_plan(
                 state,
                 requester,
                 peer,
@@ -5862,7 +6009,7 @@ pub async fn maybe_mint_fallback(
                 Some(epoch),
                 charged_relay,
             )
-            .await
+            .await;
         }
         Err(reason) => {
             audit_mint(
@@ -5890,10 +6037,10 @@ async fn mint_plan(
     plan_epoch: u64,
     fallback_epoch: Option<u64>,
     charged_relay: Option<ObjectId>,
-) {
+) -> MintOutcome {
     let tenant_id = requester.tenant_id;
     let (Some(req_id), Some(peer_id)) = (requester.id, peer.id) else {
-        return;
+        return MintOutcome::Unavailable;
     };
     let pk = pair_key(req_id, peer_id);
     let relay_id = plan.relay.id.unwrap_or_default();
@@ -5915,7 +6062,7 @@ async fn mint_plan(
                 Some(PeerRelayDenyReason::NoRelay),
             )
             .await;
-            return;
+            return MintOutcome::Unavailable;
         };
         vni
     } else {
@@ -5975,7 +6122,7 @@ async fn mint_plan(
                 Some(PeerRelayDenyReason::RateLimited),
             )
             .await;
-            return;
+            return MintOutcome::Unavailable;
         }
         audit_mint(
             state,
@@ -5991,13 +6138,13 @@ async fn mint_plan(
     }
     if warn_only {
         info!(%tenant_id, requester = %req_id, peer = %peer_id, relay = %relay_id, vni, "org-relay [warn]: would mint; pushing nothing");
-        return;
+        return MintOutcome::Unavailable;
     }
     if let Some(epoch) = fallback_epoch
         && (epoch != state.org_relay.eligibility_generation()
             || crate::overlay::org_fallback_forced_derp(state, &pk))
     {
-        return;
+        return MintOutcome::Unavailable;
     }
     let mut refusal = None;
     let claim = trial::claim_mint(&state.org_relay, &mut session, |_| {
@@ -6026,8 +6173,7 @@ async fn mint_plan(
     match claim {
         trial::MintClaim::Existing(current) => {
             if !current.hops.is_empty() {
-                reauthorize_concurrent_winner(state, requester, peer, &current).await;
-                return;
+                return reauthorize_concurrent_winner(state, requester, peer, &current).await;
             }
             // Fallback must reauthorize this exact winner; ordinary mint has
             // the same reuse semantics as maybe_mint's existing-session path.
@@ -6048,8 +6194,9 @@ async fn mint_plan(
                     && !crate::overlay::org_fallback_forced_derp(state, &pk));
             if authorized && let Some(i) = current.member_index(req_id) {
                 push_member(state, &current, i).await;
+                return MintOutcome::Handled;
             }
-            return;
+            return MintOutcome::Unavailable;
         }
         trial::MintClaim::Full => {
             audit_mint(
@@ -6063,7 +6210,7 @@ async fn mint_plan(
                 Some(PeerRelayDenyReason::NoRelay),
             )
             .await;
-            return;
+            return MintOutcome::Unavailable;
         }
         trial::MintClaim::Rejected => {
             if let Some(reason) = refusal {
@@ -6078,8 +6225,9 @@ async fn mint_plan(
                     Some(reason),
                 )
                 .await;
+                return classify_deny_outcome(reason);
             }
-            return;
+            return MintOutcome::Unavailable;
         }
         trial::MintClaim::Inserted => {}
     }
@@ -6099,7 +6247,7 @@ async fn mint_plan(
         if !state.org_relay.active_session(&pk).is_some_and(|current| {
             current.vni == session.vni && current.generation == session.generation
         }) {
-            return;
+            return MintOutcome::Unavailable;
         }
     }
     info!(%tenant_id, requester = %req_id, peer = %peer_id, relay = %relay_id, vni, generation,
@@ -6142,6 +6290,7 @@ async fn mint_plan(
         )
         .await;
     }
+    MintOutcome::Handled
 }
 
 /// `rc:overlay.relay_session` to member `i`, naming the OTHER member as its
@@ -6213,21 +6362,12 @@ async fn audit_mint(
 ) {
     let now = Instant::now();
     let kind = (denied, warn_only);
-    let repeat = state
+    let Some(seq) = state
         .org_relay
-        .last_mint_audit
-        .get(&pair_key(requester, peer))
-        .is_some_and(|e| {
-            denied.is_some() && e.0 == kind && now.duration_since(e.1) < REPEAT_REFUSAL_AUDIT_GAP
-        });
-    if repeat {
+        .reserve_mint_audit(tenant_id, requester, peer, kind, now)
+    else {
         return;
-    }
-    let audits = &state.org_relay.last_mint_audit;
-    if audits.len() >= 4096 {
-        audits.retain(|_, e| now.duration_since(e.1) < REPEAT_REFUSAL_AUDIT_GAP);
-    }
-    audits.insert(pair_key(requester, peer), (kind, now));
+    };
     let event = PeerRelayAuditEvent {
         id: None,
         tenant_id,
@@ -6246,6 +6386,9 @@ async fn audit_mint(
     };
     if let Err(e) = state.peer_relay_audit.record(event).await {
         warn!(%e, "org-relay: audit write failed");
+        state
+            .org_relay
+            .release_mint_audit_reservation(requester, peer, seq);
     }
 }
 
@@ -8198,6 +8341,83 @@ mod discovery_traversal_tests {
         assert_eq!(
             bound_upgrade_recheck_min_from("production", Some(0)),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn reserve_mint_audit_is_atomic_bounded_and_releases_on_write_failure() {
+        let state = OrgRelayState::new();
+        let tenant = ObjectId::new();
+        let req = ObjectId::new();
+        let peer = ObjectId::new();
+        let t0 = Instant::now();
+
+        // First refusal reserves cleanly.
+        let seq1 = state
+            .reserve_mint_audit(
+                tenant,
+                req,
+                peer,
+                (Some(PeerRelayDenyReason::ZoneDenied), false),
+                t0,
+            )
+            .expect("first refusal must reserve");
+
+        // Identical repeat within 600s is suppressed.
+        assert_eq!(
+            state.reserve_mint_audit(
+                tenant,
+                req,
+                peer,
+                (Some(PeerRelayDenyReason::ZoneDenied), false),
+                t0 + Duration::from_secs(30),
+            ),
+            None
+        );
+
+        // Simulated DB write failure releases the exact reservation so the next refusal writes.
+        state.release_mint_audit_reservation(req, peer, seq1);
+        let seq2 = state
+            .reserve_mint_audit(
+                tenant,
+                req,
+                peer,
+                (Some(PeerRelayDenyReason::ZoneDenied), false),
+                t0 + Duration::from_secs(31),
+            )
+            .expect("released reservation must allow retry write");
+        assert!(seq2 > seq1);
+
+        // Stale release of seq1 must NOT clobber seq2.
+        state.release_mint_audit_reservation(req, peer, seq1);
+        assert_eq!(
+            state.reserve_mint_audit(
+                tenant,
+                req,
+                peer,
+                (Some(PeerRelayDenyReason::ZoneDenied), false),
+                t0 + Duration::from_secs(32),
+            ),
+            None,
+            "stale release must not drop a newer reservation"
+        );
+
+        // A changed denial reason or non-denial resets suppression immediately.
+        assert!(
+            state
+                .reserve_mint_audit(
+                    tenant,
+                    req,
+                    peer,
+                    (Some(PeerRelayDenyReason::NoRelay), false),
+                    t0 + Duration::from_secs(33),
+                )
+                .is_some()
+        );
+        assert!(
+            state
+                .reserve_mint_audit(tenant, req, peer, (None, false), t0 + Duration::from_secs(34))
+                .is_some()
         );
     }
 }

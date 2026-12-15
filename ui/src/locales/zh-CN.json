@@ -109,7 +109,14 @@
         "relativeMouse": "3D 软件和游戏用的相对鼠标",
         "relativeMouseTitle": "相对鼠标：适合会锁定鼠标指针的 3D 软件和游戏。按 Esc 释放鼠标。",
         "viewOnly": "仅观看",
+        "viewOnlyIos": "只读投屏 · iOS",
         "moreTools": "更多工具"
+      },
+      "androidNav": {
+        "label": "Android 导航栏",
+        "back": "返回",
+        "home": "主屏幕",
+        "recents": "最近任务"
       },
       "phase": {
         "idle": "未连接",
@@ -953,6 +960,7 @@
     "sshAudit": "SSH 审计",
     "sshActivity": "SSH 活动",
     "gpuServers": "GPU 服务器",
+    "vpn": "VPN 与代理",
     "sectionWorkspace": "工作区",
     "sectionMonitoring": "监控与审计",
     "sectionOrganization": "组织管理",
@@ -1105,6 +1113,245 @@
     }
   },
   "mh": {
+    "vpn": {
+      "title": "VPN 与代理",
+      "subtitle": "零订阅智能组网分流、远程路由器透明网关，以及双维度账号授权管理。",
+      "selectOrgFirst": "请先选择一个组织以管理智能组网 VPN 配置。",
+      "badge": {
+        "admin": "VPN 管理员 · 全部节点",
+        "member": "成员授权视图"
+      },
+      "kpi": {
+        "visibleExits": "可见落地节点",
+        "availableEntries": "可用入口中转",
+        "directExit": "直连落地权限",
+        "allowed": "允许直连",
+        "entryOnly": "仅经入口中转",
+        "gateways": "可管路由器网关"
+      },
+      "tabs": {
+        "profile": "策略分组",
+        "gateways": "路由器网关",
+        "adminNodes": "节点角色与协议",
+        "adminTransit": "链路策略",
+        "adminGrants": "账号授权"
+      },
+      "profile": {
+        "title": "个人分流配置",
+        "subtitle": "保存后会自动同步至你的桌面端、移动端及绑定设备。",
+        "saveBtn": "保存配置",
+        "savedNotice": "分流配置已保存（版本 rev {rev}）。"
+      },
+      "controls": {
+        "enabled": "启用 VPN",
+        "routeMode": "路由模式",
+        "ipv6Policy": "IPv6 策略",
+        "cnBypass": "CN 直连绕过",
+        "adblock": "广告拦截"
+      },
+      "routeMode": {
+        "rule": "规则",
+        "global": "全局",
+        "direct": "直连"
+      },
+      "ipv6": {
+        "preferIpv4": "优先 IPv4",
+        "dualStack": "双栈并行",
+        "disable": "禁用 IPv6"
+      },
+      "preset": {
+        "full": "完整 40+ 组",
+        "essential": "精简 AI+开发",
+        "minimal": "极简"
+      },
+      "actions": {
+        "probe": "测速"
+      },
+      "groups": {
+        "title": "零订阅模板策略分组",
+        "subtitle": "共 {count} 个分组，仅展示当前账号已授权的落地节点与地区分组。",
+        "searchPlaceholder": "搜索服务或地区分组…",
+        "noExitsHint": "当前账号暂无可见的落地节点，请联系 VPN 管理员分配权限。",
+        "noNodes": "暂无可见落地节点"
+      },
+      "category": {
+        "all": "全部",
+        "meta": "核心",
+        "region": "地区",
+        "ai": "AI",
+        "devProd": "开发与学术",
+        "mediaSocial": "影音社交",
+        "techGaming": "科技与游戏",
+        "base": "基础规则"
+      },
+      "kind": {
+        "select": "手动选择",
+        "urlTest": "自动测速",
+        "fallback": "故障转移",
+        "loadBalance": "负载均衡"
+      },
+      "rules": {
+        "title": "自定义规则",
+        "hint": "优先于内置模板规则匹配（例如 DOMAIN-SUFFIX,example.com,🚀 节点选择）。",
+        "placeholder": "DOMAIN-SUFFIX,example.com,DIRECT",
+        "add": "添加规则",
+        "empty": "暂未配置自定义规则。"
+      },
+      "gateway": {
+        "none": "当前组织下暂无可管理的远程路由器网关。",
+        "savePush": "保存并推送",
+        "savedNotice": "目标配置 rev {rev} 已保存并下发至路由器网关。",
+        "modeLabel": "网关运行模式",
+        "mode": {
+          "off": "关闭",
+          "routerMix": "Router Mix 透明网关",
+          "proxy": "本地混合代理",
+          "tun": "单 TUN 接管"
+        },
+        "lanFailPolicy": "故障回退策略",
+        "failPolicy": {
+          "availabilityFirst": "优先保证断网恢复（Fail-Open）",
+          "strictVpn": "严格 VPN（断链阻断）"
+        },
+        "ipv6Redir": "IPv6 接管",
+        "allowLanProxy": "允许局域网代理",
+        "dnsPort": "DNS 端口",
+        "entitlementAccount": "授权绑定账号",
+        "firewallBackend": "防火墙后端：{backend}",
+        "activePaths": "当前生效链路",
+        "noActivePaths": "路由器尚未上报活动数据面链路。",
+        "probeResults": "路由器实时测速",
+        "noProbeYet": "点击“测速”从该路由器实测各落地节点延迟与传输协议。"
+      },
+      "state": {
+        "pending": "待同步",
+        "applied": "已生效",
+        "failed": "失败"
+      },
+      "status": {
+        "healthy": "健康",
+        "degraded": "降级",
+        "failed": "失败"
+      },
+      "path": {
+        "viaEntry": "经 {entry}",
+        "direct": "直连"
+      },
+      "activePath": {
+        "title": "当前生效链路",
+        "configuredChains": "已配置多跳专线"
+      },
+      "admin": {
+        "nodesTitle": "节点角色与多协议入口",
+        "nodesSub": "为各设备分配落地/入口角色、地区标签、公网地址及多协议监听。",
+        "noNodes": "当前组织暂无永久组网节点。",
+        "role": "VPN 角色",
+        "regionCode": "地区代码",
+        "regionLabel": "地区展示标签",
+        "publicHost": "公网主机 / IP",
+        "flowPort": "MHVF 流量端口",
+        "trafficMultiplier": "流量倍率",
+        "protocols": "监听协议"
+      },
+      "quota": {
+        "unlimitedAdmin": "不限速 · 不限流量（管理员）",
+        "unlimited": "不限速 · 不限流量",
+        "unlimitedShort": "不限",
+        "usedOf": "本月已用 {used} / {quota}",
+        "usedUnlimited": "本月已用 {used}（不限流量）",
+        "speedLimit": "限速 {mbps} Mbps",
+        "speedUnlimited": "不限速",
+        "devicesOf": "在线设备 {active}/{limit}",
+        "devicesActive": "在线设备 {active}",
+        "resetDay": "每月 {day} 日重置",
+        "expires": "有效期至 {date}",
+        "suspended": "已暂停",
+        "exceeded": "流量已超额"
+      },
+      "role": {
+        "none": "未启用",
+        "exit": "落地节点 (Exit)",
+        "entry": "入口中转 (Entry)",
+        "both": "入口 + 落地 (Both)"
+      },
+      "transit": {
+        "createTitle": "新建链路策略",
+        "editTitle": "编辑链路策略",
+        "subtitle": "配置自动选路、主备多跳专线链路（Pin Chain）或仅允许直连落地（Direct Only）。",
+        "saveBtn": "保存策略",
+        "targetExit": "目标落地节点",
+        "targetUser": "目标账号",
+        "mode": "链路模式",
+        "pinnedEntries": "强制入口优先级",
+        "legacyPinnedHint": "可选单跳候选入口（兼容模式）",
+        "protocolOrder": "协议优先级",
+        "forbidDirectUdp": "禁止 UDP 直连落地",
+        "entryOrderHint": "顺序优先级：",
+        "listTitle": "已配置链路策略",
+        "empty": "暂无自定义链路策略，当前采用智能自动选路。",
+        "anyExit": "全部落地（默认）",
+        "allUsers": "全部账号（默认）",
+        "noDirectUdpChip": "禁直连 UDP",
+        "chainsTitle": "主备多跳中转链路",
+        "chainsHint": "按客户端地区配置有序的 1–4 跳中转链路（不含落地节点），按优先级依次尝试（#1 主线 → #2 备线）。",
+        "addChain": "添加链路",
+        "chainsEmpty": "暂未配置显式多跳链路。点击“添加链路”配置主备专线，或留空以使用自动选路。",
+        "chainsDisabledDirect": "仅直连（Direct Only）模式下不启用多跳中转链路。",
+        "primaryBadge": "#{index} 主线",
+        "backupBadge": "#{index} 备线",
+        "defaultChainName": "链路 #{index}",
+        "chainName": "链路名称",
+        "chainNamePlaceholder": "例如：广州 PO0 专线",
+        "clientRegions": "适用客户端地区",
+        "clientRegionsPlaceholder": "ALL（留空表示全部地区）",
+        "allRegions": "ALL",
+        "hopsLabel": "有序跳点（{count}/{max}）",
+        "addHopPlaceholder": "添加第 {index} 跳（入口/双角色节点）…",
+        "maxHopsReached": "已达 4 跳上限",
+        "noAvailableHops": "暂无更多可选的入口/双角色节点",
+        "exitSuffix": "落地节点",
+        "exitAnyShort": "任意落地",
+        "moveUp": "上移优先级",
+        "moveDown": "下移优先级",
+        "removeChain": "删除链路",
+        "fallbackToAuto": "所有专线均失败时允许自动回退",
+        "fallbackOffHint": "严格阻断模式（默认）：当所有已配置专线均不可用或无权限时，阻断流量，不回退至自动选路或直连落地。",
+        "fallbackOnHint": "已允许自动回退：当所有已配置专线均失败时，客户端可回退至其他已授权链路。",
+        "fallbackIdleHint": "仅在配置显式多跳链路时生效（添加链路后默认关闭）。",
+        "strictFailClosedChip": "严格阻断",
+        "autoFallbackChip": "允许自动回退",
+        "validation": {
+          "emptyHops": "第 {index} 条链路（{name}）至少需要 1 个中转跳点。",
+          "tooManyHops": "第 {index} 条链路（{name}）不能超过 4 个跳点。",
+          "duplicateHop": "第 {index} 条链路（{name}）包含重复跳点。",
+          "exitAsHop": "第 {index} 条链路（{name}）不能将目标落地节点作为中转跳点。"
+        },
+        "modes": {
+          "auto": "自动选路 (Auto)",
+          "pin_chain": "强制中转 (Pin Chain)",
+          "direct_only": "仅直连 (Direct Only)"
+        }
+      },
+      "grants": {
+        "title": "双维度账号授权矩阵",
+        "subtitle": "为普通成员分别配置可见落地节点、可用入口中转与直连落地权限；保存后立即提升凭据版本并吊销旧链路。",
+        "empty": "未找到组织成员。",
+        "adminAllAccess": "全部设备与节点",
+        "adminNote": "组织管理员自动拥有所有落地节点、入口中转及直连落地的完整权限。",
+        "allowedExits": "可见落地节点",
+        "allowedEntries": "可用入口中转",
+        "allowDirect": "允许直连落地",
+        "saveRevoke": "保存并立即生效",
+        "resetTraffic": "重置流量",
+        "speedLimitMbps": "限速 (Mbps)",
+        "trafficQuotaGb": "月流量配额 (GB)",
+        "resetDay": "重置日 (1–28)",
+        "deviceLimit": "设备数上限",
+        "maxFlows": "并发连接上限",
+        "expiresAt": "到期日期",
+        "suspended": "暂停此账号 VPN 访问"
+      }
+    },
     "lang": {
       "label": "语言"
     },
@@ -1890,6 +2137,75 @@
       "copyDnsFor": "复制 {name} 的 MagicDNS 名称",
       "noDnsDomain": "组织未配置 MagicDNS 域名，这里只是叠加网络标签",
       "noMatch": "没有匹配“{q}”的设备。",
+      "noMatchOwner": "该账号下暂无设备。",
+      "noMatchFilters": "没有符合当前筛选条件的设备。",
+      "ownerFilter": {
+        "label": "所属账号",
+        "all": "全部账号",
+        "aria": "按账号筛选设备"
+      },
+      "filters": {
+        "more": "更多筛选",
+        "moreCount": "筛选 ({n})",
+        "reset": "重置",
+        "quickAria": "快速设备筛选",
+        "sectionCommon": "常用筛选",
+        "sectionAdmin": "车队与管理",
+        "all": "全部",
+        "online": "在线",
+        "stale": "失联",
+        "offline": "离线",
+        "unhealthy": "异常 / 离线",
+        "owned": "自有",
+        "invited": "受邀",
+        "ephemeral": "临时",
+        "outdated": "待更新",
+        "current": "最新版本",
+        "vpn": "VPN",
+        "vpnExit": "VPN 出口",
+        "vpnEntry": "VPN 入口",
+        "vpnAny": "任意 VPN 节点",
+        "gpu": "GPU",
+        "gpuServer": "GPU 服务器",
+        "relay": "转发节点",
+        "overlay": "已入网",
+        "noOverlay": "未入网",
+        "presenceLabel": "在线状态",
+        "accessLabel": "归属类型",
+        "osLabel": "操作系统",
+        "tagLabel": "标签",
+        "tagPlaceholder": "选择或输入标签",
+        "scopeLabel": "可见范围",
+        "scopeAll": "全部账号",
+        "scopeTenant": "当前组织",
+        "roleLabel": "节点角色",
+        "versionStateLabel": "版本状态",
+        "countryLabel": "地区 / 国家",
+        "zoneLabel": "逻辑区域",
+        "any": "全部"
+      },
+      "batch": {
+        "selected": "已选 {n} 台",
+        "updateSelected": "批量更新",
+        "editTags": "编辑标签",
+        "revokeInvites": "撤销选中邀请",
+        "clear": "取消选择",
+        "updateDone": "已向 {ok}/{total} 台在线设备下发更新。",
+        "updateNoneOnline": "选中的设备中没有在线客户端。",
+        "tagsTitle": "批量编辑标签（{n} 台设备）",
+        "tagsAddLabel": "添加标签",
+        "tagsAddHint": "按回车添加要追加到所选设备的标签",
+        "tagsRemoveLabel": "移除标签",
+        "tagsRemoveHint": "选择要从所选设备移除的标签",
+        "tagsApply": "应用标签",
+        "tagsDone": "已更新 {ok} 台设备的标签。",
+        "tagsPartial": "已更新 {ok} 台设备的标签（{failed} 台失败）。",
+        "revokeTitle": "撤销选中邀请",
+        "revokeConfirm": "确定撤销 {n} 台受邀设备的有效邀请吗？撤销后将立即移除其访问权限。",
+        "revokeConfirmBtn": "确认撤销",
+        "revokeDone": "已撤销 {n} 条有效设备邀请。",
+        "revokeNoneFound": "未找到所选设备对应的有效邀请。"
+      },
       "noneYet": "还没有注册任何设备。",
       "noneHint": "点击“注册设备”获取各平台的一行安装命令，机器注册后会立即出现在这里。",
       "walkThrough": "带我一步步操作",
@@ -1928,6 +2244,7 @@
       "col": {
         "actions": "操作",
         "name": "名称",
+        "owner": "所属账号",
         "kind": "类型",
         "status": "状态",
         "location": "网络位置",

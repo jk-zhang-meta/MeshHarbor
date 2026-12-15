@@ -21,6 +21,9 @@ services:
   mongo:
     image: mongo:7
     restart: unless-stopped
+    command: ["mongod", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.5}"]
+    cpus: ${MONGO_CPUS:-1.00}
+    mem_limit: ${MONGO_MEM_LIMIT:-2g}
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?set MONGO_ROOT_USERNAME in .env.selfhost}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env.selfhost}
@@ -36,6 +39,8 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    cpus: ${REDIS_CPUS:-0.25}
+    mem_limit: ${REDIS_MEM_LIMIT:-256m}
     command: ["redis-server", "--save", "60", "1", "--appendonly", "no"]
     volumes:
       - redis_data:/data
@@ -59,6 +64,8 @@ services:
     image: ghcr.io/gjovanov/minio:RELEASE.2026-09-22T19-25-18Z@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56
     user: "0:0"
     restart: unless-stopped
+    cpus: ${MINIO_CPUS:-0.50}
+    mem_limit: ${MINIO_MEM_LIMIT:-512m}
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env.selfhost}
@@ -99,6 +106,8 @@ services:
   coturn:
     image: coturn/coturn:latest
     restart: unless-stopped
+    cpus: ${COTURN_CPUS:-0.50}
+    mem_limit: ${COTURN_MEM_LIMIT:-256m}
     command:
       - --listening-port=3478
       - --fingerprint
@@ -144,6 +153,9 @@ services:
         # FR-69 — which pillars a source build carries (`access` | `remote` | `mesh`).
         PROFILE: ${MESHHARBOR_PROFILE:-access}
     restart: unless-stopped
+    cpus: ${MESHHARBOR_CPUS:-1.50}
+    mem_limit: ${MESHHARBOR_MEM_LIMIT:-1g}
+    mem_reservation: ${MESHHARBOR_MEM_RESERVATION:-512m}
     depends_on:
       mongo: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -176,6 +188,7 @@ services:
       # and an account that must be activated by email would be unreachable.
       # Set this false once you have configured MESHHARBOR__EMAIL__*.
       MESHHARBOR__AUTH__AUTO_VERIFY: ${MESHHARBOR_AUTO_VERIFY:-true}
+      MESHHARBOR__AUTH__NATIVE_DEVICE_LOGIN_ENABLED: ${MESHHARBOR_NATIVE_DEVICE_LOGIN_ENABLED:-false}
       RUST_LOG: ${MESHHARBOR_LOG:-info}
     # ⚠️ Zero-dependency on purpose. The runtime image has no curl, no wget and
     # no nc (checked), and adding one to a production image just to run a

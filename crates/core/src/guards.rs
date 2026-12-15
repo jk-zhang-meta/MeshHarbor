@@ -8,15 +8,42 @@
 //! allowlist and a module cannot reach into the crate that composes it.
 
 use bson::oid::ObjectId;
-use meshharbor_db::models::role::permissions;
+use meshharbor_db::models::{Tenant, role::permissions};
+use meshharbor_services::dao::base::DaoError;
 
 use crate::{Core, error::ApiError, extractors::auth::AuthUser};
+
+/// True when `user_id` is in the platform-operator allowlist
+/// (`MESHHARBOR__STATS__PLATFORM_ADMINS`).
+pub fn is_platform_admin(core: &Core, user_id: ObjectId) -> bool {
+    core.platform_admins.contains(&user_id)
+}
+
+/// Pure check that a tenant row exists and is active (neither soft-deleted nor
+/// archived). Platform-admin cross-tenant overrides always verify this so
+/// archived or deleted organizations stay locked.
+pub(crate) fn ensure_tenant_active(tenant: Option<&Tenant>) -> Result<(), ApiError> {
+    match tenant {
+        Some(t) if t.deleted_at.is_some() => Err(ApiError::NotFound("Tenant not found".into())),
+        Some(t) if t.is_archived => Err(ApiError::Forbidden("Organization is archived".into())),
+        Some(_) => Ok(()),
+        None => Err(ApiError::NotFound("Tenant not found".into())),
+    }
+}
+
+async fn require_active_tenant(state: &Core, tenant_id: ObjectId) -> Result<(), ApiError> {
+    match state.tenants.base.find_by_id(tenant_id).await {
+        Ok(t) => ensure_tenant_active(Some(&t)),
+        Err(DaoError::NotFound) => Err(ApiError::NotFound("Tenant not found".into())),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// Platform-operator gate. 404 by design: the allowlist is
 /// `MESHHARBOR__STATS__PLATFORM_ADMINS`, and a non-admin must not be able to tell
 /// the surface exists.
 pub fn require_platform_admin(state: &Core, auth: &AuthUser) -> Result<(), ApiError> {
-    if state.platform_admins.contains(&auth.user_id) {
+    if is_platform_admin(state, auth.user_id) {
         Ok(())
     } else {
         Err(ApiError::NotFound("Not found".to_string()))
@@ -39,6 +66,11 @@ pub async fn require_tenant_stats(
     user_id: ObjectId,
     need_manage: bool,
 ) -> Result<(), ApiError> {
+    if is_platform_admin(state, user_id) {
+        return require_active_tenant(state, tenant_id)
+            .await
+            .map_err(|_| ApiError::NotFound("Not found".to_string()));
+    }
     let perms = state
         .tenants
         .get_member_permissions(tenant_id, user_id)
@@ -54,7 +86,63 @@ pub fn parse_tid(tenant_id: &str) -> Result<ObjectId, ApiError> {
     ObjectId::parse_str(tenant_id).map_err(|_| ApiError::BadRequest("Invalid tenant_id".into()))
 }
 
+/// Pure decision helper shared by [`require_member_or_platform_admin`] and
+/// unit tests.
+pub(crate) fn decide_member_or_platform_admin(
+    is_padmin: bool,
+    tenant: Option<&Tenant>,
+    is_member: bool,
+) -> Result<(), ApiError> {
+    if is_padmin {
+        return ensure_tenant_active(tenant);
+    }
+    if !is_member {
+        return Err(ApiError::NotAMember);
+    }
+    Ok(())
+}
+
+/// Tenant membership gate that allows platform admins across any active
+/// (non-deleted, non-archived) tenant while keeping regular callers strictly
+/// scoped to tenants they belong to.
+pub async fn require_member_or_platform_admin(
+    state: &Core,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+) -> Result<(), ApiError> {
+    if is_platform_admin(state, user_id) {
+        let tenant = match state.tenants.base.find_by_id(tenant_id).await {
+            Ok(t) => Some(t),
+            Err(DaoError::NotFound) => None,
+            Err(e) => return Err(e.into()),
+        };
+        return decide_member_or_platform_admin(true, tenant.as_ref(), false);
+    }
+    let is_member = state.tenants.is_member(tenant_id, user_id).await?;
+    decide_member_or_platform_admin(false, None, is_member)
+}
+
+/// Pure decision helper shared by [`require_permission`] and unit tests.
+pub(crate) fn decide_permission(
+    is_padmin: bool,
+    tenant: Option<&Tenant>,
+    member_perms: Option<u64>,
+    flag: u64,
+    label: &str,
+) -> Result<(), ApiError> {
+    if is_padmin {
+        return ensure_tenant_active(tenant);
+    }
+    let perms = member_perms.ok_or(ApiError::NotAMember)?;
+    if !permissions::has(perms, flag) {
+        return Err(ApiError::Forbidden(format!("Missing {label} permission")));
+    }
+    Ok(())
+}
+
 /// Tenant-permission gate: the caller must hold `flag` in `tenant_id`.
+/// Platform admins hold effective `permissions::ADMINISTRATOR` in every active
+/// (non-deleted, non-archived) tenant.
 ///
 /// FR-69 P3 — moved from the api crate's `routes/remote_control.rs`, where
 /// every device-management surface gated its destructive endpoints on it; the
@@ -68,12 +156,140 @@ pub async fn require_permission(
     flag: u64,
     label: &str,
 ) -> Result<(), ApiError> {
+    if is_platform_admin(state, user_id) {
+        let tenant = match state.tenants.base.find_by_id(tenant_id).await {
+            Ok(t) => Some(t),
+            Err(DaoError::NotFound) => None,
+            Err(e) => return Err(e.into()),
+        };
+        return decide_permission(true, tenant.as_ref(), None, flag, label);
+    }
     let perms = state
         .tenants
         .get_member_permissions(tenant_id, user_id)
         .await?;
-    if !permissions::has(perms, flag) {
-        return Err(ApiError::Forbidden(format!("Missing {label} permission")));
+    decide_permission(false, None, Some(perms), flag, label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bson::DateTime;
+    use meshharbor_db::models::{Plan, TenantSettings};
+
+    fn sample_tenant(is_archived: bool, deleted: bool) -> Tenant {
+        let now = DateTime::now();
+        Tenant {
+            id: Some(ObjectId::new()),
+            name: "Acme".into(),
+            slug: "acme".into(),
+            description: None,
+            icon: None,
+            owner_id: ObjectId::new(),
+            security_rev: Some(1_i64.into()),
+            plan: Plan::Free,
+            features: Vec::new(),
+            settings: TenantSettings::default(),
+            billing: None,
+            integrations: None,
+            is_archived,
+            created_at: now,
+            updated_at: now,
+            deleted_at: deleted.then_some(now),
+        }
     }
-    Ok(())
+
+    #[test]
+    fn platform_admin_passes_active_tenant_and_fails_deleted_or_archived() {
+        let active = sample_tenant(false, false);
+        let archived = sample_tenant(true, false);
+        let deleted = sample_tenant(false, true);
+
+        // Platform admin succeeds on another user's active tenant without membership.
+        assert!(decide_member_or_platform_admin(true, Some(&active), false).is_ok());
+        assert!(
+            decide_permission(
+                true,
+                Some(&active),
+                None,
+                permissions::MANAGE_AGENTS,
+                "MANAGE_AGENTS"
+            )
+            .is_ok()
+        );
+        assert!(
+            decide_permission(
+                true,
+                Some(&active),
+                None,
+                permissions::ADMINISTRATOR,
+                "ADMINISTRATOR"
+            )
+            .is_ok()
+        );
+
+        // Platform admin is denied on archived, soft-deleted, or missing tenants.
+        assert!(matches!(
+            decide_member_or_platform_admin(true, Some(&archived), false),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            decide_permission(
+                true,
+                Some(&archived),
+                None,
+                permissions::MANAGE_AGENTS,
+                "MANAGE_AGENTS"
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            decide_member_or_platform_admin(true, Some(&deleted), false),
+            Err(ApiError::NotFound(_))
+        ));
+        assert!(matches!(
+            decide_permission(
+                true,
+                Some(&deleted),
+                None,
+                permissions::MANAGE_AGENTS,
+                "MANAGE_AGENTS"
+            ),
+            Err(ApiError::NotFound(_))
+        ));
+        assert!(matches!(
+            decide_member_or_platform_admin(true, None, false),
+            Err(ApiError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn non_platform_admin_requires_membership_and_permission_bits() {
+        let active = sample_tenant(false, false);
+        assert!(matches!(
+            decide_member_or_platform_admin(false, Some(&active), false),
+            Err(ApiError::NotAMember)
+        ));
+        assert!(decide_member_or_platform_admin(false, Some(&active), true).is_ok());
+        assert!(matches!(
+            decide_permission(
+                false,
+                Some(&active),
+                Some(permissions::VIEW_CHANNELS),
+                permissions::MANAGE_AGENTS,
+                "MANAGE_AGENTS"
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(
+            decide_permission(
+                false,
+                Some(&active),
+                Some(permissions::MANAGE_AGENTS),
+                permissions::MANAGE_AGENTS,
+                "MANAGE_AGENTS"
+            )
+            .is_ok()
+        );
+    }
 }

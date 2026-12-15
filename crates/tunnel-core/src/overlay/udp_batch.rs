@@ -79,8 +79,10 @@ mod linux {
             loop {
                 sock.readable().await?;
                 let Self { state, bufs, metas } = self;
-                let mut iov: Vec<IoSliceMut<'_>> =
-                    bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+                let mut iov = [(); RECV_BATCH].map(|()| IoSliceMut::new(&mut []));
+                for (slot, buf) in iov.iter_mut().zip(bufs.iter_mut()) {
+                    *slot = IoSliceMut::new(buf);
+                }
                 match sock.try_io(Interest::READABLE, || {
                     state.recv(sock.into(), &mut iov, metas)
                 }) {

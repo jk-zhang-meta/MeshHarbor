@@ -225,13 +225,34 @@ pub async fn handle_agent_socket(
         }
     });
 
-    let (prev_persisted_ip, prev_default_route_vpn) = state
+    let net_dao = meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db);
+    let prev_agent = state
         .agents
         .find_live_in_tenant(tenant_id, agent_id)
         .await
-        .ok()
-        .map(|r| (r.public_ip, r.capabilities.default_route_vpn))
-        .unwrap_or((None, false));
+        .ok();
+    let prev_persisted_ip = prev_agent.as_ref().and_then(|r| r.public_ip.clone());
+    let prev_default_route_vpn = prev_agent
+        .as_ref()
+        .is_some_and(|r| r.capabilities.default_route_vpn);
+    // Capture effective zone + ICE authorization BEFORE mutating hello, live IP,
+    // persisted public IP, or clean-zone history so IP/VPN churn that leaves
+    // effective zone & ICE policy unchanged does not bump `zone_revision`.
+    let before_zone_snapshot = match net_dao.find_for_tenant(tenant_id).await {
+        Ok(Some(net)) if !net.zones.is_empty() => {
+            match (
+                prev_agent.as_ref(),
+                state.agents.list_relay_approved(tenant_id).await.ok(),
+            ) {
+                (Some(agent), Some(relays)) => Some(Some(effective_agent_zone_policy(
+                    &state, &net, agent, &relays,
+                ))),
+                _ => Some(None),
+            }
+        }
+        Ok(_) => None,
+        Err(_) => Some(None),
+    };
 
     // Persist: mark online, update hello fields on the Mongo row. Best-effort —
     // signaling still works if Mongo lags.
@@ -272,28 +293,48 @@ pub async fn handle_agent_socket(
     // subsequent VPN toggle (step d) immediately has the verified zone to hold.
     maybe_record_clean_zone_for_tenant(&state, tenant_id, agent_id).await;
     if roamed_public_ip {
-        let net_dao =
-            meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db);
         let mut should_bump = false;
         for _ in 0..5 {
             let Ok(net1) = net_dao.find_for_tenant(tenant_id).await else {
+                // Conservative on read failure if zones were previously present/uncertain.
+                if before_zone_snapshot.is_some() {
+                    should_bump = true;
+                }
                 break;
             };
-            let _ = state.agents.find_live_in_tenant(tenant_id, agent_id).await;
+            let fresh_agent = state.agents.find_live_in_tenant(tenant_id, agent_id).await.ok();
+            let has_zones = net1.as_ref().is_some_and(|n| !n.zones.is_empty());
+            let relays = if has_zones {
+                state.agents.list_relay_approved(tenant_id).await.ok()
+            } else {
+                Some(Vec::new())
+            };
             let Ok(net2) = net_dao.find_for_tenant(tenant_id).await else {
+                if has_zones || before_zone_snapshot.is_some() {
+                    should_bump = true;
+                }
                 break;
             };
-            if net1.as_ref().is_some_and(|n| !n.zones.is_empty())
-                || net2.as_ref().is_some_and(|n| !n.zones.is_empty())
-            {
-                should_bump = true;
-                break;
+            let consistent = net1.as_ref().map(|n| n.zone_revision)
+                == net2.as_ref().map(|n| n.zone_revision)
+                && net1.is_some() == net2.is_some();
+            if !consistent {
+                continue;
             }
-            if net1.as_ref().map(|n| n.zone_revision) == net2.as_ref().map(|n| n.zone_revision)
-                && net1.is_some() == net2.is_some()
-            {
-                break;
+            if let Some(net) = net1.as_ref().filter(|n| !n.zones.is_empty()) {
+                let after_policy = match (fresh_agent.as_ref(), relays.as_ref()) {
+                    (Some(agent), Some(relays)) => {
+                        Some(effective_agent_zone_policy(&state, net, agent, relays))
+                    }
+                    _ => None,
+                };
+                should_bump = match (&before_zone_snapshot, &after_policy) {
+                    (Some(Some(before)), Some(after)) => before != after,
+                    // Uncertain before/after policy or newly configured zones: stay conservative.
+                    _ => true,
+                };
             }
+            break;
         }
         if should_bump {
             let _ = net_dao.bump_zone_revision(tenant_id).await;
@@ -1263,8 +1304,13 @@ pub async fn handle_agent_socket(
                                             agent_id,
                                             caps.default_route_vpn,
                                         ) {
-                                            on_agent_vpn_flag_changed(&state, tenant_id, agent_id)
-                                                .await;
+                                            on_agent_vpn_flag_changed(
+                                                &state,
+                                                tenant_id,
+                                                agent_id,
+                                                !caps.default_route_vpn,
+                                            )
+                                            .await;
                                         }
                                         state.rc_hub.set_agent_org_relay_derp_support(
                                             agent_id,
@@ -1274,16 +1320,33 @@ pub async fn handle_agent_socket(
                                             agent_id,
                                             caps.has_rpc(RpcCap::RelayServer),
                                         ) {
+                                            let net_dao =
+                                                meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(
+                                                    &state.core.db,
+                                                );
+                                            let auth_revision = net_dao
+                                                .find_for_tenant(tenant_id)
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                                .map(|n| n.auth_revision.max(1))
+                                                .unwrap_or(1);
+                                            let payload = serde_json::json!({
+                                                "db": state.core.db.name(),
+                                                "tenant_id": tenant_id.to_hex(),
+                                                "auth_revision": auth_revision,
+                                                "reason": "peer_relay_policy",
+                                                "agent_id": agent_id.to_hex(),
+                                            });
+                                            crate::ctrl::dispatch_local_overlay_ctrl(
+                                                state.core.db.name(),
+                                                "overlay_policy_sync",
+                                                payload.clone(),
+                                            );
                                             crate::ctrl::publish_rc_ctrl(
                                                 &state,
                                                 "overlay_policy_sync",
-                                                serde_json::json!({
-                                                    "db": state.core.db.name(),
-                                                    "tenant_id": tenant_id.to_hex(),
-                                                    "auth_revision": 1_u64,
-                                                    "reason": "peer_relay_policy",
-                                                    "agent_id": agent_id.to_hex(),
-                                                }),
+                                                payload,
                                             )
                                             .await;
                                         }
@@ -2225,9 +2288,133 @@ async fn maybe_record_clean_zone_for_tenant(
     }
 }
 
+/// Effective zone + ICE authorization tuple used to detect whether an agent's
+/// IP roam or VPN flag flip actually changed its zone authorization or ICE policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffectiveAgentZonePolicy {
+    pub resolved_zone_id: Option<String>,
+    pub unresolved_strict: bool,
+    pub ice_strict: bool,
+    pub ice_allowed_countries: std::collections::BTreeSet<String>,
+    /// For serving relays, country changes can affect `zone_infra_countries` of
+    /// zones referencing this relay as a gateway.
+    pub relay_country: Option<String>,
+}
+
+pub(crate) fn effective_agent_zone_policy(
+    state: &FleetState,
+    net: &meshharbor_remote_control::models::OverlayNetwork,
+    agent: &meshharbor_remote_control::models::Agent,
+    approved_relays: &[meshharbor_remote_control::models::Agent],
+) -> EffectiveAgentZonePolicy {
+    use meshharbor_remote_control::models::DeviceZoneResolution;
+    let res = resolve_agent_zone_with_source(state, &net.zones, agent, None).0;
+    let (resolved_zone_id, unresolved_strict) = match res {
+        DeviceZoneResolution::Resolved(z) => (Some(z.id.clone()), false),
+        DeviceZoneResolution::UnresolvedStrict => (None, true),
+        DeviceZoneResolution::Unconfigured => (None, false),
+    };
+    let ice = compute_ice_policy_from_snapshot(state, Some(net), agent, approved_relays);
+    let relay_country = if agent.peer_relay_policy.serve {
+        agent_effective_country(state, agent)
+    } else {
+        None
+    };
+    EffectiveAgentZonePolicy {
+        resolved_zone_id,
+        unresolved_strict,
+        ice_strict: ice.strict,
+        ice_allowed_countries: ice.allowed_countries.into_iter().collect(),
+        relay_country,
+    }
+}
+
+/// Process-local registry of each serving relay node's actual live UDP listener
+/// port (synced by `network::org_relay` on join/leave) so `fleet::socket`
+/// reconnect replays and `network::network_zones` live pushes derive identical
+/// `backbone_endpoints` for the same composite revision.
+static RELAY_LISTENER_PORTS: std::sync::LazyLock<dashmap::DashMap<ObjectId, u16>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Record or clear the actual bound relay UDP port for overlay node `node_id`.
+pub fn record_relay_listener_port(node_id: ObjectId, port: Option<u16>) {
+    match port.filter(|&p| p != 0) {
+        Some(p) => {
+            RELAY_LISTENER_PORTS.insert(node_id, p);
+        }
+        None => {
+            RELAY_LISTENER_PORTS.remove(&node_id);
+        }
+    }
+}
+
+/// Look up the actual bound relay UDP port for overlay node `node_id`.
+pub fn relay_listener_port(node_id: ObjectId) -> Option<u16> {
+    RELAY_LISTENER_PORTS.get(&node_id).map(|e| *e.value())
+}
+
+/// Unified effective relay listener port for `node` (falls back to
+/// `DEFAULT_RELAY_PORT` when no custom port is live).
+pub fn effective_relay_listener_port(
+    node: &meshharbor_remote_control::models::OverlayNode,
+) -> u16 {
+    node.id
+        .and_then(relay_listener_port)
+        .unwrap_or(meshharbor_remote_control::models::peer_relay_limits::DEFAULT_RELAY_PORT)
+}
+
+/// Unified canonical dialable `ip:port` list for a relay node: preserves source
+/// tier priority (`srflx > LAN > trickled > static`) while canonicalizing
+/// candidate ordering within each dynamic tier via `BTreeSet` so reordered
+/// advertisements never produce spurious diffs.
+///
+/// Returns `Err(())` if any configured static endpoint fails SSRF/global-unicast
+/// validation (matching `org_relay::relay_endpoints` fail-closed semantics).
+pub fn canonical_relay_node_endpoints(
+    node: &meshharbor_remote_control::models::OverlayNode,
+    port: u16,
+    static_endpoints: &[String],
+) -> Result<Vec<String>, ()> {
+    use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    for tier in [&node.srflx_endpoints, &node.lan_endpoints, &node.endpoints] {
+        let mut canonical_tier = BTreeSet::new();
+        for cand in tier {
+            if let Ok(sa) = cand.parse::<SocketAddr>()
+                && meshharbor_core::net::is_global_unicast(&sa.ip())
+            {
+                canonical_tier.insert(SocketAddr::new(sa.ip(), port).to_string());
+            }
+        }
+        for ep in canonical_tier {
+            push(ep);
+        }
+    }
+    for s in static_endpoints {
+        let sa: SocketAddr = s.parse().map_err(|_| ())?;
+        if !meshharbor_core::net::is_global_unicast(&sa.ip()) {
+            return Err(());
+        }
+        push(sa.to_string());
+    }
+    Ok(out)
+}
+
 /// FR-138 — refresh clean history, zone revision, Hub ICE policy, overlay policy, and management
 /// paths when an agent's `default_route_vpn` flag flips mid-connection via heartbeat.
-async fn on_agent_vpn_flag_changed(state: &FleetState, tenant_id: ObjectId, agent_id: ObjectId) {
+async fn on_agent_vpn_flag_changed(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    prev_default_route_vpn: bool,
+) {
     let net_dao = meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db);
     let Ok(Some(net)) = net_dao.find_for_tenant(tenant_id).await else {
         return;
@@ -2235,16 +2422,54 @@ async fn on_agent_vpn_flag_changed(state: &FleetState, tenant_id: ObjectId, agen
     if net.zones.is_empty() {
         return;
     }
-    if let Ok(agent) = state.agents.find_live_in_tenant(tenant_id, agent_id).await {
-        maybe_record_clean_zone(state, agent_id, &agent, &net.zones).await;
+    let approved_relays = state.agents.list_relay_approved(tenant_id).await.ok();
+    let before_agent = state.agents.find_live_in_tenant(tenant_id, agent_id).await.ok();
+    let before_policy = match (before_agent.as_ref(), approved_relays.as_ref()) {
+        (Some(agent), Some(relays)) => {
+            let mut prev = agent.clone();
+            prev.capabilities.default_route_vpn = prev_default_route_vpn;
+            Some(effective_agent_zone_policy(state, &net, &prev, relays))
+        }
+        _ => None,
+    };
+    if let Some(agent) = before_agent.as_ref() {
+        maybe_record_clean_zone(state, agent_id, agent, &net.zones).await;
     }
-    let _ = net_dao.bump_zone_revision(tenant_id).await;
+    let after_agent = state.agents.find_live_in_tenant(tenant_id, agent_id).await.ok();
+    let after_policy = match (after_agent.as_ref(), approved_relays.as_ref()) {
+        (Some(agent), Some(relays)) => {
+            Some(effective_agent_zone_policy(state, &net, agent, relays))
+        }
+        _ => None,
+    };
+    // Always keep address-dependent management paths refreshed independently.
+    let policy_changed = match (&before_policy, &after_policy) {
+        (Some(before), Some(after)) => before != after,
+        // Uncertain reads retain conservative reconciliation.
+        _ => true,
+    };
+    if !policy_changed {
+        crate::management_path::sync_tenant_management_paths(state, tenant_id).await;
+        return;
+    }
+    let committed_auth_revision = match net_dao.bump_zone_revision(tenant_id).await {
+        Ok(updated) => updated.auth_revision.max(1),
+        Err(e) => {
+            warn!(%tenant_id, %agent_id, %e, "on_agent_vpn_flag_changed: bump_zone_revision failed");
+            net.auth_revision.max(1)
+        }
+    };
     if let ConnectZoneSnapshot::Consistent { ice_policy, .. } =
         load_consistent_connect_zone_and_relay_state(state, tenant_id, agent_id).await
     {
-        state
+        if state
             .rc_hub
-            .set_agent_zone_ice_policy(agent_id, ice_policy.clone());
+            .set_agent_zone_ice_policy(agent_id, ice_policy.clone())
+        {
+            state
+                .rc_hub
+                .push_relay_regions_for_agent(tenant_id, agent_id);
+        }
         let countries_vec: Vec<String> = ice_policy.allowed_countries.iter().cloned().collect();
         crate::ctrl::publish_rc_ctrl(
             state,
@@ -2261,18 +2486,20 @@ async fn on_agent_vpn_flag_changed(state: &FleetState, tenant_id: ObjectId, agen
         )
         .await;
     }
-    crate::ctrl::publish_rc_ctrl(
-        state,
+    let sync_payload = serde_json::json!({
+        "db": state.core.db.name(),
+        "tenant_id": tenant_id.to_hex(),
+        "auth_revision": committed_auth_revision,
+        "reason": "zone_policy",
+        "agent_id": agent_id.to_hex(),
+    });
+    // Redis skips this pod's own envelope (self-echo guard), so reconcile locally too.
+    crate::ctrl::dispatch_local_overlay_ctrl(
+        state.core.db.name(),
         "overlay_policy_sync",
-        serde_json::json!({
-            "db": state.core.db.name(),
-            "tenant_id": tenant_id.to_hex(),
-            "auth_revision": 1_u64,
-            "reason": "zone_policy",
-            "agent_id": agent_id.to_hex(),
-        }),
-    )
-    .await;
+        sync_payload.clone(),
+    );
+    crate::ctrl::publish_rc_ctrl(state, "overlay_policy_sync", sync_payload).await;
     crate::management_path::sync_tenant_management_paths(state, tenant_id).await;
 }
 
@@ -2446,9 +2673,14 @@ fn compute_connect_backbone_endpoints(
         return out;
     };
     let auto_links = state.core.settings.app.relay_auto_links_effective();
+    // Sort relays deterministically by `agent_id` so Mongo cursor order jitter
+    // cannot shuffle synthesized `backbone_endpoints` between reconnects and live pushes.
+    let mut ordered_relays: Vec<&meshharbor_remote_control::models::Agent> =
+        approved_relays.iter().collect();
+    ordered_relays.sort_by_key(|p| p.id);
     // Each other relay's valid endpoints, and whether it shares our zone.
     let mut per_relay: Vec<(bool, Vec<String>)> = Vec::new();
-    for peer in approved_relays {
+    for peer in ordered_relays {
         let Some(peer_aid) = peer.id else { continue };
         if peer_aid == own_id || explicit_targets.contains(&peer_aid) {
             continue;
@@ -2468,31 +2700,16 @@ fn compute_connect_backbone_endpoints(
         }
         let mut candidate_eps: Vec<String> = Vec::new();
         if let Some(node) = relay_nodes.get(&peer_aid) {
-            for cand in node
-                .srflx_endpoints
-                .iter()
-                .chain(node.lan_endpoints.iter())
-                .chain(node.endpoints.iter())
-            {
-                if let Ok(sa) = cand.parse::<SocketAddr>()
-                    && let Some(pub_ip) = canonical_public_ip(sa.ip())
-                {
-                    let ep = SocketAddr::new(pub_ip, limits::DEFAULT_RELAY_PORT).to_string();
-                    if !candidate_eps.contains(&ep) {
-                        candidate_eps.push(ep);
-                    }
-                }
+            let port = effective_relay_listener_port(node);
+            if let Ok(eps) = canonical_relay_node_endpoints(
+                node,
+                port,
+                &peer.peer_relay_policy.static_endpoints,
+            ) {
+                candidate_eps.extend(eps);
             }
-        }
-        for s in &peer.peer_relay_policy.static_endpoints {
-            if let Ok(sa) = s.parse::<SocketAddr>()
-                && canonical_public_ip(sa.ip()).is_some()
-            {
-                let ep = sa.to_string();
-                if !candidate_eps.contains(&ep) {
-                    candidate_eps.push(ep);
-                }
-            }
+        } else {
+            candidate_eps.extend(peer.peer_relay_policy.static_endpoints.iter().cloned());
         }
         if candidate_eps.is_empty()
             && let Some(pub_ip) = peer
@@ -3487,4 +3704,123 @@ fn enqueue_agent_heartbeat_write(
         }
     });
     done_rx
+}
+
+#[cfg(test)]
+mod relay_endpoint_unification_tests {
+    use super::*;
+    use meshharbor_remote_control::models::{AgentStatus, NodeRef, OverlayNode};
+
+    fn make_node(
+        id: ObjectId,
+        srflx: &[&str],
+        lan: &[&str],
+        endpoints: &[&str],
+    ) -> OverlayNode {
+        let now = bson::DateTime::now();
+        OverlayNode {
+            supports_invite_deadlines: true,
+            personal_access_owner_id: None,
+            temporary: None,
+            id: Some(id),
+            tenant_id: ObjectId::new(),
+            node_ref: NodeRef::Agent {
+                agent_id: ObjectId::new(),
+            },
+            network_id: ObjectId::new(),
+            machine_id: "m-relay".into(),
+            name: "relay".into(),
+            overlay_ip: "100.64.0.1".into(),
+            wg_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            key_epoch: 1,
+            retired_wg_keys: Vec::new(),
+            key_issued_at: Some(now),
+            key_ttl_secs: None,
+            key_expires_at: None,
+            key_revoked_at: None,
+            reauth_required: false,
+            endpoints: endpoints.iter().map(|s| (*s).to_string()).collect(),
+            lan_endpoints: lan.iter().map(|s| (*s).to_string()).collect(),
+            srflx_endpoints: srflx.iter().map(|s| (*s).to_string()).collect(),
+            srflx_nat: None,
+            caps: None,
+            caps_measured_at: None,
+            udp_dialer_ok: None,
+            relay_home: None,
+            warm_relay_endpoint: None,
+            supports_quic: true,
+            supports_relay_single: true,
+            supports_derp: true,
+            supports_forced_derp: true,
+            supports_server_relay_strategy: true,
+            supports_derp_floor: true,
+            supports_overlay_echo: false,
+            supports_p2pctl: false,
+            supports_org_relay: true,
+            advertised_routes: Vec::new(),
+            approved_routes: Vec::new(),
+            is_exit_node: false,
+            routes_zone: None,
+            route_offer_withheld: None,
+            status: AgentStatus::Online,
+            last_seen_at: now,
+            applied_auth_revision: 0,
+            applied_netmap_epoch: 0,
+            applied_auth_at: None,
+            vpn_role: Default::default(),
+            vpn_region: None,
+            vpn_region_label: None,
+            vpn_public_host: None,
+            vpn_flow_port: None,
+            vpn_endpoints: Vec::new(),
+            vpn_node_secret_config: None,
+            vpn_traffic_multiplier: 1.0,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn canonical_relay_node_endpoints_unifies_port_and_canonicalizes_within_tier_priority() {
+        let node_id = ObjectId::new();
+        record_relay_listener_port(node_id, Some(45000));
+        let n1 = make_node(
+            node_id,
+            &["8.8.8.8:12000", "1.1.1.1:13000"],
+            &["202.181.7.6:41641", "192.168.1.5:41641"],
+            &["9.9.9.9:50000"],
+        );
+        let n2 = make_node(
+            node_id,
+            &["1.1.1.1:59999", "8.8.8.8:61111"],
+            &["202.181.7.6:51111"],
+            &["9.9.9.9:52222"],
+        );
+        let port = effective_relay_listener_port(&n1);
+        assert_eq!(port, 45000, "custom bound relay listener port must be used");
+
+        let e1 = canonical_relay_node_endpoints(&n1, port, &["4.2.2.1:3479".to_string()]).unwrap();
+        let e2 = canonical_relay_node_endpoints(&n2, port, &["4.2.2.1:3479".to_string()]).unwrap();
+        assert_eq!(
+            e1, e2,
+            "reordered candidates with different ephemeral ports must canonicalize identically"
+        );
+        // Priority preserved: srflx (sorted) -> LAN -> trickled -> static
+        assert_eq!(
+            e1,
+            vec![
+                "1.1.1.1:45000",
+                "8.8.8.8:45000",
+                "202.181.7.6:45000",
+                "9.9.9.9:45000",
+                "4.2.2.1:3479",
+            ]
+        );
+        record_relay_listener_port(node_id, None);
+        assert_eq!(
+            effective_relay_listener_port(&n1),
+            meshharbor_remote_control::models::peer_relay_limits::DEFAULT_RELAY_PORT
+        );
+    }
 }

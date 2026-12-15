@@ -645,6 +645,30 @@ async fn handle_overlay_join(
     // Phase 1 — drop malformed CIDRs so a bad advertisement can't poison state.
     let advertised_routes = sanitize_cidrs(advertised_routes);
 
+    // P1-4: Under `business_isolation::Mode::Enforce`, wait up to 2 s for the
+    // joiner's own connection-zone observation BEFORE acquiring
+    // `tenant_overlay_join_lock`, so concurrent unresolved joins wait in
+    // parallel instead of sequentially burning the 10 s tenant join lock
+    // budget. We cheaply revalidate once (without sleeping) inside the lock.
+    let iso = business_isolation::mode(state);
+    if iso == business_isolation::Mode::Enforce {
+        let probe_node = join_zone_probe_node(tenant_id, &node_ref, &machine_id, &endpoints);
+        if await_with_join_budget(
+            join_deadline,
+            business_isolation::joiner_zone(state, iso, &probe_node),
+        )
+        .await
+        .is_err()
+        {
+            refuse(
+                OverlayJoinRefusal::StoreUnavailable,
+                "overlay join timed out resolving zone; retry".into(),
+            )
+            .await;
+            return;
+        }
+    }
+
     // Serialize per-tenant OverlayJoin (network bootstrap, IPAM/rehydrate,
     // `auth_revision` access-projection commit, and full-netmap + peer-delta
     // publication) so a 20+-node fleet reconnect storm never races
@@ -1288,7 +1312,6 @@ async fn handle_overlay_join(
         }
     }
 
-    let iso = business_isolation::mode(state);
     // Bound ALL pre-publication read-only peer-listing and full-netmap shaping
     // phases by `join_deadline` so a slow Mongo read never retains
     // `tenant_join_guard` indefinitely while subsequent joins time out.
@@ -1301,7 +1324,7 @@ async fn handle_overlay_join(
             Ok(v) => v,
             Err(e) => {
                 warn!(%tenant_id, %e, "overlay.join: peer list failed");
-                return None;
+                return Err(false);
             }
         };
         if self_node.id.is_none() || !all.iter().any(|n| n.id == self_node.id) {
@@ -1309,33 +1332,67 @@ async fn handle_overlay_join(
                 ?ident,
                 "overlay.join: node was tombstoned during join; aborting fan-out"
             );
-            return None;
+            return Err(true);
         }
         // P9 — presence: ghost rows (clean-leave Offline, or an agent whose
         // heartbeat went stale) ship `reachable = false` in the FULL netmap
         // instead of resurrecting as dialable peers on every rejoin.
         let reach = reachability(state, &all).await;
-        // MeshHarbor #21 — under `enforce`, give the joiner's own observation a
-        // moment to land before shaping, or it is shown nobody until it rejoins.
-        let joiner_zone = business_isolation::joiner_zone(state, iso, &self_node).await;
+        // P1-4: we already waited for the joiner's observation BEFORE acquiring
+        // `tenant_overlay_join_lock`; cheaply revalidate once here (0 ms sleep)
+        // against the persisted `self_node` row.
+        let joiner_zone = business_isolation::zone_of(state, iso, &self_node).await;
         let lines = business_isolation::lines(state, iso, self_node.tenant_id).await;
-        let shaped =
-            shape_full_netmap_with_lines(state, &self_node, &all, &reach, Some(&lines)).await;
-        Some((all, joiner_zone, lines, shaped))
+        // Batch source & zone lookups ONCE for the entire network and reuse them
+        // across BOTH full-netmap shaping and peer-delta fan-out. Propagate
+        // transient owner/membership errors rather than degrading to empty roles.
+        let peer_sources = match try_resolve_peer_sources_batch(state, tenant_id, &all).await {
+            Ok(map) => map,
+            Err(e) => {
+                warn!(%tenant_id, %e, "overlay.join: batched peer source/role lookup failed; refusing join for retry");
+                return Err(false);
+            }
+        };
+        let mut peer_zones = business_isolation::zones_of_batch(state, iso, tenant_id, &all).await;
+        if let Some(self_id) = self_node.id {
+            peer_zones.insert(self_id, joiner_zone);
+        }
+        let shaped = shape_full_netmap_with_preloaded(
+            state,
+            &self_node,
+            &all,
+            &reach,
+            Some(&lines),
+            Some(&peer_sources),
+            Some(&peer_zones),
+        )
+        .await;
+        Ok((all, joiner_zone, lines, peer_sources, peer_zones, shaped))
     })
     .await;
     let (
         all,
         joiner_zone,
         lines,
+        peer_sources,
+        peer_zones,
         ShapedNetmap {
             acl,
             self_src: joiner_src,
             peers,
         },
     ) = match pre_shaping {
-        Ok(Some(v)) => v,
-        Ok(None) => return,
+        Ok(Ok(v)) => v,
+        Ok(Err(true)) => return,
+        Ok(Err(false)) => {
+            drop(tenant_join_guard.take());
+            refuse(
+                OverlayJoinRefusal::StoreUnavailable,
+                "overlay join policy/peer lookup failed; retry".into(),
+            )
+            .await;
+            return;
+        }
         Err(()) => {
             drop(tenant_join_guard.take());
             refuse(
@@ -1376,7 +1433,14 @@ async fn handle_overlay_join(
         if state.org_relay.live_conn(ident.connection_key()).as_deref() == Some(connection_id)
             && let Some(self_id) = self_node.id
         {
-            schedule_join_netmap_retry(state, tenant_id, network_id, self_id);
+            schedule_join_netmap_retry(
+                state,
+                tenant_id,
+                network_id,
+                self_id,
+                ident.connection_key(),
+                connection_id.to_string(),
+            );
         }
         drop(tenant_join_guard.take());
         repush_forced_pairs_on_join(state, &self_node).await;
@@ -1397,15 +1461,9 @@ async fn handle_overlay_join(
         schedule_derp_acl_rebuild(state, tenant_id, network_id);
     }
 
-    // Bound ALL remaining read-only metadata, probe-target, recipient-shaping,
-    // and offline-capability reads by `join_deadline` BEFORE publication
-    // (`OverlayNetmap` + `peer_deltas`) begins; once publication begins below,
-    // it runs uninterrupted to completion.
-    let recipient_nodes: Vec<OverlayNode> = all
-        .iter()
-        .filter(|n| n.id != self_node.id)
-        .cloned()
-        .collect();
+    // Bound ALL remaining read-only metadata, probe-target, and offline-capability
+    // reads by `join_deadline` BEFORE publication (`OverlayNetmap` + `peer_deltas`)
+    // begins; once publication begins below, it runs uninterrupted to completion.
     let (
         magic_domain,
         nameservers,
@@ -1413,8 +1471,6 @@ async fn handle_overlay_join(
         self_name_projection,
         relay_probe_targets,
         backbone_probe_targets,
-        peer_sources,
-        peer_zones,
         offline_cap_keys,
         offline_caps_not_before_ms,
         offline_max_age_s,
@@ -1452,9 +1508,6 @@ async fn handle_overlay_join(
             crate::org_relay::probe_targets(state, &self_node, Some(&lines)).await;
         let backbone_probe_targets =
             crate::org_relay::backbone_probe_targets(state, &self_node, Some(&lines)).await;
-        let peer_sources = resolve_peer_sources_batch(state, tenant_id, &recipient_nodes).await;
-        let peer_zones =
-            business_isolation::zones_of_batch(state, iso, tenant_id, &recipient_nodes).await;
         // FR-139 — attach tenant-scoped offline capability verification keys only
         // when the organization opted into `TenantSettings::offline_access`.
         let (offline_cap_keys, offline_caps_not_before_ms, offline_max_age_s) =
@@ -1466,8 +1519,6 @@ async fn handle_overlay_join(
             self_name_projection,
             relay_probe_targets,
             backbone_probe_targets,
-            peer_sources,
-            peer_zones,
             offline_cap_keys,
             offline_caps_not_before_ms,
             offline_max_age_s,
@@ -1480,7 +1531,14 @@ async fn handle_overlay_join(
             if state.org_relay.live_conn(ident.connection_key()).as_deref() == Some(connection_id)
                 && let Some(self_id) = self_node.id
             {
-                schedule_join_netmap_retry(state, tenant_id, network_id, self_id);
+                schedule_join_netmap_retry(
+                    state,
+                    tenant_id,
+                    network_id,
+                    self_id,
+                    ident.connection_key(),
+                    connection_id.to_string(),
+                );
             }
             drop(tenant_join_guard.take());
             refuse(
@@ -1560,7 +1618,14 @@ async fn handle_overlay_join(
         if state.org_relay.live_conn(ident.connection_key()).as_deref() == Some(connection_id)
             && let Some(self_id) = self_node.id
         {
-            schedule_join_netmap_retry(state, tenant_id, network_id, self_id);
+            schedule_join_netmap_retry(
+                state,
+                tenant_id,
+                network_id,
+                self_id,
+                ident.connection_key(),
+                connection_id.to_string(),
+            );
         }
         drop(tenant_join_guard.take());
         refuse(
@@ -1642,7 +1707,14 @@ async fn handle_overlay_join(
         && state.org_relay.live_conn(ident.connection_key()).as_deref() == Some(connection_id)
         && let Some(self_id) = self_node.id
     {
-        schedule_join_netmap_retry(state, tenant_id, network_id, self_id);
+        schedule_join_netmap_retry(
+            state,
+            tenant_id,
+            network_id,
+            self_id,
+            ident.connection_key(),
+            connection_id.to_string(),
+        );
     }
     drop(tenant_join_guard);
 
@@ -1652,6 +1724,9 @@ async fn handle_overlay_join(
     // the ONLY re-delivery path a single-relay DIALER has — it never sends a
     // relay_request, so it can't pick the pin back up reactively.
     repush_forced_pairs_on_join(state, &self_node).await;
+    // P1-3: reconcile serving relay backbone endpoints & authoritative probe
+    // offers after an ordinary successful serving-relay rejoin (off the join lock).
+    maybe_sync_serving_relay_backbone(state, &self_node, None).await;
     if self_node.temporary.is_none()
         && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
         && !services.is_empty()
@@ -1719,11 +1794,31 @@ async fn cancel_join_netmap_retry(tenant_id: ObjectId, self_id: ObjectId) {
     }
 }
 
+const JOIN_RETRY_BACKOFF_MS: [u64; 6] = [200, 500, 1000, 2000, 4000, 8000];
+const MAX_JOIN_NETMAP_RETRIES: usize = 20;
+
+/// Full-jitter capped exponential backoff (`200ms -> 500ms -> 1s -> 2s -> 4s -> 8s` max).
+/// `jitter_unit` in `[0.0, 1.0]` spreads concurrent retries across `[50ms, cap]`
+/// so bursts never synchronize on the tenant join lock.
+pub(crate) fn join_retry_backoff_ms(attempt: usize, jitter_unit: f64) -> u64 {
+    let cap = JOIN_RETRY_BACKOFF_MS[attempt.min(JOIN_RETRY_BACKOFF_MS.len() - 1)];
+    let clamped = jitter_unit.clamp(0.0, 1.0);
+    let floor = 50u64.min(cap);
+    floor + (((cap - floor) as f64) * clamped) as u64
+}
+
+fn retry_jitter_unit() -> f64 {
+    use rand::Rng;
+    rand::rng().random_range(0.0..1.0)
+}
+
 fn schedule_join_netmap_retry(
     state: &NetworkState,
     tenant_id: ObjectId,
     network_id: ObjectId,
     self_id: ObjectId,
+    connection_key: ObjectId,
+    expected_connection_id: String,
 ) {
     let key = (tenant_id, self_id);
     let slot = JOIN_NETMAP_RETRY_SLOTS
@@ -1741,23 +1836,35 @@ fn schedule_join_netmap_retry(
         + 1;
     let retry_state = state.clone();
     tokio::spawn(async move {
-        for delay_ms in [200u64, 500, 1000]
-            .into_iter()
-            .chain(std::iter::repeat(2000u64))
-        {
+        for attempt in 0..MAX_JOIN_NETMAP_RETRIES {
+            let delay_ms = join_retry_backoff_ms(attempt, retry_jitter_unit());
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            if slot.generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            if slot.generation.load(std::sync::atomic::Ordering::Acquire) != my_gen
+                || retry_state.org_relay.live_conn(connection_key).as_deref()
+                    != Some(expected_connection_id.as_str())
+            {
                 cleanup_join_netmap_retry_slot(key, slot);
                 return;
             }
-            let done = {
-                // Acquire `tenant_overlay_join_lock` BEFORE `slot.lock` (matching
-                // `handle_overlay_join -> cancel_join_netmap_retry` lock order) so
+            // Resolve the joiner's business zone OFF `tenant_overlay_join_lock`
+            // so the up-to-2s `JOIN_ZONE_WAIT` poll never stalls serialized joins.
+            let iso = business_isolation::mode(&retry_state);
+            if iso == business_isolation::Mode::Enforce
+                && let Ok(node) = retry_state.overlay_nodes.base.find_by_id(self_id).await
+            {
+                let _ = business_isolation::joiner_zone(&retry_state, iso, &node).await;
+            }
+            let outcome = {
+                // Strict lock ordering: `tenant_overlay_join_lock` -> `slot.lock`
+                // (matching `handle_overlay_join -> cancel_join_netmap_retry`) so
                 // deferred full-netmap + peer-delta publication cannot be overtaken
                 // by a newer concurrent join revision.
                 let _tenant_guard = tenant_overlay_join_lock(tenant_id).lock_owned().await;
                 let _guard = slot.lock.lock().await;
-                if slot.generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                if slot.generation.load(std::sync::atomic::Ordering::Acquire) != my_gen
+                    || retry_state.org_relay.live_conn(connection_key).as_deref()
+                        != Some(expected_connection_id.as_str())
+                {
                     drop(_guard);
                     drop(_tenant_guard);
                     cleanup_join_netmap_retry_slot(key, slot);
@@ -1771,64 +1878,174 @@ fn schedule_join_netmap_retry(
                     &slot.generation,
                     my_gen,
                     None,
+                    Some((connection_key, expected_connection_id.as_str())),
                 )
                 .await
             };
-            if done {
-                tracing::info!(
-                    %tenant_id,
-                    %self_id,
-                    "overlay.join: deferred full netmap and peer fan-out succeeded on retry"
-                );
-                cleanup_join_netmap_retry_slot(key, slot);
-                return;
+            match outcome {
+                JoinCompletionOutcome::Completed(post_work) => {
+                    if let Some(work) = post_work {
+                        run_join_post_work(&retry_state, tenant_id, work).await;
+                    }
+                    tracing::info!(
+                        %tenant_id,
+                        %self_id,
+                        attempt,
+                        "overlay.join: deferred full netmap and peer fan-out succeeded on retry"
+                    );
+                    cleanup_join_netmap_retry_slot(key, slot);
+                    return;
+                }
+                JoinCompletionOutcome::Cancelled => {
+                    cleanup_join_netmap_retry_slot(key, slot);
+                    return;
+                }
+                JoinCompletionOutcome::Retry => {}
             }
         }
+        warn!(
+            %tenant_id,
+            %self_id,
+            max_retries = MAX_JOIN_NETMAP_RETRIES,
+            "overlay.join: deferred full netmap retry exhausted bounded budget"
+        );
+        cleanup_join_netmap_retry_slot(key, slot);
     });
 }
 
+struct DerpRebuildSlot {
+    dirty_gen: std::sync::atomic::AtomicU64,
+    active: std::sync::atomic::AtomicBool,
+}
+
 static DERP_REBUILD_RETRY_SLOTS: std::sync::LazyLock<
-    dashmap::DashMap<(ObjectId, ObjectId), std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    dashmap::DashMap<(ObjectId, ObjectId), std::sync::Arc<DerpRebuildSlot>>,
 > = std::sync::LazyLock::new(dashmap::DashMap::new);
 
 fn cleanup_derp_rebuild_retry_slot(
     key: (ObjectId, ObjectId),
-    cell: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    slot: std::sync::Arc<DerpRebuildSlot>,
 ) {
-    drop(cell);
+    drop(slot);
     DERP_REBUILD_RETRY_SLOTS.remove_if(&key, |_, existing| {
         std::sync::Arc::strong_count(existing) == 1
+            && !existing.active.load(std::sync::atomic::Ordering::Acquire)
     });
 }
 
+/// Genuine single-flight dirty-generation DERP ACL rebuild scheduler: at most
+/// one active rebuild runs per `(tenant_id, network_id)`, and bursts arriving
+/// mid-rebuild coalesce into a single follow-up pass.
 fn schedule_derp_acl_rebuild(state: &NetworkState, tenant_id: ObjectId, network_id: ObjectId) {
     let key = (tenant_id, network_id);
-    let cell = DERP_REBUILD_RETRY_SLOTS
+    let slot = DERP_REBUILD_RETRY_SLOTS
         .entry(key)
-        .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
+        .or_insert_with(|| {
+            std::sync::Arc::new(DerpRebuildSlot {
+                dirty_gen: std::sync::atomic::AtomicU64::new(0),
+                active: std::sync::atomic::AtomicBool::new(false),
+            })
+        })
+        .value()
         .clone();
-    let my_gen = cell.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    slot.dirty_gen
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if slot
+        .active
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
     let st = state.clone();
     tokio::spawn(async move {
-        if !super::derp_acl::rebuild(&st, tenant_id, network_id).await {
-            for delay_ms in [200u64, 500, 1000]
-                .into_iter()
-                .chain(std::iter::repeat(2000u64))
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                if cell.load(std::sync::atomic::Ordering::Acquire) != my_gen {
-                    cleanup_derp_rebuild_retry_slot(key, cell);
-                    return;
-                }
-                if super::derp_acl::rebuild(&st, tenant_id, network_id).await {
-                    break;
+        loop {
+            let seen_gen = slot.dirty_gen.load(std::sync::atomic::Ordering::Acquire);
+            if !super::derp_acl::rebuild(&st, tenant_id, network_id).await {
+                for attempt in 0..8usize {
+                    let delay_ms = join_retry_backoff_ms(attempt, retry_jitter_unit());
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    if slot.dirty_gen.load(std::sync::atomic::Ordering::Acquire) != seen_gen {
+                        break;
+                    }
+                    if super::derp_acl::rebuild(&st, tenant_id, network_id).await {
+                        break;
+                    }
                 }
             }
+            if slot.dirty_gen.load(std::sync::atomic::Ordering::Acquire) != seen_gen {
+                continue;
+            }
+            slot.active
+                .store(false, std::sync::atomic::Ordering::Release);
+            if slot.dirty_gen.load(std::sync::atomic::Ordering::Acquire) != seen_gen
+                && slot
+                    .active
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
         }
-        cleanup_derp_rebuild_retry_slot(key, cell);
+        cleanup_derp_rebuild_retry_slot(key, slot);
     });
 }
 
+struct CompletedJoinPostWork {
+    self_node: OverlayNode,
+    has_peer_deltas: bool,
+    has_network_zones: bool,
+}
+
+enum JoinCompletionOutcome {
+    Completed(Option<CompletedJoinPostWork>),
+    Cancelled,
+    Retry,
+}
+
+async fn run_join_post_work(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    work: CompletedJoinPostWork,
+) {
+    let CompletedJoinPostWork {
+        self_node,
+        has_peer_deltas,
+        has_network_zones,
+    } = work;
+    repush_forced_pairs_on_join(state, &self_node).await;
+    if has_network_zones {
+        maybe_sync_serving_relay_backbone(state, &self_node, None).await;
+    }
+    if self_node.temporary.is_none()
+        && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
+        && !services.is_empty()
+        && (has_peer_deltas
+            || services.iter().any(|svc| {
+                svc.backends.iter().any(|b| {
+                    self_node.id.is_some_and(|nid| b.gateway_node_id == nid)
+                        || matches!(self_node.node_ref, NodeRef::Agent { agent_id } if b.gateway_agent_id == agent_id)
+                })
+            }))
+    {
+        crate::service_registry::broadcast_service_map_for_tenant(state, tenant_id).await;
+    } else {
+        crate::service_registry::push_service_map_for_node(state, &self_node).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn try_complete_join_netmap(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1837,56 +2054,90 @@ async fn try_complete_join_netmap(
     generation: &std::sync::atomic::AtomicU64,
     my_gen: u64,
     access: Option<(&str, u64)>,
-) -> bool {
+    expected_connection: Option<(ObjectId, &str)>,
+) -> JoinCompletionOutcome {
+    let connection_still_current = || {
+        expected_connection
+            .is_none_or(|(key, conn)| state.org_relay.live_conn(key).as_deref() == Some(conn))
+    };
+    if !connection_still_current() {
+        return if access.is_some() {
+            JoinCompletionOutcome::Retry
+        } else {
+            JoinCompletionOutcome::Cancelled
+        };
+    }
     let self_node = match state.overlay_nodes.base.find_by_id(self_id).await {
         Ok(n) => n,
-        Err(meshharbor_services::dao::base::DaoError::NotFound) => return true,
-        Err(_) => return false,
+        Err(meshharbor_services::dao::base::DaoError::NotFound) => {
+            return JoinCompletionOutcome::Completed(None);
+        }
+        Err(_) => return JoinCompletionOutcome::Retry,
     };
     if self_node.deleted_at.is_some() || !matches!(self_node.status, AgentStatus::Online) {
-        return true;
+        return JoinCompletionOutcome::Completed(None);
     }
     let Ok(network) = state.overlay_networks.get_or_create(tenant_id).await else {
-        return false;
+        return JoinCompletionOutcome::Retry;
     };
     let Ok(all) = state
         .overlay_nodes
         .list_active_in_network(tenant_id, network_id)
         .await
     else {
-        return false;
+        return JoinCompletionOutcome::Retry;
     };
     let Some(self_node) = all.iter().find(|n| n.id == Some(self_id)).cloned() else {
-        return false;
+        return JoinCompletionOutcome::Retry;
     };
     if access.is_some_and(|(_, revision)| network.auth_revision != revision) {
-        return false;
+        return JoinCompletionOutcome::Retry;
     }
     let iso = business_isolation::mode(state);
-    let joiner_zone = business_isolation::joiner_zone(state, iso, &self_node).await;
     let identity_id = match &self_node.node_ref {
         NodeRef::Agent { agent_id } => *agent_id,
         NodeRef::TunnelClient { tunnel_client_id } => *tunnel_client_id,
     };
     if !crate::org_relay::recheck_zones(state, identity_id, "zone_changed").await {
-        return false;
+        return JoinCompletionOutcome::Retry;
     }
     let lines = business_isolation::lines(state, iso, tenant_id).await;
     if lines.restricted_read_failed
         || (lines.roles_read_failed && iso == business_isolation::Mode::Enforce)
     {
-        return false;
+        return JoinCompletionOutcome::Retry;
     }
     let reach = reachability(state, &all).await;
+    // Reuse ONE batched source & zone lookup across both full-netmap shaping
+    // and peer-delta fan-out (eliminating N+1 per-peer queries under the lock).
+    let Ok(peer_sources) = try_resolve_peer_sources_batch(state, tenant_id, &all).await else {
+        warn!(%tenant_id, %network_id, "overlay.join retry: batched peer source/role lookup failed; retrying");
+        return JoinCompletionOutcome::Retry;
+    };
+    let peer_zones = business_isolation::zones_of_batch(state, iso, tenant_id, &all).await;
+    let joiner_zone = if iso == business_isolation::Mode::Off {
+        None
+    } else {
+        peer_zones.get(&self_id).copied().flatten()
+    };
     let ShapedNetmap {
         acl,
         self_src: joiner_src,
         peers,
-    } = shape_full_netmap_with_lines(state, &self_node, &all, &reach, Some(&lines)).await;
+    } = shape_full_netmap_with_preloaded(
+        state,
+        &self_node,
+        &all,
+        &reach,
+        Some(&lines),
+        Some(&peer_sources),
+        Some(&peer_zones),
+    )
+    .await;
     if (acl.gating() || iso == business_isolation::Mode::Enforce || lines.has_network_zones())
         && !super::derp_acl::rebuild(state, tenant_id, network_id).await
     {
-        return false;
+        return JoinCompletionOutcome::Retry;
     }
     let (magic_domain, nameservers) = if self_node.temporary.is_some() {
         magic_dns_for_node(&self_node, None, Vec::new())
@@ -1912,7 +2163,14 @@ async fn try_complete_join_netmap(
     let backbone_probe_targets =
         crate::org_relay::backbone_probe_targets(state, &self_node, Some(&lines)).await;
     if generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
-        return false;
+        return JoinCompletionOutcome::Cancelled;
+    }
+    if !connection_still_current() {
+        return if access.is_some() {
+            JoinCompletionOutcome::Retry
+        } else {
+            JoinCompletionOutcome::Cancelled
+        };
     }
     let epoch = next_epoch();
     let (stun_urls, strict_stun) = stun_policy_for_node(state, &self_node, &lines);
@@ -1921,12 +2179,24 @@ async fn try_complete_join_netmap(
     let mut peer_deltas: Vec<(&OverlayNode, ServerMsg)> = Vec::with_capacity(all.len());
     for peer in all.iter().filter(|n| n.id != self_node.id) {
         if generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
-            return false;
+            return JoinCompletionOutcome::Cancelled;
         }
-        let peer_src = overlay_source_of(state, peer).await;
+        let peer_id = peer.id.unwrap_or_default();
+        let peer_src = peer_sources
+            .get(&peer_id)
+            .cloned()
+            .unwrap_or(OverlaySource {
+                node_id: peer_id,
+                owner_user_id: None,
+                role_ids: Vec::new(),
+            });
         let joiner_ingress = peer_identity_required(&acl, peer, &self_node).then_some(&joiner_src);
         let verdict = server_relay_verdict(state, peer, &self_node);
-        let recipient_zone = business_isolation::zone_of_with_lines(state, iso, &lines, peer).await;
+        let recipient_zone = if iso == business_isolation::Mode::Off {
+            None
+        } else {
+            peer_zones.get(&peer_id).copied().flatten()
+        };
         let zones = lines.zones_for(
             iso,
             peer,
@@ -1961,8 +2231,30 @@ async fn try_complete_join_netmap(
         ));
     }
     if generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
-        return false;
+        return JoinCompletionOutcome::Cancelled;
     }
+    // Capture & validate expected connection BEFORE sending or stamping delivery.
+    let delivered_conn = match (access, expected_connection) {
+        (Some((c, _)), _) => {
+            if !connection_still_current() {
+                return JoinCompletionOutcome::Retry;
+            }
+            Some(c.to_string())
+        }
+        (None, Some((key, expected))) => {
+            if state.org_relay.live_conn(key).as_deref() != Some(expected) {
+                return JoinCompletionOutcome::Cancelled;
+            }
+            Some(expected.to_string())
+        }
+        (None, None) => {
+            if let NodeRef::Agent { agent_id } = self_node.node_ref {
+                state.org_relay.live_conn(agent_id)
+            } else {
+                None
+            }
+        }
+    };
     if state
         .overlay_networks
         .current_auth_revision(tenant_id)
@@ -1970,7 +2262,7 @@ async fn try_complete_join_netmap(
         .ok()
         != Some(auth_revision)
     {
-        return false;
+        return JoinCompletionOutcome::Retry;
     }
     if let Some((connection, revision)) = access {
         let written=state.core.db.collection::<bson::Document>("overlay_nodes").update_one(bson::doc! {
@@ -1978,7 +2270,7 @@ async fn try_complete_join_netmap(
             "access_projection_revision":revision as i64,
         },bson::doc! {"$set":{"access_sent_auth_revision":revision as i64,"access_sent_epoch":epoch as i64}}).await;
         if !written.is_ok_and(|r| r.matched_count == 1) {
-            return false;
+            return JoinCompletionOutcome::Retry;
         }
     }
     let (offline_cap_keys, offline_caps_not_before_ms, offline_max_age_s) =
@@ -2029,15 +2321,8 @@ async fn try_complete_join_netmap(
     )
     .await
     {
-        return false;
+        return JoinCompletionOutcome::Retry;
     }
-    let delivered_conn = access.map(|(c, _)| c.to_string()).or_else(|| {
-        if let NodeRef::Agent { agent_id } = self_node.node_ref {
-            state.org_relay.live_conn(agent_id)
-        } else {
-            None
-        }
-    });
     stamp_join_netmap_delivered(state, tenant_id, &self_node, delivered_conn.as_deref()).await;
     let mut all_peers_delivered = true;
     let has_peer_deltas = !peer_deltas.is_empty();
@@ -2055,28 +2340,15 @@ async fn try_complete_join_netmap(
                 .ok()
                 != Some(auth_revision))
     {
-        return false;
+        return JoinCompletionOutcome::Retry;
     }
-    repush_forced_pairs_on_join(state, &self_node).await;
-    if lines.has_network_zones() {
-        maybe_sync_serving_relay_backbone(state, &self_node, Some(&lines.network_zones)).await;
-    }
-    if self_node.temporary.is_none()
-        && let Ok(services) = state.overlay_services.list_for_tenant(tenant_id).await
-        && !services.is_empty()
-        && (has_peer_deltas
-            || services.iter().any(|svc| {
-                svc.backends.iter().any(|b| {
-                    self_node.id.is_some_and(|nid| b.gateway_node_id == nid)
-                        || matches!(self_node.node_ref, NodeRef::Agent { agent_id } if b.gateway_agent_id == agent_id)
-                })
-            }))
-    {
-        crate::service_registry::broadcast_service_map_for_tenant(state, tenant_id).await;
-    } else {
-        crate::service_registry::push_service_map_for_node(state, &self_node).await;
-    }
-    true
+    // Return post-publication work so callers execute it AFTER releasing
+    // `tenant_overlay_join_lock` and the retry slot lock.
+    JoinCompletionOutcome::Completed(Some(CompletedJoinPostWork {
+        self_node,
+        has_peer_deltas,
+        has_network_zones: lines.has_network_zones(),
+    }))
 }
 
 async fn stamp_join_netmap_delivered(
@@ -2141,29 +2413,20 @@ async fn maybe_sync_serving_relay_backbone(
     if !agent.peer_relay_policy.serve || agent.deleted_at.is_some() {
         return;
     }
-    match preloaded {
-        Some(snapshot) if snapshot.has_zones() => {
-            snapshot
-                .sync_relay_backbone_endpoints_for_tenant(state, node.tenant_id)
-                .await;
-        }
-        Some(_) => {}
-        None => {
-            let has_zones = state
-                .overlay_networks
-                .find_for_tenant(node.tenant_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|n| !n.zones.is_empty());
-            if has_zones {
-                let snapshot =
-                    crate::network_zones::TenantZoneSnapshot::load(state, node.tenant_id).await;
-                snapshot
-                    .sync_relay_backbone_endpoints_for_tenant(state, node.tenant_id)
-                    .await;
-            }
-        }
+    let has_zones = match preloaded {
+        Some(snapshot) => snapshot.has_zones(),
+        None => state
+            .overlay_networks
+            .find_for_tenant(node.tenant_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|n| !n.zones.is_empty()),
+    };
+    if has_zones {
+        // Trigger the async debounced, diff-suppressed reconciler OFF any
+        // join lock so dynamic endpoint updates coalesce cleanly.
+        crate::network_zones::schedule_relay_backbone_sync(state, node.tenant_id);
     }
 }
 
@@ -2317,8 +2580,24 @@ fn relay_addresses_moved(before: &OverlayNode, after: &OverlayNode) -> bool {
     }) {
         return true;
     }
-    crate::org_relay::relay_endpoints(before, 0, &[])
-        != crate::org_relay::relay_endpoints(after, 0, &[])
+    // Canonical per-tier BTreeSet comparison (matching `note_probe_addresses`
+    // while keeping source priority `srflx > LAN > trickled` observable when a
+    // preferred tier genuinely changes).
+    let tier_set = |eps: &[String]| -> std::collections::BTreeSet<String> {
+        eps.iter()
+            .filter_map(|cand| cand.parse::<std::net::SocketAddr>().ok())
+            .filter(|sa| meshharbor_core::net::is_global_unicast(&sa.ip()))
+            .map(|sa| std::net::SocketAddr::new(sa.ip(), 0).to_string())
+            .collect()
+    };
+    let canonical = |n: &OverlayNode| {
+        (
+            tier_set(&n.srflx_endpoints),
+            tier_set(&n.lan_endpoints),
+            tier_set(&n.endpoints),
+        )
+    };
+    canonical(before) != canonical(after)
 }
 
 /// NAT-traversal Phase B/C — the node trickled its server-reflexive (srflx)
@@ -2801,10 +3080,16 @@ async fn handle_overlay_relay_request(
     }
 
     // FR-19 P3c — offer an org relay for this pair when the org allows one.
-    // Runs alongside the TURN grant below, never instead of it: the client
-    // cascade (P4) prefers Org when a session arrives, and a pair without
-    // one keeps exactly the path it has today.
-    crate::org_relay::maybe_mint(state, &self_node, &peer).await;
+    // For conclusively resolved `backbone_only` pairs handled by ORG, finish
+    // cleanly without falling through into TURN issuance + WARN spam; preserve
+    // fail-closed refusal for unresolved/unreadable policy and preserve
+    // same-zone ORG/TURN coexistence.
+    let org_outcome = crate::org_relay::maybe_mint(state, &self_node, &peer).await;
+    if org_outcome == crate::org_relay::MintOutcome::Handled
+        && business_isolation::is_resolved_backbone_only_pair(state, &self_node, &peer).await
+    {
+        return;
+    }
 
     // #21 — no TURN or forced-DERP carrier across the mainland line, whatever
     // the ACL says. After the org offer, whose planner refuses (and audits)
@@ -4316,7 +4601,7 @@ async fn refresh_access_projection(
         anyhow::bail!("capability DERP authority rebuild failed");
     }
     let iso = business_isolation::mode(state);
-    let batch_ctx = build_fan_batch_context(state, iso, tenant_id, revision, &nodes).await;
+    let batch_ctx = build_fan_batch_context(state, iso, tenant_id, revision, &nodes).await?;
     for node in &nodes {
         access_refresh_checkpoint(state, tenant_id, "refan")?;
         if !fan_upsert_shaped_with_context(
@@ -4371,20 +4656,29 @@ async fn push_access_barrier_if_local(
         .ok_or_else(|| anyhow::anyhow!("online access target lacks a connection binding"))?;
     access_refresh_checkpoint(state, tenant_id, "receiver")?;
     let generation = std::sync::atomic::AtomicU64::new(1);
-    let _tenant_guard = tenant_overlay_join_lock(tenant_id).lock_owned().await;
-    anyhow::ensure!(
-        try_complete_join_netmap(
+    let post_work = {
+        let _tenant_guard = tenant_overlay_join_lock(tenant_id).lock_owned().await;
+        match try_complete_join_netmap(
             state,
             tenant_id,
             node.network_id,
             node.id.ok_or_else(|| anyhow::anyhow!("node missing id"))?,
             &generation,
             1,
-            Some((&connection, revision))
+            Some((&connection, revision)),
+            Some((agent_id, &connection)),
         )
-        .await,
-        "access target full netmap barrier failed"
-    );
+        .await
+        {
+            JoinCompletionOutcome::Completed(work) => work,
+            JoinCompletionOutcome::Cancelled | JoinCompletionOutcome::Retry => {
+                anyhow::bail!("access target full netmap barrier failed");
+            }
+        }
+    };
+    if let Some(work) = post_work {
+        run_join_post_work(state, tenant_id, work).await;
+    }
     Ok(())
 }
 
@@ -4539,7 +4833,195 @@ fn access_refresh_checkpoint(
     Ok(())
 }
 
+const MAX_COALESCED_REFAN_TENANTS: usize = 2048;
+
+static LAST_REFANNED_TENANT_AUTH_REV: std::sync::LazyLock<
+    dashmap::DashMap<(String, String, ObjectId), u64>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+static LAST_PUBLISHED_TENANT_AUTH_REV: std::sync::LazyLock<
+    dashmap::DashMap<(String, String, ObjectId), u64>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+static TENANT_REFAN_LOCKS: std::sync::LazyLock<
+    dashmap::DashMap<(String, String, ObjectId), std::sync::Arc<tokio::sync::Mutex<()>>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn tenant_refan_coalesce_key(state: &NetworkState, tenant_id: ObjectId) -> (String, String, ObjectId) {
+    (
+        state.core.db.name().to_string(),
+        state.pod.origin(),
+        tenant_id,
+    )
+}
+
+fn acquire_tenant_refan_lock(
+    key: &(String, String, ObjectId),
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    TENANT_REFAN_LOCKS
+        .entry(key.clone())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .value()
+        .clone()
+}
+
+fn cleanup_tenant_refan_lock(
+    key: &(String, String, ObjectId),
+    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+) {
+    drop(lock);
+    TENANT_REFAN_LOCKS.remove_if(key, |_, existing| {
+        std::sync::Arc::strong_count(existing) == 1
+    });
+}
+
+fn should_coalesce_tenant_refan(
+    last_completed_auth_rev: Option<u64>,
+    committed_auth_rev: u64,
+    force: bool,
+) -> bool {
+    !force
+        && committed_auth_rev > 0
+        && last_completed_auth_rev.is_some_and(|done| done >= committed_auth_rev)
+}
+
+fn record_completed_tenant_refan(state: &NetworkState, tenant_id: ObjectId, auth_revision: u64) {
+    if auth_revision == 0 {
+        return;
+    }
+    let key = tenant_refan_coalesce_key(state, tenant_id);
+    if !LAST_REFANNED_TENANT_AUTH_REV.contains_key(&key)
+        && LAST_REFANNED_TENANT_AUTH_REV.len() >= MAX_COALESCED_REFAN_TENANTS
+    {
+        LAST_REFANNED_TENANT_AUTH_REV.clear();
+    }
+    LAST_REFANNED_TENANT_AUTH_REV
+        .entry(key)
+        .and_modify(|prev| *prev = (*prev).max(auth_revision))
+        .or_insert(auth_revision);
+}
+
+fn record_published_tenant_refan(state: &NetworkState, tenant_id: ObjectId, auth_revision: u64) {
+    if auth_revision == 0 {
+        return;
+    }
+    let key = tenant_refan_coalesce_key(state, tenant_id);
+    if !LAST_PUBLISHED_TENANT_AUTH_REV.contains_key(&key)
+        && LAST_PUBLISHED_TENANT_AUTH_REV.len() >= MAX_COALESCED_REFAN_TENANTS
+    {
+        LAST_PUBLISHED_TENANT_AUTH_REV.clear();
+    }
+    LAST_PUBLISHED_TENANT_AUTH_REV
+        .entry(key)
+        .and_modify(|prev| *prev = (*prev).max(auth_revision))
+        .or_insert(auth_revision);
+}
+
+fn build_consolidated_tenant_refan_deliveries(
+    state: &NetworkState,
+    nodes: &[OverlayNode],
+    acl: &AclCtx,
+    iso: business_isolation::Mode,
+    lines: &business_isolation::Lines,
+    ctx: &FanBatchContext,
+    epoch: u64,
+) -> Vec<(OverlayNode, ServerMsg)> {
+    let source_for = |id: ObjectId| -> OverlaySource {
+        ctx.peer_sources
+            .get(&id)
+            .cloned()
+            .unwrap_or(OverlaySource {
+                node_id: id,
+                owner_user_id: None,
+                role_ids: Vec::new(),
+            })
+    };
+    let zone_for = |id: ObjectId| -> Option<meshharbor_core::business_authority::BusinessZone> {
+        if iso == business_isolation::Mode::Off {
+            None
+        } else {
+            ctx.batch_zones.get(&id).copied().flatten()
+        }
+    };
+
+    // Build ONE consolidated `OverlayNetmapDelta` per recipient node across all
+    // peers (N frames total instead of N² per-source + reverse frames, and 0
+    // per-source DB reloads).
+    let mut deliveries = Vec::with_capacity(nodes.len());
+    for recipient in nodes {
+        let Some(recipient_id) = recipient.id else {
+            continue;
+        };
+        let recipient_src = source_for(recipient_id);
+        let recipient_zone = zone_for(recipient_id);
+        let recipient_rides = business_isolation::rides_lines(state, recipient);
+        let mut upserts = Vec::with_capacity(nodes.len().saturating_sub(1));
+        let mut removes = Vec::new();
+
+        for other in nodes {
+            if other.id == recipient.id {
+                continue;
+            }
+            let Some(other_id) = other.id else {
+                continue;
+            };
+            let other_src = if peer_identity_required(acl, recipient, other) {
+                Some(source_for(other_id))
+            } else {
+                None
+            };
+            let other_zone = zone_for(other_id);
+            let verdict = server_relay_verdict(state, recipient, other);
+            let zones = lines.zones_for(
+                iso,
+                recipient,
+                recipient_zone,
+                other,
+                other_zone,
+                recipient_rides,
+            );
+            let reachable = is_reachable(&ctx.reach, other);
+            match shape_peer(
+                acl,
+                recipient,
+                &recipient_src,
+                other,
+                other_src.as_ref(),
+                reachable,
+                zones,
+            ) {
+                Some(mut u) => {
+                    stamp_row(state, &mut u, recipient, other, verdict);
+                    upserts.push(u);
+                }
+                None => removes.push(other_id),
+            }
+        }
+
+        if !upserts.is_empty() || !removes.is_empty() {
+            deliveries.push((
+                recipient.clone(),
+                ServerMsg::OverlayNetmapDelta {
+                    epoch,
+                    auth_revision: ctx.auth_revision,
+                    upserts,
+                    removes,
+                },
+            ));
+        }
+    }
+    deliveries
+}
+
 pub async fn refan_tenant_authority_local(state: &NetworkState, tenant_id: ObjectId, reason: &str) {
+    let _ = refan_tenant_authority_local_checked(state, tenant_id, reason).await;
+}
+
+async fn refan_tenant_authority_local_checked(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    reason: &str,
+) -> Option<u64> {
     // Invalidate pod-local org-relay mode and eligibility caches BEFORE
     // checking whether an `OverlayNetwork` row exists so tenants without an
     // initialized overlay network still invalidate pod-local caches without
@@ -4550,7 +5032,7 @@ pub async fn refan_tenant_authority_local(state: &NetworkState, tenant_id: Objec
     crate::network_zones::invalidate_tenant_cache(tenant_id);
     invalidate_tenant_overlay_caches(tenant_id);
     let Ok(Some(network)) = state.overlay_networks.find_for_tenant(tenant_id).await else {
-        return;
+        return None;
     };
     // B3 + #18 — Refresh `LAST_GOOD_ACL` in place only when MongoDB succeeds;
     // never evict `LAST_GOOD_ACL` before reading, so a transient MongoDB blip
@@ -4559,62 +5041,93 @@ pub async fn refan_tenant_authority_local(state: &NetworkState, tenant_id: Objec
     if let Ok(fresh_acl) = try_load_acl(state, tenant_id, PolicyLoad::WhenGating).await {
         LAST_GOOD_ACL.insert(tenant_id, fresh_acl);
     }
-    let Some(network_id) = network.id else { return };
+    let Some(network_id) = network.id else {
+        return None;
+    };
     let Ok(nodes) = state
         .overlay_nodes
         .list_active_in_network(tenant_id, network_id)
         .await
     else {
-        return;
+        return None;
     };
+    let mut completed_rev: Option<u64> = Some(network.auth_revision.max(1));
     if !matches!(reason, "peer_relay_policy" | "peer_relay_mode") {
         // B3 R7 — the relay allow table is an ENFORCEMENT point, so it must
-        // reflect the new authority BEFORE any node is told about it. Refanning
-        // first let a grant (deny→allow) reach both nodes while this pod's DERP
-        // table still denied the pair: their first WG initiations were dropped
-        // here ("dropped a frame the overlay ACL … denies") and the pair sat
-        // dark for a full REKEY_TIMEOUT (~5 s). For a revoke, tightening the
-        // relay first is the safe direction too.
-        crate::derp_acl::rebuild(state, tenant_id, network_id).await;
+        // reflect the new authority BEFORE any node is told about it.
+        if !crate::derp_acl::rebuild(state, tenant_id, network_id).await {
+            schedule_derp_acl_rebuild(state, tenant_id, network_id);
+            completed_rev = None;
+        }
         let iso = business_isolation::mode(state);
-        let batch_ctx = match state
-            .overlay_networks
-            .current_auth_revision(tenant_id)
-            .await
+        let acl = load_acl(state, tenant_id).await;
+        let lines = business_isolation::lines(state, iso, tenant_id).await;
+        if lines.restricted_read_failed
+            || (lines.roles_read_failed && iso == business_isolation::Mode::Enforce)
         {
-            Ok(ctx_rev) => {
-                Some(build_fan_batch_context(state, iso, tenant_id, ctx_rev, &nodes).await)
-            }
-            Err(_) => None,
-        };
-        for n in &nodes {
-            let reachable = match batch_ctx.as_ref() {
-                Some(ctx) => is_reachable(&ctx.reach, n),
-                None => {
-                    let r = reachability(state, std::slice::from_ref(n)).await;
-                    is_reachable(&r, n)
-                }
-            };
-            if !fan_upsert_shaped_with_context(
-                state,
-                n,
-                next_epoch(),
-                reachable,
-                false,
-                batch_ctx.as_ref(),
-            )
-            .await
-                && let Some(ctx) = batch_ctx.as_ref()
-                && state
-                    .overlay_networks
-                    .current_auth_revision(tenant_id)
-                    .await
-                    .ok()
-                    != Some(ctx.auth_revision)
+            warn!(
+                %tenant_id,
+                reason,
+                restricted_read_failed = lines.restricted_read_failed,
+                roles_read_failed = lines.roles_read_failed,
+                "overlay: policy read failed during tenant authority refan; preserving existing peer netmaps"
+            );
+            completed_rev = None;
+        } else {
+            let ctx_res = match state
+                .overlay_networks
+                .current_auth_revision(tenant_id)
+                .await
             {
-                // Authority moved mid-refresh — stop fanning under the
-                // superseded pass; the newer revision's pass owns delivery.
-                break;
+                Ok(ctx_rev) => {
+                    build_fan_batch_context(state, iso, tenant_id, ctx_rev, &nodes).await
+                }
+                Err(e) => Err(e),
+            };
+            match ctx_res {
+                Ok(batch_ctx) => {
+                    let epoch = next_epoch();
+                    let deliveries = build_consolidated_tenant_refan_deliveries(
+                        state,
+                        &nodes,
+                        &acl,
+                        iso,
+                        &lines,
+                        &batch_ctx,
+                        epoch,
+                    );
+                    let mut superseded = false;
+                    let mut delivery_failed = false;
+                    for (recipient, msg) in deliveries {
+                        if state
+                            .overlay_networks
+                            .current_auth_revision(tenant_id)
+                            .await
+                            .ok()
+                            != Some(batch_ctx.auth_revision)
+                        {
+                            superseded = true;
+                            break;
+                        }
+                        if !send_to_node_checked(state, &recipient, msg, true).await {
+                            delivery_failed = true;
+                        }
+                    }
+                    if superseded || delivery_failed {
+                        completed_rev = None;
+                    } else if completed_rev.is_some() {
+                        completed_rev = Some(batch_ctx.auth_revision);
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        %tenant_id,
+                        reason,
+                        %e,
+                        "overlay: batched peer source/role lookup failed during tenant refan; preserving existing peer netmaps"
+                    );
+                    completed_rev = None;
+                }
             }
         }
     }
@@ -4639,6 +5152,10 @@ pub async fn refan_tenant_authority_local(state: &NetworkState, tenant_id: Objec
         }
     }
     crate::service_registry::broadcast_service_map_for_tenant_local(state, tenant_id).await;
+    if let Some(rev) = completed_rev {
+        record_completed_tenant_refan(state, tenant_id, rev);
+    }
+    completed_rev
 }
 
 /// B3 — bump `OverlayNetwork.auth_revision` (when `bump_revision` is true and
@@ -4666,6 +5183,26 @@ pub async fn publish_and_refan_tenant_authority_for_agent(
     reason: &str,
     agent_id: Option<ObjectId>,
 ) -> u64 {
+    publish_and_refan_tenant_authority_inner(
+        state,
+        tenant_id,
+        bump_revision,
+        reason,
+        agent_id,
+        false,
+    )
+    .await
+    .0
+}
+
+async fn publish_and_refan_tenant_authority_inner(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    bump_revision: bool,
+    reason: &str,
+    agent_id: Option<ObjectId>,
+    coalesce_same_revision: bool,
+) -> (u64, bool) {
     if matches!(
         reason,
         "agent_updated" | "member_removed" | "peer_relay_policy" | "zone_policy"
@@ -4677,7 +5214,7 @@ pub async fn publish_and_refan_tenant_authority_for_agent(
         .flatten()
         .is_none()
     {
-        return 1;
+        return (1, true);
     }
     let auth_revision = if bump_revision {
         state
@@ -4692,22 +5229,76 @@ pub async fn publish_and_refan_tenant_authority_for_agent(
             .await
             .unwrap_or(1)
     };
-    if !matches!(reason, "peer_relay_policy" | "peer_relay_mode") {
-        refan_tenant_authority_local(state, tenant_id, reason).await;
-    }
-    let mut payload = serde_json::json!({
-        "db": state.core.db.name(),
-        "tenant_id": tenant_id.to_hex(),
-        "auth_revision": auth_revision,
-        "reason": reason,
-    });
-    if let Some(aid) = agent_id
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("agent_id".to_string(), serde_json::json!(aid.to_hex()));
-    }
-    meshharbor_mod_fleet::ctrl::publish_rc_ctrl(state, "overlay_policy_sync", payload).await;
-    auth_revision
+    let key = tenant_refan_coalesce_key(state, tenant_id);
+    let refan_lock = acquire_tenant_refan_lock(&key);
+    let all_ok = {
+        let _guard = refan_lock.lock().await;
+        let local_already_done = coalesce_same_revision
+            && should_coalesce_tenant_refan(
+                LAST_REFANNED_TENANT_AUTH_REV.get(&key).map(|e| *e.value()),
+                auth_revision,
+                false,
+            );
+        let cluster_already_published = coalesce_same_revision
+            && should_coalesce_tenant_refan(
+                LAST_PUBLISHED_TENANT_AUTH_REV.get(&key).map(|e| *e.value()),
+                auth_revision,
+                false,
+            );
+        if local_already_done && cluster_already_published {
+            debug!(
+                %tenant_id,
+                auth_revision,
+                reason,
+                "overlay: coalesced redundant tenant authority refan and cluster publish on already-completed revision"
+            );
+            true
+        } else {
+            let local_ok = if local_already_done
+                || matches!(reason, "peer_relay_policy" | "peer_relay_mode")
+            {
+                true
+            } else {
+                refan_tenant_authority_local_checked(state, tenant_id, reason)
+                    .await
+                    .is_some()
+            };
+            let remote_ok = if cluster_already_published {
+                true
+            } else {
+                let mut payload = serde_json::json!({
+                    "db": state.core.db.name(),
+                    "tenant_id": tenant_id.to_hex(),
+                    "auth_revision": auth_revision,
+                    "reason": reason,
+                });
+                if let Some(aid) = agent_id
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("agent_id".to_string(), serde_json::json!(aid.to_hex()));
+                }
+                match meshharbor_mod_fleet::ctrl::publish_rc_ctrl_checked(
+                    state,
+                    "overlay_policy_sync",
+                    payload,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        record_published_tenant_refan(state, tenant_id, auth_revision);
+                        true
+                    }
+                    Err(e) => {
+                        warn!(%tenant_id, reason, %e, "overlay: cross-pod overlay_policy_sync publish failed");
+                        false
+                    }
+                }
+            };
+            local_ok && remote_ok
+        }
+    };
+    cleanup_tenant_refan_lock(&key, refan_lock);
+    (auth_revision, all_ok)
 }
 
 /// B3 — apply an `overlay_policy_sync` control event received from another
@@ -4744,6 +5335,20 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
         .unwrap_or("policy_sync");
     if reason == "service_map_updated" {
         crate::service_registry::broadcast_service_map_for_tenant_local(state, tid).await;
+    } else if reason == "backbone_probe_refresh" {
+        state.org_relay.invalidate_mode(tid);
+        state.org_relay.invalidate_eligibility();
+        crate::org_relay::invalidate_relay_approved_cache(tid);
+        crate::network_zones::invalidate_tenant_cache(tid);
+        if let Some(aid) = ctrl
+            .get("agent_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| ObjectId::parse_str(s).ok())
+            && state.fleet.rc_hub.agent_org(aid) == Some(tid)
+            && !repush_full_netmap_for_agent_checked(state, tid, aid).await
+        {
+            schedule_backbone_probe_refresh_retry(state, tid, aid);
+        }
     } else if reason == "agent_access_changed" {
         if let Err(error) = refresh_access_projection(state, tid, auth_revision).await {
             warn!(%tid, %error, "capability policy sync failed on receiving pod; scheduling persistent catch-up retry");
@@ -4792,7 +5397,21 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
             warn!(%tid,%error,"capability target apply barrier failed on receiving pod");
         }
     } else {
-        refan_tenant_authority_local(state, tid, reason).await;
+        let key = tenant_refan_coalesce_key(state, tid);
+        let refan_lock = acquire_tenant_refan_lock(&key);
+        {
+            let _guard = refan_lock.lock().await;
+            let skip_coalesced = reason == "zone_policy"
+                && should_coalesce_tenant_refan(
+                    LAST_REFANNED_TENANT_AUTH_REV.get(&key).map(|e| *e.value()),
+                    auth_revision,
+                    false,
+                );
+            if !skip_coalesced {
+                let _ = refan_tenant_authority_local_checked(state, tid, reason).await;
+            }
+        }
+        cleanup_tenant_refan_lock(&key, refan_lock);
         if reason == "zone_policy"
             && let Some(aid) = ctrl
                 .get("agent_id")
@@ -4814,6 +5433,10 @@ pub fn spawn_removes_applier(
     state: NetworkState,
     mut rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
 ) {
+    meshharbor_mod_fleet::ctrl::register_local_overlay_ctrl_sink(
+        state.core.db.name(),
+        &state.overlay_ctrl_tx,
+    );
     tokio::spawn(async move {
         while let Some(ctrl) = rx.recv().await {
             match ctrl.get("evt").and_then(|v| v.as_str()) {
@@ -4890,16 +5513,16 @@ async fn build_fan_batch_context(
     tenant_id: ObjectId,
     auth_revision: u64,
     nodes: &[OverlayNode],
-) -> FanBatchContext {
-    let peer_sources = resolve_peer_sources_batch(state, tenant_id, nodes).await;
-    let batch_zones = business_isolation::zones_of_batch(state, iso, tenant_id, nodes).await;
+) -> Result<FanBatchContext, DaoError> {
+    let peer_sources = try_resolve_peer_sources_batch(state, tenant_id, nodes).await?;
+    let batch_zones = business_isolation::try_zones_of_batch(state, iso, tenant_id, nodes).await?;
     let reach = reachability(state, nodes).await;
-    FanBatchContext {
+    Ok(FanBatchContext {
         auth_revision,
         peer_sources,
         batch_zones,
         reach,
-    }
+    })
 }
 
 async fn fan_upsert_shaped_mode(
@@ -5001,7 +5624,13 @@ async fn fan_upsert_shaped_with_context(
             let extra_s = if missing_peers.is_empty() {
                 HashMap::new()
             } else {
-                resolve_peer_sources_batch(state, node.tenant_id, &missing_peers).await
+                match try_resolve_peer_sources_batch(state, node.tenant_id, &missing_peers).await {
+                    Ok(map) => map,
+                    Err(e) => {
+                        warn!(tenant_id = %node.tenant_id, %e, "overlay: batched peer source/role lookup failed during delta fan-out; preserving existing peer netmaps");
+                        return false;
+                    }
+                }
             };
             let extra_z = if missing_peers.is_empty() || iso == business_isolation::Mode::Off {
                 HashMap::new()
@@ -5011,7 +5640,13 @@ async fn fan_upsert_shaped_with_context(
             (&ctx.peer_sources, extra_s, &ctx.batch_zones, extra_z)
         }
         None => {
-            owned_sources = resolve_peer_sources_batch(state, node.tenant_id, &peers).await;
+            owned_sources = match try_resolve_peer_sources_batch(state, node.tenant_id, &peers).await {
+                Ok(map) => map,
+                Err(e) => {
+                    warn!(tenant_id = %node.tenant_id, %e, "overlay: batched peer source/role lookup failed during delta fan-out; preserving existing peer netmaps");
+                    return false;
+                }
+            };
             owned_zones =
                 business_isolation::zones_of_batch(state, iso, node.tenant_id, &peers).await;
             (&owned_sources, HashMap::new(), &owned_zones, HashMap::new())
@@ -5361,14 +5996,27 @@ async fn fan_delta_to(
 }
 
 const TUNNEL_CLIENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+const TUNNEL_CLIENT_DISPATCH_QUEUE_CAP: usize = 64;
 
-/// Deliver a `ServerMsg` to one overlay node, resolving its `node_ref`:
-pub(crate) fn disconnect_stalled_tunnel_client(
-    state: &NetworkState,
+static NEXT_TUNNEL_CLIENT_DISPATCHER_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+struct TunnelClientDispatchEntry {
+    dispatcher_id: u64,
+    target_tx: tokio::sync::mpsc::WeakSender<ServerMsg>,
+    queue_tx: tokio::sync::mpsc::Sender<ServerMsg>,
+}
+
+static TUNNEL_CLIENT_DISPATCHERS: std::sync::LazyLock<
+    dashmap::DashMap<ObjectId, TunnelClientDispatchEntry>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn disconnect_stalled_tunnel_client_in_map(
+    cancels: &crate::TunnelClientCancels,
     tunnel_client_id: ObjectId,
     stalled_tx: &tokio::sync::mpsc::Sender<ServerMsg>,
 ) {
-    if let Some(entry) = state.tunnel_client_cancels.get(&tunnel_client_id) {
+    if let Some(entry) = cancels.get(&tunnel_client_id) {
         let (weak_tx, flag, notify) = entry.value();
         if weak_tx
             .upgrade()
@@ -5380,33 +6028,183 @@ pub(crate) fn disconnect_stalled_tunnel_client(
     }
 }
 
+/// Deliver a `ServerMsg` to one overlay node, resolving its `node_ref`:
+pub(crate) fn disconnect_stalled_tunnel_client(
+    state: &NetworkState,
+    tunnel_client_id: ObjectId,
+    stalled_tx: &tokio::sync::mpsc::Sender<ServerMsg>,
+) {
+    disconnect_stalled_tunnel_client_in_map(
+        &state.tunnel_client_cancels,
+        tunnel_client_id,
+        stalled_tx,
+    );
+}
+
+/// Non-blocking, per-recipient FIFO-ordered dispatch to a tunnel client's WS
+/// outbound channel.
+///
+/// - Fast path (no backlog): calls `tx.try_send(msg)` directly in O(1) ns.
+/// - Backpressured path: enqueues onto a bounded per-recipient overflow channel
+///   (`TUNNEL_CLIENT_DISPATCH_QUEUE_CAP`) drained sequentially by a single
+///   background task with `TUNNEL_CLIENT_SEND_TIMEOUT`, preserving strict FIFO
+///   message order without ever blocking `tenant_overlay_join_lock`!
+/// - Overflow saturation or drainer timeout disconnects the stalled WS via
+///   `cancels` so the client reconnects and resyncs via full `OverlayNetmap`.
+fn dispatch_to_tunnel_client_nonblocking_with_cancels(
+    cancels: &crate::TunnelClientCancels,
+    tunnel_client_id: ObjectId,
+    tx: tokio::sync::mpsc::Sender<ServerMsg>,
+    mut msg: ServerMsg,
+) -> bool {
+    loop {
+        let entry = TUNNEL_CLIENT_DISPATCHERS.entry(tunnel_client_id);
+        match entry {
+            dashmap::mapref::entry::Entry::Occupied(occ) => {
+                let same_socket = occ
+                    .get()
+                    .target_tx
+                    .upgrade()
+                    .is_some_and(|cur| cur.same_channel(&tx));
+                if same_socket {
+                    match occ.get().queue_tx.try_send(msg) {
+                        Ok(()) => return true,
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            occ.remove();
+                            warn!(
+                                %tunnel_client_id,
+                                "overlay: client node overflow queue saturated; disconnecting WS to force full resync"
+                            );
+                            disconnect_stalled_tunnel_client_in_map(
+                                cancels,
+                                tunnel_client_id,
+                                &tx,
+                            );
+                            return false;
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(returned)) => {
+                            occ.remove();
+                            msg = returned;
+                            continue;
+                        }
+                    }
+                } else {
+                    occ.remove();
+                    continue;
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => match tx.try_send(msg) {
+                Ok(()) => return true,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    debug!(%tunnel_client_id, "overlay: client node channel closed; skipped");
+                    return false;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                    let (queue_tx, mut queue_rx) =
+                        tokio::sync::mpsc::channel(TUNNEL_CLIENT_DISPATCH_QUEUE_CAP);
+                    let _ = queue_tx.try_send(returned);
+                    let my_id = NEXT_TUNNEL_CLIENT_DISPATCHER_ID
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // Move the ONLY strong `queue_tx` into `TUNNEL_CLIENT_DISPATCHERS`
+                    // (do NOT clone it into the worker task!), so replacing or evicting
+                    // the entry immediately closes `queue_rx` and prevents task leaks.
+                    vac.insert(TunnelClientDispatchEntry {
+                        dispatcher_id: my_id,
+                        target_tx: tx.downgrade(),
+                        queue_tx,
+                    });
+                    let cancels = cancels.clone();
+                    let target_tx = tx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            let next_msg = match queue_rx.try_recv() {
+                                Ok(m) => Some(m),
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                    // Atomically verify ownership and remove our entry ONLY
+                                    // if our `dispatcher_id` is still registered and the queue
+                                    // is still empty under the shard write lock. If our entry
+                                    // disappeared or was replaced by another socket, exit!
+                                    let mut still_registered = false;
+                                    let removed = TUNNEL_CLIENT_DISPATCHERS
+                                        .remove_if(&tunnel_client_id, |_, e| {
+                                            if e.dispatcher_id != my_id {
+                                                return false;
+                                            }
+                                            still_registered = true;
+                                            queue_rx.is_empty()
+                                        })
+                                        .is_some();
+                                    if removed || !still_registered {
+                                        break;
+                                    }
+                                    queue_rx.recv().await
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
+                            };
+                            let Some(m) = next_msg else {
+                                TUNNEL_CLIENT_DISPATCHERS.remove_if(&tunnel_client_id, |_, e| {
+                                    e.dispatcher_id == my_id
+                                });
+                                break;
+                            };
+                            match tokio::time::timeout(
+                                TUNNEL_CLIENT_SEND_TIMEOUT,
+                                target_tx.send(m),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    debug!(%tunnel_client_id, %e, "overlay: client node channel closed while draining");
+                                    TUNNEL_CLIENT_DISPATCHERS.remove_if(
+                                        &tunnel_client_id,
+                                        |_, e| e.dispatcher_id == my_id,
+                                    );
+                                    break;
+                                }
+                                Err(_) => {
+                                    warn!(%tunnel_client_id, "overlay: client node channel backpressured; disconnecting WS to force full resync");
+                                    TUNNEL_CLIENT_DISPATCHERS.remove_if(
+                                        &tunnel_client_id,
+                                        |_, e| e.dispatcher_id == my_id,
+                                    );
+                                    disconnect_stalled_tunnel_client_in_map(
+                                        &cancels,
+                                        tunnel_client_id,
+                                        &target_tx,
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    return true;
+                }
+            },
+        }
+    }
+}
+
 async fn send_to_tunnel_client_bounded(
     state: &NetworkState,
     tunnel_client_id: ObjectId,
     msg: ServerMsg,
 ) -> bool {
-    // Clone the Sender out of the DashMap Ref so the shard guard isn't held
-    // across `.await`. Bound the send so a stalled tunnel client never
-    // backpressures tenant join/refan locks, and force-close the stalled WS
-    // on timeout so the client reconnects and resyncs via full `OverlayNetmap`
-    // rather than continuing with a missing peer upsert or removal.
+    // Clone the Sender out of the DashMap Ref before dispatching so no shard
+    // guard is held across any dispatcher lock or `.await`. Non-blocking
+    // ordered dispatch ensures stalled tunnel clients never consume the
+    // tenant join lock budget.
     let tx = state
         .overlay_nodes_by_id
         .get(&tunnel_client_id)
         .map(|e| e.value().clone());
     match tx {
-        Some(tx) => match tokio::time::timeout(TUNNEL_CLIENT_SEND_TIMEOUT, tx.send(msg)).await {
-            Ok(Ok(())) => true,
-            Ok(Err(e)) => {
-                debug!(%tunnel_client_id, %e, "overlay: client node channel closed; skipped");
-                false
-            }
-            Err(_) => {
-                warn!(%tunnel_client_id, "overlay: client node channel backpressured; disconnecting WS to force full resync");
-                disconnect_stalled_tunnel_client(state, tunnel_client_id, &tx);
-                false
-            }
-        },
+        Some(tx) => dispatch_to_tunnel_client_nonblocking_with_cancels(
+            &state.tunnel_client_cancels,
+            tunnel_client_id,
+            tx,
+            msg,
+        ),
         None => {
             debug!(%tunnel_client_id, "overlay: client node not connected; skipped");
             true
@@ -5654,15 +6452,15 @@ fn lookup_agent_fresh_if_current(agent_id: &ObjectId, ttl: std::time::Duration) 
 }
 
 /// Request-scoped batched resolution of [`OverlaySource`] for a slice of
-/// overlay nodes in a single tenant. Issues at most 1 projected `$in` query
-/// per backing device kind plus 1 fresh `member_role_ids` read per distinct
-/// owner — ZERO cross-request caching, so revoked roles can never leak across
-/// devices or outlive a single fan-out.
-pub(crate) async fn resolve_peer_sources_batch(
+/// overlay nodes in a single tenant. Propagates ALL backing-store/membership
+/// errors (`DaoError`) so callers such as `derp_acl::rebuild`, join shaping,
+/// and authority refan never silently degrade transient DB errors into empty
+/// owner/role sets.
+pub(crate) async fn try_resolve_peer_sources_batch(
     state: &NetworkState,
     tenant_id: ObjectId,
     nodes: &[OverlayNode],
-) -> HashMap<ObjectId, OverlaySource> {
+) -> Result<HashMap<ObjectId, OverlaySource>, DaoError> {
     let mut agent_ids: Vec<ObjectId> = Vec::new();
     let mut seen_agents: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
     let mut client_ids: Vec<ObjectId> = Vec::new();
@@ -5686,24 +6484,12 @@ pub(crate) async fn resolve_peer_sources_batch(
     let agent_owners = if agent_ids.is_empty() {
         HashMap::new()
     } else {
-        match state.fleet.agents.find_owner_user_ids(&agent_ids).await {
-            Ok(map) => map,
-            Err(e) => {
-                warn!(%tenant_id, %e, "overlay acl: batched agent owner lookup failed; owner-scoped rules will not match affected nodes");
-                HashMap::new()
-            }
-        }
+        state.fleet.agents.find_owner_user_ids(&agent_ids).await?
     };
     let client_owners = if client_ids.is_empty() {
         HashMap::new()
     } else {
-        match state.tunnel_clients.find_owner_user_ids(&client_ids).await {
-            Ok(map) => map,
-            Err(e) => {
-                warn!(%tenant_id, %e, "overlay acl: batched tunnel-client owner lookup failed; owner-scoped rules will not match affected nodes");
-                HashMap::new()
-            }
-        }
+        state.tunnel_clients.find_owner_user_ids(&client_ids).await?
     };
 
     let mut distinct_owners: Vec<ObjectId> = Vec::new();
@@ -5716,15 +6502,20 @@ pub(crate) async fn resolve_peer_sources_batch(
 
     let mut owner_roles: HashMap<ObjectId, Vec<ObjectId>> =
         HashMap::with_capacity(distinct_owners.len());
-    for uid in distinct_owners {
-        match state.tenants.member_role_ids(tenant_id, uid).await {
-            Ok(roles) => {
-                owner_roles.insert(uid, roles);
-            }
-            Err(e) => {
-                warn!(%tenant_id, user_id = %uid, %e, "overlay acl: roles unreadable; role-scoped rules will not match owner's nodes");
-                owner_roles.insert(uid, Vec::new());
-            }
+    if !distinct_owners.is_empty() {
+        let members = state
+            .tenants
+            .members
+            .find_many(
+                bson::doc! {
+                    "tenant_id": tenant_id,
+                    "user_id": { "$in": &distinct_owners },
+                },
+                None,
+            )
+            .await?;
+        for m in members {
+            owner_roles.insert(m.user_id, m.role_ids);
         }
     }
 
@@ -5749,7 +6540,98 @@ pub(crate) async fn resolve_peer_sources_batch(
             },
         );
     }
-    out
+    Ok(out)
+}
+
+/// Compatibility wrapper around [`try_resolve_peer_sources_batch`] for callers
+/// that cannot propagate `DaoError`. Security-critical callers (`derp_acl`,
+/// `handle_overlay_join`, tenant refan) MUST call [`try_resolve_peer_sources_batch`].
+pub(crate) async fn resolve_peer_sources_batch(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    nodes: &[OverlayNode],
+) -> HashMap<ObjectId, OverlaySource> {
+    match try_resolve_peer_sources_batch(state, tenant_id, nodes).await {
+        Ok(map) => map,
+        Err(e) => {
+            warn!(
+                %tenant_id,
+                %e,
+                "overlay acl: batched peer source/role lookup failed; falling back to empty source map"
+            );
+            HashMap::new()
+        }
+    }
+}
+
+/// Lightweight probe `OverlayNode` used ONLY to await `business_isolation::joiner_zone`
+/// BEFORE acquiring `tenant_overlay_join_lock` in `handle_overlay_join`.
+fn join_zone_probe_node(
+    tenant_id: ObjectId,
+    node_ref: &NodeRef,
+    machine_id: &str,
+    endpoints: &[String],
+) -> OverlayNode {
+    let now = bson::DateTime::now();
+    OverlayNode {
+        supports_invite_deadlines: false,
+        personal_access_owner_id: None,
+        temporary: None,
+        id: None,
+        tenant_id,
+        node_ref: node_ref.clone(),
+        network_id: ObjectId::new(),
+        machine_id: machine_id.to_string(),
+        name: String::new(),
+        overlay_ip: String::new(),
+        wg_public_key: String::new(),
+        key_epoch: 0,
+        retired_wg_keys: Vec::new(),
+        key_issued_at: None,
+        key_ttl_secs: None,
+        key_expires_at: None,
+        key_revoked_at: None,
+        reauth_required: false,
+        endpoints: endpoints.to_vec(),
+        lan_endpoints: endpoints.to_vec(),
+        srflx_endpoints: Vec::new(),
+        srflx_nat: None,
+        caps: None,
+        caps_measured_at: None,
+        udp_dialer_ok: None,
+        relay_home: None,
+        warm_relay_endpoint: None,
+        supports_quic: false,
+        supports_relay_single: false,
+        supports_derp: false,
+        supports_forced_derp: false,
+        supports_server_relay_strategy: false,
+        supports_derp_floor: false,
+        supports_overlay_echo: false,
+        supports_p2pctl: false,
+        supports_org_relay: false,
+        advertised_routes: Vec::new(),
+        approved_routes: Vec::new(),
+        is_exit_node: false,
+        routes_zone: None,
+        route_offer_withheld: None,
+        status: AgentStatus::Online,
+        last_seen_at: now,
+        applied_auth_revision: 0,
+        applied_netmap_epoch: 0,
+        applied_auth_at: None,
+        vpn_role: Default::default(),
+        vpn_region: None,
+        vpn_region_label: None,
+        vpn_public_host: None,
+        vpn_flow_port: None,
+        vpn_endpoints: Vec::new(),
+        vpn_node_secret_config: None,
+        vpn_traffic_multiplier: 1.0,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+    }
 }
 
 /// Uncached fresh `OverlayNode` lookup for initial admission/registration
@@ -6630,8 +7512,30 @@ pub async fn shape_full_netmap_with_lines(
     reach: &HashMap<ObjectId, bool>,
     preloaded_lines: Option<&business_isolation::Lines>,
 ) -> ShapedNetmap {
+    shape_full_netmap_with_preloaded(state, self_node, all, reach, preloaded_lines, None, None)
+        .await
+}
+
+async fn shape_full_netmap_with_preloaded(
+    state: &NetworkState,
+    self_node: &OverlayNode,
+    all: &[OverlayNode],
+    reach: &HashMap<ObjectId, bool>,
+    preloaded_lines: Option<&business_isolation::Lines>,
+    preloaded_sources: Option<&HashMap<ObjectId, OverlaySource>>,
+    preloaded_zones: Option<
+        &HashMap<ObjectId, Option<meshharbor_core::business_authority::BusinessZone>>,
+    >,
+) -> ShapedNetmap {
     let acl = load_acl(state, self_node.tenant_id).await;
-    let self_src = overlay_source_of(state, self_node).await;
+    let self_src = match (self_node.id, preloaded_sources) {
+        (Some(id), Some(map)) => map.get(&id).cloned().unwrap_or(OverlaySource {
+            node_id: id,
+            owner_user_id: None,
+            role_ids: Vec::new(),
+        }),
+        _ => overlay_source_of(state, self_node).await,
+    };
     if !self_node.is_key_authorized_at(bson::DateTime::now()) {
         return ShapedNetmap {
             acl,
@@ -6648,8 +7552,15 @@ pub async fn shape_full_netmap_with_lines(
             &owned_lines
         }
     };
-    let batch_zones =
-        business_isolation::zones_of_batch(state, iso, self_node.tenant_id, all).await;
+    let owned_zones;
+    let batch_zones = match preloaded_zones {
+        Some(z) => z,
+        None => {
+            owned_zones =
+                business_isolation::zones_of_batch(state, iso, self_node.tenant_id, all).await;
+            &owned_zones
+        }
+    };
     let self_zone = if iso == business_isolation::Mode::Off {
         None
     } else if let Some(self_id) = self_node.id
@@ -6659,15 +7570,22 @@ pub async fn shape_full_netmap_with_lines(
     } else {
         business_isolation::zone_of_with_lines(state, iso, lines, self_node).await
     };
-    let needs_peer_ident: Vec<OverlayNode> = all
-        .iter()
-        .filter(|n| n.id != self_node.id && peer_identity_required(&acl, self_node, n))
-        .cloned()
-        .collect();
-    let peer_sources = if needs_peer_ident.is_empty() {
-        HashMap::new()
-    } else {
-        resolve_peer_sources_batch(state, self_node.tenant_id, &needs_peer_ident).await
+    let owned_sources;
+    let peer_sources = match preloaded_sources {
+        Some(s) => s,
+        None => {
+            let needs_peer_ident: Vec<OverlayNode> = all
+                .iter()
+                .filter(|n| n.id != self_node.id && peer_identity_required(&acl, self_node, n))
+                .cloned()
+                .collect();
+            owned_sources = if needs_peer_ident.is_empty() {
+                HashMap::new()
+            } else {
+                resolve_peer_sources_batch(state, self_node.tenant_id, &needs_peer_ident).await
+            };
+            &owned_sources
+        }
     };
     let rides = business_isolation::rides_lines(state, self_node);
     let mut peers: Vec<NetmapPeer> = Vec::new();
@@ -7445,11 +8363,26 @@ pub fn pair_key(a: ObjectId, b: ObjectId) -> String {
     }
 }
 
-/// Monotonic-enough netmap epoch. A wall-clock millisecond stamp avoids
-/// per-network shared state; Phase 5 (resync) replaces this with a
-/// persisted per-network counter.
+/// Strictly monotonic netmap epoch allocator. Seeds from wall-clock
+/// milliseconds and advances by at least `+1` on every call so rapid
+/// publications within the same millisecond never collide.
+static LAST_NETMAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn next_epoch() -> u64 {
-    DateTime::now().timestamp_millis().max(0) as u64
+    let now_ms = DateTime::now().timestamp_millis().max(0) as u64;
+    let mut cur = LAST_NETMAP_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let next = now_ms.max(cur.saturating_add(1));
+        match LAST_NETMAP_EPOCH.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 /// Overlay relay creds, pinned to ONE coturn worker for this pair.
@@ -7764,18 +8697,50 @@ pub async fn on_agent_policy_changed(
     agent_id: ObjectId,
     reason: &str,
 ) {
-    publish_and_refan_tenant_authority_for_agent(state, tenant_id, true, reason, Some(agent_id))
+    // Callers (`set_zone_assignment`, `agent_self`, `fleet::socket` IP roam)
+    // already committed `bump_zone_revision` when effective authorization
+    // changed; pass `bump_revision = false` to avoid double-bumping `auth_revision`.
+    publish_and_refan_tenant_authority_for_agent(state, tenant_id, false, reason, Some(agent_id))
         .await;
     repush_full_netmap_for_agent(state, tenant_id, agent_id).await;
 }
 
+/// Zoned agent `hello` policy synchronization: coalesces tenant-wide authority
+/// refans on `(tenant_id, committed_auth_revision)` when `force_refan == false`
+/// (e.g. concurrent cold reconnects on the same unchanged revision), while
+/// still executing an immediate full refan when `force_refan == true` (the
+/// agent's effective zone/policy actually flipped).
+///
+/// Returns `true` iff both the tenant authority refan (or clean coalescing) AND
+/// targeted netmap refresh succeeded so callers only record completion after
+/// verified delivery.
+pub async fn on_agent_zoned_hello_policy_sync(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    force_refan: bool,
+) -> bool {
+    let (_, refan_ok) = publish_and_refan_tenant_authority_inner(
+        state,
+        tenant_id,
+        false,
+        "zone_policy",
+        Some(agent_id),
+        !force_refan,
+    )
+    .await;
+    let repush_ok = repush_full_netmap_for_agent_checked(state, tenant_id, agent_id).await;
+    refan_ok && repush_ok
+}
+
 pub async fn on_tenant_zones_changed(state: &NetworkState, tenant_id: ObjectId) {
-    publish_and_refan_tenant_authority(state, tenant_id, true, "network_zones_updated").await;
+    // `set_network_zones` already committed both `zone_revision` and `auth_revision`.
+    publish_and_refan_tenant_authority(state, tenant_id, false, "network_zones_updated").await;
     repush_full_netmap_for_tenant(state, tenant_id).await;
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn repush_node_full_netmap(
+async fn repush_node_full_netmap_checked(
     state: &NetworkState,
     network: &meshharbor_remote_control::models::OverlayNetwork,
     all: &[OverlayNode],
@@ -7784,9 +8749,29 @@ async fn repush_node_full_netmap(
     magic_domain: Option<String>,
     nameservers: Vec<String>,
     self_node: &OverlayNode,
-) {
-    let ShapedNetmap { peers, .. } =
-        shape_full_netmap_with_lines(state, self_node, all, reach, Some(lines)).await;
+) -> bool {
+    let peer_sources = match try_resolve_peer_sources_batch(state, self_node.tenant_id, all).await {
+        Ok(map) => map,
+        Err(e) => {
+            warn!(
+                tenant_id = %self_node.tenant_id,
+                node = %self_node.name,
+                %e,
+                "overlay: batched peer source/role lookup failed during full-netmap repush; preserving existing client netmap"
+            );
+            return false;
+        }
+    };
+    let ShapedNetmap { peers, .. } = shape_full_netmap_with_preloaded(
+        state,
+        self_node,
+        all,
+        reach,
+        Some(lines),
+        Some(&peer_sources),
+        None,
+    )
+    .await;
     let (magic_domain, nameservers) = magic_dns_for_node(self_node, magic_domain, nameservers);
     let join_blocks = state.overlay_networks.block_list(network).await;
     let self_name_projection = state
@@ -7796,13 +8781,16 @@ async fn repush_node_full_netmap(
         .ok()
         .flatten();
     let relay_probe_targets = crate::org_relay::probe_targets(state, self_node, Some(lines)).await;
-    let backbone_probe_targets =
-        crate::org_relay::backbone_probe_targets(state, self_node, Some(lines)).await;
+    let Ok(backbone_probe_targets) =
+        crate::org_relay::try_backbone_probe_targets(state, self_node, Some(lines)).await
+    else {
+        return false;
+    };
     let (stun_urls, strict_stun) = stun_policy_for_node(state, self_node, lines);
     let (offline_cap_keys, offline_caps_not_before_ms, offline_max_age_s) =
         offline_cap_netmap_fields(state, self_node.tenant_id).await;
     let epoch = next_epoch();
-    send_to_node(
+    let sent = send_to_node_checked(
         state,
         self_node,
         ServerMsg::OverlayNetmap {
@@ -7844,32 +8832,79 @@ async fn repush_node_full_netmap(
             peers,
             epoch,
         },
+        true,
     )
     .await;
-    crate::service_registry::push_service_map_for_node(state, self_node).await;
+    if sent {
+        crate::service_registry::push_service_map_for_node(state, self_node).await;
+    }
+    sent
 }
 
-/// Push an updated full `OverlayNetmap` to a live agent node when its own
-/// zone assignment / IP policy flips, so its `stun_urls`, `strict_stun`,
-/// `relay_probe_targets`, and `peers` reconcile immediately without restart.
-pub async fn repush_full_netmap_for_agent(
+fn schedule_backbone_probe_refresh_retry(
     state: &NetworkState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
 ) {
-    let Ok(Some(network)) = state.overlay_networks.find_for_tenant(tenant_id).await else {
+    static RETRY_INFLIGHT: std::sync::LazyLock<
+        dashmap::DashSet<(String, ObjectId, ObjectId)>,
+    > = std::sync::LazyLock::new(dashmap::DashSet::new);
+    let key = (state.pod.origin(), tenant_id, agent_id);
+    if !RETRY_INFLIGHT.insert(key.clone()) {
         return;
+    }
+    let retry_state = state.clone();
+    tokio::spawn(async move {
+        let mut delay_ms: u64 = 500;
+        for _ in 0..6 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            if retry_state.fleet.rc_hub.agent_org(agent_id) != Some(tenant_id) {
+                break;
+            }
+            if repush_full_netmap_for_agent_checked(&retry_state, tenant_id, agent_id).await {
+                break;
+            }
+            delay_ms = (delay_ms * 2).min(8000);
+        }
+        RETRY_INFLIGHT.remove(&key);
+    });
+}
+
+/// Checked variant of [`repush_full_netmap_for_agent`]: refreshes authoritative
+/// `backbone_offers` and pushes a full `OverlayNetmap` when `agent_id` is
+/// connected on THIS pod, returning `false` on transient DB/policy read or
+/// enqueue failures so callers can retain dirty state and retry.
+pub async fn repush_full_netmap_for_agent_checked(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) -> bool {
+    if state.fleet.rc_hub.agent_org(agent_id) != Some(tenant_id) {
+        return true;
+    }
+    let network = match state.overlay_networks.find_for_tenant(tenant_id).await {
+        Ok(Some(n)) => n,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
-    let Some(network_id) = network.id else { return };
-    let Some(self_node) = current_node(state, NodeIdentity::Agent(agent_id)).await else {
-        return;
+    let Some(network_id) = network.id else {
+        return true;
+    };
+    let self_node = match state
+        .overlay_nodes
+        .find_live_by_agent(tenant_id, agent_id)
+        .await
+    {
+        Ok(Some(n)) => n,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
     let Ok(all) = state
         .overlay_nodes
         .list_active_in_network(tenant_id, network_id)
         .await
     else {
-        return;
+        return false;
     };
     let iso = business_isolation::mode(state);
     let lines = business_isolation::lines(state, iso, tenant_id).await;
@@ -7883,7 +8918,7 @@ pub async fn repush_full_netmap_for_agent(
             roles_read_failed = lines.roles_read_failed,
             "overlay: policy read failed during full-netmap repush; preserving existing client netmap"
         );
-        return;
+        return false;
     }
     let reach = reachability(state, &all).await;
     let (magic_domain, nameservers) = if self_node.temporary.is_some() {
@@ -7895,10 +8930,10 @@ pub async fn repush_full_netmap_for_agent(
                 t.settings.magic_dns_domain.clone(),
                 t.settings.magic_dns_nameservers.clone(),
             ),
-            Err(_) => (None, Vec::new()),
+            Err(_) => return false,
         }
     };
-    repush_node_full_netmap(
+    repush_node_full_netmap_checked(
         state,
         &network,
         &all,
@@ -7908,7 +8943,18 @@ pub async fn repush_full_netmap_for_agent(
         nameservers,
         &self_node,
     )
-    .await;
+    .await
+}
+
+/// Push an updated full `OverlayNetmap` to a live agent node when its own
+/// zone assignment / IP policy flips, so its `stun_urls`, `strict_stun`,
+/// `relay_probe_targets`, and `peers` reconcile immediately without restart.
+pub async fn repush_full_netmap_for_agent(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) {
+    let _ = repush_full_netmap_for_agent_checked(state, tenant_id, agent_id).await;
 }
 
 /// Push an updated full `OverlayNetmap` to all live overlay nodes in `tenant_id`
@@ -7950,7 +8996,7 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
             .id
             .is_some_and(|id| reach.get(&id).copied() == Some(true))
         {
-            repush_node_full_netmap(
+            let _ = repush_node_full_netmap_checked(
                 state,
                 &network,
                 &all,
@@ -8155,6 +9201,14 @@ mod tests {
             applied_auth_revision: 0,
             applied_netmap_epoch: 0,
             applied_auth_at: None,
+            vpn_role: Default::default(),
+            vpn_region: None,
+            vpn_region_label: None,
+            vpn_public_host: None,
+            vpn_flow_port: None,
+            vpn_endpoints: vec![],
+            vpn_node_secret_config: None,
+            vpn_traffic_multiplier: 1.0,
             created_at: now,
             updated_at: now,
             deleted_at: None,
@@ -10285,5 +11339,220 @@ mod tests {
         assert!(ctx.matches_revision(7));
         assert!(!ctx.matches_revision(8));
         assert!(!ctx.matches_revision(6));
+    }
+
+    #[test]
+    fn relay_addresses_moved_canonicalizes_reordered_candidates_while_observing_real_moves() {
+        let make = |srflx: &[&str], lan: &[&str], eps: &[&str]| {
+            let mut n = node("r1", "100.64.0.1");
+            n.srflx_endpoints = srflx.iter().map(|s| (*s).to_string()).collect();
+            n.lan_endpoints = lan.iter().map(|s| (*s).to_string()).collect();
+            n.endpoints = eps.iter().map(|s| (*s).to_string()).collect();
+            n
+        };
+        let a = make(
+            &["8.8.8.8:40001", "1.1.1.1:40002"],
+            &["202.181.7.6:41641", "192.168.1.2:41641"],
+            &["9.9.9.9:50001"],
+        );
+        let b_reordered_same_ips = make(
+            &["1.1.1.1:59001", "8.8.8.8:59002"],
+            &["202.181.7.6:49999"],
+            &["9.9.9.9:60001"],
+        );
+        assert!(
+            !relay_addresses_moved(&a, &b_reordered_same_ips),
+            "reordered identical IPs with different ports must not trigger backbone sync"
+        );
+        let c_moved_ip = make(
+            &["8.8.4.4:40001", "1.1.1.1:40002"],
+            &["202.181.7.6:41641"],
+            &["9.9.9.9:50001"],
+        );
+        assert!(
+            relay_addresses_moved(&a, &c_moved_ip),
+            "a genuinely changed public srflx IP must trigger backbone sync"
+        );
+    }
+
+    #[test]
+    fn next_epoch_is_strictly_monotonic_and_join_retry_backoff_is_bounded_with_jitter() {
+        let mut prev = next_epoch();
+        for _ in 0..256 {
+            let next = next_epoch();
+            assert!(
+                next > prev,
+                "rapid next_epoch() calls must strictly increase: {next} <= {prev}"
+            );
+            prev = next;
+        }
+        let expected_caps = [200u64, 500, 1000, 2000, 4000, 8000, 8000];
+        for (attempt, cap) in expected_caps.into_iter().enumerate() {
+            assert_eq!(join_retry_backoff_ms(attempt, 0.0), 50);
+            assert_eq!(join_retry_backoff_ms(attempt, 1.0), cap);
+            let mid = join_retry_backoff_ms(attempt, 0.5);
+            assert!((50..=cap).contains(&mid));
+        }
+    }
+
+    #[test]
+    fn tenant_refan_coalescing_dedups_same_revision_and_runs_on_new_or_forced_change() {
+        // First pass on rev 5 -> must NOT coalesce.
+        assert!(!should_coalesce_tenant_refan(None, 5, false));
+        // Repeated hellos on same committed rev 5 -> MUST coalesce.
+        assert!(should_coalesce_tenant_refan(Some(5), 5, false));
+        assert!(should_coalesce_tenant_refan(Some(6), 5, false));
+        // Revision advanced 5 -> 6 -> must NOT coalesce.
+        assert!(!should_coalesce_tenant_refan(Some(5), 6, false));
+        // Forced real zone policy change -> must NOT coalesce even at same revision.
+        assert!(!should_coalesce_tenant_refan(Some(5), 5, true));
+        // Uncommitted rev 0 -> never coalesces.
+        assert!(!should_coalesce_tenant_refan(Some(0), 0, false));
+    }
+
+    #[tokio::test]
+    async fn nonblocking_tunnel_client_dispatch_never_blocks_on_stalled_peers_and_preserves_fifo() {
+        let cancels: crate::TunnelClientCancels = std::sync::Arc::new(dashmap::DashMap::new());
+
+        // 1. 20 completely stalled tunnel clients (capacity-1 channels already full):
+        //    non-blocking dispatch must complete in far under 200 ms (previously 20 × 100 ms = 2 s!).
+        let mut stalled_rxs = Vec::new();
+        let mut stalled_flags = Vec::new();
+        let mut stalled_ids = Vec::new();
+        for _ in 0..20 {
+            let cid = ObjectId::new();
+            let (tx, rx) = tokio::sync::mpsc::channel::<ServerMsg>(1);
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+            cancels.insert(cid, (tx.downgrade(), flag.clone(), notify));
+            // Fill the 1-slot channel so the next send hits backpressure.
+            tx.try_send(ServerMsg::OverlayNetmapDelta {
+                epoch: 1,
+                auth_revision: 1,
+                upserts: vec![],
+                removes: vec![],
+            })
+            .unwrap();
+            stalled_rxs.push((tx, rx));
+            stalled_flags.push(flag);
+            stalled_ids.push(cid);
+        }
+
+        let start = Instant::now();
+        for (i, cid) in stalled_ids.iter().enumerate() {
+            assert!(dispatch_to_tunnel_client_nonblocking_with_cancels(
+                &cancels,
+                *cid,
+                stalled_rxs[i].0.clone(),
+                ServerMsg::OverlayNetmapDelta {
+                    epoch: 2,
+                    auth_revision: 1,
+                    upserts: vec![],
+                    removes: vec![],
+                },
+            ));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(80),
+            "non-blocking dispatch across 20 stalled tunnel clients must not sleep sequentially; took {elapsed:?}"
+        );
+
+        // Background drainers eventually disconnect permanently stalled sockets after ~100 ms.
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        assert!(
+            stalled_flags
+                .iter()
+                .all(|f| f.load(std::sync::atomic::Ordering::Acquire)),
+            "permanently stalled tunnel clients must still be disconnected for full resync"
+        );
+        drop(stalled_rxs);
+
+        // 2. Transiently backpressured client that drains shortly after receives strict FIFO order.
+        let fifo_cid = ObjectId::new();
+        let (fifo_tx, mut fifo_rx) = tokio::sync::mpsc::channel::<ServerMsg>(1);
+        let fifo_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        cancels.insert(
+            fifo_cid,
+            (
+                fifo_tx.downgrade(),
+                fifo_flag.clone(),
+                std::sync::Arc::new(tokio::sync::Notify::new()),
+            ),
+        );
+        for ep in 1..=6u64 {
+            assert!(dispatch_to_tunnel_client_nonblocking_with_cancels(
+                &cancels,
+                fifo_cid,
+                fifo_tx.clone(),
+                ServerMsg::OverlayNetmapDelta {
+                    epoch: ep,
+                    auth_revision: 1,
+                    upserts: vec![],
+                    removes: vec![],
+                },
+            ));
+        }
+        let mut received_epochs = Vec::new();
+        for _ in 0..6 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(1), fifo_rx.recv())
+                .await
+                .expect("drainer delivers queued message")
+                .expect("channel open");
+            if let ServerMsg::OverlayNetmapDelta { epoch, .. } = msg {
+                received_epochs.push(epoch);
+            }
+        }
+        assert_eq!(received_epochs, vec![1, 2, 3, 4, 5, 6]);
+        assert!(!fifo_flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // 3. P1-4: Replacement socket evicting a backpressured dispatcher must
+        //    NOT leak the evicted worker task (the old `target_tx` strong count
+        //    must drop back to 1 once the old worker finishes draining & exits!).
+        let repl_cid = ObjectId::new();
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::channel::<ServerMsg>(1);
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::channel::<ServerMsg>(1);
+        // Fill old_tx so dispatch spawns a background dispatcher holding a clone of old_tx.
+        old_tx
+            .try_send(ServerMsg::OverlayNetmapDelta {
+                epoch: 10,
+                auth_revision: 1,
+                upserts: vec![],
+                removes: vec![],
+            })
+            .unwrap();
+        assert!(dispatch_to_tunnel_client_nonblocking_with_cancels(
+            &cancels,
+            repl_cid,
+            old_tx.clone(),
+            ServerMsg::OverlayNetmapDelta {
+                epoch: 11,
+                auth_revision: 1,
+                upserts: vec![],
+                removes: vec![],
+            },
+        ));
+        // Evict old dispatcher by dispatching on the replacement socket `new_tx`.
+        assert!(dispatch_to_tunnel_client_nonblocking_with_cancels(
+            &cancels,
+            repl_cid,
+            new_tx.clone(),
+            ServerMsg::OverlayNetmapDelta {
+                epoch: 20,
+                auth_revision: 1,
+                upserts: vec![],
+                removes: vec![],
+            },
+        ));
+        assert!(new_rx.try_recv().is_ok());
+        // Drain old_rx so the evicted worker finishes draining its 1 queued message
+        // and must then exit IMMEDIATELY (dropping its `old_tx` clone so `old_rx` closes!).
+        let _ = old_rx.recv().await;
+        let _ = old_rx.recv().await;
+        drop(old_tx);
+        let closed = tokio::time::timeout(std::time::Duration::from_millis(250), old_rx.recv())
+            .await
+            .expect("evicted dispatcher worker must exit promptly without leaking");
+        assert!(closed.is_none(), "old channel must close once evicted worker exits");
     }
 }

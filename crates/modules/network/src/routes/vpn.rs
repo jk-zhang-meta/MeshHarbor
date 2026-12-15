@@ -1,0 +1,2067 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+//! HTTP REST API surface for Unified Smart Mesh VPN:
+//! - `GET  /api/tenant/{tenant_id}/vpn/topology`
+//! - `GET  /api/tenant/{tenant_id}/vpn/profile` & `PUT /api/tenant/{tenant_id}/vpn/profile`
+//! - `GET  /api/tenant/{tenant_id}/vpn/admin/nodes` & `PUT /api/tenant/{tenant_id}/vpn/admin/nodes/{node_id}`
+//! - `GET  /api/tenant/{tenant_id}/vpn/admin/grants` & `PUT /api/tenant/{tenant_id}/vpn/admin/grants/{user_id}`
+//! - `POST /api/tenant/{tenant_id}/vpn/admin/grants/{user_id}/reset-traffic`
+//! - `GET  /api/tenant/{tenant_id}/vpn/admin/transit-policies` & `PUT /api/tenant/{tenant_id}/vpn/admin/transit-policies`
+//! - `GET  /api/tenant/{tenant_id}/vpn/gateway/{agent_id}`
+//! - `PUT  /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/config`
+//! - `POST /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/probe`
+//! - `GET  /api/agent/self/vpn/topology`
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::HeaderMap,
+};
+use bson::oid::ObjectId;
+use meshharbor_core::{ApiError, extractors::auth::AuthUser};
+use meshharbor_db::models::vpn::{
+    DEFAULT_GATEWAY_DNS_PORT, DEFAULT_TEMPLATE_PRESET, DEFAULT_TRAFFIC_RESET_DAY,
+    MAX_TRANSIT_CHAIN_HOPS, MAX_TRANSIT_CHAIN_NAME_LEN, MAX_TRANSIT_CHAINS_PER_POLICY,
+    VpnGatewayConfig, VpnTransitChainSpecDb, VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
+    validate_custom_rules, validate_group_selections, validate_ipv6_policy,
+    validate_template_preset, validate_traffic_multiplier, validate_traffic_reset_day,
+    validate_vpn_protocol, validate_vpn_region,
+};
+use meshharbor_remote_control::error::Error as HubError;
+use meshharbor_remote_control::models::{
+    Agent, AgentStatus, NodeRef, OverlayNode, VpnActivePathInfo, VpnCaps, VpnGatewayApplyState,
+    VpnGatewayMode, VpnGatewayProbeAnswer, VpnIngressEndpointSpec, VpnLanFailPolicy, VpnNodeRole,
+    VpnRouteMode, VpnTopologyPayload, VpnTransitChainWire, VpnTransitMode, VpnUserProfileWire,
+};
+use meshharbor_services::dao::vpn::{
+    VpnGatewayDesiredUpdate, VpnGrantQuotaUpdate, VpnNodeProvisionUpdate, VpnUserProfileUpdate,
+    billing_period_start_ms, effective_max_concurrent_flows, effective_traffic_used_bytes,
+    generate_random_32b_b64, next_billing_reset_ms,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::NetworkState;
+use crate::vpn::{
+    active_device_count_for_user, active_path_to_wire, apply_state_to_wire, build_caps_map,
+    build_topology_for_user, can_manage_vpn_gateway, clear_exit_demotion_grace,
+    gateway_mode_to_db, gateway_mode_to_wire, is_vpn_admin, lan_fail_policy_to_db,
+    lan_fail_policy_to_wire, lookup_agent_personal_owner, node_supports_chain_exit,
+    node_supports_chain_intermediate, normalize_region_code, notify_vpn_sync, now_unix_ms,
+    profile_to_wire, push_demoted_node_auth_table_cluster, record_exit_demotion_grace,
+    resolve_agent_client_region_code, resolve_member_vpn_admin, route_mode_to_db,
+    route_mode_to_wire, transit_chain_to_wire, transit_mode_to_db, transit_mode_to_wire,
+    vpn_caps_to_wire,
+};
+
+fn parse_oid(raw: &str, label: &str) -> Result<ObjectId, ApiError> {
+    ObjectId::parse_str(raw.trim()).map_err(|_| ApiError::BadRequest(format!("Invalid {label}")))
+}
+
+fn parse_oid_list(raw: &[String], label: &str) -> Result<Vec<ObjectId>, ApiError> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let oid = parse_oid(item, label)?;
+        if seen.insert(oid) {
+            out.push(oid);
+        }
+    }
+    Ok(out)
+}
+
+async fn require_vpn_admin(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+) -> Result<meshharbor_db::models::tenant::Tenant, ApiError> {
+    let (tenant, _perms, is_admin) = resolve_member_vpn_admin(state, tenant_id, user_id).await?;
+    if !is_admin {
+        return Err(ApiError::Forbidden(
+            "VPN admin permission (owner, ADMINISTRATOR, or MANAGE_AGENTS) required".to_string(),
+        ));
+    }
+    Ok(tenant)
+}
+
+fn http_request_country(
+    state: &NetworkState,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> Option<String> {
+    let origin = meshharbor_core::client_ip::ConnectionOrigin::capture(
+        headers,
+        peer,
+        &state.core.settings.app.business_trusted_proxy_cidrs,
+        state.core.settings.app.rate_limit_trusted_hops,
+    );
+    let ip = origin
+        .client_ip()
+        .and_then(meshharbor_core::user_analytics::canonical_public_ip)?;
+    normalize_region_code(state.core.geoip.security_lookup(ip).country_code.as_deref())
+}
+
+// ── 1. User Topology & Agent Self Topology ──────────────────────────────────
+
+/// `GET /api/tenant/{tenant_id}/vpn/topology`
+pub async fn get_topology(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    meshharbor_core::client_ip::PeerAddr(peer): meshharbor_core::client_ip::PeerAddr,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<VpnTopologyPayload>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let client_region_code = http_request_country(&state, &headers, peer);
+    let payload =
+        build_topology_for_user(&state, tid, auth.user_id, false, true, client_region_code).await?;
+    Ok(Json(payload))
+}
+
+/// `GET /api/agent/self/vpn/topology`
+///
+/// Agent-JWT-authenticated endpoint for `meshharbord` and `mobile-core` to
+/// fetch/reconcile their Smart Mesh VPN topology on demand. Unconditionally
+/// rejects invited/temporary devices.
+pub async fn get_agent_self_topology(
+    State(state): State<NetworkState>,
+    headers: HeaderMap,
+    meshharbor_core::client_ip::PeerAddr(peer): meshharbor_core::client_ip::PeerAddr,
+) -> Result<Json<VpnTopologyPayload>, ApiError> {
+    let auth_agent = meshharbor_mod_fleet::auth_agent::authenticate(&state.fleet, &headers).await?;
+    let invite_grant =
+        meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, auth_agent.agent_id)
+            .await
+            .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let node = state
+        .overlay_nodes
+        .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
+        .await?;
+    if invite_grant.is_some() || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+        return Err(ApiError::Forbidden(
+            "invited/guest (temporary) devices are forbidden from Smart Mesh VPN".to_string(),
+        ));
+    }
+
+    // If this agent is configured as a router gateway, resolve topology under
+    // its bound persistent `entitlement_user_id` (fail closed if that member left).
+    let entitlement_uid = match state
+        .vpn
+        .find_gateway_config(auth_agent.tenant_id, auth_agent.agent_id)
+        .await?
+    {
+        Some(cfg) => cfg.entitlement_user_id,
+        None => auth_agent.agent.owner_user_id,
+    };
+
+    let http_cc = http_request_country(&state, &headers, peer);
+    let client_region_code = resolve_agent_client_region_code(
+        &state,
+        auth_agent.tenant_id,
+        &auth_agent.agent,
+        node.as_ref(),
+        http_cc.as_deref(),
+    )
+    .await;
+
+    let payload = match build_topology_for_user(
+        &state,
+        auth_agent.tenant_id,
+        entitlement_uid,
+        false,
+        false,
+        client_region_code,
+    )
+    .await
+    {
+        Ok(topo) => topo,
+        Err(ApiError::NotAMember | ApiError::NotFound(_)) => VpnTopologyPayload {
+            tenant_id: auth_agent.tenant_id.to_hex(),
+            user_id: entitlement_uid.to_hex(),
+            is_admin: false,
+            allow_direct_exit: false,
+            exits: Vec::new(),
+            entries: Vec::new(),
+            regions: Vec::new(),
+            transit_policies: Vec::new(),
+            user_vpn_token: String::new(),
+            credential_rev: 0,
+            expires_at_ms: 0,
+            profile: None,
+            manageable_gateways: Vec::new(),
+            usage: None,
+            client_region_code: None,
+        },
+        Err(e) => return Err(e),
+    };
+    Ok(Json(payload))
+}
+
+// ── 2. User VPN Routing Profile ─────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutVpnProfileRequest {
+    #[serde(default)]
+    pub route_mode: VpnRouteMode,
+    #[serde(default = "default_preset_str")]
+    pub template_preset: String,
+    #[serde(default)]
+    pub group_selections: BTreeMap<String, String>,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    #[serde(default)]
+    pub adblock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub cn_bypass: bool,
+    #[serde(default = "default_ipv6_str")]
+    pub ipv6_policy: String,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+fn default_preset_str() -> String {
+    DEFAULT_TEMPLATE_PRESET.to_string()
+}
+
+fn default_ipv6_str() -> String {
+    meshharbor_db::models::vpn::DEFAULT_IPV6_POLICY.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dns_port() -> u16 {
+    DEFAULT_GATEWAY_DNS_PORT
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/profile`
+pub async fn get_profile(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<VpnUserProfileWire>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let _ = state.tenants.get_member_permissions(tid, auth.user_id).await?;
+    let profile = state
+        .vpn
+        .find_profile(tid, auth.user_id)
+        .await?
+        .unwrap_or_else(|| VpnUserProfile::default_for(tid, auth.user_id));
+    Ok(Json(profile_to_wire(&profile)))
+}
+
+/// `PUT /api/tenant/{tenant_id}/vpn/profile`
+pub async fn put_profile(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+    Json(body): Json<PutVpnProfileRequest>,
+) -> Result<Json<VpnUserProfileWire>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let _ = state.tenants.get_member_permissions(tid, auth.user_id).await?;
+
+    let template_preset =
+        validate_template_preset(&body.template_preset).map_err(ApiError::Validation)?;
+    let ipv6_policy = validate_ipv6_policy(&body.ipv6_policy).map_err(ApiError::Validation)?;
+    let group_selections =
+        validate_group_selections(&body.group_selections).map_err(ApiError::Validation)?;
+    let custom_rules = validate_custom_rules(&body.custom_rules).map_err(ApiError::Validation)?;
+
+    let saved = state
+        .vpn
+        .upsert_profile(
+            tid,
+            auth.user_id,
+            VpnUserProfileUpdate {
+                route_mode: route_mode_to_db(body.route_mode),
+                template_preset,
+                group_selections,
+                custom_rules,
+                adblock_enabled: body.adblock_enabled,
+                cn_bypass: body.cn_bypass,
+                ipv6_policy,
+                expected_revision: body.expected_revision,
+            },
+        )
+        .await?;
+
+    notify_vpn_sync(&state, tid, "topology", Some(&[auth.user_id]), None).await;
+    Ok(Json(profile_to_wire(&saved)))
+}
+
+// ── 3. Admin VPN Node Provisioning ──────────────────────────────────────────
+
+fn default_traffic_multiplier() -> f64 {
+    1.0
+}
+
+fn default_traffic_reset_day_route() -> u8 {
+    DEFAULT_TRAFFIC_RESET_DAY
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VpnAdminNodeView {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub name: String,
+    pub overlay_ip: String,
+    pub online: bool,
+    pub is_exit_node: bool,
+    pub vpn_role: VpnNodeRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_region_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_public_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_flow_port: Option<u16>,
+    #[serde(default)]
+    pub vpn_endpoints: Vec<VpnIngressEndpointSpec>,
+    #[serde(default)]
+    pub enabled_protocols: Vec<String>,
+    #[serde(default)]
+    pub has_reality_key: bool,
+    #[serde(default)]
+    pub has_ss2022_psk: bool,
+    #[serde(default)]
+    pub has_hysteria2_obfs: bool,
+    #[serde(default = "default_traffic_multiplier")]
+    pub vpn_traffic_multiplier: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_caps: Option<VpnCaps>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VpnAdminNodeListResponse {
+    pub nodes: Vec<VpnAdminNodeView>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAdminVpnNodeRequest {
+    pub vpn_role: VpnNodeRole,
+    #[serde(default)]
+    pub vpn_region: Option<String>,
+    #[serde(default)]
+    pub vpn_region_label: Option<String>,
+    #[serde(default)]
+    pub vpn_public_host: Option<String>,
+    #[serde(default)]
+    pub vpn_flow_port: Option<u16>,
+    #[serde(default)]
+    pub enabled_protocols: Option<Vec<String>>,
+    #[serde(default)]
+    pub vpn_endpoints: Option<Vec<VpnIngressEndpointSpec>>,
+    /// Optional explicit private secrets (write-only; never echoed back on GET/PUT).
+    #[serde(default)]
+    pub reality_private_key: Option<String>,
+    #[serde(default)]
+    pub ss2022_server_psk: Option<String>,
+    #[serde(default)]
+    pub hysteria2_obfs_password: Option<String>,
+    /// Per-node Xboard traffic billing multiplier (`0.0..=100.0`; `None` preserves existing).
+    #[serde(default)]
+    pub vpn_traffic_multiplier: Option<f64>,
+}
+
+fn node_to_admin_view(
+    node: &OverlayNode,
+    caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+) -> VpnAdminNodeView {
+    let agent_id = match node.node_ref {
+        NodeRef::Agent { agent_id } => Some(agent_id),
+        NodeRef::TunnelClient { .. } => None,
+    };
+    let secret = node.vpn_node_secret_config.as_ref();
+    VpnAdminNodeView {
+        node_id: node.id.map(|id| id.to_hex()).unwrap_or_default(),
+        agent_id: agent_id.map(|id| id.to_hex()),
+        name: node.name.clone(),
+        overlay_ip: node.overlay_ip.clone(),
+        online: matches!(node.status, AgentStatus::Online),
+        is_exit_node: node.is_exit_node,
+        vpn_role: node.vpn_role,
+        vpn_region: node.vpn_region.clone(),
+        vpn_region_label: node.vpn_region_label.clone(),
+        vpn_public_host: node.vpn_public_host.clone(),
+        vpn_flow_port: node.vpn_flow_port,
+        vpn_endpoints: node.vpn_endpoints.clone(),
+        enabled_protocols: secret
+            .map(|s| s.enabled_protocols.clone())
+            .unwrap_or_default(),
+        has_reality_key: secret
+            .and_then(|s| s.reality_private_key.as_deref())
+            .is_some_and(|v| !v.is_empty()),
+        has_ss2022_psk: secret
+            .and_then(|s| s.ss2022_server_psk.as_deref())
+            .is_some_and(|v| !v.is_empty()),
+        has_hysteria2_obfs: secret
+            .and_then(|s| s.hysteria2_obfs_password.as_deref())
+            .is_some_and(|v| !v.is_empty()),
+        vpn_traffic_multiplier: if node.vpn_traffic_multiplier.is_finite() {
+            node.vpn_traffic_multiplier.clamp(0.0, 100.0)
+        } else {
+            1.0
+        },
+        vpn_caps: agent_id.and_then(|aid| caps_by_agent.get(&aid).cloned()),
+    }
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/admin/nodes`
+pub async fn list_admin_nodes(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<VpnAdminNodeListResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let _tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+    let nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
+    let agents = state
+        .fleet
+        .agents
+        .list_all_active_for_tenant(tid)
+        .await
+        .unwrap_or_default();
+    let mut caps_by_agent = HashMap::new();
+    for a in agents {
+        if let Some(aid) = a.id
+            && let Some(c) = state
+                .fleet
+                .rc_hub
+                .agent_vpn_caps(aid)
+                .or(a.capabilities.vpn)
+        {
+            caps_by_agent.insert(aid, c);
+        }
+    }
+
+    let mut out = Vec::new();
+    for n in &nodes {
+        if n.temporary.is_some() {
+            continue;
+        }
+        if let NodeRef::Agent { agent_id } = n.node_ref
+            && meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            continue;
+        }
+        out.push(node_to_admin_view(n, &caps_by_agent));
+    }
+    Ok(Json(VpnAdminNodeListResponse { nodes: out }))
+}
+
+/// `PUT /api/tenant/{tenant_id}/vpn/admin/nodes/{node_id}`
+pub async fn update_admin_node(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, node_id)): Path<(String, String)>,
+    Json(body): Json<UpdateAdminVpnNodeRequest>,
+) -> Result<Json<VpnAdminNodeView>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let nid = parse_oid(&node_id, "node_id")?;
+    let _tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+
+    let existing = state.vpn.find_live_node_in_tenant(tid, nid).await?;
+    if existing.temporary.is_some() {
+        return Err(ApiError::Forbidden(
+            "temporary/invited nodes cannot be provisioned as VPN nodes".to_string(),
+        ));
+    }
+    if let NodeRef::Agent { agent_id } = existing.node_ref
+        && meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return Err(ApiError::Forbidden(
+            "temporary/invited nodes cannot be provisioned as VPN nodes".to_string(),
+        ));
+    }
+
+    let vpn_region = match body.vpn_region.as_deref().map(str::trim) {
+        Some(r) if !r.is_empty() => Some(validate_vpn_region(r).map_err(ApiError::Validation)?),
+        _ => None,
+    };
+    let vpn_region_label = body
+        .vpn_region_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.len() > 64 || s.chars().any(char::is_control) {
+                Err(ApiError::Validation(
+                    "vpn_region_label must be <= 64 chars with no control characters".to_string(),
+                ))
+            } else {
+                Ok(s.to_string())
+            }
+        })
+        .transpose()?;
+    let vpn_public_host = body
+        .vpn_public_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.len() > 253 || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                Err(ApiError::Validation(
+                    "vpn_public_host is invalid".to_string(),
+                ))
+            } else {
+                Ok(s.to_string())
+            }
+        })
+        .transpose()?;
+    if body.vpn_flow_port == Some(0) {
+        return Err(ApiError::Validation(
+            "vpn_flow_port must be between 1 and 65535".to_string(),
+        ));
+    }
+
+    let mut validated_endpoints = None;
+    if let Some(eps) = body.vpn_endpoints {
+        let mut out = Vec::with_capacity(eps.len());
+        for mut ep in eps {
+            ep.protocol = validate_vpn_protocol(&ep.protocol).map_err(ApiError::Validation)?;
+            if ep.port == 0 {
+                return Err(ApiError::Validation(
+                    "endpoint port must be between 1 and 65535".to_string(),
+                ));
+            }
+            out.push(ep);
+        }
+        validated_endpoints = Some(out);
+    }
+
+    let mut secret_cfg = existing.vpn_node_secret_config.clone().unwrap_or_default();
+    if let Some(protos) = body.enabled_protocols {
+        let mut normalized = Vec::with_capacity(protos.len());
+        let mut seen = HashSet::new();
+        for p in protos {
+            let clean = validate_vpn_protocol(&p).map_err(ApiError::Validation)?;
+            if seen.insert(clean.clone()) {
+                normalized.push(clean);
+            }
+        }
+        secret_cfg.enabled_protocols = normalized;
+    }
+    if let Some(key) = body.reality_private_key {
+        let trimmed = key.trim();
+        secret_cfg.reality_private_key = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(psk) = body.ss2022_server_psk {
+        let trimmed = psk.trim();
+        secret_cfg.ss2022_server_psk = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(obfs) = body.hysteria2_obfs_password {
+        let trimmed = obfs.trim();
+        secret_cfg.hysteria2_obfs_password = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    // Auto-provision a 32-byte SS2022 server PSK when SS2022 is enabled and none exists yet.
+    if secret_cfg.enabled_protocols.iter().any(|p| p == "ss2022")
+        && secret_cfg.ss2022_server_psk.is_none()
+    {
+        secret_cfg.ss2022_server_psk = Some(generate_random_32b_b64());
+    }
+
+    let vpn_traffic_multiplier = body
+        .vpn_traffic_multiplier
+        .map(|m| validate_traffic_multiplier(m).map_err(ApiError::Validation))
+        .transpose()?;
+
+    let demoted_from_exit = existing.vpn_role.is_exit() && !body.vpn_role.is_exit();
+    let demoted_to_none = existing.vpn_role.is_active() && !body.vpn_role.is_active();
+    let role_lost_capability = demoted_from_exit
+        || (existing.vpn_role.is_entry() && !body.vpn_role.is_entry());
+
+    // Record the pre-demotion Exit billing multiplier BEFORE persisting the role change
+    // so any in-flight or final Exit usage flush settles accurately within the 120 s grace window.
+    if demoted_from_exit {
+        record_exit_demotion_grace(nid, existing.vpn_traffic_multiplier, now_unix_ms() as i64);
+    }
+
+    let updated = state
+        .vpn
+        .update_node_vpn_config(
+            tid,
+            nid,
+            VpnNodeProvisionUpdate {
+                vpn_role: body.vpn_role,
+                vpn_region,
+                vpn_region_label,
+                vpn_public_host,
+                vpn_flow_port: body.vpn_flow_port,
+                vpn_endpoints: validated_endpoints,
+                vpn_node_secret_config: Some(secret_cfg),
+                vpn_traffic_multiplier,
+            },
+        )
+        .await?;
+
+    if body.vpn_role.is_exit() {
+        clear_exit_demotion_grace(nid);
+    }
+
+    let _ = state.overlay_networks.get_or_create(tid).await?;
+    if role_lost_capability {
+        let _ = state.vpn.bump_grants_referencing_node(tid, nid).await?;
+    }
+    let new_rev = state.vpn.bump_tenant_vpn_revision(tid).await?;
+
+    // P1-12: when an Entry/Exit/Both node is demoted to `None`, explicitly push
+    // a revisioned empty `VpnNodeAuthTable` (`role = None`) to that node (across
+    // all pods) so it immediately triggers `stop_all()` + final Exit usage flush!
+    if demoted_to_none
+        && let NodeRef::Agent { agent_id } = updated.node_ref
+    {
+        push_demoted_node_auth_table_cluster(&state, tid, nid, agent_id, new_rev).await;
+    }
+
+    notify_vpn_sync(&state, tid, "all", None, None).await;
+
+    let mut caps_by_agent = HashMap::new();
+    if let NodeRef::Agent { agent_id } = updated.node_ref
+        && let Some(c) = state.fleet.rc_hub.agent_vpn_caps(agent_id)
+    {
+        caps_by_agent.insert(agent_id, c);
+    }
+    Ok(Json(node_to_admin_view(&updated, &caps_by_agent)))
+}
+
+// ── 4. Admin Dual-Dimension Grants & Xboard Quotas ─────────────────────────
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VpnAdminMemberGrantView {
+    pub user_id: String,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub email: String,
+    pub is_admin: bool,
+    #[serde(default)]
+    pub allowed_exit_node_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_entry_node_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_direct_exit: bool,
+    #[serde(default)]
+    pub credential_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_limit_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_quota_bytes: Option<u64>,
+    #[serde(default)]
+    pub traffic_used_bytes: u64,
+    #[serde(default = "default_traffic_reset_day_route")]
+    pub traffic_reset_day: u8,
+    #[serde(default)]
+    pub traffic_period_start_ms: i64,
+    #[serde(default)]
+    pub next_reset_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_limit: Option<u32>,
+    #[serde(default)]
+    pub active_devices: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_flows: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub suspended: bool,
+    #[serde(default)]
+    pub quota_exceeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VpnAdminGrantListResponse {
+    pub members: Vec<VpnAdminMemberGrantView>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAdminVpnGrantRequest {
+    #[serde(default)]
+    pub allowed_exit_node_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_entry_node_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_direct_exit: bool,
+    #[serde(default)]
+    pub speed_limit_mbps: Option<u32>,
+    #[serde(default)]
+    pub traffic_quota_bytes: Option<u64>,
+    #[serde(default)]
+    pub traffic_reset_day: Option<u8>,
+    #[serde(default)]
+    pub device_limit: Option<u32>,
+    #[serde(default)]
+    pub max_concurrent_flows: Option<u32>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub suspended: bool,
+}
+
+fn build_admin_member_grant_view(
+    tenant_id: ObjectId,
+    uid: ObjectId,
+    user: Option<&meshharbor_db::models::user::User>,
+    is_admin: bool,
+    grant: Option<&VpnUserGrant>,
+    now_ms: i64,
+) -> VpnAdminMemberGrantView {
+    let reset_day = grant
+        .map(|g| g.traffic_reset_day.clamp(1, 28))
+        .unwrap_or(DEFAULT_TRAFFIC_RESET_DAY);
+    let eff_used = grant
+        .map(|g| effective_traffic_used_bytes(g, now_ms))
+        .unwrap_or(0);
+    let quota = grant.and_then(|g| g.traffic_quota_bytes);
+    let quota_exceeded = quota.is_some_and(|q| eff_used >= q);
+    let period_start = grant
+        .map(|g| g.traffic_period_start_ms)
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| billing_period_start_ms(now_ms, reset_day));
+
+    VpnAdminMemberGrantView {
+        user_id: uid.to_hex(),
+        username: user.map(|x| x.username.clone()).unwrap_or_default(),
+        display_name: user.map(|x| x.display_name.clone()),
+        email: user.map(|x| x.email.clone()).unwrap_or_default(),
+        is_admin,
+        allowed_exit_node_ids: grant
+            .map(|x| x.allowed_exit_node_ids.iter().map(|id| id.to_hex()).collect())
+            .unwrap_or_default(),
+        allowed_entry_node_ids: grant
+            .map(|x| {
+                x.allowed_entry_node_ids
+                    .iter()
+                    .map(|id| id.to_hex())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        allow_direct_exit: if is_admin {
+            true
+        } else {
+            grant.is_some_and(|x| x.allow_direct_exit)
+        },
+        credential_rev: grant.map(|x| x.credential_rev).unwrap_or(0),
+        speed_limit_mbps: grant.and_then(|x| x.speed_limit_mbps),
+        traffic_quota_bytes: quota,
+        traffic_used_bytes: eff_used,
+        traffic_reset_day: reset_day,
+        traffic_period_start_ms: period_start,
+        next_reset_at_ms: next_billing_reset_ms(now_ms, reset_day),
+        device_limit: grant.and_then(|x| x.device_limit),
+        active_devices: active_device_count_for_user(tenant_id, uid, now_ms),
+        max_concurrent_flows: effective_max_concurrent_flows(is_admin, grant),
+        expires_at_ms: grant.and_then(|x| x.expires_at_ms),
+        suspended: grant.is_some_and(|x| x.suspended),
+        quota_exceeded,
+        updated_at: grant.and_then(|x| x.updated_at.try_to_rfc3339_string().ok()),
+    }
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/admin/grants`
+pub async fn list_admin_grants(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<VpnAdminGrantListResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+
+    let mut member_ids: Vec<ObjectId> = state.tenants.member_user_ids(tid).await?;
+    if !member_ids.contains(&tenant.owner_id) {
+        member_ids.push(tenant.owner_id);
+    }
+    member_ids.sort();
+    member_ids.dedup();
+
+    let users = state.users.base.find_by_ids(&member_ids).await?;
+    let user_by_id: HashMap<ObjectId, _> = users
+        .into_iter()
+        .filter_map(|u| u.id.map(|id| (id, u)))
+        .collect();
+    let grants = state.vpn.list_grants(tid).await?;
+    let grant_by_uid: HashMap<ObjectId, VpnUserGrant> =
+        grants.into_iter().map(|g| (g.user_id, g)).collect();
+    let now_ms = now_unix_ms() as i64;
+
+    let mut out = Vec::with_capacity(member_ids.len());
+    for uid in member_ids {
+        let perms = state
+            .tenants
+            .get_member_permissions(tid, uid)
+            .await
+            .unwrap_or(0);
+        let is_admin = is_vpn_admin(tenant.owner_id, uid, perms);
+        out.push(build_admin_member_grant_view(
+            tid,
+            uid,
+            user_by_id.get(&uid),
+            is_admin,
+            grant_by_uid.get(&uid),
+            now_ms,
+        ));
+    }
+
+    Ok(Json(VpnAdminGrantListResponse { members: out }))
+}
+
+/// `PUT /api/tenant/{tenant_id}/vpn/admin/grants/{user_id}`
+pub async fn update_admin_grant(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, user_id)): Path<(String, String)>,
+    Json(body): Json<UpdateAdminVpnGrantRequest>,
+) -> Result<Json<VpnAdminMemberGrantView>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let target_uid = parse_oid(&user_id, "user_id")?;
+    let tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+
+    let is_member = target_uid == tenant.owner_id
+        || state.tenants.is_member(tid, target_uid).await?;
+    if !is_member {
+        return Err(ApiError::NotFound(
+            "Target user is not a member of this organization".to_string(),
+        ));
+    }
+
+    let exit_ids = parse_oid_list(&body.allowed_exit_node_ids, "allowed_exit_node_ids")?;
+    let entry_ids = parse_oid_list(&body.allowed_entry_node_ids, "allowed_entry_node_ids")?;
+
+    // Verify all referenced nodes belong to this tenant and are live & non-temporary.
+    let live_nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
+    let valid_nodes: HashSet<ObjectId> = live_nodes
+        .iter()
+        .filter(|n| n.temporary.is_none())
+        .filter_map(|n| n.id)
+        .collect();
+    for nid in exit_ids.iter().chain(entry_ids.iter()) {
+        if !valid_nodes.contains(nid) {
+            return Err(ApiError::Validation(format!(
+                "Node {} is not an active permanent node in this organization",
+                nid.to_hex()
+            )));
+        }
+    }
+
+    let existing = state.vpn.find_grant(tid, target_uid).await?;
+    let traffic_reset_day = match body.traffic_reset_day {
+        Some(day) => validate_traffic_reset_day(day).map_err(ApiError::Validation)?,
+        None => existing
+            .as_ref()
+            .map(|g| g.traffic_reset_day.clamp(1, 28))
+            .unwrap_or(DEFAULT_TRAFFIC_RESET_DAY),
+    };
+    if let Some(q) = body.traffic_quota_bytes
+        && q > i64::MAX as u64
+    {
+        return Err(ApiError::Validation(
+            "traffic_quota_bytes exceeds maximum supported value".to_string(),
+        ));
+    }
+
+    let saved = state
+        .vpn
+        .upsert_grant_with_quotas(
+            tid,
+            target_uid,
+            exit_ids,
+            entry_ids,
+            body.allow_direct_exit,
+            VpnGrantQuotaUpdate {
+                speed_limit_mbps: body.speed_limit_mbps.filter(|&v| v > 0),
+                traffic_quota_bytes: body.traffic_quota_bytes.filter(|&v| v > 0),
+                traffic_reset_day,
+                device_limit: body.device_limit.filter(|&v| v > 0),
+                max_concurrent_flows: body.max_concurrent_flows,
+                expires_at_ms: body.expires_at_ms.filter(|&v| v > 0),
+                suspended: body.suspended,
+            },
+            auth.user_id,
+        )
+        .await?;
+
+    let _ = state.overlay_networks.get_or_create(tid).await?;
+    let _ = state.vpn.bump_tenant_vpn_revision(tid).await?;
+
+    // Immediately push updated VpnNodeAuthTable (revoking prior credential_rev),
+    // updated VpnTopology to target user's agents & bound router gateways,
+    // and publish cross-pod Redis `vpn_sync`!
+    notify_vpn_sync(&state, tid, "all", Some(&[target_uid]), None).await;
+
+    let perms = state
+        .tenants
+        .get_member_permissions(tid, target_uid)
+        .await
+        .unwrap_or(0);
+    let target_is_admin = is_vpn_admin(tenant.owner_id, target_uid, perms);
+    let user = state.users.base.find_by_id(target_uid).await.ok();
+    let now_ms = now_unix_ms() as i64;
+
+    Ok(Json(build_admin_member_grant_view(
+        tid,
+        target_uid,
+        user.as_ref(),
+        target_is_admin,
+        Some(&saved),
+        now_ms,
+    )))
+}
+
+/// `POST /api/tenant/{tenant_id}/vpn/admin/grants/{user_id}/reset-traffic`
+///
+/// Immediately zeroes `traffic_used_bytes`, aligns `traffic_period_start_ms`,
+/// lifts `quota_exceeded`, and refans updated `VpnNodeAuthTable` & `VpnTopology`
+/// across pods.
+pub async fn reset_admin_grant_traffic(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, user_id)): Path<(String, String)>,
+) -> Result<Json<VpnAdminMemberGrantView>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let target_uid = parse_oid(&user_id, "user_id")?;
+    let tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+
+    let is_member = target_uid == tenant.owner_id
+        || state.tenants.is_member(tid, target_uid).await?;
+    if !is_member {
+        return Err(ApiError::NotFound(
+            "Target user is not a member of this organization".to_string(),
+        ));
+    }
+
+    let now_ms = now_unix_ms() as i64;
+    let saved = state
+        .vpn
+        .reset_user_traffic(tid, target_uid, auth.user_id, now_ms)
+        .await?;
+
+    let _ = state.overlay_networks.get_or_create(tid).await?;
+    let _ = state.vpn.bump_tenant_vpn_revision(tid).await?;
+    notify_vpn_sync(&state, tid, "all", Some(&[target_uid]), None).await;
+
+    let perms = state
+        .tenants
+        .get_member_permissions(tid, target_uid)
+        .await
+        .unwrap_or(0);
+    let target_is_admin = is_vpn_admin(tenant.owner_id, target_uid, perms);
+    let user = state.users.base.find_by_id(target_uid).await.ok();
+
+    Ok(Json(build_admin_member_grant_view(
+        tid,
+        target_uid,
+        user.as_ref(),
+        target_is_admin,
+        Some(&saved),
+        now_ms,
+    )))
+}
+
+// ── 5. Admin Transit Policies ───────────────────────────────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct VpnAdminTransitPolicyView {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_exit_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_user_id: Option<String>,
+    pub mode: VpnTransitMode,
+    pub pinned_entry_node_ids: Vec<String>,
+    pub protocol_order: Vec<String>,
+    pub forbid_direct_udp: bool,
+    pub transit_chains: Vec<VpnTransitChainWire>,
+    pub fallback_to_auto: bool,
+    pub revision: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VpnAdminTransitPolicyListResponse {
+    pub policies: Vec<VpnAdminTransitPolicyView>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertTransitPolicyRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub target_exit_node_id: Option<String>,
+    #[serde(default)]
+    pub target_user_id: Option<String>,
+    #[serde(default)]
+    pub mode: VpnTransitMode,
+    #[serde(default)]
+    pub pinned_entry_node_ids: Vec<String>,
+    #[serde(default)]
+    pub protocol_order: Vec<String>,
+    #[serde(default)]
+    pub forbid_direct_udp: bool,
+    #[serde(default)]
+    pub transit_chains: Vec<VpnTransitChainWire>,
+    /// Defaults to `false` when `transit_chains` is non-empty, `true` when empty.
+    #[serde(default)]
+    pub fallback_to_auto: Option<bool>,
+    #[serde(default)]
+    pub delete: bool,
+}
+
+fn transit_policy_to_admin_view(p: &VpnTransitPolicy) -> VpnAdminTransitPolicyView {
+    VpnAdminTransitPolicyView {
+        id: p.id.map(|id| id.to_hex()).unwrap_or_default(),
+        target_exit_node_id: p.target_exit_node_id.map(|id| id.to_hex()),
+        target_user_id: p.target_user_id.map(|id| id.to_hex()),
+        mode: transit_mode_to_wire(p.mode),
+        pinned_entry_node_ids: p.pinned_entry_node_ids.iter().map(|id| id.to_hex()).collect(),
+        protocol_order: p.protocol_order.clone(),
+        forbid_direct_udp: p.forbid_direct_udp,
+        transit_chains: p.transit_chains.iter().map(transit_chain_to_wire).collect(),
+        fallback_to_auto: p.fallback_to_auto,
+        revision: p.revision,
+        updated_at: p.updated_at.try_to_rfc3339_string().unwrap_or_default(),
+    }
+}
+
+/// Strictly validate explicit multi-hop transit chains before persisting:
+/// - `1..=4` ordered hops per chain (max 16 chains per policy)
+/// - non-empty trimmed name (<= 64 bytes, no control chars)
+/// - reject duplicate hop IDs BEFORE deduplication
+/// - reject `target_exit` inside `hop_node_ids`
+/// - verify every hop is an active permanent node in the tenant with Entry or Both role
+///   AND advertises `vpn_caps.chain_mhvf == true`
+/// - verify targeted Exit(s) advertise `vpn_caps.chain_mhvf == true`
+/// - normalize optional `client_regions` ISO codes
+pub(crate) fn validate_transit_chains_spec(
+    raw_chains: &[VpnTransitChainWire],
+    target_exit: Option<ObjectId>,
+    live_nodes: &[OverlayNode],
+    caps_by_agent: &HashMap<ObjectId, VpnCaps>,
+) -> Result<Vec<VpnTransitChainSpecDb>, ApiError> {
+    if raw_chains.len() > MAX_TRANSIT_CHAINS_PER_POLICY {
+        return Err(ApiError::Validation(format!(
+            "transit_chains exceeds maximum count of {MAX_TRANSIT_CHAINS_PER_POLICY}"
+        )));
+    }
+    let permanent_by_id: HashMap<ObjectId, &OverlayNode> = live_nodes
+        .iter()
+        .filter(|n| n.deleted_at.is_none() && n.temporary.is_none())
+        .filter_map(|n| n.id.map(|id| (id, n)))
+        .collect();
+
+    if !raw_chains.is_empty() {
+        match target_exit {
+            Some(eid) => {
+                let Some(exit_node) = permanent_by_id.get(&eid) else {
+                    return Err(ApiError::Validation(format!(
+                        "target_exit_node_id {} is not an active permanent node in this organization",
+                        eid.to_hex()
+                    )));
+                };
+                if !exit_node.vpn_role.is_exit() {
+                    return Err(ApiError::Validation(format!(
+                        "target_exit_node_id {} must have Exit or Both VPN role",
+                        eid.to_hex()
+                    )));
+                }
+                if !node_supports_chain_exit(exit_node, caps_by_agent) {
+                    return Err(ApiError::Validation(format!(
+                        "target exit '{}' ({}) does not advertise chain_mhvf + exit ingress capability; upgrade/enable vpn-ingress on its agent before activating multi-hop chains",
+                        exit_node.name,
+                        eid.to_hex()
+                    )));
+                }
+            }
+            None => {
+                let mut exit_count = 0usize;
+                for (&eid, node) in &permanent_by_id {
+                    if !node.vpn_role.is_exit() {
+                        continue;
+                    }
+                    exit_count += 1;
+                    if !node_supports_chain_exit(node, caps_by_agent) {
+                        return Err(ApiError::Validation(format!(
+                            "exit node '{}' ({}) does not advertise chain_mhvf + exit ingress capability; upgrade all active exits or scope this transit chain policy to a compatible target_exit_node_id",
+                            node.name,
+                            eid.to_hex()
+                        )));
+                    }
+                }
+                if exit_count == 0 {
+                    return Err(ApiError::Validation(
+                        "cannot activate global transit_chains without at least one active Exit node supporting chain_mhvf + exit ingress"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_chains.len());
+    for (idx, chain) in raw_chains.iter().enumerate() {
+        let name = chain.name.trim();
+        if name.is_empty()
+            || name.len() > MAX_TRANSIT_CHAIN_NAME_LEN
+            || name.chars().any(char::is_control)
+        {
+            return Err(ApiError::Validation(format!(
+                "transit_chains[{idx}].name must be 1..={MAX_TRANSIT_CHAIN_NAME_LEN} non-control characters"
+            )));
+        }
+        if chain.hop_node_ids.is_empty() || chain.hop_node_ids.len() > MAX_TRANSIT_CHAIN_HOPS {
+            return Err(ApiError::Validation(format!(
+                "transit_chains[{idx}] ({name}) must specify between 1 and {MAX_TRANSIT_CHAIN_HOPS} hop_node_ids"
+            )));
+        }
+        let mut hop_oids = Vec::with_capacity(chain.hop_node_ids.len());
+        let mut seen_hops = HashSet::with_capacity(chain.hop_node_ids.len());
+        for raw_hop in &chain.hop_node_ids {
+            let hop_id = parse_oid(raw_hop, "transit_chains.hop_node_ids")?;
+            if !seen_hops.insert(hop_id) {
+                return Err(ApiError::Validation(format!(
+                    "transit_chains[{idx}] ({name}) contains duplicate hop_node_id {}",
+                    hop_id.to_hex()
+                )));
+            }
+            if target_exit == Some(hop_id) {
+                return Err(ApiError::Validation(format!(
+                    "transit_chains[{idx}] ({name}) hop_node_ids must not contain target_exit_node_id {}",
+                    hop_id.to_hex()
+                )));
+            }
+            let Some(node) = permanent_by_id.get(&hop_id) else {
+                return Err(ApiError::Validation(format!(
+                    "transit_chains[{idx}] ({name}) hop {} is not an active permanent node in this organization",
+                    hop_id.to_hex()
+                )));
+            };
+            if !node.vpn_role.is_entry() {
+                return Err(ApiError::Validation(format!(
+                    "transit_chains[{idx}] ({name}) hop {} must have Entry or Both VPN role",
+                    hop_id.to_hex()
+                )));
+            }
+            if !node_supports_chain_intermediate(node, caps_by_agent) {
+                return Err(ApiError::Validation(format!(
+                    "transit_chains[{idx}] ({name}) hop '{}' ({}) does not advertise chain_mhvf + entry ingress capability; upgrade/enable vpn-ingress on its agent before activating multi-hop chains",
+                    node.name,
+                    hop_id.to_hex()
+                )));
+            }
+            hop_oids.push(hop_id);
+        }
+
+        let mut regions = Vec::with_capacity(chain.client_regions.len());
+        let mut seen_regions = HashSet::new();
+        for raw_reg in &chain.client_regions {
+            let norm = validate_vpn_region(raw_reg).map_err(ApiError::Validation)?;
+            if seen_regions.insert(norm.clone()) {
+                regions.push(norm);
+            }
+        }
+
+        out.push(VpnTransitChainSpecDb {
+            name: name.to_string(),
+            hop_node_ids: hop_oids,
+            client_regions: regions,
+            priority: chain.priority,
+        });
+    }
+    out.sort_by_key(|c| c.priority);
+    Ok(out)
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/admin/transit-policies`
+pub async fn list_transit_policies(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<VpnAdminTransitPolicyListResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let _tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+    let policies = state.vpn.list_transit_policies(tid).await?;
+    Ok(Json(VpnAdminTransitPolicyListResponse {
+        policies: policies.iter().map(transit_policy_to_admin_view).collect(),
+    }))
+}
+
+/// `PUT /api/tenant/{tenant_id}/vpn/admin/transit-policies`
+pub async fn upsert_transit_policy(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+    Json(body): Json<UpsertTransitPolicyRequest>,
+) -> Result<Json<VpnAdminTransitPolicyListResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+
+    let target_exit = body
+        .target_exit_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_oid(s, "target_exit_node_id"))
+        .transpose()?;
+    let target_user = body
+        .target_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_oid(s, "target_user_id"))
+        .transpose()?;
+
+    if body.delete {
+        if let Some(raw_id) = body.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let pid = parse_oid(raw_id, "id")?;
+            let _ = state.vpn.delete_transit_policy_by_id(tid, pid).await?;
+        } else {
+            let _ = state
+                .vpn
+                .delete_transit_policy_by_scope(tid, target_exit, target_user)
+                .await?;
+        }
+        let affected = target_user.map(|u| vec![u]);
+        // Advance tenant VPN revision and push VpnNodeAuthTable BEFORE VpnTopology (`"all"`)
+        // so Entry/Exit nodes immediately expire removed compiled transit routes!
+        let _ = state.overlay_networks.get_or_create(tid).await;
+        let _ = state.vpn.bump_tenant_vpn_revision(tid).await;
+        notify_vpn_sync(&state, tid, "all", affected.as_deref(), None).await;
+        let policies = state.vpn.list_transit_policies(tid).await?;
+        return Ok(Json(VpnAdminTransitPolicyListResponse {
+            policies: policies.iter().map(transit_policy_to_admin_view).collect(),
+        }));
+    }
+
+    let pinned_entries = parse_oid_list(&body.pinned_entry_node_ids, "pinned_entry_node_ids")?;
+    let live_nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
+    let valid_nodes: HashSet<ObjectId> = live_nodes
+        .iter()
+        .filter(|n| n.temporary.is_none())
+        .filter_map(|n| n.id)
+        .collect();
+    if let Some(eid) = target_exit
+        && !valid_nodes.contains(&eid)
+    {
+        return Err(ApiError::Validation(
+            "target_exit_node_id is not an active permanent node in this organization".to_string(),
+        ));
+    }
+    for entry_id in &pinned_entries {
+        if !valid_nodes.contains(entry_id) {
+            return Err(ApiError::Validation(format!(
+                "pinned_entry_node_id {} is not an active permanent node in this organization",
+                entry_id.to_hex()
+            )));
+        }
+    }
+    let active_agents = state
+        .fleet
+        .agents
+        .list_all_active_for_tenant(tid)
+        .await
+        .unwrap_or_default();
+    let caps_by_agent = build_caps_map(&state, &active_agents);
+    let (transit_chains, fallback_to_auto) = if body.mode == VpnTransitMode::DirectOnly {
+        (Vec::new(), true)
+    } else {
+        let chains = validate_transit_chains_spec(
+            &body.transit_chains,
+            target_exit,
+            &live_nodes,
+            &caps_by_agent,
+        )?;
+        let fb = body.fallback_to_auto.unwrap_or(chains.is_empty());
+        (chains, fb)
+    };
+    if let Some(uid) = target_user {
+        let is_member = uid == tenant.owner_id || state.tenants.is_member(tid, uid).await?;
+        if !is_member {
+            return Err(ApiError::Validation(
+                "target_user_id is not a member of this organization".to_string(),
+            ));
+        }
+    }
+
+    let mut protocol_order = Vec::with_capacity(body.protocol_order.len());
+    let mut seen_proto = HashSet::new();
+    for proto in &body.protocol_order {
+        let norm = validate_vpn_protocol(proto).map_err(ApiError::Validation)?;
+        if seen_proto.insert(norm.clone()) {
+            protocol_order.push(norm);
+        }
+    }
+
+    let _ = state
+        .vpn
+        .upsert_transit_policy(
+            tid,
+            target_exit,
+            target_user,
+            transit_mode_to_db(body.mode),
+            pinned_entries,
+            protocol_order,
+            body.forbid_direct_udp,
+            transit_chains,
+            fallback_to_auto,
+            auth.user_id,
+        )
+        .await?;
+
+    let affected = target_user.map(|u| vec![u]);
+    // Advance tenant VPN revision and push updated VpnNodeAuthTable BEFORE VpnTopology
+    // (`"all"`) so participating hop & exit nodes authorize new `route_id`s before clients dial!
+    let _ = state.overlay_networks.get_or_create(tid).await;
+    let _ = state.vpn.bump_tenant_vpn_revision(tid).await;
+    notify_vpn_sync(&state, tid, "all", affected.as_deref(), None).await;
+
+    let policies = state.vpn.list_transit_policies(tid).await?;
+    Ok(Json(VpnAdminTransitPolicyListResponse {
+        policies: policies.iter().map(transit_policy_to_admin_view).collect(),
+    }))
+}
+
+// ── 6. Remote Router Gateway Management & Probe RPC ─────────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct VpnGatewayStatusResponse {
+    pub tenant_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub online: bool,
+    pub desired_rev: u64,
+    pub enabled: bool,
+    pub gateway_mode: VpnGatewayMode,
+    pub route_mode: VpnRouteMode,
+    pub template_preset: String,
+    pub group_selections: BTreeMap<String, String>,
+    pub custom_rules: Vec<String>,
+    pub lan_fail_policy: VpnLanFailPolicy,
+    pub cn_bypass: bool,
+    pub ipv6_redir: bool,
+    pub adblock_enabled: bool,
+    pub dns_port: u16,
+    pub allow_lan_proxy: bool,
+    pub entitlement_user_id: String,
+    pub applied_rev: u64,
+    pub apply_state: VpnGatewayApplyState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_at: Option<String>,
+    pub active_paths: Vec<VpnActivePathInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_caps: Option<VpnCaps>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutVpnGatewayConfigRequest {
+    #[serde(default)]
+    pub expected_desired_rev: Option<u64>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub gateway_mode: VpnGatewayMode,
+    #[serde(default)]
+    pub route_mode: VpnRouteMode,
+    #[serde(default = "default_preset_str")]
+    pub template_preset: String,
+    #[serde(default)]
+    pub group_selections: BTreeMap<String, String>,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    #[serde(default)]
+    pub lan_fail_policy: VpnLanFailPolicy,
+    #[serde(default = "default_true")]
+    pub cn_bypass: bool,
+    #[serde(default)]
+    pub ipv6_redir: bool,
+    #[serde(default)]
+    pub adblock_enabled: bool,
+    #[serde(default = "default_dns_port")]
+    pub dns_port: u16,
+    #[serde(default)]
+    pub allow_lan_proxy: bool,
+    /// Persistent account whose VPN grant authorizes this gateway.
+    /// Non-admin personal-device owners may only bind their own `user_id`.
+    #[serde(default)]
+    pub entitlement_user_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeVpnGatewayRequest {
+    #[serde(default)]
+    pub group_or_exits: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u32>,
+}
+
+async fn authorize_gateway_caller(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    caller_user_id: ObjectId,
+) -> Result<(meshharbor_db::models::tenant::Tenant, Agent, bool), ApiError> {
+    let (tenant, perms, is_admin) =
+        resolve_member_vpn_admin(state, tenant_id, caller_user_id).await?;
+    let agent = state
+        .fleet
+        .agents
+        .find_live_in_tenant(tenant_id, agent_id)
+        .await
+        .map_err(|_| ApiError::NotFound("Gateway agent not found".to_string()))?;
+
+    let invite = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let node = state
+        .overlay_nodes
+        .find_live_by_agent(tenant_id, agent_id)
+        .await?;
+    let is_temp = invite.is_some() || node.as_ref().is_some_and(|n| n.temporary.is_some());
+    let personal_owner =
+        lookup_agent_personal_owner(state, tenant_id, agent_id, node.as_ref()).await;
+
+    if !can_manage_vpn_gateway(
+        tenant.owner_id,
+        caller_user_id,
+        perms,
+        agent.owner_user_id,
+        personal_owner,
+        is_temp,
+    ) {
+        return Err(ApiError::Forbidden(
+            "Managing this router gateway requires MANAGE_AGENTS (or personal device ownership)"
+                .to_string(),
+        ));
+    }
+    Ok((tenant, agent, is_admin))
+}
+
+fn gateway_status_response(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent: &Agent,
+    cfg: Option<VpnGatewayConfig>,
+) -> VpnGatewayStatusResponse {
+    let aid = agent.id.unwrap_or_else(ObjectId::new);
+    let online =
+        matches!(agent.status, AgentStatus::Online) || state.fleet.rc_hub.is_agent_online(aid);
+    let live_hub_caps = state
+        .fleet
+        .rc_hub
+        .agent_vpn_caps(aid)
+        .or_else(|| agent.capabilities.vpn.clone());
+    let agent_name = agent
+        .display_name
+        .clone()
+        .unwrap_or_else(|| agent.name.clone());
+
+    match cfg {
+        Some(c) => VpnGatewayStatusResponse {
+            tenant_id: tenant_id.to_hex(),
+            agent_id: aid.to_hex(),
+            agent_name,
+            online,
+            desired_rev: c.desired_rev,
+            enabled: c.enabled,
+            gateway_mode: gateway_mode_to_wire(c.gateway_mode),
+            route_mode: route_mode_to_wire(c.route_mode),
+            template_preset: c.template_preset,
+            group_selections: c.group_selections,
+            custom_rules: c.custom_rules,
+            lan_fail_policy: lan_fail_policy_to_wire(c.lan_fail_policy),
+            cn_bypass: c.cn_bypass,
+            ipv6_redir: c.ipv6_redir,
+            adblock_enabled: c.adblock_enabled,
+            dns_port: c.dns_port,
+            allow_lan_proxy: c.allow_lan_proxy,
+            entitlement_user_id: c.entitlement_user_id.to_hex(),
+            applied_rev: c.applied_rev,
+            apply_state: apply_state_to_wire(c.apply_state),
+            apply_error: c.apply_error,
+            applied_at: c.applied_at.and_then(|t| t.try_to_rfc3339_string().ok()),
+            active_paths: c.active_paths.into_iter().map(active_path_to_wire).collect(),
+            live_caps: c.live_caps.map(vpn_caps_to_wire).or(live_hub_caps),
+        },
+        None => VpnGatewayStatusResponse {
+            tenant_id: tenant_id.to_hex(),
+            agent_id: aid.to_hex(),
+            agent_name,
+            online,
+            desired_rev: 0,
+            enabled: false,
+            gateway_mode: VpnGatewayMode::Off,
+            route_mode: VpnRouteMode::Rule,
+            template_preset: DEFAULT_TEMPLATE_PRESET.to_string(),
+            group_selections: BTreeMap::new(),
+            custom_rules: Vec::new(),
+            lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+            cn_bypass: true,
+            ipv6_redir: false,
+            adblock_enabled: false,
+            dns_port: DEFAULT_GATEWAY_DNS_PORT,
+            allow_lan_proxy: false,
+            entitlement_user_id: agent.owner_user_id.to_hex(),
+            applied_rev: 0,
+            apply_state: VpnGatewayApplyState::Pending,
+            apply_error: None,
+            applied_at: None,
+            active_paths: Vec::new(),
+            live_caps: live_hub_caps,
+        },
+    }
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/gateway/{agent_id}`
+pub async fn get_gateway(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+) -> Result<Json<VpnGatewayStatusResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let aid = parse_oid(&agent_id, "agent_id")?;
+    let (_tenant, agent, _is_admin) =
+        authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
+    let cfg = state.vpn.find_gateway_config(tid, aid).await?;
+    Ok(Json(gateway_status_response(&state, tid, &agent, cfg)))
+}
+
+/// `PUT /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/config`
+pub async fn put_gateway_config(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+    Json(body): Json<PutVpnGatewayConfigRequest>,
+) -> Result<Json<VpnGatewayStatusResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let aid = parse_oid(&agent_id, "agent_id")?;
+    let (tenant, agent, is_admin) =
+        authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
+
+    let template_preset =
+        validate_template_preset(&body.template_preset).map_err(ApiError::Validation)?;
+    let group_selections =
+        validate_group_selections(&body.group_selections).map_err(ApiError::Validation)?;
+    let custom_rules = validate_custom_rules(&body.custom_rules).map_err(ApiError::Validation)?;
+    if body.dns_port == 0 {
+        return Err(ApiError::Validation(
+            "dns_port must be between 1 and 65535".to_string(),
+        ));
+    }
+
+    let existing = state.vpn.find_gateway_config(tid, aid).await?;
+    let entitlement_user_id = match body
+        .entitlement_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let uid = parse_oid(raw, "entitlement_user_id")?;
+            if !is_admin && uid != auth.user_id {
+                return Err(ApiError::Forbidden(
+                    "Non-admin owners may only bind their own account as gateway entitlement_user_id"
+                        .to_string(),
+                ));
+            }
+            let is_member = uid == tenant.owner_id || state.tenants.is_member(tid, uid).await?;
+            if !is_member {
+                return Err(ApiError::Validation(
+                    "entitlement_user_id is not a member of this organization".to_string(),
+                ));
+            }
+            uid
+        }
+        None => {
+            if is_admin {
+                existing
+                    .as_ref()
+                    .map(|e| e.entitlement_user_id)
+                    .unwrap_or(auth.user_id)
+            } else {
+                auth.user_id
+            }
+        }
+    };
+
+    let saved = state
+        .vpn
+        .upsert_gateway_desired_config(
+            tid,
+            aid,
+            body.expected_desired_rev,
+            VpnGatewayDesiredUpdate {
+                enabled: body.enabled,
+                gateway_mode: gateway_mode_to_db(body.gateway_mode),
+                route_mode: route_mode_to_db(body.route_mode),
+                template_preset,
+                group_selections,
+                custom_rules,
+                lan_fail_policy: lan_fail_policy_to_db(body.lan_fail_policy),
+                cn_bypass: body.cn_bypass,
+                ipv6_redir: body.ipv6_redir,
+                adblock_enabled: body.adblock_enabled,
+                dns_port: body.dns_port,
+                allow_lan_proxy: body.allow_lan_proxy,
+                entitlement_user_id,
+            },
+            auth.user_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            ApiError::Conflict(
+                "Gateway configuration was modified concurrently; refresh and retry".to_string(),
+            )
+        })?;
+
+    // Push live to the router gateway on this pod AND broadcast cross-pod `vpn_sync`.
+    notify_vpn_sync(&state, tid, "gateway", None, Some(aid)).await;
+
+    Ok(Json(gateway_status_response(
+        &state,
+        tid,
+        &agent,
+        Some(saved),
+    )))
+}
+
+/// `POST /api/tenant/{tenant_id}/vpn/gateway/{agent_id}/probe`
+pub async fn probe_gateway(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+    body: Option<Json<ProbeVpnGatewayRequest>>,
+) -> Result<Json<VpnGatewayProbeAnswer>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let aid = parse_oid(&agent_id, "agent_id")?;
+    let (_tenant, agent, _is_admin) =
+        authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
+
+    // Hydrate Hub VPN caps from the live agent row if hello reconciliation is still racing.
+    if state.fleet.rc_hub.agent_vpn_caps(aid).is_none()
+        && let Some(caps) = agent.capabilities.vpn.clone()
+    {
+        state.fleet.rc_hub.set_agent_vpn_caps(aid, Some(caps));
+    }
+
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let timeout_ms = req.timeout_ms.unwrap_or(5_000).clamp(1_000, 15_000);
+
+    let answer = state
+        .fleet
+        .rc_hub
+        .probe_vpn_gateway(aid, tid, req.group_or_exits, timeout_ms)
+        .await
+        .map_err(|e| match e {
+            HubError::AgentOffline(_) => {
+                ApiError::ServiceUnavailable("Gateway agent is not connected on this node".into())
+            }
+            HubError::ExecUnsupported(_) => ApiError::Conflict(
+                "Gateway agent does not advertise VPN gateway/client capability".into(),
+            ),
+            HubError::ExecTimeout(_) => {
+                ApiError::ServiceUnavailable("Gateway latency probe timed out".into())
+            }
+            other => ApiError::Internal(format!("Gateway probe failed: {other}")),
+        })?;
+
+    Ok(Json(answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshharbor_remote_control::models::{
+        AgentStatus, NodeRef, OverlayNode, TemporaryMark, VpnNodeRole,
+    };
+
+    fn mk_node(tid: ObjectId, name: &str, role: VpnNodeRole, temporary: bool) -> OverlayNode {
+        let now = bson::DateTime::now();
+        OverlayNode {
+            supports_invite_deadlines: true,
+            personal_access_owner_id: None,
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            node_ref: NodeRef::Agent {
+                agent_id: ObjectId::new(),
+            },
+            network_id: ObjectId::new(),
+            machine_id: format!("m-{name}"),
+            name: name.to_string(),
+            overlay_ip: "100.64.0.1".to_string(),
+            wg_public_key: format!("pk-{name}"),
+            key_epoch: 0,
+            retired_wg_keys: vec![],
+            key_issued_at: Some(now),
+            key_ttl_secs: None,
+            key_expires_at: None,
+            key_revoked_at: None,
+            reauth_required: false,
+            endpoints: vec![],
+            lan_endpoints: vec![],
+            srflx_endpoints: vec![],
+            srflx_nat: None,
+            caps: None,
+            caps_measured_at: None,
+            udp_dialer_ok: None,
+            relay_home: None,
+            warm_relay_endpoint: None,
+            supports_quic: false,
+            supports_relay_single: false,
+            supports_derp: true,
+            supports_forced_derp: false,
+            supports_server_relay_strategy: false,
+            supports_derp_floor: false,
+            supports_overlay_echo: false,
+            supports_p2pctl: false,
+            supports_org_relay: false,
+            advertised_routes: vec![],
+            approved_routes: vec![],
+            routes_zone: None,
+            is_exit_node: role.is_exit(),
+            route_offer_withheld: None,
+            applied_auth_revision: 0,
+            applied_netmap_epoch: 0,
+            applied_auth_at: None,
+            vpn_role: role,
+            vpn_region: Some("HK".into()),
+            vpn_region_label: None,
+            vpn_public_host: None,
+            vpn_flow_port: Some(18443),
+            vpn_endpoints: vec![],
+            vpn_node_secret_config: None,
+            vpn_traffic_multiplier: 1.0,
+            status: AgentStatus::Online,
+            last_seen_at: now,
+            created_at: now,
+            updated_at: now,
+            temporary: temporary.then(|| TemporaryMark {
+                feature_grants: vec![],
+                ssh_port: None,
+                invite_id: ObjectId::new(),
+                inviter_user_id: ObjectId::new(),
+                allow_role_ids: vec![],
+                also_user_ids: vec![],
+            }),
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn validate_transit_chains_spec_enforces_hops_duplicates_exit_exclusion_and_roles() {
+        let tid = ObjectId::new();
+        let n0 = mk_node(tid, "h0", VpnNodeRole::Entry, false);
+        let n1 = mk_node(tid, "h1", VpnNodeRole::Both, false);
+        let n2 = mk_node(tid, "h2", VpnNodeRole::Entry, false);
+        let n3 = mk_node(tid, "h3", VpnNodeRole::Both, false);
+        let n4 = mk_node(tid, "h4", VpnNodeRole::Entry, false);
+        let exit_only = mk_node(tid, "exit", VpnNodeRole::Exit, false);
+        let temp_entry = mk_node(tid, "temp", VpnNodeRole::Entry, true);
+
+        let nodes = vec![
+            n0.clone(),
+            n1.clone(),
+            n2.clone(),
+            n3.clone(),
+            n4.clone(),
+            exit_only.clone(),
+            temp_entry.clone(),
+        ];
+        let id0 = n0.id.unwrap().to_hex();
+        let id1 = n1.id.unwrap().to_hex();
+        let id2 = n2.id.unwrap().to_hex();
+        let id3 = n3.id.unwrap().to_hex();
+        let id4 = n4.id.unwrap().to_hex();
+        let id_exit = exit_only.id.unwrap().to_hex();
+        let id_temp = temp_entry.id.unwrap().to_hex();
+
+        let mut caps = HashMap::new();
+        for n in &nodes {
+            if let NodeRef::Agent { agent_id } = n.node_ref {
+                caps.insert(
+                    agent_id,
+                    VpnCaps {
+                        entry: n.vpn_role.is_entry(),
+                        exit: n.vpn_role.is_exit(),
+                        chain_mhvf: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        // Valid 4-hop + 1-hop chains sorted by priority with normalized regions.
+        let ok = validate_transit_chains_spec(
+            &[
+                VpnTransitChainWire {
+                    name: "  Backup 1-hop ".into(),
+                    hop_node_ids: vec![id0.clone()],
+                    client_regions: vec!["cn".into(), "CN".into()],
+                    priority: 10,
+                },
+                VpnTransitChainWire {
+                    name: "Primary 4-hop".into(),
+                    hop_node_ids: vec![id0.clone(), id1.clone(), id2.clone(), id3.clone()],
+                    client_regions: vec!["cn".into()],
+                    priority: 1,
+                },
+            ],
+            exit_only.id,
+            &nodes,
+            &caps,
+        )
+        .expect("valid chains should pass");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].name, "Primary 4-hop");
+        assert_eq!(ok[0].hop_node_ids.len(), 4);
+        assert_eq!(ok[1].name, "Backup 1-hop");
+        assert_eq!(ok[1].client_regions, vec!["CN".to_string()]);
+
+        // Reject legacy intermediate hop lacking `chain_mhvf`.
+        let mut legacy_hop_caps = caps.clone();
+        if let NodeRef::Agent { agent_id } = n2.node_ref {
+            legacy_hop_caps.insert(
+                agent_id,
+                VpnCaps {
+                    chain_mhvf: false,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            validate_transit_chains_spec(
+                &[VpnTransitChainWire {
+                    name: "legacy-hop".into(),
+                    hop_node_ids: vec![id0.clone(), id2.clone()],
+                    client_regions: vec![],
+                    priority: 0,
+                }],
+                exit_only.id,
+                &nodes,
+                &legacy_hop_caps,
+            )
+            .is_err(),
+            "hop lacking chain_mhvf capability must be rejected"
+        );
+
+        // Reject legacy final Exit lacking `chain_mhvf`.
+        let mut legacy_exit_caps = caps.clone();
+        if let NodeRef::Agent { agent_id } = exit_only.node_ref {
+            legacy_exit_caps.insert(
+                agent_id,
+                VpnCaps {
+                    exit: true,
+                    chain_mhvf: false,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            validate_transit_chains_spec(
+                &[VpnTransitChainWire {
+                    name: "legacy-exit".into(),
+                    hop_node_ids: vec![id0.clone()],
+                    client_regions: vec![],
+                    priority: 0,
+                }],
+                exit_only.id,
+                &nodes,
+                &legacy_exit_caps,
+            )
+            .is_err(),
+            "target exit lacking chain_mhvf capability must be rejected"
+        );
+
+        // P1-13: Reject router/client-only builds (`chain_mhvf: true`, `entry: false`, `exit: false`)
+        // as either intermediate hop or final Exit!
+        let mut router_hop_caps = caps.clone();
+        if let NodeRef::Agent { agent_id } = n2.node_ref {
+            router_hop_caps.insert(
+                agent_id,
+                VpnCaps {
+                    client: true,
+                    gateway: true,
+                    entry: false,
+                    exit: false,
+                    chain_mhvf: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            validate_transit_chains_spec(
+                &[VpnTransitChainWire {
+                    name: "router-only-hop".into(),
+                    hop_node_ids: vec![id0.clone(), id2.clone()],
+                    client_regions: vec![],
+                    priority: 0,
+                }],
+                exit_only.id,
+                &nodes,
+                &router_hop_caps,
+            )
+            .is_err(),
+            "router/client-only hop (entry=false, chain_mhvf=true) must be rejected"
+        );
+
+        let mut router_exit_caps = caps.clone();
+        if let NodeRef::Agent { agent_id } = exit_only.node_ref {
+            router_exit_caps.insert(
+                agent_id,
+                VpnCaps {
+                    client: true,
+                    gateway: true,
+                    entry: false,
+                    exit: false,
+                    chain_mhvf: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            validate_transit_chains_spec(
+                &[VpnTransitChainWire {
+                    name: "router-only-exit".into(),
+                    hop_node_ids: vec![id0.clone()],
+                    client_regions: vec![],
+                    priority: 0,
+                }],
+                exit_only.id,
+                &nodes,
+                &router_exit_caps,
+            )
+            .is_err(),
+            "router/client-only final Exit (exit=false, chain_mhvf=true) must be rejected"
+        );
+
+        // Reject 0 hops.
+        assert!(validate_transit_chains_spec(
+            &[VpnTransitChainWire {
+                name: "empty".into(),
+                hop_node_ids: vec![],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            exit_only.id,
+            &nodes,
+            &caps,
+        )
+        .is_err());
+
+        // Reject 5 hops (> MAX_TRANSIT_CHAIN_HOPS).
+        assert!(validate_transit_chains_spec(
+            &[VpnTransitChainWire {
+                name: "too-long".into(),
+                hop_node_ids: vec![id0.clone(), id1.clone(), id2.clone(), id3.clone(), id4],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            exit_only.id,
+            &nodes,
+            &caps,
+        )
+        .is_err());
+
+        // Reject blank name.
+        assert!(validate_transit_chains_spec(
+            &[VpnTransitChainWire {
+                name: "   ".into(),
+                hop_node_ids: vec![id0.clone()],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            exit_only.id,
+            &nodes,
+            &caps,
+        )
+        .is_err());
+
+        // Reject duplicate hop IDs BEFORE deduplication.
+        assert!(validate_transit_chains_spec(
+            &[VpnTransitChainWire {
+                name: "dup-hop".into(),
+                hop_node_ids: vec![id0.clone(), id1.clone(), id0.clone()],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            exit_only.id,
+            &nodes,
+            &caps,
+        )
+        .is_err());
+
+        // Reject target exit inside hop_node_ids (even if Both role!).
+        assert!(validate_transit_chains_spec(
+            &[VpnTransitChainWire {
+                name: "self-loop".into(),
+                hop_node_ids: vec![id0.clone(), id1.clone()],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            n1.id,
+            &nodes,
+            &caps,
+        )
+        .is_err());
+
+        // Reject Exit-only node as transit hop.
+        assert!(validate_transit_chains_spec(
+            &[VpnTransitChainWire {
+                name: "exit-as-hop".into(),
+                hop_node_ids: vec![id0.clone(), id_exit],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            None,
+            &nodes,
+            &caps,
+        )
+        .is_err());
+
+        // Reject temporary invited node as transit hop.
+        assert!(validate_transit_chains_spec(
+            &[VpnTransitChainWire {
+                name: "temp-hop".into(),
+                hop_node_ids: vec![id_temp],
+                client_regions: vec![],
+                priority: 0,
+            }],
+            exit_only.id,
+            &nodes,
+            &caps,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn put_vpn_profile_request_accepts_optional_expected_revision() {
+        let with_rev: PutVpnProfileRequest = serde_json::from_str(
+            r#"{"route_mode":"rule","expected_revision":4,"group_selections":{"A":"B"}}"#,
+        )
+        .expect("expected_revision must deserialize cleanly");
+        assert_eq!(with_rev.expected_revision, Some(4));
+
+        let without_rev: PutVpnProfileRequest =
+            serde_json::from_str(r#"{"route_mode":"global"}"#)
+                .expect("omitted expected_revision must remain backward compatible");
+        assert_eq!(without_rev.expected_revision, None);
+    }
+}

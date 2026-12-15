@@ -312,6 +312,40 @@ struct Allocated {
 const ORG_FALLBACK_GAP: Duration = Duration::from_secs(60);
 const ORG_FALLBACK_RETENTION: Duration = Duration::from_secs(120);
 const ORG_FALLBACK_MAX_PEERS: usize = 64;
+/// Short congestion delay applied when the 10 ms ORG fallback enqueue times out
+/// under channel pressure, so a transient send failure neither tight-loops nor
+/// consumes the full 60 s [`ORG_FALLBACK_GAP`].
+const ORG_FALLBACK_CONGESTION_DELAY: Duration = Duration::from_secs(2);
+/// Capped exponential retry backoff (seconds) for repeated generic
+/// `OverlayRelayRequest` attempts per peer (`0s, 5s, 10s, 20s, 40s, 60s`),
+/// independent of transient `pending` state.
+const GENERIC_REQUEST_BACKOFF_SECS: [u64; 6] = [0, 5, 10, 20, 40, 60];
+const GENERIC_REQUEST_BACKOFF_MAX_PEERS: usize = 2048;
+
+#[derive(Clone, Copy, Debug)]
+struct GenericRequestBackoff {
+    attempts: u32,
+    next_allowed_at: Instant,
+    last_attempt_at: Instant,
+}
+
+/// Compute jittered generic relay request backoff delay for `attempts`
+/// (`attempts == 0` -> immediate `0s`; `1..` -> `[50%, 100%]` of `[5, 10, 20, 40, 60]s`).
+pub(crate) fn generic_request_backoff_delay(attempts: u32, jitter_unit: f64) -> Duration {
+    if attempts == 0 {
+        return Duration::ZERO;
+    }
+    let idx = (attempts as usize).min(GENERIC_REQUEST_BACKOFF_SECS.len() - 1);
+    let cap_ms = GENERIC_REQUEST_BACKOFF_SECS[idx] * 1000;
+    let clamped = jitter_unit.clamp(0.0, 1.0);
+    let floor_ms = cap_ms / 2;
+    Duration::from_millis(floor_ms + (((cap_ms - floor_ms) as f64) * clamped) as u64)
+}
+
+fn backoff_jitter_unit() -> f64 {
+    use rand::Rng;
+    rand::rng().random_range(0.0..1.0)
+}
 /// How long before its session ends a line peer's line is renewed. The
 /// server revokes a line past its bind window and mints its successor in one
 /// step (`maybe_mint_line`), so the pair is dark only for the re-bind, not
@@ -328,11 +362,22 @@ pub struct RelayCoordinator {
     warned_detached: bool,
     // Explicit ORG-only bootstrap requests never occupy legacy TURN pending.
     org_fallback_last: HashMap<ObjectId, Instant>,
+    /// Short congestion hold recorded ONLY when an ORG fallback enqueue fails
+    /// its 10 ms send timeout (keeping `org_fallback_last` uncommitted until
+    /// an enqueue actually succeeds).
+    org_fallback_congestion_until: HashMap<ObjectId, Instant>,
     /// When a server revoke last released a peer's fallback gap: once per
     /// gap, so a stream of revokes cannot drive more than one extra request.
     org_fallback_revoke_release: HashMap<ObjectId, Instant>,
     org_fallback_serial: u64,
     org_fallback_cursor: Option<ObjectId>,
+    /// Confirmed that primary org + ORG relay enabled + server discovery &
+    /// dedicated ORG fallback are all active, so `backbone_only` ORG-capable
+    /// peers prefer `OverlayOrgRelayFallbackRequest` over generic `OverlayRelayRequest`.
+    org_only_backbone_preferred: bool,
+    /// Bounded per-peer generic `OverlayRelayRequest` retry backoff independent
+    /// of transient `pending` state.
+    generic_request_backoff: HashMap<ObjectId, GenericRequestBackoff>,
     /// Requested (and maybe granted), not yet allocated.
     pending: HashMap<ObjectId, PendingPeer>,
     /// Allocated + advertised; awaiting the peer's relayed address.
@@ -612,9 +657,12 @@ impl RelayCoordinator {
             outbound: outbound.into(),
             warned_detached: false,
             org_fallback_last: HashMap::new(),
+            org_fallback_congestion_until: HashMap::new(),
             org_fallback_revoke_release: HashMap::new(),
             org_fallback_serial: 0,
             org_fallback_cursor: None,
+            org_only_backbone_preferred: false,
+            generic_request_backoff: HashMap::new(),
             pending: HashMap::new(),
             allocated: HashMap::new(),
             advertised: HashMap::new(),
@@ -781,10 +829,27 @@ impl RelayCoordinator {
         }
     }
 
+    /// Update whether dedicated `OverlayOrgRelayFallbackRequest` should be
+    /// preferred over generic `OverlayRelayRequest` for confirmed ORG-capable
+    /// `backbone_only` peers (primary org + ORG relay + server discovery/fallback).
+    pub(crate) fn set_org_only_backbone_preferred(&mut self, preferred: bool) {
+        self.org_only_backbone_preferred = preferred;
+    }
+
+    /// Reset per-peer generic `OverlayRelayRequest` retry backoff after
+    /// successful establishment, genuine policy/identity/topology recovery, or
+    /// peer eviction. Never called by ordinary cleanup (`forget`) or identical
+    /// netmaps.
+    pub(crate) fn reset_generic_request_backoff(&mut self, node_id: &ObjectId) {
+        self.generic_request_backoff.remove(node_id);
+    }
+
     /// Unresponsive-peer backoff — a relay carrier for `node_id` completed a
-    /// handshake: the peer is provably alive, forget the death streak.
+    /// handshake: the peer is provably alive, forget the death streak and
+    /// reset generic request retry backoff.
     pub fn clear_death_streak(&mut self, node_id: &ObjectId) {
         self.death_streaks.remove(node_id);
+        self.generic_request_backoff.remove(node_id);
     }
 
     /// #22 — a peer we can HEAR is not asleep, so the defer's premise is
@@ -801,6 +866,7 @@ impl RelayCoordinator {
     /// which is exactly right: only silence earns the defer).
     pub fn note_peer_audible(&mut self, node_id: &ObjectId) {
         let now = Instant::now();
+        self.generic_request_backoff.remove(node_id);
         if let Some((streak, until)) = self.death_streaks.get_mut(node_id)
             && relay_death_backoff(*streak).is_some()
             && *until > now
@@ -1465,6 +1531,15 @@ impl RelayCoordinator {
         {
             return false;
         }
+        self.org_fallback_congestion_until
+            .retain(|_, until| *until > now);
+        if self
+            .org_fallback_congestion_until
+            .get(&peer)
+            .is_some_and(|until| now < *until)
+        {
+            return false;
+        }
         self.org_fallback_last
             .retain(|_, at| now.saturating_duration_since(*at) < ORG_FALLBACK_RETENTION);
         if self
@@ -1474,7 +1549,7 @@ impl RelayCoordinator {
         {
             return false;
         }
-        if !self.org_fallback_last.contains_key(&peer)
+        let evict_oldest = if !self.org_fallback_last.contains_key(&peer)
             && self.org_fallback_last.len() >= ORG_FALLBACK_MAX_PEERS
         {
             // Never evict a live cooldown. A cooled oldest entry can safely
@@ -1488,13 +1563,13 @@ impl RelayCoordinator {
             let Some(oldest) = oldest else {
                 return false;
             };
-            self.org_fallback_last.remove(&oldest);
-        }
+            Some(oldest)
+        } else {
+            None
+        };
         let Some(request_id) = self.org_fallback_serial.checked_add(1) else {
             return false;
         };
-        self.org_fallback_serial = request_id;
-        self.org_fallback_last.insert(peer, now);
         let sent = matches!(
             tokio::time::timeout(
                 Duration::from_millis(10),
@@ -1508,11 +1583,27 @@ impl RelayCoordinator {
             Ok(Ok(()))
         );
         if sent {
+            // Commit serial, eviction, and 60 s cooldown ONLY after the
+            // control message was actually enqueued.
+            if let Some(oldest) = evict_oldest {
+                self.org_fallback_last.remove(&oldest);
+            }
+            self.org_fallback_serial = request_id;
+            self.org_fallback_last.insert(peer, now);
+            self.org_fallback_congestion_until.remove(&peer);
             self.org_fallback_cursor = Some(peer);
             // A live lease can outlast its failed carrier. A real server reply
             // may rebind the same immutable lease without extending its TTL.
             self.drop_org_session(&peer);
             info!(peer=%peer,request_id,"overlay relay: ORG-only fallback requested while retaining DERP");
+        } else {
+            // Transient queue pressure gets a short congestion delay instead of
+            // burning the entire 60 s ORG_FALLBACK_GAP.
+            if self.org_fallback_congestion_until.len() >= ORG_FALLBACK_MAX_PEERS {
+                self.org_fallback_congestion_until.clear();
+            }
+            self.org_fallback_congestion_until
+                .insert(peer, now + ORG_FALLBACK_CONGESTION_DELAY);
         }
         sent
     }
@@ -1671,7 +1762,42 @@ impl RelayCoordinator {
     ///   symmetrically off `derp_mux`.
     /// - **single-relay ANCHOR / both-allocate**: asks the server for coturn
     ///   creds + the `pair_key`.
+    /// Coordinate a relay link for `node_id`. For confirmed ORG-capable
+    /// `backbone_only` peers when dedicated ORG fallback is supported (primary
+    /// org + ORG relay enabled + server discovery & fallback), prefers
+    /// `OverlayOrgRelayFallbackRequest` instead of generic `OverlayRelayRequest`
+    /// so cross-zone pairs do not hit server TURN checks. Falls back to the
+    /// compatibility `request` path when dedicated support is absent.
+    pub(crate) async fn request_for_peer(
+        &mut self,
+        node_id: ObjectId,
+        peer: PeerConfig,
+        peer_supports_org_relay: bool,
+        now: Instant,
+    ) {
+        if self.is_tracking(&node_id) {
+            return;
+        }
+        if peer.backbone_only
+            && peer_supports_org_relay
+            && self.org_only_backbone_preferred
+            && self.org_relay
+        {
+            if matches!(self.relay_strategy(&node_id, &peer), RelayStrategy::OrgRelay) {
+                self.request_at(node_id, peer, now).await;
+                return;
+            }
+            let _ = self.request_org_fallback(node_id, now).await;
+            return;
+        }
+        self.request_at(node_id, peer, now).await;
+    }
+
     pub async fn request(&mut self, node_id: ObjectId, peer: PeerConfig) {
+        self.request_at(node_id, peer, Instant::now()).await;
+    }
+
+    pub(crate) async fn request_at(&mut self, node_id: ObjectId, peer: PeerConfig, now: Instant) {
         if self.is_tracking(&node_id) {
             return;
         }
@@ -1681,7 +1807,7 @@ impl RelayCoordinator {
         // never passes through here, so a waking peer pairs immediately.
         if let Some((streak, until)) = self.death_streaks.get(&node_id)
             && relay_death_backoff(*streak).is_some()
-            && *until > Instant::now()
+            && *until > now
         {
             debug!(
                 peer = %node_id, streak,
@@ -1689,28 +1815,28 @@ impl RelayCoordinator {
             );
             return;
         }
-        // U1 — consume the one-shot refresh evidence UNCONDITIONALLY (the
-        // no-wire strategies below send nothing, and stale evidence must not
-        // linger to be replayed by a later, unrelated request).
-        let refresh = self.refresh_ctx.remove(&node_id);
         // Compute the strategy ONCE and remember it, so `maybe_complete` can
         // detect a later flip (the peer's srflx propagating) and re-establish —
-        // see `roles`.
+        // see `roles`. Check non-wire strategies BEFORE generic wire backoff so
+        // an already-minted ORG session or DERP/dialer transition never stalls.
         let strat = self.relay_strategy(&node_id, &peer);
         match strat {
             RelayStrategy::SingleRelay(false) => {
+                let _ = self.refresh_ctx.remove(&node_id);
                 debug!(peer = %node_id, "overlay relay: single-relay dialer — awaiting anchor R (no alloc, no creds)");
                 self.roles.insert(node_id, strat);
                 self.dialing.insert(node_id, peer);
                 return;
             }
             RelayStrategy::Derp => {
+                let _ = self.refresh_ctx.remove(&node_id);
                 debug!(peer = %node_id, "overlay relay: DERP link (both UDP-blocked) — no alloc, no creds");
                 self.roles.insert(node_id, strat);
                 self.derping.insert(node_id, peer);
                 return;
             }
             RelayStrategy::OrgRelay => {
+                let _ = self.refresh_ctx.remove(&node_id);
                 debug!(peer = %node_id,
                     "overlay relay: org-relay session minted — binding at the tenant relay (no alloc, no creds)");
                 self.org_request_bind(node_id, peer);
@@ -1718,6 +1844,23 @@ impl RelayCoordinator {
             }
             RelayStrategy::SingleRelay(true) | RelayStrategy::BothAllocate => {}
         }
+        // Bounded per-peer generic `OverlayRelayRequest` retry backoff
+        // (`0s, 5s, 10s, 20s, 40s, 60s` with jitter) independent of transient
+        // `pending` state. Initial attempt (`attempts == 0`) sends immediately.
+        if let Some(state) = self.generic_request_backoff.get(&node_id)
+            && now < state.next_allowed_at
+        {
+            debug!(
+                peer = %node_id,
+                attempts = state.attempts,
+                remaining_ms = state.next_allowed_at.saturating_duration_since(now).as_millis() as u64,
+                "overlay relay: generic request deferred by per-peer retry backoff"
+            );
+            return;
+        }
+        // U1 — consume the one-shot refresh evidence UNCONDITIONALLY now that
+        // we are actually sending a wire request.
+        let refresh = self.refresh_ctx.remove(&node_id);
         // U1 — attach the refresh evidence + the sticky mux-failure flag.
         let (current_kind, reason) = match refresh {
             Some((kind, reason)) => (
@@ -1807,17 +1950,50 @@ impl RelayCoordinator {
             return;
         }
         self.warned_detached = false;
+        self.record_generic_request_attempt(node_id, now);
         self.roles.insert(node_id, strat);
         self.pending.insert(
             node_id,
             PendingPeer {
                 peer,
-                requested_at: Instant::now(),
+                requested_at: now,
                 ice: None,
                 pair_key: None,
             },
         );
         debug!(peer = %node_id, "overlay relay: requested coturn creds");
+    }
+
+    fn record_generic_request_attempt(&mut self, node_id: ObjectId, now: Instant) {
+        if !self.generic_request_backoff.contains_key(&node_id)
+            && self.generic_request_backoff.len() >= GENERIC_REQUEST_BACKOFF_MAX_PEERS
+        {
+            self.generic_request_backoff
+                .retain(|_, s| now < s.next_allowed_at);
+            if self.generic_request_backoff.len() >= GENERIC_REQUEST_BACKOFF_MAX_PEERS
+                && let Some(oldest) = self
+                    .generic_request_backoff
+                    .iter()
+                    .min_by_key(|(id, s)| (s.last_attempt_at, **id))
+                    .map(|(id, _)| *id)
+            {
+                self.generic_request_backoff.remove(&oldest);
+            }
+        }
+        let next_attempts = self
+            .generic_request_backoff
+            .get(&node_id)
+            .map(|s| s.attempts.saturating_add(1))
+            .unwrap_or(1);
+        let delay = generic_request_backoff_delay(next_attempts, backoff_jitter_unit());
+        self.generic_request_backoff.insert(
+            node_id,
+            GenericRequestBackoff {
+                attempts: next_attempts,
+                next_allowed_at: now + delay,
+                last_attempt_at: now,
+            },
+        );
     }
 
     /// Got coturn creds + `pair_key` — the SYNC half of the old `on_grant`
@@ -1854,6 +2030,7 @@ impl RelayCoordinator {
         conn: Arc<dyn RelayConn>,
     ) -> Option<ReadyLink> {
         let peer = self.pending.get(&node_id)?.peer.clone();
+        self.generic_request_backoff.remove(&node_id);
         if let Ok(own) = conn.local_addr() {
             info!(peer = %node_id, %own, "overlay relay: allocated");
             // Per-peer (not append-only) so this replaces any prior relay we
@@ -2248,6 +2425,7 @@ impl RelayCoordinator {
         }
         self.drop_org_session(&peer);
         self.release_org_fallback_gap(peer, Instant::now());
+        self.generic_request_backoff.remove(&peer);
         Some(peer)
     }
 
@@ -2540,6 +2718,7 @@ impl RelayCoordinator {
             return None;
         };
         s.conn = Some(conn.clone());
+        self.generic_request_backoff.remove(&peer);
         let dst = conn.synth_peer();
         let conn_dyn: Arc<dyn RelayConn> = conn;
         let carrier = Carrier::relay(conn_dyn.clone(), dst);
@@ -6037,5 +6216,157 @@ mod tests {
 
         serve.abort();
         serve2.abort();
+    }
+
+    #[tokio::test]
+    async fn generic_request_retry_backoff_persists_across_forget_and_resets_on_establishment() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut c = RelayCoordinator::new(tx, [0; 32], true, vec![], None);
+        let node = ObjectId::new();
+        let peer = base_peer();
+        let t0 = Instant::now();
+
+        // Check deterministic delay schedule `[0s, 5s, 10s, 20s, 40s, 60s]` with jitter.
+        assert_eq!(generic_request_backoff_delay(0, 1.0), Duration::ZERO);
+        for (attempt, cap_secs) in [(1, 5), (2, 10), (3, 20), (4, 40), (5, 60), (9, 60)] {
+            assert_eq!(
+                generic_request_backoff_delay(attempt, 1.0),
+                Duration::from_secs(cap_secs)
+            );
+            assert_eq!(
+                generic_request_backoff_delay(attempt, 0.0),
+                Duration::from_millis(cap_secs * 500)
+            );
+        }
+
+        // Initial attempt fires immediately.
+        c.request_at(node, peer.clone(), t0).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::OverlayRelayRequest { peer_node_id, .. }) if peer_node_id == node
+        ));
+
+        // Ordinary coordinator cleanup (`forget` / `forget_ungranted_pending`) MUST NOT reset backoff.
+        c.forget(&node);
+        c.request_at(node, peer.clone(), t0 + Duration::from_secs(1))
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "immediate retry after forget must be deferred by generic retry backoff"
+        );
+
+        // Once the first backoff window (<= 5s) elapses, retry succeeds and escalates to <= 10s.
+        let t1 = t0 + Duration::from_secs(5);
+        c.request_at(node, peer.clone(), t1).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::OverlayRelayRequest { peer_node_id, .. }) if peer_node_id == node
+        ));
+        c.forget_ungranted_pending();
+        c.request_at(node, peer.clone(), t1 + Duration::from_secs(4))
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "second backoff window must exceed 4s (50% of 10s = 5s floor)"
+        );
+
+        // Successful establishment (`clear_death_streak`) or genuine topology/policy reset
+        // immediately clears the backoff so the next request fires at once.
+        c.clear_death_streak(&node);
+        c.request_at(node, peer, t1 + Duration::from_secs(4)).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::OverlayRelayRequest { peer_node_id, .. }) if peer_node_id == node
+        ));
+    }
+
+    #[tokio::test]
+    async fn org_fallback_cooldown_commits_only_after_enqueue_and_uses_short_congestion_delay() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.send(ClientMsg::OverlayWarmRelayRequest {})
+            .await
+            .unwrap();
+        let mut c = RelayCoordinator::new(tx, [0; 32], false, vec![], None);
+        c.set_org_relay(true);
+        let node = ObjectId::new();
+        let t0 = Instant::now();
+
+        // Full channel -> 10 ms send timeout -> returns false WITHOUT committing 60 s cooldown.
+        assert!(!c.request_org_fallback(node, t0).await);
+        assert!(
+            c.org_fallback_last.is_empty(),
+            "failed enqueue must NOT consume the 60 s ORG_FALLBACK_GAP"
+        );
+        assert_eq!(c.org_fallback_serial, 0);
+        // Drain channel; short 2 s congestion delay still paces immediate retries at +1 s.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::OverlayWarmRelayRequest {})
+        ));
+        assert!(!c.request_org_fallback(node, t0 + Duration::from_secs(1)).await);
+        assert!(rx.try_recv().is_err());
+
+        // At +2 s (well before 60 s ORG_FALLBACK_GAP), enqueue succeeds and commits cooldown.
+        let t_ok = t0 + ORG_FALLBACK_CONGESTION_DELAY;
+        assert!(c.request_org_fallback(node, t_ok).await);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::OverlayOrgRelayFallbackRequest {
+                peer_node_id,
+                request_id: 1
+            }) if peer_node_id == node
+        ));
+        assert!(c.org_fallback_last.contains_key(&node));
+        // Now the full 60 s ORG_FALLBACK_GAP applies.
+        assert!(
+            !c.request_org_fallback(node, t_ok + Duration::from_secs(10))
+                .await
+        );
+        assert!(c.request_org_fallback(node, t_ok + ORG_FALLBACK_GAP).await);
+    }
+
+    #[tokio::test]
+    async fn backbone_only_peer_prefers_org_only_fallback_when_confirmed_and_falls_back_when_unconfirmed()
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut c = RelayCoordinator::new(tx, [0; 32], true, vec![], None);
+        c.set_org_relay(true);
+        let peer_confirmed = ObjectId::new();
+        let peer_compat = ObjectId::new();
+        let bb_peer = PeerConfig {
+            backbone_only: true,
+            relay_strategy: Some(RelayStrategyWire::BothAllocate),
+            ..base_peer()
+        };
+        let now = Instant::now();
+
+        // 1. Confirmed primary + ORG relay + server discovery/fallback + ORG-capable backbone_only peer:
+        //    emits dedicated `OverlayOrgRelayFallbackRequest` and ZERO generic `OverlayRelayRequest`.
+        c.set_org_only_backbone_preferred(true);
+        c.request_for_peer(peer_confirmed, bb_peer.clone(), true, now)
+            .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::OverlayOrgRelayFallbackRequest { peer_node_id, .. }) if peer_node_id == peer_confirmed
+        ));
+        assert!(rx.try_recv().is_err());
+        // Respects ORG pacing on immediate repeat without leaking into generic OverlayRelayRequest.
+        c.request_for_peer(
+            peer_confirmed,
+            bb_peer.clone(),
+            true,
+            now + Duration::from_secs(5),
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+
+        // 2. When dedicated server ORG fallback support is unconfirmed, compatibility path keeps
+        //    using generic `OverlayRelayRequest`.
+        c.set_org_only_backbone_preferred(false);
+        c.request_for_peer(peer_compat, bb_peer, true, now).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::OverlayRelayRequest { peer_node_id, .. }) if peer_node_id == peer_compat
+        ));
     }
 }

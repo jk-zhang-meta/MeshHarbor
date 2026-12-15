@@ -32,6 +32,7 @@ use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use futures::task::AtomicWaker;
 use quinn::AsyncUdpSocket;
 use quinn::udp::{RecvMeta, Transmit};
 use tokio::sync::mpsc;
@@ -105,6 +106,20 @@ impl RelayTransport {
 /// Max datagram we'll relay. QUIC keeps datagrams ≤ the path MTU
 /// (~1200–1452); 2 KiB is comfortable headroom and bounds the recv buf.
 const MAX_DATAGRAM: usize = 2048;
+/// Bounded send/recv datagram queue depths for [`RelayUdpSocket`].
+/// Prevents unbounded memory accumulation when either Quinn or the relay leg
+/// stalls (~512 KiB max per direction at 2 KiB/datagram; half on constrained
+/// router hosts).
+const RELAY_QUEUE_CAP_DEFAULT: usize = 256;
+const RELAY_QUEUE_CAP_CONSTRAINED: usize = 128;
+
+fn relay_queue_cap() -> usize {
+    if crate::env::is_constrained_memory_host() {
+        RELAY_QUEUE_CAP_CONSTRAINED
+    } else {
+        RELAY_QUEUE_CAP_DEFAULT
+    }
+}
 
 /// W6 — rendezvous instrumentation: what actually ARRIVED on this relay
 /// socket. Read at QUIC accept/connect failure time to discriminate "the
@@ -119,6 +134,9 @@ pub struct RelayRxStats {
     pub quic: std::sync::atomic::AtomicU64,
     /// Tiny datagrams — the `\x00` permission bootstraps and other noise.
     pub stray: std::sync::atomic::AtomicU64,
+    /// Inbound datagrams dropped because the bounded recv ring was full
+    /// (slow reader backpressure without OOM).
+    pub dropped: std::sync::atomic::AtomicU64,
     /// The most recent datagram's relayed source.
     pub last_src: Mutex<Option<SocketAddr>>,
 }
@@ -130,9 +148,10 @@ impl RelayRxStats {
         use std::sync::atomic::Ordering;
         let last = *self.last_src.lock().unwrap_or_else(|e| e.into_inner());
         format!(
-            "rx_quic={} rx_stray={} last_src={:?}",
+            "rx_quic={} rx_stray={} rx_drop={} last_src={:?}",
             self.quic.load(Ordering::Relaxed),
             self.stray.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
             last
         )
     }
@@ -141,10 +160,13 @@ impl RelayRxStats {
 /// quinn `AsyncUdpSocket` backed by a [`RelayConn`]. See module docs.
 pub struct RelayUdpSocket {
     local_addr: SocketAddr,
-    /// `try_send` pushes here; the drain task awaits `send_to`.
-    send_tx: mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>,
-    /// `poll_recv` drains here; the fill task feeds it from `recv_from`.
-    recv_rx: Mutex<mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
+    /// `try_send` pushes here (bounded; returns `WouldBlock` when full);
+    /// the drain task awaits `send_to` and wakes `send_waker` as slots free.
+    send_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    send_waker: Arc<AtomicWaker>,
+    /// `poll_recv` drains here; the fill task feeds it from `recv_from`
+    /// (bounded; drops excess datagrams on slow reader like kernel UDP).
+    recv_rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     /// W6 — inbound counters, shared with the fill task.
     rx_stats: Arc<RelayRxStats>,
     send_task: tokio::task::JoinHandle<()>,
@@ -163,17 +185,29 @@ impl RelayUdpSocket {
     /// Wrap `conn` as a quinn-compatible socket. Spawns the send-drain
     /// + recv-fill tasks (aborted on drop).
     pub fn new(conn: Arc<dyn RelayConn>) -> io::Result<Self> {
+        Self::new_with_cap(conn, relay_queue_cap())
+    }
+
+    /// Construct with an explicit bounded queue depth (used by tests to verify
+    /// `WouldBlock` + waker backpressure and bounded slow-reader drops).
+    pub(crate) fn new_with_cap(conn: Arc<dyn RelayConn>, cap: usize) -> io::Result<Self> {
+        let cap = cap.max(1);
         let local_addr = conn.local_addr()?;
-        let (send_tx, mut send_rx) = mpsc::unbounded_channel::<(SocketAddr, Vec<u8>)>();
-        let (recv_tx, recv_rx) = mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
+        let (send_tx, mut send_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(cap);
+        let (recv_tx, recv_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(cap);
+        let send_waker = Arc::new(AtomicWaker::new());
 
         let send_conn = Arc::clone(&conn);
+        let send_waker_task = Arc::clone(&send_waker);
         let send_task = tokio::spawn(async move {
             while let Some((dst, data)) = send_rx.recv().await {
+                // Freeing a bounded channel slot unblocks a WouldBlock writer.
+                send_waker_task.wake();
                 if let Err(e) = send_conn.send_to(&data, dst).await {
                     tracing::debug!(%dst, %e, "relay send_to failed; dropping datagram");
                 }
             }
+            send_waker_task.wake();
         });
 
         let rx_stats = Arc::new(RelayRxStats::default());
@@ -193,9 +227,18 @@ impl RelayUdpSocket {
                             .last_src
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some(src);
-                        // Channel closed = the socket was dropped; stop.
-                        if recv_tx.send((buf[..n].to_vec(), src)).is_err() {
-                            break;
+                        match recv_tx.try_reserve() {
+                            Ok(permit) => permit.send((buf[..n].to_vec(), src)),
+                            Err(mpsc::error::TrySendError::Full(())) => {
+                                // Bounded UDP RX ring overflow: drop excess
+                                // datagrams rather than growing RAM unboundedly
+                                // when the reader stalls.
+                                fill_stats.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(())) => {
+                                // Channel closed = the socket was dropped; stop.
+                                break;
+                            }
                         }
                     }
                     Err(e) => {
@@ -209,6 +252,7 @@ impl RelayUdpSocket {
         Ok(Self {
             local_addr,
             send_tx,
+            send_waker,
             recv_rx: Mutex::new(recv_rx),
             rx_stats,
             send_task,
@@ -227,31 +271,68 @@ impl Drop for RelayUdpSocket {
     fn drop(&mut self) {
         self.send_task.abort();
         self.recv_task.abort();
+        self.send_waker.wake();
     }
 }
 
-/// A [`quinn::UdpPoller`] that is always writable — the send path is an
-/// unbounded channel, so `try_send` never returns `WouldBlock`.
+/// A [`quinn::UdpPoller`] backed by the bounded `send_tx` queue: yields
+/// `Poll::Pending` when the queue is full and wakes Quinn as soon as the drain
+/// task pops a datagram (eliminating unbounded queue growth under slow relays).
 #[derive(Debug)]
-struct AlwaysWritable;
+struct RelayUdpPoller {
+    send_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    send_waker: Arc<AtomicWaker>,
+}
 
-impl quinn::UdpPoller for AlwaysWritable {
-    fn poll_writable(self: std::pin::Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+impl quinn::UdpPoller for RelayUdpPoller {
+    fn poll_writable(self: std::pin::Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        if self.send_tx.is_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "relay send task gone",
+            )));
+        }
+        if self.send_tx.capacity() > 0 {
+            return Poll::Ready(Ok(()));
+        }
+        self.send_waker.register(cx.waker());
+        // Re-check after registration so a concurrent drain cannot lose the wake.
+        if self.send_tx.is_closed() {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "relay send task gone",
+            )))
+        } else if self.send_tx.capacity() > 0 {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
     }
 }
 
 impl AsyncUdpSocket for RelayUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
-        Box::pin(AlwaysWritable)
+        Box::pin(RelayUdpPoller {
+            send_tx: self.send_tx.clone(),
+            send_waker: Arc::clone(&self.send_waker),
+        })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         // No GSO over a relay (max_transmit_segments == 1), so `contents`
-        // is exactly one datagram. Hand it to the drain task.
-        self.send_tx
-            .send((transmit.destination, transmit.contents.to_vec()))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "relay send task gone"))
+        // is exactly one datagram. Reserve before copying so a full queue
+        // returns `WouldBlock` without allocating.
+        match self.send_tx.try_reserve() {
+            Ok(permit) => {
+                permit.send((transmit.destination, transmit.contents.to_vec()));
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(())) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(mpsc::error::TrySendError::Closed(())) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "relay send task gone",
+            )),
+        }
     }
 
     fn poll_recv(
@@ -1399,6 +1480,118 @@ mod tests {
         assert!(reply.iter().all(|&b| b == 0x24), "reply payload intact");
         conn.close(0u32.into(), b"done");
         let _ = srv.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relay_udp_socket_bounds_send_with_wouldblock_waker_and_drops_rx_overflow() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct GatedRelayConn {
+            send_gate: Arc<Notify>,
+            recv_burst: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl RelayConn for GatedRelayConn {
+            async fn send_to(&self, buf: &[u8], _dst: SocketAddr) -> io::Result<usize> {
+                self.send_gate.notified().await;
+                Ok(buf.len())
+            }
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                let rem = self.recv_burst.fetch_sub(1, Ordering::AcqRel);
+                if rem == 0 {
+                    std::future::pending().await
+                }
+                buf[..40].fill(0xAB);
+                Ok((40, SocketAddr::from(([127, 0, 0, 1], 40000))))
+            }
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 40001)))
+            }
+        }
+
+        let send_gate = Arc::new(Notify::new());
+        let conn = Arc::new(GatedRelayConn {
+            send_gate: Arc::clone(&send_gate),
+            recv_burst: AtomicUsize::new(20),
+        });
+        let sock = Arc::new(RelayUdpSocket::new_with_cap(conn, 2).unwrap());
+        let dst = SocketAddr::from(([127, 0, 0, 1], 40002));
+        let payload = [0x11u8; 64];
+        let transmit = Transmit {
+            destination: dst,
+            ecn: None,
+            contents: &payload,
+            segment_size: None,
+            src_ip: None,
+        };
+
+        // Fill the bounded send queue until `try_send` returns `WouldBlock`.
+        // (1 datagram may be popped by `send_task` and parked on `send_gate`,
+        // plus `cap = 2` buffered in the channel -> at most 3 succeed.)
+        let mut saw_would_block = false;
+        for _ in 0..8 {
+            match sock.try_send(&transmit) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    saw_would_block = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected send error: {e}"),
+            }
+        }
+        assert!(
+            saw_would_block,
+            "bounded RelayUdpSocket::try_send must return WouldBlock when full"
+        );
+
+        // `RelayUdpPoller::poll_writable` must return `Pending`, register the
+        // waker, and wake it as soon as `send_task` pops a queued datagram.
+        let mut poller = Arc::clone(&sock).create_io_poller();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        struct CountWaker(Arc<AtomicUsize>);
+        impl std::task::Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(CountWaker(Arc::clone(&wakes))));
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(poller.as_mut().poll_writable(&mut cx), Poll::Pending),
+            "poller must return Pending while send queue is full"
+        );
+
+        send_gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while wakes.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("draining a datagram must wake the registered poller waker");
+        assert!(
+            matches!(poller.as_mut().poll_writable(&mut cx), Poll::Ready(Ok(()))),
+            "poller must report Ready once a send slot is freed"
+        );
+
+        // Slow reader: 20 inbound datagrams into a cap=2 recv queue must drop
+        // excess datagrams instead of growing memory unboundedly.
+        let stats = sock.rx_stats();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stats.quic.load(Ordering::Relaxed) < 20 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("recv task must process inbound burst");
+        assert!(
+            stats.dropped.load(Ordering::Relaxed) >= 18,
+            "expected >=18 overflow drops on cap=2 recv ring, got {}",
+            stats.dropped.load(Ordering::Relaxed)
+        );
     }
 }
 

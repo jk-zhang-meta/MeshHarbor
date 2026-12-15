@@ -52,11 +52,80 @@ struct NetConn {
     inventory: crate::net_inventory::Assembly,
 }
 
+const MAX_TRACKED_AGENT_ZONE_POLICIES: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentSyncedZonePolicy {
+    tenant_id: ObjectId,
+    zone: Option<String>,
+    strict: bool,
+    allowed_countries: Vec<String>,
+}
+
+impl AgentSyncedZonePolicy {
+    fn from_hub_policy(
+        tenant_id: ObjectId,
+        policy: Option<&meshharbor_mod_fleet::hub::AgentZoneIcePolicy>,
+    ) -> Self {
+        match policy {
+            Some(p) => {
+                let mut countries: Vec<String> = p.allowed_countries.iter().cloned().collect();
+                countries.sort_unstable();
+                Self {
+                    tenant_id,
+                    zone: p.zone.clone(),
+                    strict: p.strict,
+                    allowed_countries: countries,
+                }
+            }
+            None => Self {
+                tenant_id,
+                zone: None,
+                strict: true,
+                allowed_countries: Vec::new(),
+            },
+        }
+    }
+
+    fn effective_policy_eq(&self, other: &Self) -> bool {
+        self.tenant_id == other.tenant_id
+            && self.zone == other.zone
+            && self.strict == other.strict
+            && self.allowed_countries == other.allowed_countries
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelloZoneRefanDecision {
+    /// Identical effective zone/policy (`tenant_id, zone, strict, allowed_countries`):
+    /// skip tenant-wide refan completely regardless of volatile `auth_revision`
+    /// bumps from ordinary peer joins.
+    SkipUnchanged,
+    /// Agent's prior policy was not yet synced on this pod: reconcile,
+    /// coalescing concurrent cold hellos per `(tenant_id, rev)`.
+    CoalescedSync,
+    /// Agent's effective zone/strictness/allowed countries actually flipped:
+    /// force session/zone recheck and policy refan immediately.
+    PolicyChanged,
+}
+
+fn classify_zoned_hello_refan(
+    prev: Option<&AgentSyncedZonePolicy>,
+    current: &AgentSyncedZonePolicy,
+) -> HelloZoneRefanDecision {
+    match prev {
+        None => HelloZoneRefanDecision::CoalescedSync,
+        Some(p) if !p.effective_policy_eq(current) => HelloZoneRefanDecision::PolicyChanged,
+        Some(_) => HelloZoneRefanDecision::SkipUnchanged,
+    }
+}
+
 /// `network`'s half of the agent socket, over the host's tunnel, overlay,
 /// relay, DERP-ticket, SSH and key-rotation code.
 pub struct NetworkAgentSocket {
     state: NetworkState,
     conns: DashMap<String, Arc<Mutex<NetConn>>>,
+    synced_zone_policies: DashMap<ObjectId, AgentSyncedZonePolicy>,
 }
 
 impl NetworkAgentSocket {
@@ -64,11 +133,21 @@ impl NetworkAgentSocket {
         Self {
             state,
             conns: DashMap::new(),
+            synced_zone_policies: DashMap::new(),
         }
     }
 
     fn conn(&self, ctx: &AgentCtx) -> Option<Arc<Mutex<NetConn>>> {
         self.conns.get(&ctx.conn_id).map(|e| e.value().clone())
+    }
+
+    fn record_synced_zone_policy(&self, agent_id: ObjectId, policy: AgentSyncedZonePolicy) {
+        if !self.synced_zone_policies.contains_key(&agent_id)
+            && self.synced_zone_policies.len() >= MAX_TRACKED_AGENT_ZONE_POLICIES
+        {
+            self.synced_zone_policies.clear();
+        }
+        self.synced_zone_policies.insert(agent_id, policy);
     }
 }
 
@@ -266,6 +345,78 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 });
                 None
             }
+            ClientMsg::VpnGatewayStatus {
+                applied_rev,
+                apply_state,
+                apply_error,
+                active_paths,
+                live_caps,
+                vpn_endpoints,
+                vpn_flow_port,
+                vpn_public_host,
+            } => {
+                let state = state.clone();
+                let (tenant_id, agent_id) = (ctx.tenant_id, ctx.agent_id);
+                tokio::spawn(async move {
+                    crate::vpn::handle_gateway_status(
+                        &state,
+                        tenant_id,
+                        agent_id,
+                        applied_rev,
+                        apply_state,
+                        apply_error,
+                        active_paths,
+                        live_caps,
+                        vpn_endpoints,
+                        vpn_flow_port,
+                        vpn_public_host,
+                    )
+                    .await;
+                });
+                None
+            }
+            ClientMsg::VpnGatewayProbeResult {
+                request_id,
+                results,
+                error,
+            } => {
+                let delivered = state.fleet.rc_hub.deliver_vpn_gateway_probe_result(
+                    &request_id,
+                    meshharbor_remote_control::models::VpnGatewayProbeAnswer {
+                        request_id: request_id.clone(),
+                        results,
+                        error,
+                    },
+                );
+                if !delivered {
+                    debug!(
+                        agent_id = %ctx.agent_id,
+                        %request_id,
+                        "vpn: gateway probe result arrived with no awaiting caller"
+                    );
+                }
+                None
+            }
+            ClientMsg::VpnUsageReport {
+                node_id,
+                period_ms,
+                records,
+            } => {
+                let state = state.clone();
+                let (tenant_id, agent_id) = (ctx.tenant_id, ctx.agent_id);
+                tokio::spawn(async move {
+                    crate::vpn::handle_usage_report(
+                        &state,
+                        tenant_id,
+                        agent_id,
+                        node_id,
+                        period_ms,
+                        records,
+                    )
+                    .await;
+                });
+                None
+            }
             other => Some(other),
         }
     }
@@ -281,6 +432,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 crate::managed_forward::push_to(&state, tid, aid).await;
+                crate::vpn::reconcile_agent_on_connect(&state, tid, aid).await;
             });
         }
         let orig = Originator {
@@ -316,26 +468,69 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
                 .await;
         }
         // Dynamic Auto zone recomputation: if this tenant configures Logical
-        // Network Zones, reconcile sessions/trials and peer netmap deltas for
-        // this agent's fresh connection IP immediately on hello.
-        if self
+        // Network Zones, ONLY trigger refan when this agent's effective
+        // zone/policy actually changed (or was not yet synced on this pod),
+        // ignoring volatile `auth_revision` bumps from ordinary peer joins and
+        // recording synced policy ONLY after delivery succeeds.
+        if let Ok(Some(net)) = self
             .state
             .overlay_networks
             .find_for_tenant(ctx.tenant_id)
             .await
-            .ok()
-            .flatten()
-            .is_some_and(|n| !n.zones.is_empty())
+            && !net.zones.is_empty()
         {
-            crate::org_relay::recheck_zones(&self.state, ctx.agent_id, "auto_zone_recomputed")
-                .await;
-            crate::overlay::on_agent_policy_changed(
-                &self.state,
-                ctx.tenant_id,
-                ctx.agent_id,
-                "zone_policy",
-            )
-            .await;
+            let hub_policy = self.state.fleet.rc_hub.agent_zone_ice_policy(ctx.agent_id);
+            let current_policy =
+                AgentSyncedZonePolicy::from_hub_policy(ctx.tenant_id, hub_policy.as_ref());
+            let prev_policy = self
+                .synced_zone_policies
+                .get(&ctx.agent_id)
+                .map(|e| e.value().clone());
+            match classify_zoned_hello_refan(prev_policy.as_ref(), &current_policy) {
+                HelloZoneRefanDecision::SkipUnchanged => {
+                    debug!(
+                        agent = %ctx.agent_id,
+                        tenant = %ctx.tenant_id,
+                        "network agent hello: effective zone policy unchanged; skipping tenant refan"
+                    );
+                }
+                HelloZoneRefanDecision::CoalescedSync => {
+                    crate::org_relay::recheck_zones(
+                        &self.state,
+                        ctx.agent_id,
+                        "auto_zone_recomputed",
+                    )
+                    .await;
+                    if crate::overlay::on_agent_zoned_hello_policy_sync(
+                        &self.state,
+                        ctx.tenant_id,
+                        ctx.agent_id,
+                        false,
+                    )
+                    .await
+                    {
+                        self.record_synced_zone_policy(ctx.agent_id, current_policy);
+                    }
+                }
+                HelloZoneRefanDecision::PolicyChanged => {
+                    crate::org_relay::recheck_zones(
+                        &self.state,
+                        ctx.agent_id,
+                        "auto_zone_recomputed",
+                    )
+                    .await;
+                    if crate::overlay::on_agent_zoned_hello_policy_sync(
+                        &self.state,
+                        ctx.tenant_id,
+                        ctx.agent_id,
+                        true,
+                    )
+                    .await
+                    {
+                        self.record_synced_zone_policy(ctx.agent_id, current_policy);
+                    }
+                }
+            }
         }
     }
 
@@ -358,6 +553,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
     }
 
     fn revoked(&self, ctx: &AgentCtx) {
+        self.synced_zone_policies.remove(&ctx.agent_id);
         crate::overlay::revoke_agent_admission(&self.state, ctx.agent_id);
         let events = crate::org_relay::revoke_agent_sync(
             &self.state,
@@ -436,5 +632,60 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             )
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshharbor_mod_fleet::hub::AgentZoneIcePolicy;
+    use std::collections::HashSet;
+
+    fn mk_hub_policy(zone: Option<&str>, strict: bool, countries: &[&str]) -> AgentZoneIcePolicy {
+        AgentZoneIcePolicy {
+            policy_revision: 1,
+            strict,
+            allowed_countries: countries.iter().map(|s| (*s).to_string()).collect::<HashSet<_>>(),
+            zone: zone.map(str::to_string),
+            zones: Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn zoned_hello_refan_skips_unchanged_and_fires_only_on_initial_or_real_policy_change() {
+        let tid = ObjectId::new();
+        let hub_cn = mk_hub_policy(Some("cn"), true, &["CN", "HK"]);
+        let cn_policy = AgentSyncedZonePolicy::from_hub_policy(tid, Some(&hub_cn));
+
+        // 1. First hello on this pod (prior policy unsynced) -> CoalescedSync.
+        assert_eq!(
+            classify_zoned_hello_refan(None, &cn_policy),
+            HelloZoneRefanDecision::CoalescedSync
+        );
+
+        // 2. Repeated hello with identical effective zone/policy (regardless of
+        //    volatile `auth_revision` bumps from ordinary peer joins!) -> SkipUnchanged!
+        let hub_cn_reordered = mk_hub_policy(Some("cn"), true, &["HK", "CN"]);
+        let cn_policy_again = AgentSyncedZonePolicy::from_hub_policy(tid, Some(&hub_cn_reordered));
+        assert_eq!(
+            classify_zoned_hello_refan(Some(&cn_policy), &cn_policy_again),
+            HelloZoneRefanDecision::SkipUnchanged
+        );
+
+        // 3. Real zone flip (roamed from "cn" -> "hk") -> PolicyChanged!
+        let hub_hk = mk_hub_policy(Some("hk"), false, &["HK"]);
+        let hk_policy = AgentSyncedZonePolicy::from_hub_policy(tid, Some(&hub_hk));
+        assert_eq!(
+            classify_zoned_hello_refan(Some(&cn_policy), &hk_policy),
+            HelloZoneRefanDecision::PolicyChanged
+        );
+
+        // 4. Real strictness or allowed_countries flip in same zone -> PolicyChanged!
+        let hub_cn_relaxed = mk_hub_policy(Some("cn"), false, &["CN", "HK"]);
+        let cn_relaxed = AgentSyncedZonePolicy::from_hub_policy(tid, Some(&hub_cn_relaxed));
+        assert_eq!(
+            classify_zoned_hello_refan(Some(&cn_policy), &cn_relaxed),
+            HelloZoneRefanDecision::PolicyChanged
+        );
     }
 }

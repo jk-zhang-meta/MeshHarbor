@@ -159,7 +159,7 @@ pub async fn cmd_pmtiles_range(
     etag: Option<String>,
 ) -> Result<PmTilesRangeReply, String> {
     let range_header = format_range_header(offset, length)?;
-    let server = crate::commands::server_origin().await?;
+    let server = crate::commands::cached_server_origin().await?;
     let url = build_pmtiles_url(&server)?;
     let requested_etag = normalize_etag(etag.as_deref());
     let client = pmtiles_http_client().await?;

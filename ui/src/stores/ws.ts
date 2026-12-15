@@ -20,6 +20,9 @@ export const useWsStore = defineStore('ws', () => {
   let socket: WebSocket | null = null
   let pingInterval: ReturnType<typeof setInterval> | null = null
   let reconnectTimeout: ReturnType<typeof setTimeout> | null = null
+  let intentionalDisconnect = false
+  let connectionGen = 0
+  let reconnectAttempt = 0
 
   // Remote-control message handlers — rc:* messages use a `t` discriminator
   // instead of the `{type, data}` envelope, so they get their own channel.
@@ -97,6 +100,9 @@ export const useWsStore = defineStore('ws', () => {
   function forceRedial() {
     if (socket && socket.readyState <= WebSocket.OPEN && dialedOnce) {
       const old = socket
+      connectionGen += 1
+      reconnectAttempt = 0
+      old.onopen = null
       old.onclose = null
       old.onmessage = null
       old.onerror = null
@@ -118,12 +124,21 @@ export const useWsStore = defineStore('ws', () => {
   function connect() {
     if (socket && socket.readyState <= WebSocket.OPEN) return
 
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout)
+      reconnectTimeout = null
+    }
+    intentionalDisconnect = false
+    const gen = ++connectionGen
     status.value = 'connecting'
     dialedOnce = true
     dialedTid = effectiveTid()
-    socket = new WebSocket(wsUrl(dialedTid))
+    const ws = new WebSocket(wsUrl(dialedTid))
+    socket = ws
 
-    socket.onopen = () => {
+    ws.onopen = () => {
+      if (gen !== connectionGen || socket !== ws) return
+      reconnectAttempt = 0
       status.value = 'connected'
       // Anything that arrived while the socket was down is lost — let the
       // shell (AppLayout) refetch badges and fleet state on re-open.
@@ -131,14 +146,16 @@ export const useWsStore = defineStore('ws', () => {
         window.dispatchEvent(new CustomEvent('ws:reconnected'))
       }
       hadConnection = true
+      if (pingInterval) clearInterval(pingInterval)
       pingInterval = setInterval(() => {
-        if (socket?.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'ping' }))
+        if (socket === ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping' }))
         }
       }, 30_000)
     }
 
-    socket.onmessage = (event) => {
+    ws.onmessage = (event) => {
+      if (gen !== connectionGen || socket !== ws) return
       try {
         const msg = JSON.parse(event.data)
         if (msg.type === 'connected') {
@@ -160,14 +177,27 @@ export const useWsStore = defineStore('ws', () => {
       }
     }
 
-    socket.onclose = () => {
+    ws.onclose = () => {
+      if (gen !== connectionGen) return
+      if (socket === ws) socket = null
       cleanup()
       status.value = 'disconnected'
-      reconnectTimeout = setTimeout(() => connect(), 3000)
+      if (intentionalDisconnect) return
+      // Capped exponential backoff (3s -> 6s -> 12s -> 24s -> 30s) + jitter.
+      const baseMs = Math.min(30_000, 3000 * Math.pow(2, reconnectAttempt))
+      reconnectAttempt = Math.min(reconnectAttempt + 1, 4)
+      const jitterMs = Math.floor(Math.random() * 500)
+      reconnectTimeout = setTimeout(() => {
+        reconnectTimeout = null
+        if (!intentionalDisconnect && gen === connectionGen) {
+          connect()
+        }
+      }, baseMs + jitterMs)
     }
 
-    socket.onerror = () => {
-      socket?.close()
+    ws.onerror = () => {
+      if (gen !== connectionGen) return
+      ws.close()
     }
   }
 
@@ -288,9 +318,23 @@ export const useWsStore = defineStore('ws', () => {
   }
 
   function disconnect() {
+    intentionalDisconnect = true
+    connectionGen += 1
+    reconnectAttempt = 0
     cleanup()
-    socket?.close()
+    const old = socket
     socket = null
+    if (old) {
+      old.onopen = null
+      old.onclose = null
+      old.onmessage = null
+      old.onerror = null
+      try {
+        old.close()
+      } catch {
+        /* ignore */
+      }
+    }
     status.value = 'disconnected'
     rcHandlers.clear()
   }

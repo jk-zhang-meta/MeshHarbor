@@ -45,6 +45,14 @@ meshharbor-node-core = { path = "../../crates/agent-core" }
 # Tunnel ACL types + helpers (DestinationRule / HostPattern / dst_matches).
 # Agent-side allowlist is belt-and-suspenders for the server-side gate.
 meshharbor-tunnel-core = { path = "../../crates/tunnel-core" }
+# Unified Smart Mesh VPN engine (WebRTC-free, feature-split between lean router/client
+# `vpn-client` and Entry/Exit multi-protocol `vpn-ingress`).
+meshharbor-vpn-core = { path = "../../crates/vpn-core", default-features = false, optional = true }
+# X25519 public-key derivation for XTLS-REALITY ingress endpoints (already in the
+# lockfile via `meshharbor-vpn-core`, zero extra crates).
+x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
+# Shared `RwLock` type expected by `vpn_core::ingress::IngressNodeRole` entry maps.
+parking_lot = { workspace = true, optional = true }
 # P3e lever D — the `mh` command surface, dispatched by `meshharbord cli`.
 # Daemon hosts install a ~150 KB shim as mh.exe instead of a second full
 # CLI binary (rc.361: 22.1 MiB, ~92 % of it crates this daemon already links).
@@ -742,7 +750,7 @@ uinput-input = []
 # OS-free netstack surface (not overlay-l3/TUN); the harness opens no stack.
 backbone-test-support = ["overlay-netstack", "meshharbor-tunnel-core/path-trial-test-support"]
 # Everything needed for a full remote-control session, software only.
-full = ["media", "enigo-input", "clipboard", "audio", "drm-capture", "uinput-input", "portal-capture", "recording", "external-access"]
+full = ["media", "enigo-input", "clipboard", "audio", "drm-capture", "uinput-input", "portal-capture", "recording", "external-access", "vpn-ingress"]
 # Everything needed including the MF hardware encoder. Production
 # Windows MSI builds with this.
 full-hw = ["full", "mf-encoder", "wgc-capture", "viewer-indicator"]
@@ -836,10 +844,21 @@ overlay-netstack = ["meshharbor-tunnel-core/overlay-netstack", "meshharbor-node-
 # price of the feature and the reason it is opt-in per build.
 ssh-server = ["dep:russh", "dep:russh-sftp", "dep:flate2", "dep:zeroize", "overlay-netstack"]
 
+# Unified Smart Mesh VPN client / local proxy / router gateway (lean: ZERO serde_yaml, ZERO webrtc).
+vpn-client = [
+    "dep:meshharbor-vpn-core",
+    "meshharbor-vpn-core/client-outbounds",
+    "meshharbor-vpn-core/templates",
+    "meshharbor-vpn-core/smart-route",
+    "meshharbor-vpn-core/local-proxy",
+]
+# Multi-protocol Entry/Exit ingress servers (`MHVF1`, `VLESS+XTLS-REALITY`, `Hysteria2`, `Shadowsocks-2022`).
+vpn-ingress = ["vpn-client", "meshharbor-vpn-core/ingress-servers", "dep:x25519-dalek", "dep:parking_lot"]
+
 # Home routers (OpenWrt-class firmware: musl, no systemd, a few MiB of flash).
-# The mesh, SSH and Fleet RPC, with no desktop, media or input code, as ONE
-# static binary for `aarch64-unknown-linux-musl`. `docs/router.md`.
-router = ["overlay-l3", "overlay-netstack", "ssh-server", "dep:openssl"]
+# The mesh, SSH, Smart Mesh VPN gateway, and Fleet RPC, with no desktop, media or input code,
+# as ONE static binary for `aarch64-unknown-linux-musl`. `docs/router.md`.
+router = ["overlay-l3", "overlay-netstack", "ssh-server", "vpn-client", "dep:openssl"]
 
 # FR-52 — cross-org remote access: the device half of gate 4. +7 crates (see
 # the opaque-ke dep comment).

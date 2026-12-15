@@ -38,10 +38,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use super::disco::derp_follow as follow;
-use super::ingress::{dst_ip_of, parse_l4, rules_permit};
+use super::ingress::{CompiledRules, dst_ip_of, parse_l4};
 use super::router::{LocalScope, Router, RpfMode, RpfVerdict};
 use crate::transport::quic::QuicPeer;
 use crate::transport::relay::{RelayConn, RelayUdpSocket};
+#[cfg(test)]
 use meshharbor_remote_control::models::OverlayRule;
 
 mod multipath_runtime;
@@ -52,6 +53,70 @@ pub(crate) use multipath_runtime::MultipathFailure;
 /// headroom and equals the relay's `MAX_DATAGRAM` cap (no fragmentation
 /// at this size).
 pub(crate) const WG_BUF: usize = 2048;
+
+/// Bounded per-thread scratch buffer pool (`<= 16 * 2 KiB = 32 KiB/thread`)
+/// so the WireGuard encap/decap hot path reuses `WG_BUF` allocations without
+/// locking or allocating+zeroing 2 KiB on every packet.
+const WG_SCRATCH_POOL_CAP: usize = 16;
+
+thread_local! {
+    static WG_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PooledWgBuf(Option<Vec<u8>>);
+
+impl PooledWgBuf {
+    #[inline]
+    fn take() -> Self {
+        let mut buf = WG_SCRATCH_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![0u8; WG_BUF]);
+        if buf.len() != WG_BUF {
+            buf.resize(WG_BUF, 0);
+        }
+        Self(Some(buf))
+    }
+
+    #[inline]
+    fn take_inner(mut self) -> Vec<u8> {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl std::ops::Deref for PooledWgBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+}
+
+impl std::ops::DerefMut for PooledWgBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.0.as_deref_mut().unwrap_or(&mut [])
+    }
+}
+
+impl Drop for PooledWgBuf {
+    fn drop(&mut self) {
+        let Some(buf) = self.0.take() else {
+            return;
+        };
+        if buf.capacity() == WG_BUF {
+            let _ = WG_SCRATCH_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < WG_SCRATCH_POOL_CAP {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
 
 /// WireGuard persistent-keepalive interval. Keeps a relayed/NAT mapping
 /// warm so a mostly-idle overlay link stays reachable.
@@ -564,6 +629,9 @@ pub(crate) fn acl_reject_rate_per_sec() -> u32 {
 
 /// F2 — a standby sink logs the first copy after this long without one.
 const STANDBY_SINK_LOG_GAP: Duration = Duration::from_secs(2);
+/// Rate-limit repeated standby-sink INFO lines per peer while keeping first
+/// arrival and `on_derp` state transitions visible at INFO and repeats at DEBUG.
+const STANDBY_SINK_INFO_LOG_GAP: Duration = Duration::from_secs(300);
 
 /// rc.137 — lock-free per-peer traffic counters. `tx` = IP packets we
 /// encapsulated + sent; `rx` = inbound IP packets we decapsulated to the TUN.
@@ -1154,9 +1222,8 @@ impl Ingress {
                 let reply = (rules.is_some() || preview_rules.is_some())
                     && g.scope.is_self_dst(routing_dst)
                     && match rules.as_ref() {
-                        Some(rules) => super::ingress::timed_reply_permitted(
+                        Some(rules) => rules.timed_reply_permitted(
                             packet,
-                            rules,
                             &g.flows,
                             mono_ms_now(),
                             super::ingress::wall_ms_now(),
@@ -1204,7 +1271,7 @@ impl Ingress {
             let dst = dst_ip_of(packet);
             let l4 = parse_l4(packet);
             let preview_denied = match dst {
-                Some(dst) => !rules_permit(&preview, dst, l4.as_ref()),
+                Some(dst) => !preview.permits(dst, l4.as_ref()),
                 None => true,
             };
             if preview_denied {
@@ -1236,7 +1303,7 @@ impl Ingress {
             Some(rules) if in_scope && !reply => {
                 let dst = dst_ip_of(packet);
                 match dst {
-                    Some(dst) => !rules_permit(&rules, dst, parse_l4(packet).as_ref()),
+                    Some(dst) => !rules.permits(dst, parse_l4(packet).as_ref()),
                     // No parseable destination but it passed the scope check —
                     // fail closed, the same stance the rules take on a packet
                     // that hides its port.
@@ -1521,12 +1588,12 @@ struct SendState {
     /// `ingress_rules` (i.e. the tenant is ENFORCING); an absent key means the
     /// ACL compiled nothing for that peer and only [`scope`](Self::scope)
     /// applies. `Arc` so the per-packet path clones a pointer, not the rules.
-    ingress_acls: HashMap<[u8; 32], Arc<Vec<OverlayRule>>>,
+    ingress_acls: HashMap<[u8; 32], Arc<CompiledRules>>,
     /// T9-3 — server-compiled per-source preview rules for `warn` mode, keyed
     /// by the sending peer's WG public key. Evaluated ONLY when `ingress_acls`
     /// has no entry for that peer; never drops packets, only increments
     /// `PeerStats::rx_would_deny` and emits a throttled log line.
-    ingress_acls_preview: HashMap<[u8; 32], Arc<Vec<OverlayRule>>>,
+    ingress_acls_preview: HashMap<[u8; 32], Arc<CompiledRules>>,
     /// #18 — the UDP flows and ICMP echoes this node sent toward peers in
     /// `ingress_acls` or `ingress_acls_preview`, so their replies pass those peers' rules.
     flows: super::ingress::ReplyFlows,
@@ -1805,6 +1872,7 @@ impl WgSender {
         p.stats
             .recovery_hold
             .fetch_max(mono_ms_now().saturating_add(60_000), Ordering::Relaxed);
+        p.stats.on_demand.note_hold_active(mono_ns_now());
         true
     }
 
@@ -1887,26 +1955,57 @@ impl WgSender {
     /// carrier, sent as GSO runs ([`SendPeer::send_batch`]). Per-peer packet
     /// order is preserved. Returns how many were handed to a carrier.
     pub async fn send_ip_batch(&self, packets: &[Vec<u8>]) -> usize {
-        let mut groups: Vec<(SendPeer, Vec<usize>)> = Vec::new();
+        if packets.is_empty() {
+            return 0;
+        }
+        let mut groups: Vec<([u8; 32], SendPeer, Vec<usize>)> = Vec::new();
         {
             let g = self.0.read().unwrap();
+            let mut last: Option<([u8; 32], usize)> = None;
+            let mut index_map: Option<HashMap<[u8; 32], usize>> = None;
             for (i, p) in packets.iter().enumerate() {
                 let Some(pk) = Self::route(&g, p) else {
                     continue;
                 };
+                if let Some((last_pk, last_idx)) = last
+                    && last_pk == pk
+                {
+                    g.note_outbound(&pk, p);
+                    groups[last_idx].2.push(i);
+                    continue;
+                }
                 let Some(sp) = g.peers.get(&pk) else { continue };
                 g.note_outbound(&pk, p);
-                match groups
-                    .iter_mut()
-                    .find(|(s, _)| Arc::ptr_eq(&s.tunn, &sp.tunn))
-                {
-                    Some((_, idxs)) => idxs.push(i),
-                    None => groups.push((sp.clone(), vec![i])),
-                }
+                let existing = if let Some(map) = index_map.as_ref() {
+                    map.get(&pk).copied()
+                } else {
+                    groups.iter().position(|(k, _, _)| *k == pk)
+                };
+                let group_idx = match existing {
+                    Some(idx) => {
+                        groups[idx].2.push(i);
+                        idx
+                    }
+                    None => {
+                        let idx = groups.len();
+                        groups.push((pk, sp.clone(), vec![i]));
+                        if let Some(map) = index_map.as_mut() {
+                            map.insert(pk, idx);
+                        } else if groups.len() == 4 {
+                            let mut map = HashMap::with_capacity(8);
+                            for (gidx, (k, _, _)) in groups.iter().enumerate() {
+                                map.insert(*k, gidx);
+                            }
+                            index_map = Some(map);
+                        }
+                        idx
+                    }
+                };
+                last = Some((pk, group_idx));
             }
         }
         let mut sent = 0;
-        for (sp, idxs) in groups {
+        for (_, sp, idxs) in groups {
             sent += sp.send_batch(packets, &idxs).await;
         }
         sent
@@ -1932,6 +2031,9 @@ impl SendState {
     /// #18 — remember a flow this node starts toward a peer whose ingress the
     /// tenant's ACL governs, so that peer's replies pass its rules.
     fn note_outbound(&self, peer: &[u8; 32], packet: &[u8]) {
+        if self.ingress_acls.is_empty() && self.ingress_acls_preview.is_empty() {
+            return;
+        }
         if self.ingress_acls.contains_key(peer) || self.ingress_acls_preview.contains_key(peer) {
             self.flows.note_outbound(packet, mono_ms_now());
         }
@@ -2080,7 +2182,7 @@ impl SendPeer {
             }
             return false;
         }
-        let mut buf = vec![0u8; WG_BUF];
+        let mut buf = PooledWgBuf::take();
         // rc.211 — encapsulate UNDER the lock, send AFTER releasing it (see
         // the timer tasks): never hold the Tunn lock across a carrier send.
         let step = {
@@ -3968,20 +4070,37 @@ impl WgDevice {
         let timer_carrier = carrier;
         let timer_multipath = multipath;
         tokio::spawn(async move {
-            let mut buf = vec![0u8; WG_BUF];
+            let mut buf = Vec::new();
             let mut tick = tokio::time::interval(Duration::from_millis(TIMER_TICK_MS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                if !stats.has_local_hold() && stats.on_demand.is_dormant() {
+                    // MeshHarbor B6 — while `Dormant`, park completely on
+                    // `on_demand.timer_notified()` (0 timer ticks/s and 0 KiB
+                    // timer scratch buffer) until outbound traffic, inbound
+                    // handshake/data, a hold, or config disables dormancy.
+                    let notified = stats.on_demand.timer_notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !stats.has_local_hold() && stats.on_demand.is_dormant() {
+                        buf = Vec::new();
+                        notified.await;
+                        tick.reset();
+                        continue;
+                    }
+                }
                 tick.tick().await;
+                #[cfg(test)]
+                stats.on_demand.record_timer_wakeup_for_test();
                 let now_ns = mono_ns_now();
                 let local_hold = stats.has_local_hold();
                 if local_hold {
                     stats.on_demand.note_hold_active(now_ns);
                 } else if stats.on_demand.is_dormant() {
-                    // MeshHarbor B6 — while `Dormant`, keep the peer's route,
-                    // carrier, and demux registrations in place, but do not
-                    // drive `Tunn::update_timers` (0 keepalives / 0 rekeys)
-                    // or periodic PQ-PSK rotations.
                     continue;
+                }
+                if buf.len() != WG_BUF {
+                    buf.resize(WG_BUF, 0);
                 }
                 if let Some(pq) = stats.pq.get()
                     && pq.is_primary_stats(&stats)
@@ -4342,6 +4461,7 @@ impl WgDevice {
             .stats
             .recovery_hold
             .fetch_max(mono_ms_now().saturating_add(60_000), Ordering::Relaxed);
+        floor.stats.on_demand.note_hold_active(mono_ns_now());
         self.derp_follow.remove(public); // consume nonce before any new owner
         self.cancel_org_upgrade(public);
         floor.tasks.push(Self::spawn_carrier_timer(
@@ -6347,8 +6467,8 @@ impl WgDevice {
         &mut self,
         peers: &HashMap<bson::oid::ObjectId, meshharbor_remote_control::signaling::NetmapPeer>,
     ) {
-        let mut table: HashMap<[u8; 32], Arc<Vec<OverlayRule>>> = HashMap::new();
-        let mut preview_table: HashMap<[u8; 32], Arc<Vec<OverlayRule>>> = HashMap::new();
+        let mut table: HashMap<[u8; 32], Arc<CompiledRules>> = HashMap::new();
+        let mut preview_table: HashMap<[u8; 32], Arc<CompiledRules>> = HashMap::new();
         let mut disco_authorized: std::collections::HashSet<[u8; 32]> =
             std::collections::HashSet::new();
         for p in peers.values() {
@@ -6359,11 +6479,11 @@ impl WgDevice {
                 disco_authorized.insert(pk);
             }
             if let Some(rules) = p.ingress_rules.as_ref() {
-                table.insert(pk, Arc::new(rules.clone()));
+                table.insert(pk, Arc::new(CompiledRules::compile(rules)));
             } else if acl_warn_preview_enabled()
                 && let Some(preview) = p.ingress_rules_preview.as_ref()
             {
-                preview_table.insert(pk, Arc::new(preview.clone()));
+                preview_table.insert(pk, Arc::new(CompiledRules::compile(preview)));
             }
         }
         let mut g = self.send.0.write().unwrap();
@@ -6474,15 +6594,41 @@ impl WgDevice {
         p.stats.standby.sink.store(true, Ordering::Relaxed);
         let pk = *peer_public;
         let sink = tokio::spawn(async move {
-            // When the last copy arrived: a burst after a silence is logged
-            // once, so a field log shows whether the peer's copies got here.
+            // When the last copy arrived: first arrival and `on_derp` state
+            // changes emit INFO (and at most one summary per 5 minutes);
+            // steady-state bursts after silence emit DEBUG.
             let mut last: Option<Instant> = None;
+            let mut last_info: Option<(Instant, bool)> = None;
+            let mut suppressed_bursts: u64 = 0;
             while let Some(copy) = rx.recv().await {
                 let now = Instant::now();
+                let on_derp = ingress.stats.derp_role.load(Ordering::Relaxed);
                 if last.is_none_or(|t| now.saturating_duration_since(t) >= STANDBY_SINK_LOG_GAP) {
-                    info!(peer_key = %short_key(&pk),
-                        on_derp = ingress.stats.derp_role.load(Ordering::Relaxed),
-                        "overlay: the peer's /derp copies are arriving (standby sink)");
+                    let info_due = match last_info {
+                        None => true,
+                        Some((at, prev_on_derp)) => {
+                            prev_on_derp != on_derp
+                                || now.saturating_duration_since(at) >= STANDBY_SINK_INFO_LOG_GAP
+                        }
+                    };
+                    if info_due {
+                        let suppressed = suppressed_bursts;
+                        suppressed_bursts = 0;
+                        last_info = Some((now, on_derp));
+                        info!(
+                            peer_key = %short_key(&pk),
+                            on_derp,
+                            suppressed,
+                            "overlay: the peer's /derp copies are arriving (standby sink)"
+                        );
+                    } else {
+                        suppressed_bursts = suppressed_bursts.saturating_add(1);
+                        debug!(
+                            peer_key = %short_key(&pk),
+                            on_derp,
+                            "overlay: the peer's /derp copies are arriving (standby sink)"
+                        );
+                    }
                 }
                 last = Some(now);
                 let packet = {
@@ -6500,6 +6646,7 @@ impl WgDevice {
                     && ingress.stats.mp_control.get().is_none()
                     && ingress.stats.standby.reciprocate(mux, pk)
                 {
+                    ingress.stats.on_demand.note_hold_active(mono_ns_now());
                     info!(peer_key = %short_key(&pk),
                         "overlay: the peer's /derp copies are ahead of its direct packets — copying back (reciprocal standby)");
                 }
@@ -7357,9 +7504,10 @@ pub(crate) fn decap_inbound(
     {
         stats.multipath_session_reset();
     }
-    // Decapsulate writes into a separate scratch buffer so the borrow on
-    // the result doesn't alias the inbound `buf`.
-    let mut out = vec![0u8; WG_BUF];
+    // Decapsulate writes into a pooled scratch buffer so the borrow on
+    // the result doesn't alias the inbound `buf` and non-delivered frames
+    // (keepalives, handshakes, drops) perform zero heap allocations.
+    let mut out = PooledWgBuf::take();
     let res = t.decapsulate(None, &buf[..n], &mut out);
     let authenticated_init = matches!(&res, TunnResult::WriteToNetwork(p)
         if p.len() == 92 && p[..4] == [2, 0, 0, 0]);
@@ -7453,8 +7601,8 @@ pub(crate) fn decap_inbound(
     let flush_ready_session_queue = |t: &mut Tunn| {
         if authenticated && t.has_current_session() && t.has_queued_packets() {
             let mut outs: Vec<Vec<u8>> = Vec::new();
+            let mut flush = PooledWgBuf::take();
             loop {
-                let mut flush = vec![0u8; WG_BUF];
                 match t.decapsulate(None, &[], &mut flush) {
                     TunnResult::WriteToNetwork(b2) => outs.push(b2.to_vec()),
                     _ => break,
@@ -7507,8 +7655,8 @@ pub(crate) fn decap_inbound(
             // format a competing `HandshakeInit` (clobbering the responder's
             // `HandshakeCreated` state), and re-queue the packet out of order.
             if t.has_current_session() && t.has_queued_packets() {
+                let mut flush = PooledWgBuf::take();
                 loop {
-                    let mut flush = vec![0u8; WG_BUF];
                     match t.decapsulate(None, &[], &mut flush) {
                         TunnResult::WriteToNetwork(b2) => outs.push(b2.to_vec()),
                         _ => break,
@@ -7551,13 +7699,20 @@ pub(crate) fn decap_inbound(
             if permitted {
                 stats.note_business_rx();
                 stats.on_demand.on_inbound_business_packet(now_ns);
-                let (at, len) = (pkt.as_ptr() as usize, pkt.len());
-                let span = (at - out.as_ptr() as usize, len);
-                delivered = Some(into_packet(out, span));
+                delivered = Some(if pkt.len() <= 256 {
+                    // Small packets (e.g. TCP ACKs): copy exact bytes so the
+                    // 2 KiB pooled scratch buffer returns to the pool immediately
+                    // instead of pinning 2 KiB in TUN queues.
+                    pkt.to_vec()
+                } else {
+                    let (at, len) = (pkt.as_ptr() as usize, pkt.len());
+                    let span = (at - out.as_ptr() as usize, len);
+                    into_packet(out.take_inner(), span)
+                });
             } else if send_reject
                 && let Some(reply_ip) = super::ingress::build_acl_reject_packet(pkt)
             {
-                let mut enc = vec![0u8; WG_BUF];
+                let mut enc = PooledWgBuf::take();
                 if let TunnResult::WriteToNetwork(b) = t.encapsulate(&reply_ip, &mut enc) {
                     let frame = b.to_vec();
                     let c = carrier.clone();
@@ -7574,13 +7729,17 @@ pub(crate) fn decap_inbound(
             if permitted {
                 stats.note_business_rx();
                 stats.on_demand.on_inbound_business_packet(now_ns);
-                let (at, len) = (pkt.as_ptr() as usize, pkt.len());
-                let span = (at - out.as_ptr() as usize, len);
-                delivered = Some(into_packet(out, span));
+                delivered = Some(if pkt.len() <= 256 {
+                    pkt.to_vec()
+                } else {
+                    let (at, len) = (pkt.as_ptr() as usize, pkt.len());
+                    let span = (at - out.as_ptr() as usize, len);
+                    into_packet(out.take_inner(), span)
+                });
             } else if send_reject
                 && let Some(reply_ip) = super::ingress::build_acl_reject_packet(pkt)
             {
-                let mut enc = vec![0u8; WG_BUF];
+                let mut enc = PooledWgBuf::take();
                 if let TunnResult::WriteToNetwork(b) = t.encapsulate(&reply_ip, &mut enc) {
                     let frame = b.to_vec();
                     let c = carrier.clone();
@@ -14124,5 +14283,66 @@ NFT
         let snap_b = dev_b.peer_multipath_snapshot(&pk_a).unwrap();
         assert_eq!(snap_b.reorder_timeout_flushed, 2);
         assert_eq!(snap_b.reorder_current_depth, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dormant_peer_timer_parks_at_zero_hz_and_wakes_on_first_packet() {
+        use crate::overlay::on_demand::{OnDemandConfig, OnDemandPhase};
+        let kp_a = WgKeypair::generate();
+        let kp_b = WgKeypair::generate();
+        let pk_a = kp_a.public.to_bytes();
+        let pk_b = kp_b.public.to_bytes();
+
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let cfg = OnDemandConfig::enabled(Duration::from_secs(60));
+        let (mut dev_a, _rx_a) = WgDevice::new(kp_a.secret.clone());
+        let (mut dev_b, mut rx_b) = WgDevice::new(kp_b.secret.clone());
+        dev_a.set_on_demand_config(cfg);
+        dev_b.set_on_demand_config(cfg);
+
+        dev_a.add_peer(pk_b, IP_B, Carrier::direct(sock_a, addr_b), true);
+        dev_b.add_peer(pk_a, IP_A, Carrier::direct(sock_b, addr_a), false);
+
+        assert_eq!(
+            dev_a.peer_on_demand_snapshot(&pk_b).unwrap().phase,
+            OnDemandPhase::Dormant
+        );
+        // Previously the 250ms timer woke ~2-3 times in 600ms even while Dormant.
+        let wakes_a_before = dev_a.peers.get(&pk_b).unwrap().stats.on_demand.timer_wakeups_for_test();
+        let wakes_b_before = dev_b.peers.get(&pk_a).unwrap().stats.on_demand.timer_wakeups_for_test();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            dev_a.peers.get(&pk_b).unwrap().stats.on_demand.timer_wakeups_for_test(),
+            wakes_a_before,
+            "dormant peer A timer must not wake while idle"
+        );
+        assert_eq!(
+            dev_b.peers.get(&pk_a).unwrap().stats.on_demand.timer_wakeups_for_test(),
+            wakes_b_before,
+            "dormant peer B timer must not wake while idle"
+        );
+
+        // Sending a business IP packet must immediately wake both peers and deliver it.
+        let pkt = synthetic_ipv4(IP_A, IP_B, b"wake-dormant-timer");
+        assert!(dev_a.send_ip_batch(std::slice::from_ref(&pkt)).await >= 1);
+        let got = tokio::time::timeout(Duration::from_secs(5), rx_b.recv())
+            .await
+            .expect("woken peer must deliver first business packet")
+            .unwrap();
+        assert_eq!(got, pkt);
+        assert_eq!(
+            dev_a.peer_on_demand_snapshot(&pk_b).unwrap().phase,
+            OnDemandPhase::Active
+        );
+        // Timer must resume once Active.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            dev_a.peers.get(&pk_b).unwrap().stats.on_demand.timer_wakeups_for_test() > wakes_a_before,
+            "timer task must resume once peer wakes to Active"
+        );
     }
 }

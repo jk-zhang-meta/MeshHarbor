@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 fn gui_err(code: &str, op: &str, retryable: bool, detail: Option<&str>) -> String {
@@ -76,16 +76,42 @@ pub struct StatusReport {
 /// agent CLI TWICE, so a synchronous `cmd_status` froze the whole webview for a
 /// couple of seconds every 10 s (field-observed on rc.156). Off-loading it to
 /// the blocking pool keeps the tray responsive.
+/// Read current agent config + service state for the status view. Never errors
+/// — missing config = `enrolled: false`.
+///
+/// Queries the live daemon over the pooled LocalAPI FIRST so idle/visible
+/// refreshes derive `(service_kind, service_running)` from live daemon metadata
+/// without spawning `meshharbord` / `systemctl` / `launchctl` subprocesses.
+/// Only falls back to cached subprocess probing (>= 45 s TTL) when the daemon
+/// is unreachable.
 #[tauri::command]
 pub async fn cmd_status() -> StatusReport {
-    let mut report = tokio::task::spawn_blocking(status_report)
-        .await
-        .unwrap_or_else(|_| status_report());
-    // #1701 — ask the live daemon before believing a missing or stale config file.
-    if let Ok(mut client) = localapi::connect().await
-        && let Ok(status) = client.status().await
-    {
-        let invites_info = client.invitations_list().await.ok();
+    let live = crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            let invites = crate::localapi_pool::opt_non_transport(c.invitations_list().await)?;
+            Ok((status, invites))
+        })
+    })
+    .await
+    .ok();
+
+    let known_service = if let Some((ref status, _)) = live {
+        record_live_service_state(status);
+        service_kind_from_node_status(status).map(|kind| (kind.to_string(), true))
+    } else {
+        invalidate_live_service_on_disconnect();
+        None
+    };
+
+    let known_for_fallback = known_service.clone();
+    let mut report = tokio::task::spawn_blocking(move || {
+        status_report_with_known_service(known_service)
+    })
+    .await
+    .unwrap_or_else(|_| status_report_with_known_service(known_for_fallback));
+
+    if let Some((status, invites_info)) = live {
         reconcile_status_with_daemon(&mut report, &status, invites_info.as_ref());
     }
     report
@@ -267,6 +293,15 @@ const APP_MODE_SIGNED_IN: u8 = 3;
 const APP_MODE_REAUTH_REQUIRED: u8 = 4;
 
 static CACHED_APP_MODE: AtomicU8 = AtomicU8::new(APP_MODE_UNKNOWN);
+static CONSENT_WATCH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn wake_consent_watch() {
+    CONSENT_WATCH_WAKE.notify_one();
+}
+
+pub(crate) fn consent_watch_wake() -> &'static tokio::sync::Notify {
+    &CONSENT_WATCH_WAKE
+}
 
 fn encode_app_mode_str(mode: &str) -> u8 {
     match mode {
@@ -279,7 +314,11 @@ fn encode_app_mode_str(mode: &str) -> u8 {
 }
 
 fn set_cached_app_mode_str(mode: &str) {
-    CACHED_APP_MODE.store(encode_app_mode_str(mode), Ordering::Release);
+    let next = encode_app_mode_str(mode);
+    let prev = CACHED_APP_MODE.swap(next, Ordering::AcqRel);
+    if prev != next {
+        CONSENT_WATCH_WAKE.notify_one();
+    }
 }
 
 pub(crate) fn consent_poll_needs_mode_probe() -> bool {
@@ -313,7 +352,10 @@ pub(crate) fn update_app_mode_from_node_status(node: Option<&NodeStatus>) {
     } else {
         APP_MODE_IDLE
     };
-    CACHED_APP_MODE.store(code, Ordering::Release);
+    let prev = CACHED_APP_MODE.swap(code, Ordering::AcqRel);
+    if prev != code {
+        CONSENT_WATCH_WAKE.notify_one();
+    }
 }
 
 /// Convenience wrapper when only [`NodeStatus`] is available (e.g. tray status
@@ -617,7 +659,11 @@ fn status_fields_from_config(
 /// The blocking status-probe body — run on the blocking pool by [`cmd_status`],
 /// and directly by the (already-async, user-triggered) enroll commands.
 fn status_report() -> StatusReport {
-    let (service_kind, service_running) = probe_service_state();
+    status_report_with_known_service(None)
+}
+
+fn status_report_with_known_service(known_service: Option<(String, bool)>) -> StatusReport {
+    let (service_kind, service_running) = known_service.unwrap_or_else(probe_service_state);
     let is_scm = service_kind == "scmService";
     let (cfg_path, raw_cfg) = load_optional_config(is_scm);
     let (enrolled, personal_enrolled, has_invitations, agent_id, tenant_id, server_url) =
@@ -716,8 +762,15 @@ fn apply_daemon_identity(report: &mut StatusReport, id: DaemonIdentity) {
 /// The daemon's `status`, best-effort: a daemon that is down simply leaves
 /// the file's answer standing.
 async fn daemon_node_status() -> Option<NodeStatus> {
-    let mut client = localapi::connect().await.ok()?;
-    client.status().await.ok()
+    let status = crate::localapi_pool::with_client(|c| Box::pin(c.status()))
+        .await
+        .ok();
+    if let Some(ref st) = status {
+        record_live_service_state(st);
+    } else {
+        invalidate_live_service_on_disconnect();
+    }
+    status
 }
 
 /// The daemon log directory to show / open. `logging::log_dir()` only works IN
@@ -887,46 +940,44 @@ impl DeviceView {
 #[tauri::command]
 pub async fn cmd_device_view() -> DeviceView {
     const SURFACE: &str = "device_view";
-    let mut client = match localapi::connect().await {
-        Ok(c) => c,
+    let res = crate::localapi_pool::with_client(|client| {
+        Box::pin(async move {
+            let status = client.status().await?;
+            // Peers are best-effort: a status-ok / peers-fail shouldn't blank the view.
+            // Centrally drop peers during sign-out, standby, invited-only, or temporary orgs.
+            let peers = if is_sign_out_in_progress() || !is_personal_access_allowed(&status) {
+                Vec::new()
+            } else {
+                match crate::localapi_pool::opt_non_transport(client.peers().await)? {
+                    Some(p) => filter_personal_peers(&status, p),
+                    None => Vec::new(),
+                }
+            };
+            Ok((status, peers))
+        })
+    })
+    .await;
+    match res {
+        Ok((status, peers)) => {
+            record_live_service_state(&status);
+            refresh_ok(SURFACE);
+            DeviceView {
+                available: true,
+                reason: None,
+                status: Some(status),
+                peers,
+            }
+        }
         Err(e) => {
+            invalidate_live_service_on_disconnect();
             let reason = if e.kind() == std::io::ErrorKind::NotFound {
                 "daemon_unreachable"
             } else {
                 "connect_error"
             };
-            refresh_failed(SURFACE, describe_io("connect", &e));
-            return DeviceView::unavailable(reason);
+            refresh_failed(SURFACE, describe_io("device_view", &e));
+            DeviceView::unavailable(reason)
         }
-    };
-    let status = match client.status().await {
-        Ok(s) => s,
-        // Reached the endpoint but the exchange failed (daemon shutting down,
-        // protocol error) — treat as unreachable for the UI.
-        Err(e) => {
-            refresh_failed(SURFACE, describe_io("status", &e));
-            return DeviceView::unavailable("daemon_unreachable");
-        }
-    };
-    // Peers are best-effort: a status-ok / peers-fail shouldn't blank the view.
-    // Centrally drop peers during sign-out, standby, invited-only, or temporary orgs.
-    let peers = if is_sign_out_in_progress() || !is_personal_access_allowed(&status) {
-        Vec::new()
-    } else {
-        match client.peers().await {
-            Ok(p) => filter_personal_peers(&status, p),
-            Err(e) => {
-                tracing::warn!(error = %describe_io("peers", &e), "device view: peers unavailable");
-                Vec::new()
-            }
-        }
-    };
-    refresh_ok(SURFACE);
-    DeviceView {
-        available: true,
-        reason: None,
-        status: Some(status),
-        peers,
     }
 }
 
@@ -1131,7 +1182,11 @@ fn bump_auth_revision() -> u64 {
 }
 
 fn bump_auth_epoch() -> u64 {
-    AUTH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+    let next = AUTH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    invalidate_service_probe_cache();
+    invalidate_consent_snapshot_cache();
+    CONSENT_WATCH_WAKE.notify_one();
+    next
 }
 
 fn next_auth_op_seq() -> u64 {
@@ -1484,7 +1539,7 @@ fn load_profiles_from_local_manifest_blocking() -> (Option<String>, u64, Vec<Sav
     }
 }
 
-async fn load_profiles_state_from_client(
+pub(crate) async fn load_profiles_state_from_client(
     client: &mut localapi::Client,
 ) -> Result<(Option<String>, u64, Vec<SavedProfileSummary>), std::io::Error> {
     let view = client.profile_list().await?;
@@ -1980,19 +2035,41 @@ pub(crate) async fn build_account_state_snapshot() -> AccountStateSnapshot {
         current_auth_epoch,
         current_auth_revision,
         || async {
-            let mut status = tokio::task::spawn_blocking(status_report)
-                .await
-                .unwrap_or_else(|_| status_report());
+            let live_bundle = crate::localapi_pool::with_client(|client| {
+                Box::pin(async move {
+                    let live = client.status().await?;
+                    let daemon_invites =
+                        crate::localapi_pool::opt_non_transport(client.invitations_list().await)?;
+                    let daemon_profiles = crate::localapi_pool::opt_non_transport(
+                        load_profiles_state_from_client(client).await,
+                    )?;
+                    Ok((live, daemon_invites, daemon_profiles))
+                })
+            })
+            .await
+            .ok();
+
+            let known_service = if let Some((ref live, _, _)) = live_bundle {
+                record_live_service_state(live);
+                service_kind_from_node_status(live).map(|kind| (kind.to_string(), true))
+            } else {
+                invalidate_live_service_on_disconnect();
+                None
+            };
+            let known_fallback = known_service.clone();
+            let mut status = tokio::task::spawn_blocking(move || {
+                status_report_with_known_service(known_service)
+            })
+            .await
+            .unwrap_or_else(|_| status_report_with_known_service(known_fallback));
             let mut daemon_connected: Option<bool> = None;
             let mut daemon_invites: Option<localapi::InvitationsInfo> = None;
             let mut daemon_profiles: Option<(Option<String>, u64, Vec<SavedProfileSummary>)> = None;
-            if let Ok(mut client) = localapi::connect().await
-                && let Ok(live) = client.status().await
-            {
+            if let Some((live, invites, profiles)) = live_bundle {
                 daemon_connected = Some(live.connected);
-                daemon_invites = client.invitations_list().await.ok();
+                daemon_invites = invites;
                 reconcile_status_with_daemon(&mut status, &live, daemon_invites.as_ref());
-                daemon_profiles = load_profiles_state_from_client(&mut client).await.ok();
+                daemon_profiles = profiles;
             }
             let (active_profile_id, profile_generation, saved_profiles) = match daemon_profiles {
                 Some(res) => res,
@@ -7368,6 +7445,10 @@ struct EnrollmentSources {
 /// must be re-enrolled" emergency `config::load` reports.
 async fn enrollment_sources() -> EnrollmentSources {
     let live_status = daemon_node_status().await;
+    let live_is_scm = live_status
+        .as_ref()
+        .and_then(service_kind_from_node_status)
+        .map(|k| k == "scmService");
     if let Some(ref live) = live_status {
         if is_daemon_standby(live) {
             return EnrollmentSources {
@@ -7384,8 +7465,8 @@ async fn enrollment_sources() -> EnrollmentSources {
             };
         }
     }
-    let (cfg, file_exists) = tokio::task::spawn_blocking(|| {
-        let is_scm = probe_service_state().0 == "scmService";
+    let (cfg, file_exists) = tokio::task::spawn_blocking(move || {
+        let is_scm = live_is_scm.unwrap_or_else(|| probe_service_state().0 == "scmService");
         match active_config_path(is_scm) {
             Ok(path) => match config::read_if_present(&path) {
                 Some(cfg) if cfg.is_standby() => (None, false),
@@ -7409,12 +7490,36 @@ async fn enrollment_sources() -> EnrollmentSources {
     }
 }
 
+/// Cached, single-flight coalesced variant of [`server_origin`] for high-rate
+/// consumers such as [`crate::pmtiles_proxy::cmd_pmtiles_range`]. Keyed by
+/// [`current_auth_epoch`] and invalidated on auth/service changes or standby.
+pub async fn cached_server_origin() -> Result<String, String> {
+    const TTL: Duration = Duration::from_secs(60);
+    let epoch = current_auth_epoch();
+    if let Some(cached) = read_cached_server_origin(epoch, TTL) {
+        return Ok(cached);
+    }
+    let _single_flight = SERVER_ORIGIN_FETCH_LOCK.lock().await;
+    let epoch = current_auth_epoch();
+    if let Some(cached) = read_cached_server_origin(epoch, TTL) {
+        return Ok(cached);
+    }
+    let origin = server_origin().await?;
+    store_cached_server_origin(origin.clone(), epoch);
+    Ok(origin)
+}
+
 /// The server origin of this device's primary enrollment (normalised,
 /// validated): the target of "Open MeshHarbor", and the account server Sign
 /// out speaks to.
 pub async fn server_origin() -> Result<String, String> {
+    let epoch = current_auth_epoch();
     let src = enrollment_sources().await;
-    primary_server_from(src.cfg.as_ref(), &src.orgs)
+    let res = primary_server_from(src.cfg.as_ref(), &src.orgs);
+    if let Ok(ref origin) = res {
+        store_cached_server_origin(origin.clone(), epoch);
+    }
+    res
 }
 
 /// [`server_origin`]'s decision. A config that loaded is the answer, right
@@ -8309,12 +8414,15 @@ fn run_service_cli(args: &[&str]) -> Result<(), String> {
 /// figures out which one based on its own install flavour.
 #[tauri::command]
 pub fn cmd_service_install(as_service: bool) -> Result<(), String> {
+    invalidate_service_probe_cache();
     let args: &[&str] = if as_service {
         &["service", "install", "--as-service"]
     } else {
         &["service", "install"]
     };
-    run_service_cli(args).map_err(|e| gui_text_err("service_install", &e))
+    let res = run_service_cli(args).map_err(|e| gui_text_err("service_install", &e));
+    invalidate_service_probe_cache();
+    res
 }
 
 /// Start the authoritative background service (respecting system-service
@@ -8322,8 +8430,9 @@ pub fn cmd_service_install(as_service: bool) -> Result<(), String> {
 /// and surface any failure via the closed GUI error mapper.
 #[tauri::command]
 pub async fn cmd_service_start() -> Result<StatusReport, String> {
+    invalidate_service_probe_cache();
     tokio::task::spawn_blocking(|| {
-        let is_system = probe_service_state().0 == "scmService";
+        let is_system = probe_service_state_fresh().0 == "scmService";
         if is_system {
             run_service_cli(&["service", "start", "--as-service"])?;
             return Ok::<(), String>(());
@@ -8340,6 +8449,7 @@ pub async fn cmd_service_start() -> Result<StatusReport, String> {
     .await
     .map_err(|e| gui_text_err("service_start", &e.to_string()))?
     .map_err(|e| gui_text_err("service_start", &e))?;
+    invalidate_service_probe_cache();
     Ok(cmd_status().await)
 }
 
@@ -8509,12 +8619,15 @@ async fn cmd_retire_stale_primary_inner() -> Result<StatusReport, String> {
 /// Symmetric uninstall.
 #[tauri::command]
 pub fn cmd_service_uninstall(as_service: bool) -> Result<(), String> {
+    invalidate_service_probe_cache();
     let args: &[&str] = if as_service {
         &["service", "uninstall", "--as-service"]
     } else {
         &["service", "uninstall"]
     };
-    run_service_cli(args).map_err(|e| gui_text_err("service_uninstall", &e))
+    let res = run_service_cli(args).map_err(|e| gui_text_err("service_uninstall", &e));
+    invalidate_service_probe_cache();
+    res
 }
 
 /// Report the service's current state (Running / Stopped /
@@ -8565,6 +8678,7 @@ pub struct RestartReport {
 /// not be asked at all.
 #[tauri::command]
 pub async fn cmd_restart_daemon(reason: String) -> Result<RestartReport, String> {
+    invalidate_service_probe_cache();
     let mut client = localapi::connect()
         .await
         .map_err(|e| gui_io_err("restart_daemon", &e))?;
@@ -8921,6 +9035,7 @@ pub async fn cmd_consent_deny(session: String) -> Result<String, String> {
 
 /// Send an Approve/Deny decision to the daemon over the LocalAPI.
 async fn consent_decide(session: &str, allow: bool) -> Result<String, String> {
+    invalidate_consent_snapshot_cache();
     let mut client = localapi::connect()
         .await
         .map_err(|e| gui_io_err("consent_decide", &e))?;
@@ -8928,6 +9043,8 @@ async fn consent_decide(session: &str, allow: bool) -> Result<String, String> {
         .consent_decide(session, allow)
         .await
         .map_err(|e| gui_io_err("consent_decide", &e))?;
+    invalidate_consent_snapshot_cache();
+    CONSENT_WATCH_WAKE.notify_one();
     if ok {
         Ok(if allow {
             "approved".into()
@@ -8944,6 +9061,54 @@ async fn consent_decide(session: &str, allow: bool) -> Result<String, String> {
     }
 }
 
+/// Snapshot cached by `main.rs::consent_watch_loop` so visible SPA/panel
+/// surfaces (`consent.js`, `panel-consent.js`, `panel-viewing.js`, `overview.js`)
+/// do not duplicate LocalAPI round-trips every 750–1500 ms.
+#[derive(Debug, Clone)]
+struct ConsentSnapshot {
+    pending: Vec<ConsentRequest>,
+    live: Vec<meshharbor_localapi::RcSessionInfo>,
+    auth_epoch: u64,
+    captured_at: Instant,
+}
+
+static CONSENT_SNAPSHOT_CACHE: LazyLock<Mutex<Option<ConsentSnapshot>>> =
+    LazyLock::new(|| Mutex::new(None));
+const CONSENT_SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+
+pub(crate) fn store_consent_snapshot(
+    pending: Vec<ConsentRequest>,
+    live: Vec<meshharbor_localapi::RcSessionInfo>,
+) {
+    *CONSENT_SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(ConsentSnapshot {
+        pending,
+        live,
+        auth_epoch: current_auth_epoch(),
+        captured_at: Instant::now(),
+    });
+}
+
+pub(crate) fn invalidate_consent_snapshot_cache() {
+    *CONSENT_SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn fresh_consent_snapshot() -> Option<ConsentSnapshot> {
+    let guard = CONSENT_SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let snap = guard.as_ref()?;
+    if snap.auth_epoch == current_auth_epoch() && snap.captured_at.elapsed() <= CONSENT_SNAPSHOT_TTL
+    {
+        Some(snap.clone())
+    } else {
+        None
+    }
+}
+
 /// List consent requests currently awaiting a decision — asked of the daemon
 /// over the LocalAPI (it reads its own, profile-correct sentinel dir). The SPA
 /// polls this to render the Approve/Deny modal. NEVER errors — the modal must
@@ -8952,10 +9117,12 @@ async fn consent_decide(session: &str, allow: bool) -> Result<String, String> {
 /// timeout_secs}` shape the SPA already consumes.
 #[tauri::command]
 pub async fn cmd_get_pending_consents() -> Vec<ConsentRequest> {
-    match localapi::connect().await {
-        Ok(mut c) => c.consent_pending().await.unwrap_or_default(),
-        Err(_) => Vec::new(),
+    if let Some(snap) = fresh_consent_snapshot() {
+        return snap.pending;
     }
+    crate::localapi_pool::with_client(|c| Box::pin(c.consent_pending()))
+        .await
+        .unwrap_or_default()
 }
 
 /// FR-27 — remote-control sessions currently LIVE on this device, for the
@@ -8966,10 +9133,12 @@ pub async fn cmd_get_pending_consents() -> Vec<ConsentRequest> {
 /// already surfaces daemon-down properly.
 #[tauri::command]
 pub async fn cmd_rc_sessions() -> Vec<meshharbor_localapi::RcSessionInfo> {
-    match localapi::connect().await {
-        Ok(mut c) => c.rc_sessions().await.unwrap_or_default(),
-        Err(_) => Vec::new(),
+    if let Some(snap) = fresh_consent_snapshot() {
+        return snap.live;
     }
+    crate::localapi_pool::with_client(|c| Box::pin(c.rc_sessions()))
+        .await
+        .unwrap_or_default()
 }
 
 /// FR-27 — the banner's Disconnect. Ends a live session from the DEVICE side;
@@ -8977,6 +9146,7 @@ pub async fn cmd_rc_sessions() -> Vec<meshharbor_localapi::RcSessionInfo> {
 /// overlay's own button does.
 #[tauri::command]
 pub async fn cmd_rc_disconnect(session: String) -> Result<(), String> {
+    invalidate_consent_snapshot_cache();
     let mut client = localapi::connect()
         .await
         .map_err(|e| gui_io_err("rc_disconnect", &e))?;
@@ -8984,6 +9154,8 @@ pub async fn cmd_rc_disconnect(session: String) -> Result<(), String> {
         .rc_disconnect(&session)
         .await
         .map_err(|e| gui_io_err("rc_disconnect", &e))?;
+    invalidate_consent_snapshot_cache();
+    CONSENT_WATCH_WAKE.notify_one();
     if ok {
         Ok(())
     } else {
@@ -9351,13 +9523,17 @@ pub async fn cmd_record_start(
 /// Stop the recording. Resolves once the file is final.
 #[tauri::command]
 pub async fn cmd_record_stop() -> Result<localapi::RecordingState, String> {
+    invalidate_consent_snapshot_cache();
     let mut client = localapi::connect()
         .await
         .map_err(|e| gui_io_err("record_stop", &e))?;
-    client
+    let res = client
         .record_stop()
         .await
-        .map_err(|e| gui_io_err("record_stop", &e))
+        .map_err(|e| gui_io_err("record_stop", &e));
+    invalidate_consent_snapshot_cache();
+    CONSENT_WATCH_WAKE.notify_one();
+    res
 }
 
 /// Delete a recording (and its sidecar) by file name.
@@ -9583,6 +9759,7 @@ async fn ensure_personal_directory_access(
 /// variant" arrives as `unsupported_daemon`, a server without the route as
 /// `unsupported_server`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_devices(
     org: Option<String>,
     page: Option<u64>,
@@ -9590,6 +9767,11 @@ pub async fn cmd_devices(
     q: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
+    presence: Option<String>,
+    access: Option<String>,
+    os: Option<String>,
+    role: Option<String>,
+    tag: Option<String>,
 ) -> Result<localapi::DevicesPage, String> {
     const SURFACE: &str = "devices";
     if is_sign_out_in_progress() {
@@ -9605,6 +9787,11 @@ pub async fn cmd_devices(
         q,
         sort,
         dir,
+        presence,
+        access,
+        os,
+        role,
+        tag,
     };
     match client.devices(org.as_deref().unwrap_or(""), &query).await {
         Ok(p) => {
@@ -9734,6 +9921,423 @@ pub async fn cmd_open_gpu_web(app: tauri::AppHandle) -> Result<(), String> {
     app.shell()
         .open(&url, None)
         .map_err(|e| gui_text_err("open_gpu_web", &e.to_string()))
+}
+
+// ─── Smart Mesh VPN & Proxy (LocalAPI + Server Control Plane) ──────
+
+struct CachedVpnAccessToken {
+    auth_epoch: u64,
+    server: String,
+    access_token: String,
+    expires_at: Instant,
+}
+
+static VPN_USER_TOKEN_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedVpnAccessToken>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+fn validate_vpn_oid<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 24 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(trimmed)
+    } else {
+        Err(format!("Invalid {label}"))
+    }
+}
+
+fn vpn_http_client() -> Result<reqwest::Client, String> {
+    meshharbor_node_core::http_client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn vpn_endpoint_url(server: &str, route: &str) -> Result<reqwest::Url, String> {
+    let mut url =
+        meshharbor_node_core::user_session::trusted_base(server).map_err(|e| e.to_string())?;
+    let base_path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&format!("{base_path}{route}"));
+    Ok(url)
+}
+
+async fn vpn_user_access_token(server: &str, force_refresh: bool) -> Result<String, String> {
+    let epoch = current_auth_epoch();
+    let norm_server = server.trim().trim_end_matches('/').to_string();
+    let mut cache = VPN_USER_TOKEN_CACHE.lock().await;
+    if !force_refresh
+        && let Some(entry) = cache.as_ref()
+        && entry.auth_epoch == epoch
+        && entry.server == norm_server
+        && Instant::now() + Duration::from_secs(30) < entry.expires_at
+    {
+        return Ok(entry.access_token.clone());
+    }
+
+    let profile_id = active_profile_facts().await.map(|f| f.profile_id);
+    let saved = match profile_id.as_deref() {
+        Some(pid) => crate::user_account::load_profile_vault_session(&norm_server, pid).await?,
+        None => {
+            let srv = norm_server.clone();
+            tokio::task::spawn_blocking(move || {
+                meshharbor_node_core::user_session::vault::load(&srv)
+            })
+            .await
+            .map_err(|_| "OS credential read task failed".to_string())?
+            .map_err(|e| e.to_string())?
+        }
+    };
+    let Some(saved) = saved else {
+        *cache = None;
+        return Err(
+            "Sign in to your account to manage Smart Mesh VPN settings.".to_string(),
+        );
+    };
+
+    let refreshed =
+        meshharbor_node_core::user_session::refresh(&norm_server, &saved.refresh_token)
+            .await
+            .map_err(|e| e.to_string())?;
+    if refreshed.user.id != saved.user.id {
+        *cache = None;
+        return Err(
+            "Refreshed account identity did not match stored session; sign in again.".to_string(),
+        );
+    }
+
+    let stored = meshharbor_node_core::user_session::vault::SavedSession {
+        server: norm_server.clone(),
+        refresh_token: refreshed.refresh_token.clone(),
+        user: refreshed.user.clone(),
+    };
+    let pid_save = profile_id.clone();
+    let srv_save = norm_server.clone();
+    let _ = tokio::task::spawn_blocking(move || match pid_save.as_deref() {
+        Some(pid) => meshharbor_node_core::user_session::vault::save_for_profile(
+            &srv_save, pid, &stored,
+        ),
+        None => meshharbor_node_core::user_session::vault::save(&stored),
+    })
+    .await;
+
+    let ttl_secs = refreshed.expires_in.clamp(60, 3600);
+    let token = refreshed.access_token;
+    *cache = Some(CachedVpnAccessToken {
+        auth_epoch: epoch,
+        server: norm_server,
+        access_token: token.clone(),
+        expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+    });
+    Ok(token)
+}
+
+async fn vpn_primary_context(surface: &'static str) -> Result<(String, String), String> {
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(surface));
+    }
+    let status = crate::localapi_pool::with_client(|c| {
+        Box::pin(async move { c.status().await })
+    })
+    .await
+    .map_err(|e| gui_io_err(surface, &e))?;
+    if !is_personal_access_allowed(&status) {
+        return Err(unauthorized_directory_failure(surface));
+    }
+    let tid = status
+        .tenant_id
+        .as_deref()
+        .and_then(|s| validate_vpn_oid(s, "tenant_id").ok())
+        .ok_or_else(|| gui_text_err(surface, "No active organization found on this device"))?
+        .to_string();
+    let server = server_origin()
+        .await
+        .map_err(|e| gui_text_err(surface, &e))?;
+    Ok((server, tid))
+}
+
+async fn vpn_api_request(
+    surface: &'static str,
+    method: reqwest::Method,
+    path_suffix: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let (server, tid) = vpn_primary_context(surface).await?;
+    let url = vpn_endpoint_url(&server, &format!("/api/tenant/{tid}/vpn{path_suffix}"))
+        .map_err(|e| gui_text_err(surface, &e))?;
+    let client = vpn_http_client().map_err(|e| gui_text_err(surface, &e))?;
+
+    for attempt in 0..2 {
+        let token = vpn_user_access_token(&server, attempt > 0)
+            .await
+            .map_err(|e| gui_text_err(surface, &e))?;
+        let mut req = client.request(method.clone(), url.clone()).bearer_auth(&token);
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| gui_text_err(surface, &e.to_string()))?;
+        let status = resp.status();
+        if status.as_u16() == 401 && attempt == 0 {
+            continue;
+        }
+        if !status.is_success() {
+            let err_val = resp.json::<serde_json::Value>().await.ok();
+            let msg = err_val
+                .as_ref()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("VPN API request failed (HTTP {})", status.as_u16()));
+            return Err(msg);
+        }
+        let val = resp
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| gui_text_err(surface, &e.to_string()))?;
+        return Ok(val);
+    }
+    Err(gui_text_err(surface, "Authentication failed"))
+}
+
+/// Smart Mesh VPN — read live local daemon VPN status via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_status() -> Result<localapi::LocalVpnStatus, String> {
+    const SURFACE: &str = "vpn_status";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let res = crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let vpn = c.vpn_status().await?;
+            Ok(Ok(vpn))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?;
+    res
+}
+
+/// Smart Mesh VPN — apply local proxy/TUN/route settings via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_apply(
+    req: localapi::LocalVpnApplyReq,
+) -> Result<localapi::LocalVpnStatus, String> {
+    const SURFACE: &str = "vpn_apply";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let res = crate::localapi_pool::with_client(|c| {
+        let req = req.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let vpn = c.vpn_apply(req).await?;
+            Ok(Ok(vpn))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?;
+    res
+}
+
+/// Smart Mesh VPN — manually select a policy group member on the local daemon.
+#[tauri::command]
+pub async fn cmd_vpn_select_group(
+    group: String,
+    member: String,
+) -> Result<localapi::LocalVpnStatus, String> {
+    const SURFACE: &str = "vpn_select_group";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let res = crate::localapi_pool::with_client(|c| {
+        let group = group.clone();
+        let member = member.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let vpn = c.vpn_select_group(group, member).await?;
+            Ok(Ok(vpn))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?;
+    res
+}
+
+/// Smart Mesh VPN — probe member latencies in a policy group on the local daemon.
+#[tauri::command]
+pub async fn cmd_vpn_probe(group: String) -> Result<Vec<localapi::LocalVpnProbeItem>, String> {
+    const SURFACE: &str = "vpn_probe";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let res = crate::localapi_pool::with_client(|c| {
+        let group = group.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let items = c.vpn_probe(group).await?;
+            Ok(Ok(items))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?;
+    res
+}
+
+/// Smart Mesh VPN — fetch strictly RBAC-filtered topology & manageable gateways.
+#[tauri::command]
+pub async fn cmd_vpn_topology() -> Result<serde_json::Value, String> {
+    vpn_api_request("vpn_topology", reqwest::Method::GET, "/topology", None).await
+}
+
+/// Smart Mesh VPN — save user routing profile (`PUT /vpn/profile`).
+#[tauri::command]
+pub async fn cmd_vpn_profile_save(
+    profile: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    vpn_api_request("vpn_profile_save", reqwest::Method::PUT, "/profile", Some(&profile)).await
+}
+
+/// Smart Mesh VPN — read remote router gateway status & desired/applied state.
+#[tauri::command]
+pub async fn cmd_vpn_gateway_get(agent_id: String) -> Result<serde_json::Value, String> {
+    let aid = validate_vpn_oid(&agent_id, "agent_id")?;
+    vpn_api_request(
+        "vpn_gateway_get",
+        reqwest::Method::GET,
+        &format!("/gateway/{aid}"),
+        None,
+    )
+    .await
+}
+
+/// Smart Mesh VPN — save & push desired configuration to a remote router gateway.
+#[tauri::command]
+pub async fn cmd_vpn_gateway_put(
+    agent_id: String,
+    config: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let aid = validate_vpn_oid(&agent_id, "agent_id")?;
+    vpn_api_request(
+        "vpn_gateway_put",
+        reqwest::Method::PUT,
+        &format!("/gateway/{aid}/config"),
+        Some(&config),
+    )
+    .await
+}
+
+/// Smart Mesh VPN — trigger live latency probe RPC on a remote router gateway.
+#[tauri::command]
+pub async fn cmd_vpn_gateway_probe(
+    agent_id: String,
+    req: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let aid = validate_vpn_oid(&agent_id, "agent_id")?;
+    let payload = req.unwrap_or_else(|| serde_json::json!({}));
+    vpn_api_request(
+        "vpn_gateway_probe",
+        reqwest::Method::POST,
+        &format!("/gateway/{aid}/probe"),
+        Some(&payload),
+    )
+    .await
+}
+
+/// Smart Mesh VPN (Admin) — list all permanent overlay nodes with VPN roles & protocols.
+#[tauri::command]
+pub async fn cmd_vpn_admin_nodes() -> Result<serde_json::Value, String> {
+    vpn_api_request("vpn_admin_nodes", reqwest::Method::GET, "/admin/nodes", None).await
+}
+
+/// Smart Mesh VPN (Admin) — update a node's VPN role, region, host, and protocols.
+#[tauri::command]
+pub async fn cmd_vpn_admin_node_update(
+    node_id: String,
+    update: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let nid = validate_vpn_oid(&node_id, "node_id")?;
+    vpn_api_request(
+        "vpn_admin_node_update",
+        reqwest::Method::PUT,
+        &format!("/admin/nodes/{nid}"),
+        Some(&update),
+    )
+    .await
+}
+
+/// Smart Mesh VPN (Admin) — list dual-dimension per-account VPN grants.
+#[tauri::command]
+pub async fn cmd_vpn_admin_grants() -> Result<serde_json::Value, String> {
+    vpn_api_request("vpn_admin_grants", reqwest::Method::GET, "/admin/grants", None).await
+}
+
+/// Smart Mesh VPN (Admin) — update an account's allowed exits, entries, and direct-exit flag.
+#[tauri::command]
+pub async fn cmd_vpn_admin_grant_update(
+    user_id: String,
+    update: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let uid = validate_vpn_oid(&user_id, "user_id")?;
+    vpn_api_request(
+        "vpn_admin_grant_update",
+        reqwest::Method::PUT,
+        &format!("/admin/grants/{uid}"),
+        Some(&update),
+    )
+    .await
+}
+
+/// Smart Mesh VPN (Admin) — reset an account's current billing-cycle traffic usage to zero.
+#[tauri::command]
+pub async fn cmd_vpn_admin_grant_reset_traffic(user_id: String) -> Result<serde_json::Value, String> {
+    let uid = validate_vpn_oid(&user_id, "user_id")?;
+    let empty = serde_json::json!({});
+    vpn_api_request(
+        "vpn_admin_grant_reset_traffic",
+        reqwest::Method::POST,
+        &format!("/admin/grants/{uid}/reset-traffic"),
+        Some(&empty),
+    )
+    .await
+}
+
+/// Smart Mesh VPN (Admin) — list transit path policies.
+#[tauri::command]
+pub async fn cmd_vpn_admin_transit_list() -> Result<serde_json::Value, String> {
+    vpn_api_request(
+        "vpn_admin_transit_list",
+        reqwest::Method::GET,
+        "/admin/transit-policies",
+        None,
+    )
+    .await
+}
+
+/// Smart Mesh VPN (Admin) — create, update, or delete a transit path policy.
+#[tauri::command]
+pub async fn cmd_vpn_admin_transit_upsert(
+    policy: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    vpn_api_request(
+        "vpn_admin_transit_upsert",
+        reqwest::Method::PUT,
+        "/admin/transit-policies",
+        Some(&policy),
+    )
+    .await
 }
 
 // ─── refresh failures: said once, on the page and in the log ───────
@@ -9893,6 +10497,10 @@ pub(crate) fn active_account_probe_at(
 
 pub(crate) fn active_account_probe() -> (bool, Option<Invitations>, String) {
     let is_scm = probe_service_state().0 == "scmService";
+    active_account_probe_for(is_scm)
+}
+
+pub(crate) fn active_account_probe_for(is_scm: bool) -> (bool, Option<Invitations>, String) {
     let path = active_config_path(is_scm).ok();
     active_account_probe_at(path.as_ref())
 }
@@ -9995,7 +10603,151 @@ pub(crate) fn is_system_service_installed() -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedServiceProbe {
+    service_kind: String,
+    service_running: bool,
+    auth_epoch: u64,
+    probed_at: Instant,
+    from_live_daemon: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedServerOrigin {
+    origin: String,
+    auth_epoch: u64,
+    cached_at: Instant,
+}
+
+const LIVE_SERVICE_PROBE_TTL: Duration = Duration::from_secs(120);
+const OFFLINE_SERVICE_PROBE_TTL: Duration = Duration::from_secs(45);
+
+static SERVICE_PROBE_CACHE: LazyLock<RwLock<Option<CachedServiceProbe>>> =
+    LazyLock::new(|| RwLock::new(None));
+static SERVER_ORIGIN_CACHE: LazyLock<RwLock<Option<CachedServerOrigin>>> =
+    LazyLock::new(|| RwLock::new(None));
+static SERVER_ORIGIN_FETCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Derive the daemon's service flavour (`"scmService"` vs `"scheduledTask"`)
+/// directly from a live LocalAPI [`NodeStatus`] response without spawning any
+/// OS service-management subprocess. Returns `None` only for legacy daemons
+/// that report neither `system_privileged` nor `privileged`.
+pub(crate) fn service_kind_from_node_status(status: &NodeStatus) -> Option<&'static str> {
+    match status.system_privileged.or(status.privileged) {
+        Some(true) => Some("scmService"),
+        Some(false) => Some("scheduledTask"),
+        None => None,
+    }
+}
+
+/// Update the cached service flavour (and server origin, when unambiguous) from
+/// a live LocalAPI [`NodeStatus`] reply so subsequent reads never spawn
+/// `meshharbord` / `systemctl` / `launchctl`.
+pub(crate) fn record_live_service_state(status: &NodeStatus) {
+    let epoch = current_auth_epoch();
+    if let Some(kind) = service_kind_from_node_status(status)
+        && let Ok(mut guard) = SERVICE_PROBE_CACHE.write()
+    {
+        *guard = Some(CachedServiceProbe {
+            service_kind: kind.to_string(),
+            service_running: true,
+            auth_epoch: epoch,
+            probed_at: Instant::now(),
+            from_live_daemon: true,
+        });
+    }
+    if is_daemon_standby(status) {
+        if let Ok(mut guard) = SERVER_ORIGIN_CACHE.write() {
+            *guard = None;
+        }
+    } else if let Some(origin) = status
+        .orgs
+        .iter()
+        .find(|o| o.primary)
+        .map(|o| o.server_url.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    {
+        store_cached_server_origin(origin, epoch);
+    }
+}
+
+/// If the live daemon just became unreachable, drop a live-derived cache entry
+/// once so the next offline fallback can observe the stopped service state and
+/// then cache that offline result for [`OFFLINE_SERVICE_PROBE_TTL`] (>= 45 s).
+pub(crate) fn invalidate_live_service_on_disconnect() {
+    if let Ok(mut guard) = SERVICE_PROBE_CACHE.write()
+        && guard.as_ref().is_some_and(|c| c.from_live_daemon)
+    {
+        *guard = None;
+    }
+}
+
+/// Invalidate cached service-probe and server-origin entries (and clear pooled
+/// LocalAPI connections) on explicit lifecycle or auth transitions.
+pub(crate) fn invalidate_service_probe_cache() {
+    if let Ok(mut guard) = SERVICE_PROBE_CACHE.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = SERVER_ORIGIN_CACHE.write() {
+        *guard = None;
+    }
+    crate::localapi_pool::clear();
+}
+
+fn read_cached_server_origin(epoch: u64, ttl: Duration) -> Option<String> {
+    let guard = SERVER_ORIGIN_CACHE.read().ok()?;
+    let entry = guard.as_ref()?;
+    if entry.auth_epoch == epoch && entry.cached_at.elapsed() < ttl {
+        Some(entry.origin.clone())
+    } else {
+        None
+    }
+}
+
+fn store_cached_server_origin(origin: String, epoch: u64) {
+    if let Ok(mut guard) = SERVER_ORIGIN_CACHE.write() {
+        *guard = Some(CachedServerOrigin {
+            origin,
+            auth_epoch: epoch,
+            cached_at: Instant::now(),
+        });
+    }
+}
+
 fn probe_service_state() -> (String, bool) {
+    let epoch = current_auth_epoch();
+    if let Ok(guard) = SERVICE_PROBE_CACHE.read()
+        && let Some(cached) = guard.as_ref()
+        && cached.auth_epoch == epoch
+    {
+        let ttl = if cached.from_live_daemon {
+            LIVE_SERVICE_PROBE_TTL
+        } else {
+            OFFLINE_SERVICE_PROBE_TTL
+        };
+        if cached.probed_at.elapsed() < ttl {
+            return (cached.service_kind.clone(), cached.service_running);
+        }
+    }
+    probe_service_state_fresh()
+}
+
+fn probe_service_state_fresh() -> (String, bool) {
+    let (kind, running) = probe_service_state_uncached();
+    let epoch = current_auth_epoch();
+    if let Ok(mut guard) = SERVICE_PROBE_CACHE.write() {
+        *guard = Some(CachedServiceProbe {
+            service_kind: kind.clone(),
+            service_running: running,
+            auth_epoch: epoch,
+            probed_at: Instant::now(),
+            from_live_daemon: false,
+        });
+    }
+    (kind, running)
+}
+
+fn probe_service_state_uncached() -> (String, bool) {
     #[cfg(target_os = "linux")]
     if is_system_service_installed() {
         let active = no_window_command("systemctl")
@@ -14064,5 +14816,77 @@ mod system_login_purpose_tests {
         );
         assert!(snap.reload_pending);
         let _ = clear_reload_pending();
+    }
+
+    #[test]
+    fn live_daemon_metadata_populates_service_and_origin_cache_without_subprocesses() {
+        static SERVICE_CACHE_TEST_MUTEX: Mutex<()> = Mutex::new(());
+        let _guard = SERVICE_CACHE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        invalidate_service_probe_cache();
+
+        let system_node: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "65f000000000000000000101",
+            "name": "win-host",
+            "version": "0.7.2",
+            "mode": "service",
+            "system_privileged": true,
+            "privileged": true,
+            "personal_enrolled": true,
+            "connected": true,
+            "tenant_id": "65f000000000000000000001",
+            "orgs": [
+                {
+                    "label": "primary",
+                    "server_url": "https://centre.example.test///",
+                    "primary": true,
+                    "enabled": true,
+                    "connected": true,
+                    "temporary": false
+                }
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            service_kind_from_node_status(&system_node),
+            Some("scmService")
+        );
+        record_live_service_state(&system_node);
+
+        let epoch = current_auth_epoch();
+        assert_eq!(
+            read_cached_server_origin(epoch, Duration::from_secs(60)).as_deref(),
+            Some("https://centre.example.test")
+        );
+        assert_eq!(probe_service_state(), ("scmService".to_string(), true));
+
+        // User-mode daemon updates service flavour to scheduledTask without spawning.
+        let mut user_node = system_node.clone();
+        user_node.system_privileged = Some(false);
+        user_node.privileged = Some(false);
+        assert_eq!(
+            service_kind_from_node_status(&user_node),
+            Some("scheduledTask")
+        );
+        record_live_service_state(&user_node);
+        assert_eq!(probe_service_state(), ("scheduledTask".to_string(), true));
+
+        // Standby clears cached origin; bumping auth epoch clears both caches.
+        let mut standby_node = user_node.clone();
+        standby_node.node_id.clear();
+        standby_node.personal_enrolled = Some(false);
+        standby_node.orgs.clear();
+        record_live_service_state(&standby_node);
+        assert_eq!(
+            read_cached_server_origin(epoch, Duration::from_secs(60)),
+            None
+        );
+
+        // Disconnect invalidates live-derived service entry so offline fallback re-probes once.
+        invalidate_live_service_on_disconnect();
+        assert!(SERVICE_PROBE_CACHE.read().unwrap().is_none());
+        invalidate_service_probe_cache();
     }
 }

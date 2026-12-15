@@ -591,6 +591,19 @@ pub async fn enroll_with_existing_identity(
         advertise_local_subnets: true,
         tunnel_routes: Vec::new(),
         orgs: Vec::new(),
+        vpn_enabled: false,
+        vpn_gateway_mode: crate::config::default_vpn_gateway_mode(),
+        vpn_route_mode: crate::config::default_vpn_route_mode(),
+        vpn_listen_port: crate::config::default_vpn_listen_port(),
+        vpn_allow_lan: false,
+        vpn_system_proxy: false,
+        vpn_dns_port: crate::config::default_vpn_dns_port(),
+        vpn_template_preset: crate::config::default_vpn_template_preset(),
+        vpn_cn_bypass: true,
+        vpn_adblock: true,
+        vpn_lan_fail_policy: crate::config::default_vpn_lan_fail_policy(),
+        vpn_group_selections: std::collections::BTreeMap::new(),
+        vpn_custom_rules: Vec::new(),
     })
 }
 
@@ -906,16 +919,22 @@ fn normalize_server_url(raw: &str) -> String {
     secured.url.trim_end_matches('/').to_string()
 }
 
-fn detect_os() -> OsKind {
-    match std::env::consts::OS {
+fn os_kind_from_env(os: &str) -> OsKind {
+    match os {
         "linux" => OsKind::Linux,
         "macos" => OsKind::Macos,
         "windows" => OsKind::Windows,
+        "android" => OsKind::Android,
+        "ios" => OsKind::Ios,
         other => {
             tracing::warn!(%other, "unknown OS, defaulting to Linux");
             OsKind::Linux
         }
     }
+}
+
+fn detect_os() -> OsKind {
+    os_kind_from_env(std::env::consts::OS)
 }
 
 #[cfg(test)]
@@ -1158,6 +1177,16 @@ mod tests {
             "meshharbor.itachi.fans"
         );
         assert_eq!(normalize_server_url("file:///tmp/foo"), "file:///tmp/foo");
+    }
+
+    #[test]
+    fn os_kind_from_env_maps_mobile_platforms_without_linux_fallback() {
+        assert_eq!(os_kind_from_env("linux"), OsKind::Linux);
+        assert_eq!(os_kind_from_env("macos"), OsKind::Macos);
+        assert_eq!(os_kind_from_env("windows"), OsKind::Windows);
+        assert_eq!(os_kind_from_env("android"), OsKind::Android);
+        assert_eq!(os_kind_from_env("ios"), OsKind::Ios);
+        assert_eq!(os_kind_from_env("freebsd"), OsKind::Linux);
     }
 
     // ---- FR-102 P3: the install trace on the wire ----------------------

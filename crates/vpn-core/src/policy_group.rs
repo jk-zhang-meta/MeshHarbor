@@ -1,0 +1,3612 @@
+//! Policy Group Manager (`select`, `url-test`, `fallback`, `load-balance`),
+//! auto-populated **`MeshHarbor Exit`** group, and Smart Multi-Hop Path integration.
+//!
+//! **Codex P1 Invariant (Fail-Closed)**:
+//! Resolving a policy group or named outbound NEVER silently downgrades to
+//! `DIRECT` if the selected proxy or Exit Node is missing, revoked, or offline.
+//!
+//! **Performance & Resource Invariants (P0-5, P0-7)**:
+//! - Bounded concurrent HTTP latency probing via `buffer_unordered(max_concurrent_probes)`.
+//! - Explicit `shutdown_all()` tears down cached background actors (e.g., WireGuard/Hysteria2)
+//!   when `VpnEngine::stop()` runs.
+//! - Honors explicit [`TransportCaps`] on every resolved route.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use futures::stream::{self, StreamExt};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::flow_proto::MhvfRejectionError;
+use crate::outbounds::direct::DirectOutbound;
+use crate::outbounds::mesh_exit::MeshExitOutbound;
+#[cfg(feature = "smart-route")]
+use crate::outbounds::mesh_exit::{MeshFlowDialConfig, MeshFlowRouteMode};
+use crate::outbounds::{
+    Outbound, OutboundStream, OutboundUdpSocket, TargetAddr, TransportCaps, build_outbound,
+};
+use crate::socket_protect::connect_tcp_protected;
+use crate::subscription::{
+    CompiledProfile, MESHHARBOR_EXIT_GROUP, PolicyGroupConfig, PolicyGroupKind,
+};
+use crate::types::{
+    ExitNodeCandidate, MemoryProfile, SelectedPathSummary, SharedOverlayBridge, SharedSocketBinder,
+    is_mesh_overlay_ip,
+};
+
+#[cfg(feature = "smart-route")]
+use crate::smart_route::{
+    CandidatePath, CandidatePathKind, HysteresisConfig, SmartFailoverHint, SmartPathSelector,
+    SmartRouteDecision, StickyFlowBinding, VpnProtocolEndpoint, VpnTopologySnapshot,
+    is_overlay_mhvf_candidate,
+};
+
+const DEFAULT_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CANDIDATE_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_SMART_FAILOVER_ATTEMPTS: usize = 4;
+const MAX_GROUP_DEPTH: usize = 8;
+
+/// Latency probe result for a single member inside a policy group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundLatency {
+    pub name: String,
+    pub rtt_ms: Option<u32>,
+    pub error: Option<String>,
+}
+
+struct GroupRuntime {
+    config: PolicyGroupConfig,
+    selected: Option<String>,
+    latencies: HashMap<String, OutboundLatency>,
+    lb_cursor: AtomicUsize,
+}
+
+impl GroupRuntime {
+    fn new(config: PolicyGroupConfig, selected: Option<String>) -> Self {
+        Self {
+            config,
+            selected,
+            latencies: HashMap::new(),
+            lb_cursor: AtomicUsize::new(0),
+        }
+    }
+}
+
+pub struct PolicyGroupManager {
+    overlay: SharedOverlayBridge,
+    binder: SharedSocketBinder,
+    memory_profile: MemoryProfile,
+    direct: Arc<DirectOutbound>,
+    #[cfg(feature = "smart-route")]
+    smart_route: Arc<SmartPathSelector>,
+    inner: RwLock<PolicyGroupState>,
+}
+
+struct PolicyGroupState {
+    outbounds: HashMap<String, Arc<dyn Outbound>>,
+    exit_outbounds: HashMap<String, Arc<MeshExitOutbound>>,
+    /// Maps profile outbound name (e.g. `"📍 HK-BGP-01"`) -> `exit_node_id` for smart-route lookup.
+    exit_name_to_id: HashMap<String, String>,
+    /// Cached Entry/Direct protocol outbounds built from `VpnTopologySnapshot` keyed by candidate path id.
+    smart_endpoint_outbounds: HashMap<String, Arc<dyn Outbound>>,
+    /// Maps smart candidate path id (e.g. `"direct:<node_id>:vless-reality:18445"`) -> `exit_node_id`.
+    smart_candidate_exit_id: HashMap<String, String>,
+    /// Maps smart candidate path id -> human-readable Exit node name.
+    smart_candidate_display_name: HashMap<String, String>,
+    exit_candidates: Vec<ExitNodeCandidate>,
+    groups: HashMap<String, GroupRuntime>,
+    group_order: Vec<String>,
+    domestic_dns: Vec<String>,
+    remote_dns: Vec<String>,
+    default_probe_url: String,
+}
+
+impl PolicyGroupManager {
+    pub fn new(
+        overlay: SharedOverlayBridge,
+        binder: SharedSocketBinder,
+        memory_profile: MemoryProfile,
+        domestic_dns: Vec<String>,
+        remote_dns: Vec<String>,
+    ) -> Arc<Self> {
+        let direct = Arc::new(DirectOutbound::new(
+            Arc::clone(&binder),
+            domestic_dns.clone(),
+        ));
+        let mgr = Arc::new(Self {
+            overlay,
+            binder,
+            memory_profile,
+            direct,
+            #[cfg(feature = "smart-route")]
+            smart_route: SmartPathSelector::new(HysteresisConfig::default()),
+            inner: RwLock::new(PolicyGroupState {
+                outbounds: HashMap::new(),
+                exit_outbounds: HashMap::new(),
+                exit_name_to_id: HashMap::new(),
+                smart_endpoint_outbounds: HashMap::new(),
+                smart_candidate_exit_id: HashMap::new(),
+                smart_candidate_display_name: HashMap::new(),
+                exit_candidates: Vec::new(),
+                groups: HashMap::new(),
+                group_order: Vec::new(),
+                domestic_dns,
+                remote_dns,
+                default_probe_url: DEFAULT_PROBE_URL.to_string(),
+            }),
+        });
+        mgr.load_profile(&CompiledProfile::default(), None, None);
+        mgr
+    }
+
+    /// Override the default HTTP probe URL used when a policy group does not specify `url`.
+    pub fn set_default_probe_url(&self, url: impl Into<String>) {
+        self.inner.write().default_probe_url = url.into();
+    }
+
+    pub fn direct_outbound(&self) -> Arc<dyn Outbound> {
+        self.direct.clone()
+    }
+
+    #[cfg(feature = "smart-route")]
+    pub fn smart_route(&self) -> Arc<SmartPathSelector> {
+        Arc::clone(&self.smart_route)
+    }
+
+    /// Load a compiled subscription or native template profile and sync live MeshHarbor Exit Nodes.
+    pub fn load_profile(
+        &self,
+        profile: &CompiledProfile,
+        active_group: Option<&str>,
+        active_outbound: Option<&str>,
+    ) {
+        let (domestic_dns, remote_dns) = {
+            let g = self.inner.read();
+            (g.domestic_dns.clone(), g.remote_dns.clone())
+        };
+
+        let mut outbounds: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+        let mut exit_name_to_id: HashMap<String, String> = HashMap::new();
+
+        for cfg in &profile.outbounds {
+            if let crate::subscription::OutboundProtocol::MeshFlowExit {
+                ref exit_node_id, ..
+            } = cfg.protocol
+            {
+                exit_name_to_id.insert(cfg.name.clone(), exit_node_id.clone());
+            }
+            match build_outbound(
+                cfg,
+                Some(Arc::clone(&self.overlay)),
+                Arc::clone(&self.binder),
+                domestic_dns.clone(),
+                self.memory_profile,
+            ) {
+                Ok(ob) => {
+                    outbounds.insert(cfg.name.clone(), ob);
+                }
+                Err(e) => {
+                    tracing::warn!(name = %cfg.name, %e, "failed to construct outbound from profile");
+                }
+            }
+        }
+
+        let mut groups = HashMap::new();
+        let mut group_order = Vec::new();
+        for gc in &profile.groups {
+            let default_sel = gc.proxies.first().cloned();
+            group_order.push(gc.name.clone());
+            groups.insert(gc.name.clone(), GroupRuntime::new(gc.clone(), default_sel));
+        }
+
+        if let (Some(gname), Some(ob_name)) = (active_group, active_outbound) {
+            if let Some(grp) = groups.get_mut(gname) {
+                grp.selected = Some(ob_name.to_string());
+            }
+        }
+
+        let prev_mesh_exit_sel = {
+            let mut st = self.inner.write();
+            let prev = st
+                .groups
+                .get(MESHHARBOR_EXIT_GROUP)
+                .and_then(|g| g.selected.clone());
+            st.outbounds = outbounds;
+            st.exit_name_to_id = exit_name_to_id;
+            st.groups = groups;
+            st.group_order = group_order;
+            st.remote_dns = remote_dns;
+            prev
+        };
+
+        self.sync_mesh_exit_nodes_with_prev(prev_mesh_exit_sel);
+
+        if let (Some(gname), Some(ob_name)) = (active_group, active_outbound) {
+            let _ = self.select_member(gname, ob_name);
+        }
+    }
+
+    /// Update the live Smart Multi-Hop topology snapshot (visible Exits, granted Entries,
+    /// Admin `TransitPolicy`, `user_vpn_token`, `credential_rev`) and pre-build Entry/Direct
+    /// protocol outbounds for zero-latency 2-hop relay dialing.
+    #[cfg(feature = "smart-route")]
+    pub fn update_topology(&self, topology: VpnTopologySnapshot) {
+        let domestic_dns = self.inner.read().domestic_dns.clone();
+        let token = topology.user_vpn_token;
+        let cred_rev = topology.credential_rev;
+
+        self.smart_route
+            .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
+        self.smart_route.update_topology(topology.clone());
+
+        let mut smart_obs: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+        let mut smart_exit_ids: HashMap<String, String> = HashMap::new();
+        let mut smart_display_names: HashMap<String, String> = HashMap::new();
+        for exit in &topology.visible_exits {
+            for cand in self.smart_route.list_candidates(&exit.node_id) {
+                smart_exit_ids.insert(cand.id.clone(), exit.node_id.clone());
+                smart_display_names.insert(cand.id.clone(), exit.name.clone());
+                match &cand.kind {
+                    CandidatePathKind::DirectExitEndpoint { endpoint, .. } => {
+                        if let Ok(ob) = build_protocol_endpoint_outbound(
+                            &cand.id,
+                            endpoint,
+                            token,
+                            cred_rev,
+                            Arc::clone(&self.binder),
+                            domestic_dns.clone(),
+                            self.memory_profile,
+                        ) {
+                            smart_obs.insert(cand.id.clone(), ob);
+                        }
+                    }
+                    CandidatePathKind::EntryTransit {
+                        entry_endpoint, ..
+                    } => {
+                        if !entry_endpoint.protocol.eq_ignore_ascii_case("mhvf1") {
+                            if let Ok(ob) = build_protocol_endpoint_outbound(
+                                &cand.id,
+                                entry_endpoint,
+                                token,
+                                cred_rev,
+                                Arc::clone(&self.binder),
+                                domestic_dns.clone(),
+                                self.memory_profile,
+                            ) {
+                                smart_obs.insert(cand.id.clone(), ob);
+                            }
+                        }
+                    }
+                    CandidatePathKind::ChainTransit {
+                        hop0_endpoint, ..
+                    } => {
+                        if !hop0_endpoint.protocol.eq_ignore_ascii_case("mhvf1") {
+                            if let Ok(ob) = build_protocol_endpoint_outbound(
+                                &cand.id,
+                                hop0_endpoint,
+                                token,
+                                cred_rev,
+                                Arc::clone(&self.binder),
+                                domestic_dns.clone(),
+                                self.memory_profile,
+                            ) {
+                                smart_obs.insert(cand.id.clone(), ob);
+                            }
+                        }
+                    }
+                    CandidatePathKind::DirectOverlayMhvf { .. } => {}
+                }
+            }
+        }
+
+        let mut st = self.inner.write();
+        st.smart_endpoint_outbounds = smart_obs;
+        st.smart_candidate_exit_id = smart_exit_ids;
+        st.smart_candidate_display_name = smart_display_names;
+    }
+
+    pub fn update_dns(&self, domestic_dns: Vec<String>, remote_dns: Vec<String>) {
+        self.direct.set_domestic_dns(domestic_dns.clone());
+        let mut st = self.inner.write();
+        st.domestic_dns = domestic_dns;
+        st.remote_dns = remote_dns;
+    }
+
+    /// Synchronize the auto-populated **`MeshHarbor Exit`** policy group from
+    /// `overlay.list_approved_exit_nodes()`.
+    pub fn sync_mesh_exit_nodes(&self) {
+        self.sync_mesh_exit_nodes_with_prev(None);
+    }
+
+    fn sync_mesh_exit_nodes_with_prev(&self, prev_override: Option<String>) {
+        let candidates = self.overlay.list_approved_exit_nodes();
+        let mut st = self.inner.write();
+        let remote_dns = st.remote_dns.clone();
+
+        let mut exit_outbounds = HashMap::new();
+        let mut exit_member_names = Vec::with_capacity(candidates.len());
+
+        for cand in &candidates {
+            let ob = Arc::new(MeshExitOutbound::new(
+                cand.name.clone(),
+                Some(cand.node_id.clone()),
+                Arc::clone(&self.overlay),
+                Arc::clone(&self.binder),
+                remote_dns.clone(),
+            ));
+            exit_outbounds.insert(cand.name.clone(), Arc::clone(&ob));
+            exit_outbounds.insert(cand.node_id.clone(), ob);
+            exit_member_names.push(cand.name.clone());
+        }
+
+        let prev_sel = st
+            .groups
+            .get(MESHHARBOR_EXIT_GROUP)
+            .and_then(|g| g.selected.clone())
+            .or(prev_override);
+
+        // Preserve explicit selection even if currently offline so we FAIL CLOSED
+        // rather than silently switching away or downgrading to DIRECT!
+        let selected = prev_sel.or_else(|| {
+            candidates
+                .iter()
+                .filter(|c| c.online)
+                .min_by_key(|c| c.rtt_ms.unwrap_or(u32::MAX))
+                .map(|c| c.name.clone())
+                .or_else(|| exit_member_names.first().cloned())
+        });
+
+        let mut latencies = HashMap::new();
+        for cand in &candidates {
+            latencies.insert(
+                cand.name.clone(),
+                OutboundLatency {
+                    name: cand.name.clone(),
+                    rtt_ms: if cand.online { cand.rtt_ms } else { None },
+                    error: if cand.online {
+                        None
+                    } else {
+                        Some("exit node offline".to_string())
+                    },
+                },
+            );
+        }
+
+        if !st.group_order.iter().any(|n| n == MESHHARBOR_EXIT_GROUP) {
+            st.group_order.push(MESHHARBOR_EXIT_GROUP.to_string());
+        }
+
+        let mut rt = GroupRuntime::new(
+            PolicyGroupConfig {
+                name: MESHHARBOR_EXIT_GROUP.to_string(),
+                kind: PolicyGroupKind::Select,
+                proxies: exit_member_names,
+                url: None,
+                interval_secs: 60,
+                tolerance_ms: 50,
+            },
+            selected,
+        );
+        rt.latencies = latencies;
+        st.groups.insert(MESHHARBOR_EXIT_GROUP.to_string(), rt);
+        st.exit_outbounds = exit_outbounds;
+        st.exit_candidates = candidates;
+    }
+
+    /// Manually select a member inside a `Select` policy group.
+    ///
+    /// Strictly validates `member` against the group's offered `proxies` list (including
+    /// canonical exit aliases such as `node_id`, plain exit name, or `"📍 <name>"`) rather
+    /// than accepting arbitrary outbounds from other groups.
+    pub fn select_member(&self, group_name: &str, member: &str) -> Result<()> {
+        self.select_member_changed(group_name, member).map(|_| ())
+    }
+
+    /// Manually select a member inside a `Select` policy group, returning `Ok(true)` iff
+    /// the group's effective selected member actually changed (or `Ok(false)` on a no-op
+    /// re-selection of the already-active member).
+    pub fn select_member_changed(&self, group_name: &str, member: &str) -> Result<bool> {
+        let mut st = self.inner.write();
+        let req = member.trim();
+        if req.is_empty() {
+            bail!("member name cannot be empty for policy group '{group_name}'");
+        }
+        let offered: Vec<String> = st
+            .groups
+            .get(group_name)
+            .ok_or_else(|| anyhow!("unknown policy group '{group_name}'"))?
+            .config
+            .proxies
+            .clone();
+
+        // 1. Exact offered member match
+        let matched = offered
+            .iter()
+            .find(|p| p.as_str() == req)
+            .cloned()
+            // 2. Case-insensitive DIRECT / REJECT when explicitly offered in this group
+            .or_else(|| {
+                if req.eq_ignore_ascii_case("DIRECT") || req.eq_ignore_ascii_case("REJECT") {
+                    offered
+                        .iter()
+                        .find(|p| p.eq_ignore_ascii_case(req))
+                        .cloned()
+                } else {
+                    None
+                }
+            })
+            // 3. Canonical exit alias match (node_id, exit name, or "📍 <name>") within this group's offered members
+            .or_else(|| {
+                let req_exit_id = resolve_canonical_exit_alias(&st, req);
+                let req_stripped = req.trim_start_matches("📍").trim();
+                offered.iter().find(|cand| {
+                    let cand_stripped = cand.trim_start_matches("📍").trim();
+                    if !req_stripped.is_empty() && cand_stripped.eq_ignore_ascii_case(req_stripped) {
+                        return true;
+                    }
+                    if let (Some(rid), Some(cid)) =
+                        (&req_exit_id, resolve_canonical_exit_alias(&st, cand))
+                    {
+                        return rid == &cid;
+                    }
+                    false
+                }).cloned()
+            });
+
+        let Some(canonical_member) = matched else {
+            bail!("member '{member}' is not an offered member of policy group '{group_name}'");
+        };
+
+        let mut changed = false;
+        if let Some(grp) = st.groups.get_mut(group_name) {
+            if grp.selected.as_deref() != Some(canonical_member.as_str()) {
+                grp.selected = Some(canonical_member);
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Return a deterministic sorted snapshot of `(group_name, selected_member, proxies)`
+    /// across all loaded policy groups (used for change detection on topology syncs).
+    pub fn routing_selections_snapshot(&self) -> Vec<(String, Option<String>, Vec<String>)> {
+        let st = self.inner.read();
+        let mut snap: Vec<(String, Option<String>, Vec<String>)> = st
+            .groups
+            .iter()
+            .map(|(name, grp)| (name.clone(), grp.selected.clone(), grp.config.proxies.clone()))
+            .collect();
+        snap.sort_by(|a, b| a.0.cmp(&b.0));
+        snap
+    }
+
+    /// Return the currently selected canonical member name for `group_name`, if any.
+    pub fn selected_member(&self, group_name: &str) -> Option<String> {
+        self.inner
+            .read()
+            .groups
+            .get(group_name)
+            .and_then(|g| g.selected.clone())
+    }
+
+    /// Resolve a target (outbound name or policy group name) to a concrete
+    /// [`ResolvedRoute`] (default TCP IPv4 capabilities).
+    ///
+    /// **Fail-closed**: never silently falls back to `DIRECT` if the selected
+    /// proxy or MeshHarbor Exit Node is missing, offline, or revoked!
+    pub fn resolve(&self, target: &str) -> Result<ResolvedRoute> {
+        self.resolve_for_transport(target, false, false)
+    }
+
+    /// Resolve a target honoring [`TransportCaps`] (`is_udp`, `is_ipv6`) and
+    /// Smart Multi-Hop Path selection when topology candidates exist.
+    pub fn resolve_for_transport(
+        &self,
+        target: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<ResolvedRoute> {
+        #[cfg(feature = "smart-route")]
+        self.smart_route
+            .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
+        let st = self.inner.read();
+        let route = self.resolve_locked(&st, target, is_udp, is_ipv6, 0)?;
+
+        // Enforce explicit TransportCaps on the resolved outbound
+        match &route {
+            ResolvedRoute::Proxy(ob) => {
+                let caps = ob.capabilities();
+                if is_udp && !caps.udp {
+                    bail!(
+                        "outbound '{}' does not support UDP (TransportCaps.udp == false; failing closed)",
+                        ob.name()
+                    );
+                }
+                if !is_udp && !caps.tcp {
+                    bail!(
+                        "outbound '{}' does not support TCP (TransportCaps.tcp == false)",
+                        ob.name()
+                    );
+                }
+            }
+            ResolvedRoute::MeshExit { outbound, .. } => {
+                let caps = outbound.capabilities();
+                if is_udp && !caps.udp {
+                    bail!(
+                        "mesh exit '{}' does not support UDP (TransportCaps.udp == false)",
+                        outbound.name()
+                    );
+                }
+            }
+            ResolvedRoute::Direct(_) | ResolvedRoute::Reject => {}
+        }
+
+        Ok(route)
+    }
+
+    /// Resolve a target into a failover-capable [`ResolvedDialPlan`] preserving smart
+    /// candidate metadata so `dial_tcp_plan` / `dial_udp_plan` can mark failed paths
+    /// unhealthy and immediately retry the next healthy candidate on the same dial.
+    pub fn resolve_dial_plan(
+        &self,
+        target: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<ResolvedDialPlan> {
+        #[cfg(feature = "smart-route")]
+        self.smart_route
+            .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
+        let st = self.inner.read();
+        let plan = self.resolve_dial_plan_locked(&st, target, is_udp, is_ipv6, 0)?;
+
+        match &plan {
+            ResolvedDialPlan::Single(ob) => {
+                let caps = ob.capabilities();
+                if is_udp && !caps.udp {
+                    bail!(
+                        "outbound '{}' does not support UDP (TransportCaps.udp == false; failing closed)",
+                        ob.name()
+                    );
+                }
+                if !is_udp && !caps.tcp {
+                    bail!(
+                        "outbound '{}' does not support TCP (TransportCaps.tcp == false)",
+                        ob.name()
+                    );
+                }
+            }
+            ResolvedDialPlan::SmartExit { primary, .. } => {
+                let caps = primary.capabilities();
+                if is_udp && !caps.udp {
+                    bail!(
+                        "mesh exit '{}' does not support UDP (TransportCaps.udp == false)",
+                        primary.name()
+                    );
+                }
+                if !is_udp && !caps.tcp {
+                    bail!(
+                        "mesh exit '{}' does not support TCP (TransportCaps.tcp == false)",
+                        primary.name()
+                    );
+                }
+            }
+            ResolvedDialPlan::Direct(_) | ResolvedDialPlan::Reject => {}
+        }
+
+        Ok(plan)
+    }
+
+    /// Dial TCP using a [`ResolvedDialPlan`]. For [`ResolvedDialPlan::SmartExit`],
+    /// records failure in `SmartPathSelector` and immediately fails over to the next
+    /// healthy candidate (bypassing the 20 s hysteresis when the active slot fails).
+    #[cfg_attr(not(feature = "smart-route"), allow(unused_mut, unused_variables))]
+    pub async fn dial_tcp_plan(
+        &self,
+        plan: &ResolvedDialPlan,
+        dst: &TargetAddr,
+    ) -> Result<OutboundStream> {
+        match plan {
+            ResolvedDialPlan::Direct(ob) | ResolvedDialPlan::Single(ob) => ob.dial_tcp(dst).await,
+            ResolvedDialPlan::Reject => bail!("blocked by policy group (REJECT)"),
+            ResolvedDialPlan::SmartExit {
+                exit_id,
+                display_name,
+                is_udp,
+                is_ipv6,
+                primary,
+                primary_path_id,
+                ..
+            } => {
+                let mut tried: HashSet<String> = HashSet::new();
+                #[cfg(feature = "smart-route")]
+                let mut tried_route_ids: HashSet<String> = HashSet::new();
+                let mut cur_ob = Arc::clone(primary);
+                let mut cur_pid = primary_path_id.clone();
+                let mut tried_direct = cur_pid
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("direct:"));
+                let mut last_err: Option<anyhow::Error> = None;
+
+                const SMART_CANDIDATE_DIAL_TIMEOUT: Duration = Duration::from_secs(12);
+                for attempt in 0..MAX_SMART_FAILOVER_ATTEMPTS {
+                    let started = Instant::now();
+                    let dial_res = match tokio::time::timeout(
+                        SMART_CANDIDATE_DIAL_TIMEOUT,
+                        cur_ob.dial_tcp(dst),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow!(
+                            "smart-route TCP dial to {} timed out after {}s",
+                            dst.host_port_string(),
+                            SMART_CANDIDATE_DIAL_TIMEOUT.as_secs()
+                        )),
+                    };
+                    match dial_res {
+                        Ok(stream) => {
+                            #[cfg(feature = "smart-route")]
+                            if let Some(ref pid) = cur_pid {
+                                let rtt = started.elapsed().as_millis().max(1) as u32;
+                                self.smart_route
+                                    .record_probe(pid, Some(rtt), 0, Instant::now());
+                            }
+                            return Ok(stream);
+                        }
+                        Err(e) => {
+                            // Never retry an authorization or quota denial as a transport failure!
+                            if e.downcast_ref::<MhvfRejectionError>()
+                                .is_some_and(|r| r.status.is_auth_or_quota_denial())
+                            {
+                                return Err(e);
+                            }
+                            tracing::debug!(
+                                exit_id = %exit_id,
+                                path_id = ?cur_pid,
+                                target = %dst.host_port_string(),
+                                error = %e,
+                                "smart-route TCP dial failed; evaluating failover candidate"
+                            );
+                            last_err = Some(e);
+
+                            #[cfg(feature = "smart-route")]
+                            {
+                                let now = Instant::now();
+                                if let Some(pid) = cur_pid.take() {
+                                    if let Some(rid) =
+                                        self.smart_route.candidate_route_id(exit_id, &pid)
+                                    {
+                                        tried_route_ids.insert(rid);
+                                    }
+                                    self.smart_route.mark_unhealthy(&pid, now);
+                                    tried.insert(pid);
+                                }
+                                if attempt + 1 >= MAX_SMART_FAILOVER_ATTEMPTS {
+                                    break;
+                                }
+                                let is_final_attempt = attempt + 2 >= MAX_SMART_FAILOVER_ATTEMPTS;
+                                let hint = SmartFailoverHint {
+                                    prefer_direct_fallback: is_final_attempt && !tried_direct,
+                                    avoid_route_ids: if is_final_attempt {
+                                        tried_route_ids.clone()
+                                    } else {
+                                        HashSet::new()
+                                    },
+                                };
+                                if let Some((next_ob, next_pid)) = self
+                                    .bind_next_smart_candidate(
+                                        exit_id,
+                                        display_name,
+                                        *is_udp,
+                                        *is_ipv6,
+                                        &tried,
+                                        &hint,
+                                    )
+                                {
+                                    if next_pid.starts_with("direct:") {
+                                        tried_direct = true;
+                                    }
+                                    cur_ob = next_ob;
+                                    cur_pid = Some(next_pid);
+                                    continue;
+                                }
+                            }
+                            #[cfg(not(feature = "smart-route"))]
+                            {
+                                let _ = (display_name, is_udp, is_ipv6, &mut tried);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                Err(last_err.unwrap_or_else(|| {
+                    anyhow!("no healthy candidate available for exit '{exit_id}'")
+                }))
+            }
+        }
+    }
+
+    /// Dial UDP using a [`ResolvedDialPlan`] with immediate smart-route failover.
+    #[cfg_attr(not(feature = "smart-route"), allow(unused_mut, unused_variables))]
+    pub async fn dial_udp_plan(
+        &self,
+        plan: &ResolvedDialPlan,
+        dst: &TargetAddr,
+    ) -> Result<Box<dyn OutboundUdpSocket>> {
+        match plan {
+            ResolvedDialPlan::Direct(ob) | ResolvedDialPlan::Single(ob) => ob.dial_udp(dst).await,
+            ResolvedDialPlan::Reject => bail!("blocked by policy group (REJECT)"),
+            ResolvedDialPlan::SmartExit {
+                exit_id,
+                display_name,
+                is_udp,
+                is_ipv6,
+                primary,
+                primary_path_id,
+                ..
+            } => {
+                let mut tried: HashSet<String> = HashSet::new();
+                #[cfg(feature = "smart-route")]
+                let mut tried_route_ids: HashSet<String> = HashSet::new();
+                let mut cur_ob = Arc::clone(primary);
+                let mut cur_pid = primary_path_id.clone();
+                let mut tried_direct = cur_pid
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("direct:"));
+                let mut last_err: Option<anyhow::Error> = None;
+
+                const SMART_CANDIDATE_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(12);
+                for attempt in 0..MAX_SMART_FAILOVER_ATTEMPTS {
+                    let started = Instant::now();
+                    let dial_res = match tokio::time::timeout(
+                        SMART_CANDIDATE_UDP_DIAL_TIMEOUT,
+                        cur_ob.dial_udp(dst),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow!(
+                            "smart-route UDP dial to {} timed out after {}s",
+                            dst.host_port_string(),
+                            SMART_CANDIDATE_UDP_DIAL_TIMEOUT.as_secs()
+                        )),
+                    };
+                    match dial_res {
+                        Ok(sock) => {
+                            #[cfg(feature = "smart-route")]
+                            if let Some(ref pid) = cur_pid {
+                                let rtt = started.elapsed().as_millis().max(1) as u32;
+                                self.smart_route
+                                    .record_probe(pid, Some(rtt), 0, Instant::now());
+                            }
+                            return Ok(sock);
+                        }
+                        Err(e) => {
+                            // Never retry an authorization or quota denial as a transport failure!
+                            if e.downcast_ref::<MhvfRejectionError>()
+                                .is_some_and(|r| r.status.is_auth_or_quota_denial())
+                            {
+                                return Err(e);
+                            }
+                            tracing::debug!(
+                                exit_id = %exit_id,
+                                path_id = ?cur_pid,
+                                target = %dst.host_port_string(),
+                                error = %e,
+                                "smart-route UDP dial failed; evaluating failover candidate"
+                            );
+                            last_err = Some(e);
+
+                            #[cfg(feature = "smart-route")]
+                            {
+                                let now = Instant::now();
+                                if let Some(pid) = cur_pid.take() {
+                                    if let Some(rid) =
+                                        self.smart_route.candidate_route_id(exit_id, &pid)
+                                    {
+                                        tried_route_ids.insert(rid);
+                                    }
+                                    self.smart_route.mark_unhealthy(&pid, now);
+                                    tried.insert(pid);
+                                }
+                                if attempt + 1 >= MAX_SMART_FAILOVER_ATTEMPTS {
+                                    break;
+                                }
+                                let is_final_attempt = attempt + 2 >= MAX_SMART_FAILOVER_ATTEMPTS;
+                                let hint = SmartFailoverHint {
+                                    prefer_direct_fallback: is_final_attempt && !tried_direct,
+                                    avoid_route_ids: if is_final_attempt {
+                                        tried_route_ids.clone()
+                                    } else {
+                                        HashSet::new()
+                                    },
+                                };
+                                if let Some((next_ob, next_pid)) = self
+                                    .bind_next_smart_candidate(
+                                        exit_id,
+                                        display_name,
+                                        *is_udp,
+                                        *is_ipv6,
+                                        &tried,
+                                        &hint,
+                                    )
+                                {
+                                    if next_pid.starts_with("direct:") {
+                                        tried_direct = true;
+                                    }
+                                    cur_ob = next_ob;
+                                    cur_pid = Some(next_pid);
+                                    continue;
+                                }
+                            }
+                            #[cfg(not(feature = "smart-route"))]
+                            {
+                                let _ = (display_name, is_udp, is_ipv6, &mut tried);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                Err(last_err.unwrap_or_else(|| {
+                    anyhow!("no healthy UDP candidate available for exit '{exit_id}'")
+                }))
+            }
+        }
+    }
+
+    #[cfg(feature = "smart-route")]
+    fn bind_next_smart_candidate(
+        &self,
+        exit_id: &str,
+        display_name: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+        excluded: &HashSet<String>,
+        hint: &SmartFailoverHint,
+    ) -> Option<(Arc<dyn Outbound>, String)> {
+        let binding = self.smart_route.bind_sticky_flow_with_failover(
+            exit_id,
+            is_udp,
+            is_ipv6,
+            excluded,
+            hint,
+            Instant::now(),
+        )?;
+        let path_id = binding.path.id.clone();
+        let cand = self
+            .overlay
+            .lookup_approved_exit(exit_id)
+            .unwrap_or_else(|| ExitNodeCandidate {
+                node_id: exit_id.to_string(),
+                name: display_name.to_string(),
+                overlay_ip: match &binding.path.kind {
+                    CandidatePathKind::DirectOverlayMhvf { overlay_addr, .. }
+                    | CandidatePathKind::EntryTransit {
+                        exit_overlay_addr: overlay_addr,
+                        ..
+                    } => overlay_addr.ip().to_string(),
+                    CandidatePathKind::ChainTransit {
+                        hop0_overlay_addr, ..
+                    } => hop0_overlay_addr.ip().to_string(),
+                    CandidatePathKind::DirectExitEndpoint { endpoint, .. } => endpoint.host.clone(),
+                },
+                online: true,
+                rtt_ms: None,
+            });
+        let st = self.inner.read();
+        let route = self.materialize_smart_binding(&st, cand, binding)?;
+        let ob: Arc<dyn Outbound> = match route {
+            ResolvedRoute::Direct(ob) | ResolvedRoute::Proxy(ob) => ob,
+            ResolvedRoute::MeshExit { outbound, .. } => outbound,
+            ResolvedRoute::Reject => return None,
+        };
+        Some((ob, path_id))
+    }
+
+    fn resolve_dial_plan_locked(
+        &self,
+        st: &PolicyGroupState,
+        target: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+        depth: usize,
+    ) -> Result<ResolvedDialPlan> {
+        if depth >= MAX_GROUP_DEPTH {
+            bail!("policy group cycle detected resolving '{target}'");
+        }
+        if target.eq_ignore_ascii_case("DIRECT") {
+            return Ok(ResolvedDialPlan::Direct(self.direct.clone()));
+        }
+        if target.eq_ignore_ascii_case("REJECT") {
+            return Ok(ResolvedDialPlan::Reject);
+        }
+
+        if let Some(grp) = st.groups.get(target) {
+            if grp.config.kind == PolicyGroupKind::LoadBalance {
+                let healthy: Vec<&String> = if grp.latencies.is_empty() {
+                    grp.config.proxies.iter().collect()
+                } else {
+                    grp.config
+                        .proxies
+                        .iter()
+                        .filter(|m| {
+                            grp.latencies
+                                .get(*m)
+                                .map(|l| l.rtt_ms.is_some())
+                                .unwrap_or(true)
+                        })
+                        .collect()
+                };
+                if healthy.is_empty() {
+                    bail!(
+                        "load-balance group '{}' has no healthy members (failing closed)",
+                        target
+                    );
+                }
+                let idx = grp.lb_cursor.fetch_add(1, Ordering::Relaxed) % healthy.len();
+                let chosen = healthy[idx];
+                return self.resolve_dial_plan_locked(st, chosen, is_udp, is_ipv6, depth + 1);
+            }
+
+            let chosen = grp.selected.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "policy group '{}' has no available healthy member (failing closed; refusing DIRECT fallback)",
+                    target
+                )
+            })?;
+            return self.resolve_dial_plan_locked(st, chosen, is_udp, is_ipv6, depth + 1);
+        }
+
+        if let Some(exit_ob) = st.exit_outbounds.get(target) {
+            let cand = exit_ob.verify_approved_exit()?;
+            #[cfg(feature = "smart-route")]
+            if let Some((route, path_id)) =
+                self.resolve_smart_exit_with_id_locked(st, &cand, is_udp, is_ipv6)?
+            {
+                let (primary, mesh_exit) = match route {
+                    ResolvedRoute::MeshExit { outbound, .. } => {
+                        (outbound.clone() as Arc<dyn Outbound>, Some(outbound))
+                    }
+                    ResolvedRoute::Proxy(ob) | ResolvedRoute::Direct(ob) => (ob, None),
+                    ResolvedRoute::Reject => return Ok(ResolvedDialPlan::Reject),
+                };
+                return Ok(ResolvedDialPlan::SmartExit {
+                    exit_id: cand.node_id,
+                    display_name: cand.name,
+                    is_udp,
+                    is_ipv6,
+                    primary,
+                    primary_path_id: Some(path_id),
+                    mesh_exit,
+                });
+            }
+            return Ok(ResolvedDialPlan::SmartExit {
+                exit_id: cand.node_id,
+                display_name: cand.name,
+                is_udp,
+                is_ipv6,
+                primary: Arc::clone(exit_ob) as Arc<dyn Outbound>,
+                primary_path_id: None,
+                mesh_exit: Some(Arc::clone(exit_ob)),
+            });
+        }
+
+        if let Some(ob) = st.outbounds.get(target) {
+            #[cfg(feature = "smart-route")]
+            if let Some(exit_id) = st.exit_name_to_id.get(target) {
+                if let Some(cand) = self.overlay.lookup_approved_exit(exit_id) {
+                    if !cand.online {
+                        bail!(
+                            "MeshHarbor exit node '{}' ({}) is offline; failing closed",
+                            cand.name,
+                            cand.node_id
+                        );
+                    }
+                    if let Some((route, path_id)) =
+                        self.resolve_smart_exit_with_id_locked(st, &cand, is_udp, is_ipv6)?
+                    {
+                        let (primary, mesh_exit) = match route {
+                            ResolvedRoute::MeshExit { outbound, .. } => {
+                                (outbound.clone() as Arc<dyn Outbound>, Some(outbound))
+                            }
+                            ResolvedRoute::Proxy(p) | ResolvedRoute::Direct(p) => (p, None),
+                            ResolvedRoute::Reject => return Ok(ResolvedDialPlan::Reject),
+                        };
+                        return Ok(ResolvedDialPlan::SmartExit {
+                            exit_id: cand.node_id,
+                            display_name: cand.name,
+                            is_udp,
+                            is_ipv6,
+                            primary,
+                            primary_path_id: Some(path_id),
+                            mesh_exit,
+                        });
+                    }
+                    return Ok(ResolvedDialPlan::SmartExit {
+                        exit_id: cand.node_id,
+                        display_name: cand.name,
+                        is_udp,
+                        is_ipv6,
+                        primary: Arc::clone(ob),
+                        primary_path_id: None,
+                        mesh_exit: None,
+                    });
+                } else if let Some((route, path_id)) = self
+                    .resolve_smart_exit_by_id_with_id_locked(st, exit_id, target, is_udp, is_ipv6)?
+                {
+                    let (primary, mesh_exit) = match route {
+                        ResolvedRoute::MeshExit { outbound, .. } => {
+                            (outbound.clone() as Arc<dyn Outbound>, Some(outbound))
+                        }
+                        ResolvedRoute::Proxy(p) | ResolvedRoute::Direct(p) => (p, None),
+                        ResolvedRoute::Reject => return Ok(ResolvedDialPlan::Reject),
+                    };
+                    return Ok(ResolvedDialPlan::SmartExit {
+                        exit_id: exit_id.clone(),
+                        display_name: target.to_string(),
+                        is_udp,
+                        is_ipv6,
+                        primary,
+                        primary_path_id: Some(path_id),
+                        mesh_exit,
+                    });
+                }
+            }
+            return Ok(ResolvedDialPlan::Single(Arc::clone(ob)));
+        }
+
+        bail!(
+            "selected outbound or exit node '{}' is unavailable or revoked (failing closed; refusing DIRECT fallback)",
+            target
+        )
+    }
+
+    fn resolve_locked(
+        &self,
+        st: &PolicyGroupState,
+        target: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+        depth: usize,
+    ) -> Result<ResolvedRoute> {
+        if depth >= MAX_GROUP_DEPTH {
+            bail!("policy group cycle detected resolving '{target}'");
+        }
+        if target.eq_ignore_ascii_case("DIRECT") {
+            return Ok(ResolvedRoute::Direct(self.direct.clone()));
+        }
+        if target.eq_ignore_ascii_case("REJECT") {
+            return Ok(ResolvedRoute::Reject);
+        }
+
+        if let Some(grp) = st.groups.get(target) {
+            if grp.config.kind == PolicyGroupKind::LoadBalance {
+                let healthy: Vec<&String> = if grp.latencies.is_empty() {
+                    grp.config.proxies.iter().collect()
+                } else {
+                    grp.config
+                        .proxies
+                        .iter()
+                        .filter(|m| {
+                            grp.latencies
+                                .get(*m)
+                                .map(|l| l.rtt_ms.is_some())
+                                .unwrap_or(true)
+                        })
+                        .collect()
+                };
+                if healthy.is_empty() {
+                    bail!(
+                        "load-balance group '{}' has no healthy members (failing closed)",
+                        target
+                    );
+                }
+                let idx = grp.lb_cursor.fetch_add(1, Ordering::Relaxed) % healthy.len();
+                let chosen = healthy[idx];
+                return self.resolve_locked(st, chosen, is_udp, is_ipv6, depth + 1);
+            }
+
+            let chosen = grp.selected.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "policy group '{}' has no available healthy member (failing closed; refusing DIRECT fallback)",
+                    target
+                )
+            })?;
+            return self.resolve_locked(st, chosen, is_udp, is_ipv6, depth + 1);
+        }
+
+        // Check if target is a MeshHarbor Exit Node (either from live sync or template MeshFlowExit)
+        if let Some(exit_ob) = st.exit_outbounds.get(target) {
+            // Re-verify live approval & online status on every resolve (Codex P1)!
+            let cand = exit_ob.verify_approved_exit()?;
+            #[cfg(feature = "smart-route")]
+            if let Some(smart_route) =
+                self.resolve_smart_exit_locked(st, &cand, is_udp, is_ipv6)?
+            {
+                return Ok(smart_route);
+            }
+            return Ok(ResolvedRoute::MeshExit {
+                outbound: Arc::clone(exit_ob),
+                candidate: cand,
+            });
+        }
+
+        if let Some(ob) = st.outbounds.get(target) {
+            #[cfg(feature = "smart-route")]
+            if let Some(exit_id) = st.exit_name_to_id.get(target) {
+                if let Some(cand) = self.overlay.lookup_approved_exit(exit_id) {
+                    if !cand.online {
+                        bail!(
+                            "MeshHarbor exit node '{}' ({}) is offline; failing closed",
+                            cand.name,
+                            cand.node_id
+                        );
+                    }
+                    if let Some(smart_route) =
+                        self.resolve_smart_exit_locked(st, &cand, is_udp, is_ipv6)?
+                    {
+                        return Ok(smart_route);
+                    }
+                } else if let Some(smart_route) =
+                    self.resolve_smart_exit_by_id_locked(st, exit_id, target, is_udp, is_ipv6)?
+                {
+                    return Ok(smart_route);
+                }
+            }
+            return Ok(ResolvedRoute::Proxy(Arc::clone(ob)));
+        }
+
+        bail!(
+            "selected outbound or exit node '{}' is unavailable or revoked (failing closed; refusing DIRECT fallback)",
+            target
+        )
+    }
+
+    #[cfg(feature = "smart-route")]
+    fn resolve_smart_exit_locked(
+        &self,
+        st: &PolicyGroupState,
+        cand: &ExitNodeCandidate,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<Option<ResolvedRoute>> {
+        Ok(self
+            .resolve_smart_exit_with_id_locked(st, cand, is_udp, is_ipv6)?
+            .map(|(route, _)| route))
+    }
+
+    #[cfg(feature = "smart-route")]
+    fn resolve_smart_exit_with_id_locked(
+        &self,
+        st: &PolicyGroupState,
+        cand: &ExitNodeCandidate,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<Option<(ResolvedRoute, String)>> {
+        match self.smart_route.bind_sticky_flow_decision(
+            &cand.node_id,
+            is_udp,
+            is_ipv6,
+            Instant::now(),
+        ) {
+            SmartRouteDecision::NoPolicy => Ok(None),
+            SmartRouteDecision::Denied(reason) => bail!("{reason}"),
+            SmartRouteDecision::Selected(binding) => {
+                let path_id = binding.path.id.clone();
+                let route = self
+                    .materialize_smart_binding(st, cand.clone(), binding)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "failed to materialize authorized smart-route candidate '{path_id}' for exit '{}'",
+                            cand.node_id
+                        )
+                    })?;
+                Ok(Some((route, path_id)))
+            }
+        }
+    }
+
+    #[cfg(feature = "smart-route")]
+    fn resolve_smart_exit_by_id_locked(
+        &self,
+        st: &PolicyGroupState,
+        exit_id: &str,
+        display_name: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<Option<ResolvedRoute>> {
+        Ok(self
+            .resolve_smart_exit_by_id_with_id_locked(st, exit_id, display_name, is_udp, is_ipv6)?
+            .map(|(route, _)| route))
+    }
+
+    #[cfg(feature = "smart-route")]
+    fn resolve_smart_exit_by_id_with_id_locked(
+        &self,
+        st: &PolicyGroupState,
+        exit_id: &str,
+        display_name: &str,
+        is_udp: bool,
+        is_ipv6: bool,
+    ) -> Result<Option<(ResolvedRoute, String)>> {
+        match self
+            .smart_route
+            .bind_sticky_flow_decision(exit_id, is_udp, is_ipv6, Instant::now())
+        {
+            SmartRouteDecision::NoPolicy => Ok(None),
+            SmartRouteDecision::Denied(reason) => bail!("{reason}"),
+            SmartRouteDecision::Selected(binding) => {
+                let path_id = binding.path.id.clone();
+                let cand = ExitNodeCandidate {
+                    node_id: exit_id.to_string(),
+                    name: display_name.to_string(),
+                    overlay_ip: match &binding.path.kind {
+                        CandidatePathKind::DirectOverlayMhvf { overlay_addr, .. }
+                        | CandidatePathKind::EntryTransit {
+                            exit_overlay_addr: overlay_addr,
+                            ..
+                        } => overlay_addr.ip().to_string(),
+                        CandidatePathKind::ChainTransit {
+                            hop0_overlay_addr, ..
+                        } => hop0_overlay_addr.ip().to_string(),
+                        CandidatePathKind::DirectExitEndpoint { endpoint, .. } => {
+                            endpoint.host.clone()
+                        }
+                    },
+                    online: true,
+                    rtt_ms: None,
+                };
+                let route = self
+                    .materialize_smart_binding(st, cand, binding)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "failed to materialize authorized smart-route candidate '{path_id}' for exit '{exit_id}'"
+                        )
+                    })?;
+                Ok(Some((route, path_id)))
+            }
+        }
+    }
+
+    #[cfg(feature = "smart-route")]
+    fn materialize_smart_binding(
+        &self,
+        st: &PolicyGroupState,
+        cand: ExitNodeCandidate,
+        binding: StickyFlowBinding,
+    ) -> Option<ResolvedRoute> {
+        match binding.path.kind {
+            CandidatePathKind::DirectOverlayMhvf { overlay_addr, .. } => {
+                let flow_cfg = MeshFlowDialConfig {
+                    mode: MeshFlowRouteMode::DirectExit {
+                        exit_addr: overlay_addr,
+                    },
+                    user_token: Some(binding.user_token),
+                    cred_rev: binding.credential_rev,
+                    supports_ipv6: binding.path.caps.ipv6,
+                    prefer_flow_mode: false,
+                };
+                let ob = Arc::new(MeshExitOutbound::with_flow_config(
+                    cand.name.clone(),
+                    Some(cand.node_id.clone()),
+                    Arc::clone(&self.overlay),
+                    Arc::clone(&self.binder),
+                    st.remote_dns.clone(),
+                    Some(flow_cfg),
+                ));
+                Some(ResolvedRoute::MeshExit {
+                    outbound: ob,
+                    candidate: cand,
+                })
+            }
+            CandidatePathKind::DirectExitEndpoint { .. } => {
+                let ob = st.smart_endpoint_outbounds.get(&binding.path.id)?;
+                Some(ResolvedRoute::Proxy(Arc::clone(ob)))
+            }
+            CandidatePathKind::EntryTransit {
+                exit_id,
+                entry_endpoint,
+                exit_overlay_addr,
+                ..
+            } => {
+                let mode = if entry_endpoint.protocol.eq_ignore_ascii_case("mhvf1") {
+                    let ip: std::net::IpAddr = entry_endpoint.host.parse().ok()?;
+                    MeshFlowRouteMode::TransitEntry {
+                        entry_addr: SocketAddr::new(ip, entry_endpoint.port),
+                        target_exit_id: exit_id,
+                    }
+                } else {
+                    let entry_ob = st.smart_endpoint_outbounds.get(&binding.path.id)?;
+                    MeshFlowRouteMode::ViaEntryOutbound {
+                        entry_outbound: Arc::clone(entry_ob),
+                        exit_overlay_addr,
+                    }
+                };
+                let flow_cfg = MeshFlowDialConfig {
+                    mode,
+                    user_token: Some(binding.user_token),
+                    cred_rev: binding.credential_rev,
+                    supports_ipv6: binding.path.caps.ipv6,
+                    prefer_flow_mode: true,
+                };
+                let ob = Arc::new(MeshExitOutbound::with_flow_config(
+                    cand.name.clone(),
+                    Some(cand.node_id.clone()),
+                    Arc::clone(&self.overlay),
+                    Arc::clone(&self.binder),
+                    st.remote_dns.clone(),
+                    Some(flow_cfg),
+                ));
+                Some(ResolvedRoute::MeshExit {
+                    outbound: ob,
+                    candidate: cand,
+                })
+            }
+            CandidatePathKind::ChainTransit {
+                exit_id,
+                route_id,
+                policy_rev,
+                hop0_endpoint,
+                hop0_overlay_addr,
+                ..
+            } => {
+                let (entry_outbound, hop0_addr) =
+                    if hop0_endpoint.protocol.eq_ignore_ascii_case("mhvf1") {
+                        let ip: std::net::IpAddr = hop0_endpoint.host.parse().ok()?;
+                        (None, SocketAddr::new(ip, hop0_endpoint.port))
+                    } else {
+                        let entry_ob = st.smart_endpoint_outbounds.get(&binding.path.id)?;
+                        (Some(Arc::clone(entry_ob)), hop0_overlay_addr)
+                    };
+                let flow_cfg = MeshFlowDialConfig {
+                    mode: MeshFlowRouteMode::ChainTransit {
+                        entry_outbound,
+                        hop0_overlay_addr: hop0_addr,
+                        route_id,
+                        policy_rev,
+                        target_exit_id: exit_id,
+                    },
+                    user_token: Some(binding.user_token),
+                    cred_rev: binding.credential_rev,
+                    supports_ipv6: binding.path.caps.ipv6,
+                    prefer_flow_mode: true,
+                };
+                let ob = Arc::new(MeshExitOutbound::with_flow_config(
+                    cand.name.clone(),
+                    Some(cand.node_id.clone()),
+                    Arc::clone(&self.overlay),
+                    Arc::clone(&self.binder),
+                    st.remote_dns.clone(),
+                    Some(flow_cfg),
+                ));
+                Some(ResolvedRoute::MeshExit {
+                    outbound: ob,
+                    candidate: cand,
+                })
+            }
+        }
+    }
+
+    /// Return lists of policy-group names that currently resolve to `DIRECT` or `REJECT`
+    /// so `SplitDnsEngine` handles template base groups (`🧭 国内优先`, `🛡 广告拦截`) accurately.
+    pub fn direct_and_reject_group_names(&self) -> (Vec<String>, Vec<String>) {
+        let st = self.inner.read();
+        let mut directs = Vec::new();
+        let mut rejects = Vec::new();
+        for name in st.groups.keys() {
+            match self.resolve_locked(&st, name, false, false, 0) {
+                Ok(ResolvedRoute::Direct(_)) => directs.push(name.clone()),
+                Ok(ResolvedRoute::Reject) => rejects.push(name.clone()),
+                _ => {}
+            }
+        }
+        (directs, rejects)
+    }
+
+    /// Return the clean [`SelectedPathSummary`] for the currently active Exit Node (if any).
+    pub fn active_path_summary(
+        &self,
+        active_group: &str,
+        active_outbound: Option<&str>,
+    ) -> Option<SelectedPathSummary> {
+        #[cfg(feature = "smart-route")]
+        {
+            self.smart_route
+                .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
+            let target = active_outbound.unwrap_or(active_group);
+            let exit_id = match self.resolve(target) {
+                Ok(ResolvedRoute::MeshExit { candidate, .. }) => Some(candidate.node_id),
+                Ok(ResolvedRoute::Proxy(ob)) => {
+                    ob.mesh_exit_selector().map(str::to_string).or_else(|| {
+                        let st = self.inner.read();
+                        st.smart_candidate_exit_id
+                            .get(ob.name())
+                            .or_else(|| st.exit_name_to_id.get(ob.name()))
+                            .cloned()
+                    })
+                }
+                Ok(ResolvedRoute::Direct(_)) | Ok(ResolvedRoute::Reject) => None,
+                Err(_) => {
+                    // If transport materialization failed (e.g. an endpoint key couldn't be built),
+                    // still surface the selected exit's SmartPathSummary when the leaf target maps
+                    // to an online exit; strict `fallback_to_auto=false` denials still return `None`
+                    // from `selected_path_summary(&exit_id)` below.
+                    let st = self.inner.read();
+                    let mut cur = target;
+                    for _ in 0..MAX_GROUP_DEPTH {
+                        if let Some(grp) = st.groups.get(cur) {
+                            cur = grp.selected.as_deref()?;
+                        } else {
+                            break;
+                        }
+                    }
+                    let eid = st
+                        .exit_name_to_id
+                        .get(cur)
+                        .or_else(|| st.smart_candidate_exit_id.get(cur))
+                        .cloned()
+                        .or_else(|| {
+                            st.exit_outbounds
+                                .get(cur)
+                                .and_then(|ob| ob.mesh_exit_selector().map(str::to_string))
+                        })?;
+                    if let Some(cand) = self.overlay.lookup_approved_exit(&eid)
+                        && !cand.online
+                    {
+                        return None;
+                    }
+                    Some(eid)
+                }
+            }?;
+            self.smart_route.selected_path_summary(&exit_id)
+        }
+        #[cfg(not(feature = "smart-route"))]
+        {
+            let _ = (active_group, active_outbound);
+            None
+        }
+    }
+
+    /// Resolve `(active_group, active_outbound)` to a canonical leaf target identifier
+    /// so callers (e.g. `VpnEngine::select_group_member_with_activation`) can compare
+    /// whether clearing a redundant `active_outbound` override actually changes the
+    /// effective route.
+    pub fn resolved_effective_target(
+        &self,
+        active_group: &str,
+        active_outbound: Option<&str>,
+    ) -> Option<String> {
+        let target = active_outbound.unwrap_or(active_group);
+        match self.resolve(target) {
+            Ok(ResolvedRoute::Direct(_)) => Some("DIRECT".to_string()),
+            Ok(ResolvedRoute::Reject) => Some("REJECT".to_string()),
+            Ok(ResolvedRoute::Proxy(ob)) => Some(format!("proxy:{}", ob.name())),
+            Ok(ResolvedRoute::MeshExit { candidate, .. }) => {
+                Some(format!("exit:{}", candidate.node_id))
+            }
+            Err(_) => {
+                let st = self.inner.read();
+                let mut cur = target;
+                for _ in 0..MAX_GROUP_DEPTH {
+                    if let Some(grp) = st.groups.get(cur) {
+                        cur = grp.selected.as_deref()?;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(eid) = resolve_canonical_exit_alias(&st, cur) {
+                    Some(format!("exit:{eid}"))
+                } else {
+                    Some(format!("leaf:{cur}"))
+                }
+            }
+        }
+    }
+
+    /// Return the resolved active display name for `status_snapshot()`.
+    pub fn active_display_name(
+        &self,
+        active_group: &str,
+        active_outbound: Option<&str>,
+    ) -> Option<String> {
+        let target = active_outbound.unwrap_or(active_group);
+        match self.resolve(target) {
+            Ok(ResolvedRoute::Direct(_)) => Some("DIRECT".to_string()),
+            Ok(ResolvedRoute::Reject) => Some("REJECT".to_string()),
+            Ok(ResolvedRoute::Proxy(ob)) => {
+                let st = self.inner.read();
+                Some(
+                    st.smart_candidate_display_name
+                        .get(ob.name())
+                        .cloned()
+                        .unwrap_or_else(|| ob.name().to_string()),
+                )
+            }
+            Ok(ResolvedRoute::MeshExit { candidate, .. }) => Some(candidate.name),
+            Err(_) => Some(target.to_string()),
+        }
+    }
+
+    /// Check whether the currently resolved active outbound supports IPv6.
+    pub fn active_supports_ipv6(&self, active_group: &str, active_outbound: Option<&str>) -> bool {
+        let target = active_outbound.unwrap_or(active_group);
+        match self.resolve(target) {
+            Ok(ResolvedRoute::Direct(ob)) => ob.supports_ipv6(),
+            Ok(ResolvedRoute::Proxy(ob)) => ob.supports_ipv6(),
+            Ok(ResolvedRoute::MeshExit { outbound, .. }) => outbound.supports_ipv6(),
+            Ok(ResolvedRoute::Reject) | Err(_) => false,
+        }
+    }
+
+    /// Notify all active outbounds of a network interface change (`rebind_network`).
+    pub async fn rebind_all(&self, low_power: bool) {
+        #[cfg(feature = "smart-route")]
+        {
+            self.smart_route
+                .set_overlay_reachable(self.overlay.overlay_tcp_reachable());
+            self.smart_route.reset_unhealthy();
+        }
+        let obs: Vec<Arc<dyn Outbound>> = {
+            let st = self.inner.read();
+            let mut v: Vec<Arc<dyn Outbound>> = st.outbounds.values().cloned().collect();
+            v.extend(st.smart_endpoint_outbounds.values().cloned());
+            v
+        };
+        for ob in obs {
+            ob.rebind(low_power).await;
+        }
+    }
+
+    /// Tear down cached background actors/sessions across all outbounds cleanly (P0-5).
+    pub async fn shutdown_all(&self) {
+        let obs: Vec<Arc<dyn Outbound>> = {
+            let st = self.inner.read();
+            let mut v: Vec<Arc<dyn Outbound>> = st.outbounds.values().cloned().collect();
+            v.extend(st.smart_endpoint_outbounds.values().cloned());
+            v
+        };
+        for ob in obs {
+            ob.shutdown().await;
+        }
+    }
+
+    /// Probe members in `group_name` via `GET /generate_204` (or live netmap RTT for
+    /// MeshHarbor Exit Nodes) with **bounded concurrency** (`MemoryProfile::max_concurrent_probes`,
+    /// Codex P0-5) and update selection for `url-test` / `fallback` / `load-balance` groups.
+    pub async fn probe_group_latencies(&self, group_name: &str) -> Result<Vec<OutboundLatency>> {
+        self.sync_mesh_exit_nodes();
+
+        let (kind, members, probe_url, tolerance_ms) = {
+            let st = self.inner.read();
+            let grp = st
+                .groups
+                .get(group_name)
+                .ok_or_else(|| anyhow!("policy group '{group_name}' not found"))?;
+            (
+                grp.config.kind,
+                grp.config.proxies.clone(),
+                grp.config
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| st.default_probe_url.clone()),
+                grp.config.tolerance_ms,
+            )
+        };
+
+        enum ProbeWork {
+            Immediate(OutboundLatency),
+            SingleOutbound {
+                member: String,
+                ob: Arc<dyn Outbound>,
+            },
+            MeshExit {
+                exit_id: String,
+                primary_member: String,
+                members: Vec<String>,
+            },
+        }
+
+        // Deduplicate members resolving to the same smart exit node so nested policy groups
+        // (e.g. `♻️ 自动选择`, `Hong Kong`, `📍 hyonix-hk-e2e`) probe each physical exit ONCE
+        // instead of launching redundant concurrent handshakes that race on `record_probe`.
+        let mut work: Vec<ProbeWork> = Vec::with_capacity(members.len());
+        let mut mesh_exit_slot: HashMap<String, usize> = HashMap::new();
+        for member in members {
+            let resolved = self.resolve(&member);
+            match resolved {
+                Ok(ResolvedRoute::Reject) => work.push(ProbeWork::Immediate(OutboundLatency {
+                    name: member,
+                    rtt_ms: None,
+                    error: Some("REJECT outbound".to_string()),
+                })),
+                Ok(ResolvedRoute::MeshExit { candidate, .. }) => {
+                    if let Some(&slot) = mesh_exit_slot.get(&candidate.node_id) {
+                        if let ProbeWork::MeshExit { members, .. } = &mut work[slot] {
+                            members.push(member);
+                        }
+                    } else {
+                        let slot = work.len();
+                        mesh_exit_slot.insert(candidate.node_id.clone(), slot);
+                        work.push(ProbeWork::MeshExit {
+                            exit_id: candidate.node_id,
+                            primary_member: member.clone(),
+                            members: vec![member],
+                        });
+                    }
+                }
+                Ok(ResolvedRoute::Direct(ob)) => {
+                    work.push(ProbeWork::SingleOutbound { member, ob });
+                }
+                Ok(ResolvedRoute::Proxy(ob)) => {
+                    let smart_exit_id = {
+                        let st = self.inner.read();
+                        st.smart_candidate_exit_id
+                            .get(ob.name())
+                            .or_else(|| st.exit_name_to_id.get(ob.name()))
+                            .cloned()
+                    };
+                    if let Some(exit_id) = smart_exit_id {
+                        if let Some(&slot) = mesh_exit_slot.get(&exit_id) {
+                            if let ProbeWork::MeshExit { members, .. } = &mut work[slot] {
+                                members.push(member);
+                            }
+                        } else {
+                            let slot = work.len();
+                            mesh_exit_slot.insert(exit_id.clone(), slot);
+                            work.push(ProbeWork::MeshExit {
+                                exit_id,
+                                primary_member: member.clone(),
+                                members: vec![member],
+                            });
+                        }
+                    } else {
+                        work.push(ProbeWork::SingleOutbound { member, ob });
+                    }
+                }
+                Err(e) => work.push(ProbeWork::Immediate(OutboundLatency {
+                    name: member,
+                    rtt_ms: None,
+                    error: Some(e.to_string()),
+                })),
+            }
+        }
+
+        let concurrency = self.memory_profile.max_concurrent_probes().max(1);
+        let batches: Vec<Vec<OutboundLatency>> = stream::iter(work)
+            .map(|item| {
+                let probe_url = probe_url.clone();
+                async move {
+                    match item {
+                        ProbeWork::Immediate(lat) => vec![lat],
+                        ProbeWork::SingleOutbound { member, ob } => {
+                            vec![probe_single_outbound(member, ob, &probe_url).await]
+                        }
+                        ProbeWork::MeshExit {
+                            exit_id,
+                            primary_member,
+                            members,
+                        } => {
+                            let base = self
+                                .probe_mesh_exit_member(primary_member, &exit_id, &probe_url)
+                                .await;
+                            members
+                                .into_iter()
+                                .map(|name| OutboundLatency {
+                                    name,
+                                    rtt_ms: base.rtt_ms,
+                                    error: base.error.clone(),
+                                })
+                                .collect()
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+        let results: Vec<OutboundLatency> = batches.into_iter().flatten().collect();
+
+        {
+            let mut st = self.inner.write();
+            if let Some(grp) = st.groups.get_mut(group_name) {
+                for r in &results {
+                    grp.latencies.insert(r.name.clone(), r.clone());
+                }
+                match kind {
+                    PolicyGroupKind::UrlTest => {
+                        let best = results
+                            .iter()
+                            .filter_map(|r| r.rtt_ms.map(|ms| (r.name.clone(), ms)))
+                            .min_by_key(|&(_, ms)| ms);
+                        if let Some((best_name, best_ms)) = best {
+                            let keep_current = grp.selected.as_deref().and_then(|cur| {
+                                results
+                                    .iter()
+                                    .find(|r| r.name == cur)
+                                    .and_then(|r| r.rtt_ms)
+                                    .map(|cur_ms| cur_ms <= best_ms.saturating_add(tolerance_ms))
+                            });
+                            if keep_current != Some(true) {
+                                grp.selected = Some(best_name);
+                            }
+                        } else {
+                            grp.selected = None;
+                        }
+                    }
+                    PolicyGroupKind::Fallback => {
+                        let first_ok = grp
+                            .config
+                            .proxies
+                            .iter()
+                            .find(|m| {
+                                results
+                                    .iter()
+                                    .any(|r| r.name == **m && r.rtt_ms.is_some())
+                            })
+                            .cloned();
+                        grp.selected = first_ok;
+                    }
+                    PolicyGroupKind::Select | PolicyGroupKind::LoadBalance => {}
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn probe_tcp_addr_reachability(&self, addr: SocketAddr) -> Result<u32> {
+        let started = Instant::now();
+        if let Some(dialer) = self.overlay.overlay_tcp_dialer() {
+            if dialer.handles_addr(addr) {
+                let _s = dialer
+                    .dial_overlay_tcp(addr, CANDIDATE_PROBE_TIMEOUT)
+                    .await?;
+                return Ok(started.elapsed().as_millis().max(1) as u32);
+            }
+        }
+        if is_mesh_overlay_ip(addr.ip()) && !self.overlay.overlay_tcp_reachable() {
+            bail!("overlay endpoint {addr} unreachable (no OS TUN or userspace netstack dialer)");
+        }
+        let _tcp = connect_tcp_protected(addr, &self.binder, CANDIDATE_PROBE_TIMEOUT).await?;
+        Ok(started.elapsed().as_millis().max(1) as u32)
+    }
+
+    #[cfg(feature = "smart-route")]
+    fn materialize_candidate_outbound_for_probe(
+        &self,
+        exit_id: &str,
+        member_name: &str,
+        cand: &CandidatePath,
+    ) -> Option<Arc<dyn Outbound>> {
+        let topo = self.smart_route.topology();
+        let exit_cand = self
+            .overlay
+            .lookup_approved_exit(exit_id)
+            .unwrap_or_else(|| ExitNodeCandidate {
+                node_id: exit_id.to_string(),
+                name: member_name.to_string(),
+                overlay_ip: match &cand.kind {
+                    CandidatePathKind::DirectOverlayMhvf { overlay_addr, .. }
+                    | CandidatePathKind::EntryTransit {
+                        exit_overlay_addr: overlay_addr,
+                        ..
+                    } => overlay_addr.ip().to_string(),
+                    CandidatePathKind::ChainTransit {
+                        hop0_overlay_addr, ..
+                    } => hop0_overlay_addr.ip().to_string(),
+                    CandidatePathKind::DirectExitEndpoint { endpoint, .. } => endpoint.host.clone(),
+                },
+                online: true,
+                rtt_ms: None,
+            });
+        let binding = StickyFlowBinding {
+            flow_id: 0,
+            path: cand.clone(),
+            credential_rev: topo.credential_rev,
+            user_token: topo.user_vpn_token,
+            bound_at: Instant::now(),
+        };
+        let st = self.inner.read();
+        let route = self.materialize_smart_binding(&st, exit_cand, binding)?;
+        match route {
+            ResolvedRoute::Direct(ob) | ResolvedRoute::Proxy(ob) => Some(ob),
+            ResolvedRoute::MeshExit { outbound, .. } => Some(outbound as Arc<dyn Outbound>),
+            ResolvedRoute::Reject => None,
+        }
+    }
+
+    async fn probe_mesh_exit_member(
+        &self,
+        member_name: String,
+        exit_id: &str,
+        probe_url: &str,
+    ) -> OutboundLatency {
+        #[cfg(feature = "smart-route")]
+        {
+            let overlay_reachable = self.overlay.overlay_tcp_reachable();
+            self.smart_route.set_overlay_reachable(overlay_reachable);
+            let candidates: Vec<CandidatePath> = self
+                .smart_route
+                .list_candidates(exit_id)
+                .into_iter()
+                .filter(|c| overlay_reachable || !is_overlay_mhvf_candidate(c))
+                .collect();
+            if !candidates.is_empty() {
+                let mut last_err: Option<String> = None;
+
+                // Probe every eligible materialized candidate end-to-end (GET /generate_204)
+                // directly through the exact single-path outbound with failover DISABLED so
+                // shared-entry HK vs Tokyo exits always report distinct real end-to-end RTTs!
+                for cand in &candidates {
+                    let probe_res: Result<u32> = match self
+                        .materialize_candidate_outbound_for_probe(exit_id, &member_name, cand)
+                    {
+                        Some(ob) => {
+                            let lat = probe_single_outbound_timeout(
+                                cand.id.clone(),
+                                ob,
+                                probe_url,
+                                CANDIDATE_PROBE_TIMEOUT,
+                            )
+                            .await;
+                            match lat.rtt_ms {
+                                Some(ms) => Ok(ms),
+                                None => Err(anyhow!(
+                                    "{}",
+                                    lat.error.unwrap_or_else(|| "probe failed".into())
+                                )),
+                            }
+                        }
+                        None => Err(anyhow!("candidate '{}' outbound not initialized", cand.id)),
+                    };
+
+                    let now = Instant::now();
+                    match probe_res {
+                        Ok(ms) => {
+                            self.smart_route.record_probe(&cand.id, Some(ms), 0, now);
+                        }
+                        Err(e) => {
+                            self.smart_route
+                                .record_probe(&cand.id, None, 1_000_000, now);
+                            last_err = Some(e.to_string());
+                        }
+                    }
+                }
+
+                // Report the SELECTED active path's measured latency (NOT the min across unrelated alternatives!)
+                let selected_rtt = self
+                    .smart_route
+                    .selected_path_summary(exit_id)
+                    .and_then(|s| s.rtt_ms);
+                return match selected_rtt {
+                    Some(ms) => OutboundLatency {
+                        name: member_name,
+                        rtt_ms: Some(ms),
+                        error: None,
+                    },
+                    None => OutboundLatency {
+                        name: member_name,
+                        rtt_ms: None,
+                        error: last_err.or_else(|| Some("all exit candidates unreachable".into())),
+                    },
+                };
+            }
+        }
+
+        let _ = probe_url;
+        match self.overlay.exit_flow_endpoint(exit_id) {
+            Some(ep) => match self.probe_tcp_addr_reachability(ep).await {
+                Ok(ms) => OutboundLatency {
+                    name: member_name,
+                    rtt_ms: Some(ms),
+                    error: None,
+                },
+                Err(e) => OutboundLatency {
+                    name: member_name,
+                    rtt_ms: None,
+                    error: Some(e.to_string()),
+                },
+            },
+            None => OutboundLatency {
+                name: member_name,
+                rtt_ms: None,
+                error: Some(format!("exit '{exit_id}' has no reachable flow endpoint")),
+            },
+        }
+    }
+
+    /// Serialize groups, outbounds, TransportCaps, and approved MeshHarbor Exit Nodes for UI.
+    pub fn list_groups_and_outbounds(&self) -> Value {
+        self.sync_mesh_exit_nodes();
+        let st = self.inner.read();
+
+        let groups_json: Vec<Value> = st
+            .group_order
+            .iter()
+            .filter_map(|name| st.groups.get(name))
+            .map(|g| {
+                let kind_str = match g.config.kind {
+                    PolicyGroupKind::Select => "select",
+                    PolicyGroupKind::UrlTest => "url-test",
+                    PolicyGroupKind::Fallback => "fallback",
+                    PolicyGroupKind::LoadBalance => "load-balance",
+                };
+                let members: Vec<Value> = g
+                    .config
+                    .proxies
+                    .iter()
+                    .map(|m| {
+                        let lat = g.latencies.get(m);
+                        json!({
+                            "name": m,
+                            "rtt_ms": lat.and_then(|l| l.rtt_ms),
+                            "error": lat.and_then(|l| l.error.as_ref()),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "name": g.config.name,
+                    "type": kind_str,
+                    "selected": g.selected,
+                    "members": members,
+                })
+            })
+            .collect();
+
+        let mut outbounds_json: Vec<Value> = st
+            .outbounds
+            .values()
+            .map(|ob| {
+                let caps: TransportCaps = ob.capabilities();
+                json!({
+                    "name": ob.name(),
+                    "type": ob.kind(),
+                    "supports_ipv6": caps.ipv6,
+                    "supports_udp": caps.udp,
+                    "capabilities": caps,
+                })
+            })
+            .collect();
+        outbounds_json.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+
+        let exits_json: Vec<Value> = st
+            .exit_candidates
+            .iter()
+            .map(|c| {
+                json!({
+                    "node_id": c.node_id,
+                    "name": c.name,
+                    "overlay_ip": c.overlay_ip,
+                    "online": c.online,
+                    "rtt_ms": c.rtt_ms,
+                })
+            })
+            .collect();
+
+        #[cfg(feature = "smart-route")]
+        let selected_paths = self.smart_route.all_selected_summaries();
+        #[cfg(not(feature = "smart-route"))]
+        let selected_paths: Vec<SelectedPathSummary> = Vec::new();
+
+        json!({
+            "groups": groups_json,
+            "outbounds": outbounds_json,
+            "mesh_exit_nodes": exits_json,
+            "selected_paths": selected_paths,
+        })
+    }
+}
+
+pub enum ResolvedRoute {
+    Direct(Arc<dyn Outbound>),
+    Reject,
+    Proxy(Arc<dyn Outbound>),
+    MeshExit {
+        outbound: Arc<MeshExitOutbound>,
+        candidate: ExitNodeCandidate,
+    },
+}
+
+/// Resolve a member name, `node_id`, or `"📍 <name>"` alias to its canonical Exit `node_id`.
+fn resolve_canonical_exit_alias(st: &PolicyGroupState, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(id) = st.exit_name_to_id.get(trimmed) {
+        return Some(id.clone());
+    }
+    let stripped = trimmed.trim_start_matches("📍").trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    for (name, id) in &st.exit_name_to_id {
+        if id.eq_ignore_ascii_case(stripped)
+            || name.trim_start_matches("📍").trim().eq_ignore_ascii_case(stripped)
+        {
+            return Some(id.clone());
+        }
+    }
+    for c in &st.exit_candidates {
+        if c.node_id.eq_ignore_ascii_case(stripped) || c.name.eq_ignore_ascii_case(stripped) {
+            return Some(c.node_id.clone());
+        }
+    }
+    None
+}
+
+/// Failover-capable route plan produced by [`PolicyGroupManager::resolve_dial_plan`].
+pub enum ResolvedDialPlan {
+    Direct(Arc<dyn Outbound>),
+    Reject,
+    Single(Arc<dyn Outbound>),
+    SmartExit {
+        exit_id: String,
+        display_name: String,
+        is_udp: bool,
+        is_ipv6: bool,
+        primary: Arc<dyn Outbound>,
+        primary_path_id: Option<String>,
+        mesh_exit: Option<Arc<MeshExitOutbound>>,
+    },
+}
+
+#[cfg(feature = "smart-route")]
+fn build_protocol_endpoint_outbound(
+    name: &str,
+    ep: &VpnProtocolEndpoint,
+    user_token: [u8; 32],
+    cred_rev: u64,
+    binder: SharedSocketBinder,
+    domestic_dns: Vec<String>,
+    memory_profile: MemoryProfile,
+) -> Result<Arc<dyn Outbound>> {
+    use base64::Engine as _;
+    use crate::flow_proto::{derive_hy2_auth_token, derive_ss2022_user_psk, derive_vless_uuid};
+    use crate::subscription::{OutboundConfig, OutboundProtocol, RealityConfig};
+    let _ = cred_rev;
+
+    let proto = ep.protocol.to_ascii_lowercase();
+    let cfg = match proto.as_str() {
+        "vless-reality" | "vless" => {
+            let uuid = uuid::Uuid::from_bytes(derive_vless_uuid(&user_token)).to_string();
+            let reality = match (&ep.public_key, &ep.short_id) {
+                (Some(pk), sid) => Some(RealityConfig {
+                    public_key: pk.clone(),
+                    short_id: sid.clone().unwrap_or_default(),
+                    server_name: ep.sni.clone().unwrap_or_else(|| ep.host.clone()),
+                    fingerprint: Some("chrome".to_string()),
+                }),
+                _ => None,
+            };
+            OutboundConfig {
+                name: name.to_string(),
+                protocol: OutboundProtocol::Vless {
+                    server: ep.host.clone(),
+                    port: ep.port,
+                    uuid,
+                    flow: None,
+                    tls: true,
+                    sni: ep.sni.clone(),
+                    skip_cert_verify: ep.skip_cert_verify,
+                    alpn: ep.alpn.clone(),
+                    network: "tcp".to_string(),
+                    ws_path: None,
+                    ws_host: None,
+                    reality,
+                    udp: ep.supports_udp,
+                },
+            }
+        }
+        "hysteria2" => OutboundConfig {
+            name: name.to_string(),
+            protocol: OutboundProtocol::Hysteria2 {
+                server: ep.host.clone(),
+                port: ep.port,
+                password: derive_hy2_auth_token(&user_token),
+                sni: ep.sni.clone(),
+                skip_cert_verify: ep.skip_cert_verify,
+                obfs: ep.obfs.clone(),
+                obfs_password: ep.obfs_password.clone(),
+                up_mbps: None,
+                down_mbps: None,
+                alpn: ep.alpn.clone(),
+            },
+        },
+        "ss2022" | "2022-blake3-aes-256-gcm" => {
+            let user_psk = derive_ss2022_user_psk(&user_token);
+            let upsk_b64 = base64::engine::general_purpose::STANDARD.encode(user_psk);
+            let password = match ep.server_ipsk_b64.as_deref() {
+                Some(ipsk) if !ipsk.is_empty() => format!("{ipsk}:{upsk_b64}"),
+                _ => upsk_b64,
+            };
+            OutboundConfig {
+                name: name.to_string(),
+                protocol: OutboundProtocol::Shadowsocks {
+                    server: ep.host.clone(),
+                    port: ep.port,
+                    cipher: "2022-blake3-aes-256-gcm".to_string(),
+                    password,
+                    udp: ep.supports_udp,
+                },
+            }
+        }
+        "trojan" => OutboundConfig {
+            name: name.to_string(),
+            protocol: OutboundProtocol::Trojan {
+                server: ep.host.clone(),
+                port: ep.port,
+                password: hex::encode(user_token),
+                sni: ep.sni.clone(),
+                skip_cert_verify: ep.skip_cert_verify,
+                alpn: ep.alpn.clone(),
+                network: "tcp".to_string(),
+                ws_path: None,
+                ws_host: None,
+                udp: ep.supports_udp,
+            },
+        },
+        "socks5" => OutboundConfig {
+            name: name.to_string(),
+            protocol: OutboundProtocol::Socks5 {
+                server: ep.host.clone(),
+                port: ep.port,
+                username: None,
+                password: None,
+                tls: false,
+                sni: ep.sni.clone(),
+                skip_cert_verify: ep.skip_cert_verify,
+                udp: ep.supports_udp,
+            },
+        },
+        "http" => OutboundConfig {
+            name: name.to_string(),
+            protocol: OutboundProtocol::Http {
+                server: ep.host.clone(),
+                port: ep.port,
+                username: None,
+                password: None,
+                tls: false,
+                sni: ep.sni.clone(),
+                skip_cert_verify: ep.skip_cert_verify,
+            },
+        },
+        other => bail!("unsupported smart-route endpoint protocol '{other}'"),
+    };
+
+    build_outbound(&cfg, None, binder, domestic_dns, memory_profile)
+}
+
+/// Real HTTP `GET /generate_204` latency probe over an outbound TCP dial.
+pub async fn probe_single_outbound(
+    name: String,
+    outbound: Arc<dyn Outbound>,
+    probe_url: &str,
+) -> OutboundLatency {
+    probe_single_outbound_timeout(name, outbound, probe_url, PROBE_TIMEOUT).await
+}
+
+async fn probe_single_outbound_timeout(
+    name: String,
+    outbound: Arc<dyn Outbound>,
+    probe_url: &str,
+    timeout: Duration,
+) -> OutboundLatency {
+    let parsed = match url::Url::parse(probe_url) {
+        Ok(u) => u,
+        Err(e) => {
+            return OutboundLatency {
+                name,
+                rtt_ms: None,
+                error: Some(format!("invalid probe url: {e}")),
+            };
+        }
+    };
+    let host = match parsed.host_str() {
+        Some(h) => h.to_string(),
+        None => {
+            return OutboundLatency {
+                name,
+                rtt_ms: None,
+                error: Some("probe url missing host".to_string()),
+            };
+        }
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let path = if let Some(q) = parsed.query() {
+        format!("{}?{q}", parsed.path())
+    } else if parsed.path().is_empty() {
+        "/generate_204".to_string()
+    } else {
+        parsed.path().to_string()
+    };
+
+    let target = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        TargetAddr::Socket(SocketAddr::new(ip, port))
+    } else {
+        TargetAddr::Domain(host.clone(), port)
+    };
+
+    let started = Instant::now();
+    let res: Result<()> = tokio::time::timeout(timeout, async {
+        let mut stream = outbound.dial_tcp(&target).await?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: MeshHarbor/1.0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            bail!("empty HTTP probe response");
+        }
+        let line = std::str::from_utf8(&buf[..n])
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
+        if !(line.contains(" 204")
+            || line.contains(" 200")
+            || line.contains(" 301")
+            || line.contains(" 302"))
+        {
+            bail!("unexpected probe HTTP status: '{line}'");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| anyhow!("probe timed out after {timeout:?}"))
+    .and_then(|r| r);
+
+    match res {
+        Ok(()) => OutboundLatency {
+            name,
+            rtt_ms: Some(started.elapsed().as_millis().max(1) as u32),
+            error: None,
+        },
+        Err(e) => OutboundLatency {
+            name,
+            rtt_ms: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subscription::{OutboundConfig, OutboundProtocol};
+    use crate::types::{NoopSocketBinder, OverlayBridge};
+    use parking_lot::Mutex;
+    use std::net::IpAddr;
+    use tokio::net::TcpListener;
+
+    struct TestOverlay {
+        exits: Mutex<Vec<ExitNodeCandidate>>,
+    }
+    impl OverlayBridge for TestOverlay {
+        fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+            true
+        }
+        fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+            None
+        }
+        fn is_overlay_or_service_ip(&self, _ip: IpAddr) -> bool {
+            false
+        }
+        fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+            self.exits.lock().clone()
+        }
+    }
+
+    #[cfg(feature = "client-outbounds")]
+    #[tokio::test]
+    async fn url_test_picks_fastest_and_revoked_exit_never_downgrades_to_direct() {
+        async fn spawn_http_proxy(delay_ms: u64) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf).await;
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        let _ = s.read(&mut buf).await;
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    });
+                }
+            });
+            port
+        }
+
+        let slow_port = spawn_http_proxy(120).await;
+        let fast_port = spawn_http_proxy(0).await;
+
+        let overlay = Arc::new(TestOverlay {
+            exits: Mutex::new(vec![ExitNodeCandidate {
+                node_id: "exit-1".into(),
+                name: "Tokyo Exit".into(),
+                overlay_ip: "100.64.0.9".into(),
+                online: true,
+                rtt_ms: Some(28),
+            }]),
+        });
+
+        let mgr = PolicyGroupManager::new(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::IosExtension,
+            vec![],
+            vec![],
+        );
+
+        let profile = CompiledProfile {
+            version: 1,
+            outbounds: vec![
+                OutboundConfig {
+                    name: "SlowNode".into(),
+                    protocol: OutboundProtocol::Http {
+                        server: "127.0.0.1".into(),
+                        port: slow_port,
+                        username: None,
+                        password: None,
+                        tls: false,
+                        sni: None,
+                        skip_cert_verify: false,
+                    },
+                },
+                OutboundConfig {
+                    name: "FastNode".into(),
+                    protocol: OutboundProtocol::Http {
+                        server: "127.0.0.1".into(),
+                        port: fast_port,
+                        username: None,
+                        password: None,
+                        tls: false,
+                        sni: None,
+                        skip_cert_verify: false,
+                    },
+                },
+            ],
+            groups: vec![
+                PolicyGroupConfig {
+                    name: "Auto".into(),
+                    kind: PolicyGroupKind::UrlTest,
+                    proxies: vec!["SlowNode".into(), "FastNode".into()],
+                    url: Some("http://127.0.0.1:80/generate_204".into()),
+                    interval_secs: 60,
+                    tolerance_ms: 10,
+                },
+                PolicyGroupConfig {
+                    name: "LB".into(),
+                    kind: PolicyGroupKind::LoadBalance,
+                    proxies: vec!["SlowNode".into(), "FastNode".into()],
+                    url: None,
+                    interval_secs: 60,
+                    tolerance_ms: 50,
+                },
+            ],
+            rules: vec![],
+        };
+
+        mgr.load_profile(&profile, None, None);
+
+        // Probe Auto -> FastNode MUST win over SlowNode
+        let res = mgr.probe_group_latencies("Auto").await.unwrap();
+        assert_eq!(res.len(), 2);
+        assert!(res.iter().all(|r| r.rtt_ms.is_some()));
+        match mgr.resolve("Auto").unwrap() {
+            ResolvedRoute::Proxy(ob) => assert_eq!(ob.name(), "FastNode"),
+            _ => panic!("expected FastNode proxy"),
+        }
+
+        // HTTP outbound does not support UDP -> TransportCaps enforcement fails closed on UDP!
+        assert!(mgr.resolve_for_transport("Auto", true, false).is_err());
+
+        // LoadBalance alternates across members
+        let first = match mgr.resolve("LB").unwrap() {
+            ResolvedRoute::Proxy(ob) => ob.name().to_string(),
+            _ => panic!(),
+        };
+        let second = match mgr.resolve("LB").unwrap() {
+            ResolvedRoute::Proxy(ob) => ob.name().to_string(),
+            _ => panic!(),
+        };
+        assert_ne!(first, second);
+
+        // MeshHarbor Exit group auto-populated with Tokyo Exit
+        match mgr.resolve(MESHHARBOR_EXIT_GROUP).unwrap() {
+            ResolvedRoute::MeshExit { candidate, .. } => assert_eq!(candidate.node_id, "exit-1"),
+            _ => panic!("expected MeshHarbor Exit"),
+        }
+
+        // Revoke Tokyo Exit -> resolve MUST fail closed (NOT downgrade to DIRECT!)
+        overlay.exits.lock().clear();
+        assert!(mgr.resolve(MESHHARBOR_EXIT_GROUP).is_err());
+
+        mgr.shutdown_all().await;
+    }
+
+    #[cfg(all(
+        feature = "client-outbounds",
+        feature = "smart-route",
+        feature = "ingress-servers"
+    ))]
+    #[tokio::test]
+    async fn userspace_overlay_active_path_summary_real_probing_and_runtime_failover() {
+        use crate::flow_proto::{NodeAuthTable, UserVpnGrant, derive_ss2022_user_psk, now_unix_ms};
+        use crate::ingress::ss2022::{Shadowsocks2022Server, Shadowsocks2022ServerConfig};
+        use crate::ingress::{IngressNodeRole, IngressRouter};
+        use crate::outbounds::shadowsocks::SsCipherKind;
+        use crate::smart_route::{
+            AdminTransitPolicy, TransitPolicyMode, VpnExitNodeInfo, VpnProtocolEndpoint,
+            VpnTopologySnapshot,
+        };
+        use crate::types::OverlayTcpDialer;
+        use base64::Engine as _;
+        use std::collections::HashSet;
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tokio::net::UdpSocket;
+
+        struct UserspaceOverlay {
+            exits: Mutex<Vec<ExitNodeCandidate>>,
+            reachable: AtomicBool,
+            dialer: Mutex<Option<Arc<dyn OverlayTcpDialer>>>,
+        }
+        impl OverlayBridge for UserspaceOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                self.exits.lock().clone()
+            }
+            fn overlay_tcp_reachable(&self) -> bool {
+                self.reachable.load(Ordering::Relaxed)
+            }
+            fn overlay_tcp_dialer(&self) -> Option<Arc<dyn OverlayTcpDialer>> {
+                self.dialer.lock().clone()
+            }
+        }
+
+        // 1. Start local TCP + UDP echo servers AND HTTP 204 probe server behind Exit
+        let probe_204_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_204_port = probe_204_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = probe_204_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], src).await;
+            }
+        });
+
+        // 2. Allocate a guaranteed-closed port for a dead primary VLESS-REALITY endpoint
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        // 3. Start a LIVE Shadowsocks-2022 Exit server as secondary candidate
+        let token = [0x44u8; 32];
+        let server_ipsk = vec![0xB2u8; 32];
+        let ipsk_b64 = base64::engine::general_purpose::STANDARD.encode(&server_ipsk);
+        let auth = NodeAuthTable::new();
+        let mut allowed_exits = HashSet::new();
+        allowed_exits.insert("exit-hk".to_string());
+        auth.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "u-failover".into(),
+                credential_rev: 1,
+                allowed_exit_ids: allowed_exits,
+                allow_direct_exit: true,
+                expires_at_ms: now_unix_ms() + 60_000,
+                vless_uuid: None,
+                ss2022_user_psk: Some(derive_ss2022_user_psk(&token)),
+                hy2_auth_token: None,
+            },
+        );
+        let exit_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-hk".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        exit_router.set_dns_override("echo.failover.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let ss_srv = Shadowsocks2022Server::start(
+            Shadowsocks2022ServerConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                cipher: SsCipherKind::Blake3Aes256Gcm2022,
+                server_ipsk,
+                default_exit_id: None,
+                enable_udp: true,
+            },
+            Arc::clone(&auth),
+            exit_router,
+        )
+        .await
+        .unwrap();
+
+        let overlay = Arc::new(UserspaceOverlay {
+            exits: Mutex::new(vec![ExitNodeCandidate {
+                node_id: "exit-hk".into(),
+                name: "HK Exit".into(),
+                overlay_ip: "100.65.0.3".into(),
+                online: true,
+                rtt_ms: None,
+            }]),
+            reachable: AtomicBool::new(false),
+            dialer: Mutex::new(None),
+        });
+        let mgr = PolicyGroupManager::new(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        mgr.set_default_probe_url(format!("http://127.0.0.1:{probe_204_port}/generate_204"));
+
+        // First test real probing with ONLY a dead endpoint (no fake 1ms!)
+        let dead_only_topo = VpnTopologySnapshot {
+            tenant_id: "t-pg".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-hk".into(),
+                name: "HK Exit".into(),
+                overlay_ip: "100.65.0.3".into(),
+                flow_port: 18448,
+                region_code: "HK".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![VpnProtocolEndpoint {
+                    protocol: "vless-reality".into(),
+                    host: "127.0.0.1".into(),
+                    port: dead_port,
+                    sni: Some("www.apple.com".into()),
+                    public_key: Some(
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x22u8; 32]),
+                    ),
+                    short_id: Some("01020304".into()),
+                    server_ipsk_b64: None,
+                    obfs: None,
+                    obfs_password: None,
+                    alpn: vec![],
+                    skip_cert_verify: false,
+                    supports_ipv6: false,
+                    supports_udp: true,
+                }],
+            }],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec!["vless-reality".into(), "ss2022".into()],
+                forbid_direct_udp: false,
+                ..AdminTransitPolicy::default()
+            },
+            exit_transit_policies: Default::default(),
+            user_vpn_token: token,
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        };
+        mgr.update_topology(dead_only_topo.clone());
+
+        let dead_probe = mgr
+            .probe_group_latencies(MESHHARBOR_EXIT_GROUP)
+            .await
+            .unwrap();
+        assert_eq!(dead_probe.len(), 1);
+        assert_eq!(
+            dead_probe[0].rtt_ms, None,
+            "dead endpoint MUST NOT report fake 1ms RTT!"
+        );
+
+        // Now clear unhealthy state via rebind_all and add live SS2022 secondary while
+        // keeping unprobed dead VLESS-REALITY ranked #1 to exercise immediate runtime failover!
+        mgr.rebind_all(false).await;
+        let mut mixed_topo = dead_only_topo;
+        mixed_topo.visible_exits[0]
+            .direct_endpoints
+            .push(VpnProtocolEndpoint {
+                protocol: "ss2022".into(),
+                host: "127.0.0.1".into(),
+                port: ss_srv.local_addr().port(),
+                sni: None,
+                public_key: None,
+                short_id: None,
+                server_ipsk_b64: Some(ipsk_b64),
+                obfs: None,
+                obfs_password: None,
+                alpn: vec![],
+                skip_cert_verify: false,
+                supports_ipv6: false,
+                supports_udp: true,
+            });
+        mgr.update_topology(mixed_topo);
+
+        // Bug #3 check: active_path_summary & active_display_name MUST be populated for DirectExitEndpoint!
+        let summary_before = mgr
+            .active_path_summary(MESHHARBOR_EXIT_GROUP, None)
+            .expect("active_path_summary must NOT be empty for DirectExitEndpoint");
+        assert_eq!(summary_before.exit_id, "exit-hk");
+        assert_eq!(summary_before.protocol, "vless-reality");
+        assert_eq!(summary_before.entry_id, None);
+        assert_eq!(
+            mgr.active_display_name(MESHHARBOR_EXIT_GROUP, None)
+                .as_deref(),
+            Some("HK Exit")
+        );
+
+        // Bug #1 runtime failover: VERY FIRST dial_tcp_plan starts on dead VLESS-REALITY (#1),
+        // marks it unhealthy, and IMMEDIATELY fails over to live SS2022 on the SAME attempt!
+        let plan = mgr
+            .resolve_dial_plan(MESHHARBOR_EXIT_GROUP, false, false)
+            .unwrap();
+        let mut s = mgr
+            .dial_tcp_plan(
+                &plan,
+                &TargetAddr::Domain("echo.failover.test".into(), tcp_port),
+            )
+            .await
+            .expect("runtime failover must succeed on first dial attempt");
+        s.write_all(b"failover-tcp-ok").await.unwrap();
+        s.flush().await.unwrap();
+        let mut rbuf = [0u8; 15];
+        s.read_exact(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf, b"failover-tcp-ok");
+
+        // Active path summary now reflects the failed-over live SS2022 path with measured RTT!
+        let summary_after = mgr
+            .active_path_summary(MESHHARBOR_EXIT_GROUP, None)
+            .expect("active_path_summary after failover");
+        assert_eq!(summary_after.exit_id, "exit-hk");
+        assert_eq!(summary_after.protocol, "ss2022");
+        assert!(summary_after.rtt_ms.is_some());
+
+        // UDP failover / healthy slot selection also works!
+        let udp_plan = mgr
+            .resolve_dial_plan(MESHHARBOR_EXIT_GROUP, true, false)
+            .unwrap();
+        let udp_target = TargetAddr::Domain("echo.failover.test".into(), udp_port);
+        let udp_sock = mgr.dial_udp_plan(&udp_plan, &udp_target).await.unwrap();
+        udp_sock.send_to(b"failover-udp-ok", &udp_target).await.unwrap();
+        let mut ubuf = [0u8; 64];
+        let (un, _) = udp_sock.recv_from(&mut ubuf).await.unwrap();
+        assert_eq!(&ubuf[..un], b"failover-udp-ok");
+
+        // Real probe now returns measured RTT for live candidate and marks dead candidate unhealthy
+        let live_probe = mgr
+            .probe_group_latencies(MESHHARBOR_EXIT_GROUP)
+            .await
+            .unwrap();
+        assert!(live_probe[0].rtt_ms.is_some());
+
+        // Also verify userspace OverlayTcpDialer completes MHVF1 echo without kernel TUN!
+        let mhvf_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-hk".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        mhvf_router.set_dns_override("echo.failover.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let mhvf_srv = crate::ingress::flow_server::MeshFlowServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&auth),
+            mhvf_router,
+        )
+        .await
+        .unwrap();
+
+        struct MockOverlayDialer {
+            expected: SocketAddr,
+            actual: SocketAddr,
+            dials: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl OverlayTcpDialer for MockOverlayDialer {
+            fn handles_addr(&self, addr: SocketAddr) -> bool {
+                addr == self.expected
+            }
+            async fn dial_overlay_tcp(
+                &self,
+                addr: SocketAddr,
+                timeout: Duration,
+            ) -> Result<crate::types::OutboundStream> {
+                assert_eq!(addr, self.expected);
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                let tcp = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(self.actual))
+                    .await??;
+                Ok(Box::new(tcp))
+            }
+        }
+
+        let dialer = Arc::new(MockOverlayDialer {
+            expected: "100.65.0.3:18448".parse().unwrap(),
+            actual: mhvf_srv.local_addr(),
+            dials: AtomicUsize::new(0),
+        });
+        *overlay.dialer.lock() = Some(dialer.clone());
+        overlay.reachable.store(true, Ordering::Relaxed);
+
+        let mhvf_ob = MeshExitOutbound::with_flow_config(
+            "HK Exit".into(),
+            Some("exit-hk".into()),
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            vec![],
+            Some(MeshFlowDialConfig {
+                mode: MeshFlowRouteMode::DirectExit {
+                    exit_addr: "100.65.0.3:18448".parse().unwrap(),
+                },
+                user_token: Some(token),
+                cred_rev: 1,
+                supports_ipv6: false,
+                prefer_flow_mode: true,
+            }),
+        );
+        let mut ms = mhvf_ob
+            .dial_tcp(&TargetAddr::Domain("echo.failover.test".into(), tcp_port))
+            .await
+            .expect("MHVF1 must dial overlay IP through OverlayTcpDialer");
+        ms.write_all(b"netstack-mhvf").await.unwrap();
+        ms.flush().await.unwrap();
+        let mut mbuf = [0u8; 13];
+        ms.read_exact(&mut mbuf).await.unwrap();
+        assert_eq!(&mbuf, b"netstack-mhvf");
+        assert_eq!(dialer.dials.load(Ordering::SeqCst), 1);
+
+        mhvf_srv.stop().await;
+        ss_srv.stop().await;
+        mgr.shutdown_all().await;
+    }
+
+    #[cfg(all(feature = "smart-route", feature = "ingress-servers"))]
+    #[tokio::test]
+    async fn strict_fallback_to_auto_false_denies_fail_closed_and_shared_entry_probes_distinct_exit_rtts()
+    {
+        use crate::flow_proto::{NodeAuthTable, UserVpnGrant, derive_ss2022_user_psk, now_unix_ms};
+        use crate::ingress::flow_server::MeshFlowServer;
+        use crate::ingress::ss2022::{Shadowsocks2022Server, Shadowsocks2022ServerConfig};
+        use crate::ingress::{IngressNodeRole, IngressRouter};
+        use crate::outbounds::shadowsocks::SsCipherKind;
+        use crate::topology::{
+            AdminTransitPolicy, TransitPolicyMode, VpnEntryNodeInfo, VpnExitNodeInfo,
+            VpnProtocolEndpoint, VpnTopologySnapshot, VpnTransitChainSpec,
+        };
+        use crate::types::OverlayTcpDialer;
+        use base64::Engine as _;
+        use std::collections::{BTreeMap, HashSet};
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct SharedProbeOverlay {
+            exits: Mutex<Vec<ExitNodeCandidate>>,
+            reachable: AtomicBool,
+            dialer: Mutex<Option<Arc<dyn OverlayTcpDialer>>>,
+        }
+        impl OverlayBridge for SharedProbeOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                self.exits.lock().clone()
+            }
+            fn overlay_tcp_reachable(&self) -> bool {
+                self.reachable.load(Ordering::Relaxed)
+            }
+            fn overlay_tcp_dialer(&self) -> Option<Arc<dyn OverlayTcpDialer>> {
+                self.dialer.lock().clone()
+            }
+        }
+
+        // 1. Two local HTTP 204 endpoints representing HK (fast, 0ms) vs Tokyo (delayed, 90ms)
+        let fast_204 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_port = fast_204.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = fast_204.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+        let slow_204 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_port = slow_204.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = slow_204.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+
+        let token = [0x61u8; 32];
+        let server_ipsk = vec![0x72u8; 32];
+        let ipsk_b64 = base64::engine::general_purpose::STANDARD.encode(&server_ipsk);
+        let auth = NodeAuthTable::new();
+        let mut allowed_exits = HashSet::new();
+        allowed_exits.insert("exit-hk".to_string());
+        allowed_exits.insert("exit-jp".to_string());
+        auth.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "u-probe".into(),
+                credential_rev: 1,
+                allowed_exit_ids: allowed_exits,
+                allow_direct_exit: true,
+                expires_at_ms: now_unix_ms() + 120_000,
+                vless_uuid: None,
+                ss2022_user_psk: Some(derive_ss2022_user_psk(&token)),
+                hy2_auth_token: None,
+            },
+        );
+
+        // Two distinct Exit MHVF1 servers: exit-hk resolves probe host to fast_port,
+        // exit-jp resolves probe host to slow_port (by proxying different ports via two listeners
+        // OR using separate probe ports mapped per exit). Since probe URL has one fixed port,
+        // we bind a shared probe host on fast_port vs a delayed wrapper on exit-jp by giving
+        // exit-jp's MeshFlowServer a 90ms artificial delay via MockOverlayDialer!
+        let hk_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-hk".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        hk_router.set_dns_override("probe.mesh.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let hk_mhvf = MeshFlowServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&auth),
+            hk_router,
+        )
+        .await
+        .unwrap();
+
+        let jp_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-jp".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        jp_router.set_dns_override("probe.mesh.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let jp_mhvf = MeshFlowServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&auth),
+            jp_router,
+        )
+        .await
+        .unwrap();
+
+        // Shared Entry node (`entry-shared`) with overlay dialer adding 90ms to exit-jp only!
+        struct DelayedOverlayDialer {
+            hk_overlay: SocketAddr,
+            hk_actual: SocketAddr,
+            jp_overlay: SocketAddr,
+            jp_actual: SocketAddr,
+        }
+        #[async_trait::async_trait]
+        impl OverlayTcpDialer for DelayedOverlayDialer {
+            fn handles_addr(&self, addr: SocketAddr) -> bool {
+                addr == self.hk_overlay || addr == self.jp_overlay
+            }
+            async fn dial_overlay_tcp(
+                &self,
+                addr: SocketAddr,
+                timeout: Duration,
+            ) -> Result<crate::types::OutboundStream> {
+                let target = if addr == self.hk_overlay {
+                    self.hk_actual
+                } else if addr == self.jp_overlay {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    self.jp_actual
+                } else {
+                    anyhow::bail!("unexpected overlay addr {addr}");
+                };
+                let tcp = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target))
+                    .await??;
+                Ok(Box::new(tcp))
+            }
+        }
+
+        let mut exit_map = HashMap::new();
+        exit_map.insert("exit-hk".to_string(), "100.64.0.31:18443".parse().unwrap());
+        exit_map.insert("exit-jp".to_string(), "100.64.0.32:18443".parse().unwrap());
+        let entry_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Entry {
+                node_id: "entry-shared".into(),
+                exit_endpoints: Arc::new(RwLock::new(exit_map)),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        entry_router.set_overlay_dialer(Some(Arc::new(DelayedOverlayDialer {
+            hk_overlay: "100.64.0.31:18443".parse().unwrap(),
+            hk_actual: hk_mhvf.local_addr(),
+            jp_overlay: "100.64.0.32:18443".parse().unwrap(),
+            jp_actual: jp_mhvf.local_addr(),
+        })));
+        let ss_entry = Shadowsocks2022Server::start(
+            Shadowsocks2022ServerConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                cipher: SsCipherKind::Blake3Aes256Gcm2022,
+                server_ipsk,
+                default_exit_id: None,
+                enable_udp: true,
+            },
+            Arc::clone(&auth),
+            entry_router,
+        )
+        .await
+        .unwrap();
+
+        let _ = slow_port; // kept alive above
+
+        let overlay = Arc::new(SharedProbeOverlay {
+            exits: Mutex::new(vec![
+                ExitNodeCandidate {
+                    node_id: "exit-hk".into(),
+                    name: "HK Exit".into(),
+                    overlay_ip: "100.64.0.31".into(),
+                    online: true,
+                    rtt_ms: None,
+                },
+                ExitNodeCandidate {
+                    node_id: "exit-jp".into(),
+                    name: "JP Exit".into(),
+                    overlay_ip: "100.64.0.32".into(),
+                    online: true,
+                    rtt_ms: None,
+                },
+            ]),
+            reachable: AtomicBool::new(false),
+            dialer: Mutex::new(None),
+        });
+
+        let mgr = PolicyGroupManager::new(
+            overlay.clone(),
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+        mgr.set_default_probe_url(format!("http://probe.mesh.test:{fast_port}/generate_204"));
+
+        // A. Strict `fallback_to_auto = false` with an offline/ungranted chain MUST deny
+        //    fail-closed in PolicyGroupManager::resolve & resolve_dial_plan (NEVER raw MeshExitOutbound!).
+        let mut strict_exit_policies = BTreeMap::new();
+        strict_exit_policies.insert(
+            "exit-hk".to_string(),
+            AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec!["ss2022".into()],
+                forbid_direct_udp: false,
+                transit_chains: vec![VpnTransitChainSpec {
+                    name: "Dead Strict Chain".into(),
+                    hop_node_ids: vec!["entry-missing".into()],
+                    client_regions: vec![],
+                    priority: 0,
+                }],
+                fallback_to_auto: false,
+                policy_rev: 5,
+            },
+        );
+        let strict_topo = VpnTopologySnapshot {
+            tenant_id: "tid-strict".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: "exit-hk".into(),
+                name: "HK Exit".into(),
+                overlay_ip: "100.64.0.31".into(),
+                flow_port: 18443,
+                region_code: "HK".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![],
+            }],
+            granted_entries: vec![],
+            allow_direct_exit: true,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: strict_exit_policies,
+            user_vpn_token: token,
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: None,
+        };
+        mgr.update_topology(strict_topo);
+        assert!(
+            mgr.resolve(MESHHARBOR_EXIT_GROUP).is_err(),
+            "strict fallback_to_auto=false with no valid chain must fail closed in resolve()"
+        );
+        assert!(
+            mgr.resolve_dial_plan(MESHHARBOR_EXIT_GROUP, false, false)
+                .is_err(),
+            "strict fallback_to_auto=false must fail closed in resolve_dial_plan()"
+        );
+
+        // B. Shared Entry fronting HK (fast) and JP (90ms slower) exits: end-to-end probe MUST
+        //    measure distinct real RTTs for HK vs JP through the exact Entry+Exit path!
+        let shared_topo = VpnTopologySnapshot {
+            tenant_id: "tid-shared".into(),
+            visible_exits: vec![
+                VpnExitNodeInfo {
+                    node_id: "exit-hk".into(),
+                    name: "HK Exit".into(),
+                    overlay_ip: "100.64.0.31".into(),
+                    flow_port: 18443,
+                    region_code: "HK".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: None,
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                },
+                VpnExitNodeInfo {
+                    node_id: "exit-jp".into(),
+                    name: "JP Exit".into(),
+                    overlay_ip: "100.64.0.32".into(),
+                    flow_port: 18443,
+                    region_code: "JP".into(),
+                    region_label: None,
+                    online: true,
+                    rtt_ms: None,
+                    supports_ipv6: false,
+                    direct_endpoints: vec![],
+                },
+            ],
+            granted_entries: vec![VpnEntryNodeInfo {
+                node_id: "entry-shared".into(),
+                name: "Shared Entry".into(),
+                overlay_ip: "100.64.0.10".into(),
+                flow_port: 18443,
+                region_code: "CN".into(),
+                online: true,
+                rtt_ms: None,
+                endpoints: vec![VpnProtocolEndpoint {
+                    protocol: "ss2022".into(),
+                    host: "127.0.0.1".into(),
+                    port: ss_entry.local_addr().port(),
+                    sni: None,
+                    public_key: None,
+                    short_id: None,
+                    server_ipsk_b64: Some(ipsk_b64),
+                    obfs: None,
+                    obfs_password: None,
+                    alpn: vec![],
+                    skip_cert_verify: false,
+                    supports_ipv6: false,
+                    supports_udp: true,
+                }],
+            }],
+            allow_direct_exit: false,
+            transit_policy: AdminTransitPolicy {
+                mode: TransitPolicyMode::PinChain,
+                pinned_entries: vec!["entry-shared".into()],
+                protocol_order: vec!["ss2022".into()],
+                forbid_direct_udp: false,
+                ..AdminTransitPolicy::default()
+            },
+            exit_transit_policies: BTreeMap::new(),
+            user_vpn_token: token,
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: Some("CN".into()),
+        };
+        mgr.update_topology(shared_topo);
+
+        let latencies = mgr
+            .probe_group_latencies(MESHHARBOR_EXIT_GROUP)
+            .await
+            .unwrap();
+        let hk_rtt = latencies
+            .iter()
+            .find(|l| l.name == "HK Exit")
+            .and_then(|l| l.rtt_ms)
+            .expect("HK Exit end-to-end probe must succeed");
+        let jp_rtt = latencies
+            .iter()
+            .find(|l| l.name == "JP Exit")
+            .and_then(|l| l.rtt_ms)
+            .expect("JP Exit end-to-end probe must succeed");
+        assert!(
+            jp_rtt >= hk_rtt.saturating_add(50),
+            "shared-entry Tokyo exit ({jp_rtt}ms) must measure significantly higher real RTT than HK exit ({hk_rtt}ms)"
+        );
+
+        ss_entry.stop().await;
+        hk_mhvf.stop().await;
+        jp_mhvf.stop().await;
+        mgr.shutdown_all().await;
+    }
+
+    #[cfg(all(feature = "smart-route", feature = "ingress-servers"))]
+    #[tokio::test]
+    async fn failover_reserves_final_attempt_for_distinct_backup_chain_when_four_proto_primary_intermediate_is_dead() {
+        use crate::flow_proto::{NodeAuthTable, UserVpnGrant, hash_user_token, now_unix_ms};
+        use crate::ingress::flow_server::serve_mhvf_stream;
+        use crate::ingress::{IngressNodeRole, IngressRouter};
+        use crate::smart_route::{AdminTransitPolicy, TransitPolicyMode, VpnEntryNodeInfo, VpnExitNodeInfo};
+        use crate::topology::{VpnCompiledTransitRoute, VpnTransitChainSpec, compute_transit_route_id};
+        use crate::types::{NoopSocketBinder, OverlayBridge, OverlayTcpDialer};
+        use std::collections::BTreeMap;
+        use std::net::{IpAddr, Ipv4Addr};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_echo_port = tcp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_port = udp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, src)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], src).await;
+            }
+        });
+
+        let token = [0x88u8; 32];
+        let token_hash = hash_user_token(&token);
+        let exit_id = "exit-backup-test";
+        let policy_rev = 5u64;
+        let backup_route_id = compute_transit_route_id(
+            "t-backup",
+            policy_rev,
+            &["hop0-backup".to_string()],
+            exit_id,
+        );
+
+        let grant = UserVpnGrant {
+            user_id: "u-backup".into(),
+            credential_rev: 1,
+            allowed_exit_ids: HashSet::from([exit_id.to_string()]),
+            allow_direct_exit: false,
+            expires_at_ms: now_unix_ms() + 60_000,
+            vless_uuid: None,
+            ss2022_user_psk: None,
+            hy2_auth_token: None,
+        };
+
+        let backup_hop0_auth = NodeAuthTable::new();
+        backup_hop0_auth.replace_all(vec![(token_hash, Some(token), grant.clone())]);
+        backup_hop0_auth.set_transit_routes(vec![VpnCompiledTransitRoute {
+            route_id: backup_route_id.clone(),
+            policy_rev,
+            exit_node_id: exit_id.into(),
+            hop_index: 0,
+            hop_node_id: "hop0-backup".into(),
+            expected_prev_overlay_ip: None,
+            next_node_id: exit_id.into(),
+            next_overlay_addr: Some("100.64.50.20:18443".into()),
+            is_final_exit: false,
+        }]);
+
+        let exit_auth = NodeAuthTable::new();
+        exit_auth.replace_all(vec![(token_hash, None, grant)]);
+        exit_auth.set_transit_routes(vec![VpnCompiledTransitRoute {
+            route_id: backup_route_id,
+            policy_rev,
+            exit_node_id: exit_id.into(),
+            hop_index: 1,
+            hop_node_id: exit_id.into(),
+            expected_prev_overlay_ip: Some("100.64.50.11".into()),
+            next_node_id: String::new(),
+            next_overlay_addr: None,
+            is_final_exit: true,
+        }]);
+
+        let exit_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: exit_id.into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+
+        struct FabricDialer {
+            src_ip: IpAddr,
+            nodes: Arc<RwLock<HashMap<SocketAddr, (Arc<NodeAuthTable>, Arc<IngressRouter>)>>>,
+        }
+        #[async_trait::async_trait]
+        impl OverlayTcpDialer for FabricDialer {
+            fn handles_addr(&self, addr: SocketAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(addr.ip())
+            }
+            async fn dial_overlay_tcp(
+                &self,
+                addr: SocketAddr,
+                _timeout: Duration,
+            ) -> Result<OutboundStream> {
+                let Some((auth, router)) = self.nodes.read().get(&addr).cloned() else {
+                    bail!("simulated dead intermediate/hop at {addr}");
+                };
+                let (cli, srv) = tokio::io::duplex(32 * 1024);
+                let src_ip = self.src_ip;
+                tokio::spawn(async move {
+                    let _ = serve_mhvf_stream(srv, src_ip, auth, router).await;
+                });
+                Ok(Box::new(cli))
+            }
+        }
+
+        let fabric_nodes = Arc::new(RwLock::new(HashMap::new()));
+        let backup_hop0_router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Entry {
+                node_id: "hop0-backup".into(),
+                exit_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        backup_hop0_router.set_overlay_dialer(Some(Arc::new(FabricDialer {
+            src_ip: "100.64.50.11".parse().unwrap(),
+            nodes: Arc::clone(&fabric_nodes),
+        })));
+        {
+            let mut g = fabric_nodes.write();
+            g.insert(
+                "100.64.50.11:18443".parse().unwrap(),
+                (Arc::clone(&backup_hop0_auth), Arc::clone(&backup_hop0_router)),
+            );
+            g.insert(
+                "100.64.50.20:18443".parse().unwrap(),
+                (Arc::clone(&exit_auth), Arc::clone(&exit_router)),
+            );
+        }
+
+        // Bind a closed local TCP port so public-transport primary attempts fail fast with ECONNREFUSED.
+        let closed_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_l.local_addr().unwrap().port();
+        drop(closed_l);
+
+        struct TestOverlay {
+            dialer: Arc<dyn OverlayTcpDialer>,
+            exit_id: String,
+        }
+        impl OverlayBridge for TestOverlay {
+            fn send_overlay_packet(&self, _pkt: &[u8], _exit: Option<&str>) -> bool {
+                false
+            }
+            fn resolve_mesh_dns(&self, _fqdn: &str) -> Option<IpAddr> {
+                None
+            }
+            fn is_overlay_or_service_ip(&self, ip: IpAddr) -> bool {
+                crate::types::is_mesh_overlay_ip(ip)
+            }
+            fn list_approved_exit_nodes(&self) -> Vec<ExitNodeCandidate> {
+                vec![ExitNodeCandidate {
+                    node_id: self.exit_id.clone(),
+                    name: "Backup Test Exit".into(),
+                    overlay_ip: "100.64.50.20".into(),
+                    online: true,
+                    rtt_ms: None,
+                }]
+            }
+            fn overlay_tcp_dialer(&self) -> Option<Arc<dyn OverlayTcpDialer>> {
+                Some(Arc::clone(&self.dialer))
+            }
+        }
+
+        let overlay: SharedOverlayBridge = Arc::new(TestOverlay {
+            dialer: Arc::new(FabricDialer {
+                src_ip: "100.64.50.200".parse().unwrap(),
+                nodes: Arc::clone(&fabric_nodes),
+            }),
+            exit_id: exit_id.into(),
+        });
+
+        let mgr = PolicyGroupManager::new(
+            overlay,
+            Arc::new(NoopSocketBinder),
+            MemoryProfile::Desktop,
+            vec![],
+            vec![],
+        );
+
+        let ipsk_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x11u8; 32]);
+        let dead_pk_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x22u8; 32],
+        );
+
+        let mut exit_policies = BTreeMap::new();
+        exit_policies.insert(
+            exit_id.to_string(),
+            AdminTransitPolicy {
+                mode: TransitPolicyMode::Auto,
+                pinned_entries: vec![],
+                protocol_order: vec![
+                    "mhvf1".into(),
+                    "vless-reality".into(),
+                    "ss2022".into(),
+                    "hysteria2".into(),
+                ],
+                forbid_direct_udp: false,
+                transit_chains: vec![
+                    VpnTransitChainSpec {
+                        name: "Dead 4-Proto Primary".into(),
+                        hop_node_ids: vec!["hop0-primary-dead".into(), "hop1-dead".into()],
+                        client_regions: vec![],
+                        priority: 0,
+                    },
+                    VpnTransitChainSpec {
+                        name: "Healthy Backup".into(),
+                        hop_node_ids: vec!["hop0-backup".into()],
+                        client_regions: vec![],
+                        priority: 1,
+                    },
+                ],
+                fallback_to_auto: false,
+                policy_rev,
+            },
+        );
+
+        let topo = VpnTopologySnapshot {
+            tenant_id: "t-backup".into(),
+            visible_exits: vec![VpnExitNodeInfo {
+                node_id: exit_id.into(),
+                name: "Backup Test Exit".into(),
+                overlay_ip: "100.64.50.20".into(),
+                flow_port: 18443,
+                region_code: "JP".into(),
+                region_label: None,
+                online: true,
+                rtt_ms: None,
+                supports_ipv6: false,
+                direct_endpoints: vec![],
+            }],
+            granted_entries: vec![
+                VpnEntryNodeInfo {
+                    node_id: "hop0-primary-dead".into(),
+                    name: "Primary Hop0".into(),
+                    overlay_ip: "100.64.50.10".into(),
+                    flow_port: 18443,
+                    region_code: "CN".into(),
+                    online: true,
+                    rtt_ms: None,
+                    // 4 transports on the same broken primary chain!
+                    endpoints: vec![
+                        VpnProtocolEndpoint {
+                            protocol: "mhvf1".into(),
+                            host: "100.64.50.10".into(),
+                            port: 18443,
+                            sni: None,
+                            public_key: None,
+                            short_id: None,
+                            server_ipsk_b64: None,
+                            obfs: None,
+                            obfs_password: None,
+                            alpn: vec![],
+                            skip_cert_verify: false,
+                            supports_ipv6: false,
+                            supports_udp: true,
+                        },
+                        VpnProtocolEndpoint {
+                            protocol: "vless-reality".into(),
+                            host: "127.0.0.1".into(),
+                            port: closed_port,
+                            sni: Some("www.apple.com".into()),
+                            public_key: Some(dead_pk_b64.clone()),
+                            short_id: Some("01020304".into()),
+                            server_ipsk_b64: None,
+                            obfs: None,
+                            obfs_password: None,
+                            alpn: vec![],
+                            skip_cert_verify: false,
+                            supports_ipv6: false,
+                            supports_udp: true,
+                        },
+                        VpnProtocolEndpoint {
+                            protocol: "ss2022".into(),
+                            host: "127.0.0.1".into(),
+                            port: closed_port,
+                            sni: None,
+                            public_key: None,
+                            short_id: None,
+                            server_ipsk_b64: Some(ipsk_b64.clone()),
+                            obfs: None,
+                            obfs_password: None,
+                            alpn: vec![],
+                            skip_cert_verify: false,
+                            supports_ipv6: false,
+                            supports_udp: true,
+                        },
+                        VpnProtocolEndpoint {
+                            protocol: "vless-reality".into(),
+                            host: "127.0.0.1".into(),
+                            port: closed_port.saturating_add(1).max(1),
+                            sni: Some("www.cloudflare.com".into()),
+                            public_key: Some(dead_pk_b64),
+                            short_id: Some("01020304".into()),
+                            server_ipsk_b64: None,
+                            obfs: None,
+                            obfs_password: None,
+                            alpn: vec![],
+                            skip_cert_verify: false,
+                            supports_ipv6: false,
+                            supports_udp: true,
+                        },
+                    ],
+                },
+                VpnEntryNodeInfo {
+                    node_id: "hop1-dead".into(),
+                    name: "Dead Hop1".into(),
+                    overlay_ip: "100.64.50.12".into(),
+                    flow_port: 18443,
+                    region_code: "HK".into(),
+                    online: true,
+                    rtt_ms: None,
+                    endpoints: vec![],
+                },
+                VpnEntryNodeInfo {
+                    node_id: "hop0-backup".into(),
+                    name: "Backup Hop0".into(),
+                    overlay_ip: "100.64.50.11".into(),
+                    flow_port: 18443,
+                    region_code: "CN".into(),
+                    online: true,
+                    rtt_ms: None,
+                    endpoints: vec![VpnProtocolEndpoint {
+                        protocol: "mhvf1".into(),
+                        host: "100.64.50.11".into(),
+                        port: 18443,
+                        sni: None,
+                        public_key: None,
+                        short_id: None,
+                        server_ipsk_b64: None,
+                        obfs: None,
+                        obfs_password: None,
+                        alpn: vec![],
+                        skip_cert_verify: false,
+                        supports_ipv6: false,
+                        supports_udp: true,
+                    }],
+                },
+            ],
+            allow_direct_exit: false,
+            transit_policy: AdminTransitPolicy::default(),
+            exit_transit_policies: exit_policies,
+            user_vpn_token: token,
+            credential_rev: 1,
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+            mesh_subnet_cidrs: vec![],
+            client_region_code: Some("CN".into()),
+        };
+
+        mgr.update_topology(topo);
+
+        // Single TCP dial MUST fail over past the 4-protocol broken primary onto the healthy Backup chain!
+        let tcp_plan = mgr
+            .resolve_dial_plan(MESHHARBOR_EXIT_GROUP, false, false)
+            .expect("tcp dial plan");
+        let tcp_dst = TargetAddr::Socket(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tcp_echo_port,
+        ));
+        let mut s = mgr
+            .dial_tcp_plan(&tcp_plan, &tcp_dst)
+            .await
+            .expect("single TCP dial must reserve final failover attempt for healthy Backup chain");
+        s.write_all(b"backup-tcp-ok").await.unwrap();
+        s.flush().await.unwrap();
+        let mut tbuf = [0u8; 13];
+        s.read_exact(&mut tbuf).await.unwrap();
+        assert_eq!(&tbuf, b"backup-tcp-ok");
+        drop(s);
+
+        // Also verify UDP single-dial failover onto the Backup chain!
+        let udp_plan = mgr
+            .resolve_dial_plan(MESHHARBOR_EXIT_GROUP, true, false)
+            .expect("udp dial plan");
+        let udp_dst = TargetAddr::Socket(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            udp_echo_port,
+        ));
+        let u = mgr
+            .dial_udp_plan(&udp_plan, &udp_dst)
+            .await
+            .expect("single UDP dial must fail over to healthy Backup chain");
+        u.send_to(b"backup-udp-ok", &udp_dst).await.unwrap();
+        let mut ubuf = [0u8; 64];
+        let (un, _) = u.recv_from(&mut ubuf).await.unwrap();
+        assert_eq!(&ubuf[..un], b"backup-udp-ok");
+
+        mgr.shutdown_all().await;
+    }
+}

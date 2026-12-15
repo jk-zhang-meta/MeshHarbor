@@ -107,7 +107,7 @@ pub(crate) async fn authorization_policy(
         // The share's own account, never the device policy's (often the daemon's root). A row
         // without one predates the choice and is refused rather than silently inheriting root.
         if shared_account(&access.grant).is_none() {return Err(deny("This SSH share names no device account; ask the owner to share it again"));}
-        if a.os==OsKind::Windows {return Err(deny("SSH sharing is available for Linux and macOS devices"));}
+        if !matches!(a.os, OsKind::Linux | OsKind::Macos) {return Err(deny("SSH sharing is available for Linux and macOS devices"));}
         let (gates,_)=a.ssh_policy.clone().split();
         if crate::routes::agent_ssh::routes_ssh_via_service(state,a,SshAccountMode::Named,false) {return Err(deny("This device policy requires its SYSTEM-service SSH bridge, which sharing does not yet support"));}
         if gates.mode!=SshMode::On || !gates.allows_caller(&user,&[]) {return Err(deny("The device's SSH policy does not permit this recipient"));}

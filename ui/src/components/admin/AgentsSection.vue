@@ -110,6 +110,196 @@
           <v-btn value="tunnel_client" size="small">{{ $t('mh.dev.kindTunnels') }}</v-btn>
           <v-btn value="both" size="small">{{ $t('mh.dev.kindBoth') }}</v-btn>
         </v-btn-toggle>
+        <!-- Account filter — visible for platform admins (cross-account view)
+             and multi-owner fleets. Mirrored to `?owner=`. -->
+        <v-autocomplete
+          v-if="showOwnerFilter"
+          v-model="gridOwner"
+          :items="ownerFilterItems"
+          item-title="title"
+          item-value="value"
+          density="compact"
+          variant="outlined"
+          hide-details
+          clearable
+          prepend-inner-icon="mdi-account-filter-outline"
+          data-testid="device-owner-filter"
+          :label="trOr('mh.dev.ownerFilter.label', 'Account', '所属账号')"
+          :aria-label="trOr('mh.dev.ownerFilter.aria', 'Filter by account', '按账号筛选设备')"
+          :class="mobile ? 'device-search--full' : 'ml-3'"
+          :style="mobile ? undefined : 'min-width: 220px; max-width: 300px'"
+          @click:clear="gridOwner = null"
+        />
+        <!-- Tier 2: Compact "More Filters" popover (Apple-clean, uncluttered toolbar). -->
+        <v-menu v-model="moreFiltersOpen" :close-on-content-click="false" location="bottom start">
+          <template #activator="{ props: filterMenuProps }">
+            <v-btn
+              v-bind="filterMenuProps"
+              size="small"
+              :variant="activeFilterCount > 0 ? 'tonal' : 'outlined'"
+              :color="activeFilterCount > 0 ? 'primary' : undefined"
+              prepend-icon="mdi-filter-variant"
+              :class="mobile ? '' : 'ml-3'"
+              data-testid="device-more-filters-btn"
+            >
+              {{
+                activeFilterCount > 0
+                  ? trOr('mh.dev.filters.moreCount', 'Filters ({n})', '筛选 ({n})', { n: activeFilterCount })
+                  : trOr('mh.dev.filters.more', 'Filters', '更多筛选')
+              }}
+            </v-btn>
+          </template>
+          <v-card class="device-filters-popover pa-4" min-width="320" max-width="400" elevation="8" data-testid="device-more-filters-panel">
+            <div class="d-flex align-center mb-3">
+              <span class="text-subtitle-2 font-weight-medium">
+                {{ trOr('mh.dev.filters.sectionCommon', 'General', '常用筛选') }}
+              </span>
+              <v-spacer />
+              <v-btn
+                v-if="activeFilterCount > 0"
+                size="x-small"
+                variant="text"
+                color="primary"
+                data-testid="device-popover-reset-btn"
+                @click="resetAllFilters"
+              >
+                {{ trOr('mh.dev.filters.reset', 'Reset', '重置') }}
+              </v-btn>
+            </div>
+            <div class="d-flex flex-column ga-3">
+              <v-select
+                v-model="gridPresence"
+                :items="presenceOptions"
+                item-title="title"
+                item-value="value"
+                :label="trOr('mh.dev.filters.presenceLabel', 'Presence', '在线状态')"
+                density="compact"
+                variant="outlined"
+                hide-details
+                clearable
+                data-testid="filter-select-presence"
+              />
+              <v-select
+                v-model="gridAccess"
+                :items="accessOptions"
+                item-title="title"
+                item-value="value"
+                :label="trOr('mh.dev.filters.accessLabel', 'Access', '归属类型')"
+                density="compact"
+                variant="outlined"
+                hide-details
+                clearable
+                data-testid="filter-select-access"
+              />
+              <v-select
+                v-model="gridOs"
+                :items="osFilterOptions"
+                item-title="title"
+                item-value="value"
+                :label="trOr('mh.dev.filters.osLabel', 'Operating System', '操作系统')"
+                density="compact"
+                variant="outlined"
+                hide-details
+                clearable
+                data-testid="filter-select-os"
+              />
+              <v-combobox
+                v-model="gridTagDraft"
+                :items="tagFilterSuggestions"
+                :label="trOr('mh.dev.filters.tagLabel', 'Tags', '标签')"
+                :placeholder="trOr('mh.dev.filters.tagPlaceholder', 'Select or type tags', '选择或输入标签')"
+                density="compact"
+                variant="outlined"
+                hide-details
+                clearable
+                data-testid="filter-select-tag"
+              />
+            </div>
+
+            <template v-if="mayManageAgents">
+              <v-divider class="my-3" />
+              <div class="text-subtitle-2 font-weight-medium mb-3">
+                {{ trOr('mh.dev.filters.sectionAdmin', 'Fleet & Admin', '车队与管理') }}
+              </div>
+              <div class="d-flex flex-column ga-3">
+                <v-select
+                  v-if="isPlatformAdmin"
+                  v-model="gridScope"
+                  :items="scopeOptions"
+                  item-title="title"
+                  item-value="value"
+                  :label="trOr('mh.dev.filters.scopeLabel', 'Scope', '可见范围')"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  data-testid="filter-select-scope"
+                />
+                <v-select
+                  v-model="gridRole"
+                  :items="roleOptions"
+                  item-title="title"
+                  item-value="value"
+                  :label="trOr('mh.dev.filters.roleLabel', 'Node Role', '节点角色')"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  clearable
+                  data-testid="filter-select-role"
+                />
+                <v-select
+                  v-model="gridVersionState"
+                  :items="versionStateOptions"
+                  item-title="title"
+                  item-value="value"
+                  :label="trOr('mh.dev.filters.versionStateLabel', 'Version Health', '版本状态')"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  clearable
+                  data-testid="filter-select-version-state"
+                />
+                <v-select
+                  v-if="countryFilterOptions.length > 0 || gridCountry"
+                  v-model="gridCountry"
+                  :items="countryFilterOptions"
+                  item-title="title"
+                  item-value="value"
+                  :label="trOr('mh.dev.filters.countryLabel', 'Region / Country', '地区 / 国家')"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  clearable
+                  data-testid="filter-select-country"
+                />
+                <v-select
+                  v-if="zoneFilterOptions.length > 0 || gridZone"
+                  v-model="gridZone"
+                  :items="zoneFilterOptions"
+                  item-title="title"
+                  item-value="value"
+                  :label="trOr('mh.dev.filters.zoneLabel', 'Network Zone', '逻辑区域')"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  clearable
+                  data-testid="filter-select-zone"
+                />
+              </div>
+            </template>
+          </v-card>
+        </v-menu>
+        <v-btn
+          v-if="activeFilterCount > 0"
+          size="small"
+          variant="text"
+          color="primary"
+          prepend-icon="mdi-close-circle-outline"
+          class="ml-1"
+          data-testid="device-filters-reset-btn"
+          @click="resetAllFilters"
+        >
+          {{ trOr('mh.dev.filters.reset', 'Reset', '重置') }}
+        </v-btn>
         <v-spacer />
         <span class="text-caption text-medium-emphasis mr-2">
           {{ gridKind === 'tunnel_client' ? $t('mh.dev.countTunnels', { n: deviceStore.total }, deviceStore.total) : $t('mh.dev.countDevices', { n: deviceStore.total }, deviceStore.total) }}
@@ -127,6 +317,193 @@
         />
       </div>
 
+      <!-- Tier 1: Quick Facet Chips bar — compact, Apple-clean, wraps gracefully. -->
+      <div
+        class="device-quick-facets d-flex align-center flex-wrap ga-2 mb-3"
+        role="toolbar"
+        :aria-label="trOr('mh.dev.filters.quickAria', 'Quick device filters', '快速设备筛选')"
+        data-testid="device-quick-facets"
+      >
+        <v-chip
+          size="small"
+          :variant="isAllQuickChipActive ? 'flat' : 'tonal'"
+          :color="isAllQuickChipActive ? 'primary' : undefined"
+          class="device-facet-chip"
+          data-testid="facet-chip-all"
+          @click="clearQuickFacets"
+        >
+          {{ trOr('mh.dev.filters.all', 'All', '全部') }}
+          <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.total }}</span>
+        </v-chip>
+        <v-chip
+          size="small"
+          :variant="gridPresence === 'online' ? 'flat' : 'tonal'"
+          :color="gridPresence === 'online' ? 'success' : undefined"
+          class="device-facet-chip"
+          data-testid="facet-chip-online"
+          @click="togglePresenceChip('online')"
+        >
+          <span class="mh-presence__dot mh-presence--online mr-1" aria-hidden="true" />
+          {{ trOr('mh.dev.filters.online', 'Online', '在线') }}
+          <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.online }}</span>
+        </v-chip>
+        <v-chip
+          size="small"
+          :variant="gridPresence === 'unhealthy' ? 'flat' : 'tonal'"
+          :color="gridPresence === 'unhealthy' ? 'warning' : undefined"
+          class="device-facet-chip"
+          data-testid="facet-chip-unhealthy"
+          @click="togglePresenceChip('unhealthy')"
+        >
+          {{ trOr('mh.dev.filters.unhealthy', 'Stale / Offline', '异常 / 离线') }}
+          <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.stale + deviceStore.facets.offline }}</span>
+        </v-chip>
+        <v-chip
+          size="small"
+          :variant="gridAccess === 'owned' ? 'flat' : 'tonal'"
+          :color="gridAccess === 'owned' ? 'primary' : undefined"
+          class="device-facet-chip"
+          data-testid="facet-chip-owned"
+          @click="toggleAccessChip('owned')"
+        >
+          {{ trOr('mh.dev.filters.owned', 'Owned', '自有') }}
+          <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.owned }}</span>
+        </v-chip>
+        <v-chip
+          size="small"
+          :variant="gridAccess === 'invited' ? 'flat' : 'tonal'"
+          :color="gridAccess === 'invited' ? 'primary' : undefined"
+          class="device-facet-chip"
+          data-testid="facet-chip-invited"
+          @click="toggleAccessChip('invited')"
+        >
+          {{ trOr('mh.dev.filters.invited', 'Invited', '受邀') }}
+          <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.invited }}</span>
+        </v-chip>
+        <v-chip
+          v-if="(deviceStore.facets?.ephemeral ?? 0) > 0 || gridAccess === 'ephemeral'"
+          size="small"
+          :variant="gridAccess === 'ephemeral' ? 'flat' : 'tonal'"
+          :color="gridAccess === 'ephemeral' ? 'warning' : undefined"
+          class="device-facet-chip"
+          data-testid="facet-chip-ephemeral"
+          @click="toggleAccessChip('ephemeral')"
+        >
+          {{ trOr('mh.dev.filters.ephemeral', 'Ephemeral', '临时') }}
+          <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.ephemeral }}</span>
+        </v-chip>
+
+        <template v-if="mayManageAgents">
+          <v-divider vertical class="mx-1 my-1 d-none d-sm-inline-flex" />
+          <v-chip
+            size="small"
+            :variant="gridVersionState === 'outdated' ? 'flat' : 'tonal'"
+            :color="gridVersionState === 'outdated' ? 'warning' : ((deviceStore.facets?.outdated ?? 0) > 0 ? 'warning' : undefined)"
+            prepend-icon="mdi-update"
+            class="device-facet-chip"
+            data-testid="facet-chip-outdated"
+            @click="toggleVersionStateChip('outdated')"
+          >
+            {{ trOr('mh.dev.filters.outdated', 'Outdated', '待更新') }}
+            <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.outdated }}</span>
+          </v-chip>
+          <v-chip
+            size="small"
+            :variant="gridRole === 'vpn' ? 'flat' : 'tonal'"
+            :color="gridRole === 'vpn' ? 'primary' : undefined"
+            prepend-icon="mdi-shield-lock-outline"
+            class="device-facet-chip"
+            data-testid="facet-chip-vpn"
+            @click="toggleRoleChip('vpn')"
+          >
+            {{ trOr('mh.dev.filters.vpn', 'VPN', 'VPN') }}
+            <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.vpn_nodes }}</span>
+          </v-chip>
+          <v-chip
+            size="small"
+            :variant="gridRole === 'gpu' ? 'flat' : 'tonal'"
+            :color="gridRole === 'gpu' ? 'info' : undefined"
+            prepend-icon="mdi-expansion-card"
+            class="device-facet-chip"
+            data-testid="facet-chip-gpu"
+            @click="toggleRoleChip('gpu')"
+          >
+            {{ trOr('mh.dev.filters.gpu', 'GPU', 'GPU') }}
+            <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.gpu_servers }}</span>
+          </v-chip>
+          <v-chip
+            size="small"
+            :variant="gridRole === 'relay' ? 'flat' : 'tonal'"
+            :color="gridRole === 'relay' ? 'info' : undefined"
+            prepend-icon="mdi-swap-horizontal-circle-outline"
+            class="device-facet-chip"
+            data-testid="facet-chip-relay"
+            @click="toggleRoleChip('relay')"
+          >
+            {{ trOr('mh.dev.filters.relay', 'Relay', '转发节点') }}
+            <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.relay_nodes }}</span>
+          </v-chip>
+        </template>
+      </div>
+
+      <!-- Admin Batch Actions floating/inline selection bar -->
+      <v-sheet
+        v-if="mayManageAgents && selectedDeviceIds.length > 0"
+        rounded="lg"
+        border
+        class="device-batch-bar d-flex align-center flex-wrap ga-2 px-3 py-2 mb-3"
+        data-testid="device-batch-bar"
+      >
+        <v-chip size="small" color="primary" variant="flat" class="font-weight-medium">
+          {{ trOr('mh.dev.batch.selected', '{n} selected', '已选 {n} 台', { n: selectedDeviceIds.length }) }}
+        </v-chip>
+        <v-btn
+          size="small"
+          variant="tonal"
+          color="primary"
+          prepend-icon="mdi-update"
+          :loading="batchBusy === 'update'"
+          :disabled="selectedOnlineAgents.length === 0 || batchBusy !== null"
+          data-testid="batch-update-btn"
+          @click="runBatchUpdate"
+        >
+          {{ trOr('mh.dev.batch.updateSelected', 'Update Selected', '批量更新') }}
+          <span v-if="selectedOnlineAgents.length > 0" class="ml-1">({{ selectedOnlineAgents.length }})</span>
+        </v-btn>
+        <v-btn
+          size="small"
+          variant="tonal"
+          prepend-icon="mdi-tag-multiple-outline"
+          :disabled="batchBusy !== null"
+          data-testid="batch-tags-btn"
+          @click="openBatchTagsDialog"
+        >
+          {{ trOr('mh.dev.batch.editTags', 'Edit Tags', '编辑标签') }}
+        </v-btn>
+        <v-btn
+          size="small"
+          variant="tonal"
+          color="error"
+          prepend-icon="mdi-link-off"
+          :disabled="selectedInvitedRows.length === 0 || batchBusy !== null"
+          data-testid="batch-revoke-invites-btn"
+          @click="batchRevokeDialogOpen = true"
+        >
+          {{ trOr('mh.dev.batch.revokeInvites', 'Revoke Selected Invites', '撤销选中邀请') }}
+          <span v-if="selectedInvitedRows.length > 0" class="ml-1">({{ selectedInvitedRows.length }})</span>
+        </v-btn>
+        <v-spacer />
+        <v-btn
+          size="small"
+          variant="text"
+          :disabled="batchBusy !== null"
+          data-testid="batch-clear-btn"
+          @click="selectedDeviceIds = []"
+        >
+          {{ trOr('mh.dev.batch.clear', 'Clear selection', '取消选择') }}
+        </v-btn>
+      </v-sheet>
+
       <!-- Desktop / landscape tablet (≥ md): the UNIFIED server-driven grid —
            agents + tunnel clients in ONE v-data-table-server. Search / sort /
            pagination run on the SERVER (GET /tenant/{tid}/device — q matches
@@ -140,8 +517,10 @@
       <template v-if="!mobile">
         <v-data-table-server
           data-tour="device-grid"
+          v-model="selectedDeviceIds"
           v-model:page="gridPage"
           v-model:items-per-page="gridPerPage"
+          :show-select="mayManageAgents"
           :headers="effectiveHeaders"
           :items="deviceStore.items"
           :items-length="deviceStore.total"
@@ -162,7 +541,7 @@
                 variant="text"
                 color="primary"
                 :disabled="!item.is_online"
-                :to="{ name: 'agent-remote', params: { tenantId, agentId: item.id } }"
+                :to="{ name: 'agent-remote', params: { tenantId: rowTenantId(item), agentId: item.id } }"
                 :aria-label="$t('mh.dev.connectTo', { name: deviceLabel(item) })"
               />
               <DeviceActionsMenu
@@ -250,7 +629,7 @@
                 variant="tonal"
                 class="ml-2"
                 prepend-icon="mdi-expansion-card"
-                :to="`/tenant/${tenantId}/gpu?host=${item.id}`"
+                :to="`/tenant/${rowTenantId(item)}/gpu?host=${item.id}`"
                 data-testid="device-gpu-chip"
               >
                 {{ $t('mh.dev.gpuBadge') }}
@@ -290,7 +669,7 @@
               />
               <span class="mx-1">·</span>
               <span class="mh-mono" :title="`${$t('mh.dev.machineId')}: ${item.machine_id}`">{{ shortId(item.machine_id) }}</span>
-              <span v-if="item.version" class="mh-mono"> · v{{ item.version }}</span>
+              <span v-if="item.version" class="mh-mono"> · v{{ formatDisplayVersion(item.version) }}</span>
               <!-- FR-27 — the companion's own version, and only when it
                    DISAGREES with the daemon's. Shown at all because the two
                    update by different mechanisms on every platform, so
@@ -315,6 +694,25 @@
               >
                 · {{ $t('mh.dev.keyShort') }} {{ agentFor(item)!.peer_auth_fingerprint!.slice(0, 9) }}…
               </span>
+            </div>
+          </template>
+          <template #item.owner="{ item }">
+            <div class="device-owner-cell" data-testid="device-owner-cell">
+              <div class="d-flex align-center flex-nowrap ga-1">
+                <span class="text-body-2 font-weight-medium">{{ ownerPrimaryLabel(item) }}</span>
+                <v-chip
+                  v-if="isForeignTenantRow(item) && item.tenant_name"
+                  size="x-small"
+                  variant="tonal"
+                  color="secondary"
+                  data-testid="device-tenant-badge"
+                >
+                  {{ item.tenant_name }}
+                </v-chip>
+              </div>
+              <div v-if="ownerEmailSubtext(item)" class="text-caption text-medium-emphasis">
+                {{ ownerEmailSubtext(item) }}
+              </div>
             </div>
           </template>
           <template #item.kind="{ item }">
@@ -584,6 +982,15 @@
               <template v-if="gridSearch">
                 {{ $t('mh.dev.noMatch', { q: gridSearch }) }}
               </template>
+              <template v-else-if="activeFilterCount > 0">
+                <p class="mb-2">{{ trOr('mh.dev.noMatchFilters', 'No devices match the active filters.', '没有符合当前筛选条件的设备。') }}</p>
+                <v-btn size="small" variant="tonal" color="primary" @click="resetAllFilters">
+                  {{ trOr('mh.dev.filters.reset', 'Reset', '重置') }}
+                </v-btn>
+              </template>
+              <template v-else-if="gridOwner">
+                {{ trOr('mh.dev.noMatchOwner', 'No devices belong to this account.', '该账号下暂无设备。') }}
+              </template>
               <template v-else>
                 <v-icon size="48" color="grey-lighten-1" class="mb-2">mdi-desktop-classic</v-icon>
                 <p class="mb-1">{{ $t('mh.dev.noneYet') }}</p>
@@ -630,6 +1037,9 @@
         >
           <template v-if="gridSearch">
             {{ $t('mh.dev.noMatch', { q: gridSearch }) }}
+          </template>
+          <template v-else-if="gridOwner">
+            {{ trOr('mh.dev.noMatchOwner', 'No devices belong to this account.', '该账号下暂无设备。') }}
           </template>
           <template v-else>
             <v-icon size="64" color="grey-lighten-1" class="mb-2">mdi-desktop-classic</v-icon>
@@ -714,7 +1124,7 @@
                     <div v-if="!xs || isCardOpen(item)" class="text-caption text-medium-emphasis text-break">
                       <span v-if="secondaryDeviceName(item, hideNameWhenDisplay)">{{ item.name }} · </span>
                       <v-icon size="x-small" :icon="osIcon(item.os)" class="mr-1" />{{ osName(item.os) }}
-                      <span v-if="item.version" class="mh-mono"> · v{{ item.version }}</span>
+                      <span v-if="item.version" class="mh-mono"> · v{{ formatDisplayVersion(item.version) }}</span>
                       <span :title="fmtDate(item.last_seen_at)"> · {{ fmtRelative(item.last_seen_at) }}</span>
                     </div>
                   </div>
@@ -742,7 +1152,7 @@
                     color="primary"
                     class="flex-shrink-0"
                     :disabled="!item.is_online"
-                    :to="{ name: 'agent-remote', params: { tenantId, agentId: item.id } }"
+                    :to="{ name: 'agent-remote', params: { tenantId: rowTenantId(item), agentId: item.id } }"
                     :aria-label="$t('mh.dev.connectTo', { name: deviceLabel(item) })"
                   />
                   <DeviceActionsMenu
@@ -762,6 +1172,25 @@
                    the grid shows (docs/ui.md "needs a person"), never a chip
                    that is only a fact. -->
               <div v-if="cardHasChips(item) && (!xs || isCardOpen(item))" class="d-flex flex-wrap ga-1 px-3 pb-2">
+                <v-chip
+                  v-if="showOwnerFilter && item.owner_user_id"
+                  size="x-small"
+                  variant="tonal"
+                  color="primary"
+                  prepend-icon="mdi-account-outline"
+                  data-testid="card-owner-chip"
+                >
+                  {{ ownerPrimaryLabel(item) }}
+                </v-chip>
+                <v-chip
+                  v-if="isForeignTenantRow(item) && item.tenant_name"
+                  size="x-small"
+                  variant="tonal"
+                  color="secondary"
+                  data-testid="card-tenant-badge"
+                >
+                  {{ item.tenant_name }}
+                </v-chip>
                 <v-chip
                   v-if="item.kind === 'tunnel_client'"
                   size="x-small"
@@ -961,6 +1390,18 @@
                   </v-expansion-panel-title>
                   <v-expansion-panel-text>
                     <dl class="device-card__facts text-caption">
+                      <template v-if="showOwnerFilter && item.owner_user_id">
+                        <dt>{{ trOr('mh.dev.col.owner', 'Account', '所属账号') }}</dt>
+                        <dd>
+                          {{ ownerPrimaryLabel(item) }}
+                          <span v-if="ownerEmailSubtext(item)" class="text-medium-emphasis">
+                            ({{ ownerEmailSubtext(item) }})
+                          </span>
+                          <span v-if="isForeignTenantRow(item) && item.tenant_name" class="text-medium-emphasis">
+                            · {{ item.tenant_name }}
+                          </span>
+                        </dd>
+                      </template>
                       <template v-if="rowLocation(item).hasAny">
                         <dt>{{ $t('mh.dev.col.location') }}</dt>
                         <dd>
@@ -1071,7 +1512,7 @@
                   color="primary"
                   prepend-icon="mdi-remote-desktop"
                   :disabled="!item.is_online"
-                  :to="{ name: 'agent-remote', params: { tenantId, agentId: item.id } }"
+                  :to="{ name: 'agent-remote', params: { tenantId: rowTenantId(item), agentId: item.id } }"
                   :aria-label="$t('mh.dev.connectTo', { name: deviceLabel(item) })"
                   class="flex-grow-1"
                 >
@@ -1158,7 +1599,7 @@
   <!-- Name / display-name / tags (both kinds; rename propagates to MagicDNS). -->
   <DeviceEditDialog
     v-model="editDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="editTargetTenantId"
     :device="editTarget"
     @saved="onDeviceSaved"
   />
@@ -1246,7 +1687,7 @@
   <!-- Crash reports modal -->
   <AgentCrashesDialog
     v-model="crashesDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(crashesTarget)"
     :agent-id="crashesTarget?.id ?? ''"
     :agent-name="deviceLabel(crashesTarget)"
   />
@@ -1254,7 +1695,7 @@
   <!-- Logs viewer modal (centralized agent-log upload, rc.58/rc.59) -->
   <AgentLogsDialog
     v-model="logsDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(logsTarget)"
     :agent-id="logsTarget?.id ?? ''"
     :agent-name="deviceLabel(logsTarget)"
   />
@@ -1265,19 +1706,19 @@
   <DeviceConsoleDialog
     v-if="consoleTarget"
     v-model="consoleDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(consoleTarget)"
     :agent="consoleTarget"
   />
   <ExecPolicyDialog
     v-if="execPolicyTarget"
     v-model="execPolicyDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(execPolicyTarget)"
     :agent="execPolicyTarget"
   />
   <SshPolicyDialog
     v-if="sshPolicyTarget"
     v-model="sshPolicyDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(sshPolicyTarget)"
     :agent="sshPolicyTarget"
   />
   <!-- Calm right-hand device settings drawer (access policy, 2FA, SSH/exec
@@ -1285,7 +1726,7 @@
   <DeviceSettingsDrawer
     v-if="settingsAgent"
     v-model="settingsDrawerOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(settingsAgent ?? settingsRow)"
     :agent="settingsAgent"
     :row="settingsRow"
     :node="settingsNode"
@@ -1312,7 +1753,7 @@
     @peer-relay-policy="settingsAgent && isAdmin && openPeerRelayPolicy(settingsAgent)"
     @routes="settingsAgent && openRoutes(settingsAgent)"
     @rotate-key="settingsAgent && openRotateKey(settingsAgent)"
-    @evict="settingsNode && confirmEvict(settingsNode)"
+    @evict="settingsNode && confirmEvict(settingsNode, rowTenantId(settingsAgent ?? settingsRow))"
     @remote-config="settingsAgent && openRemoteConfig(settingsAgent)"
     @reassign="settingsAgent && mayManageAgents && openReassign(settingsAgent)"
   />
@@ -1322,27 +1763,27 @@
   <TwoFactorDialog
     v-if="twoFactorTarget"
     v-model="twoFactorDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(twoFactorTarget)"
     :agent="twoFactorTarget"
   />
   <RemoteConfigDialog
     v-if="remoteConfigTarget"
     v-model="remoteConfigDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(remoteConfigTarget)"
     :agent="remoteConfigTarget"
     @saved="agentStore.fetchAgents(tenantId); fetchGrid()"
   />
   <DeviceZoneDialog
     v-if="zoneDialogTarget"
     v-model="zoneDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(zoneDialogTarget ?? zoneDialogRow)"
     :agent="zoneDialogTarget"
     :row="zoneDialogRow"
   />
   <PeerRelayPolicyDialog
     v-if="isAdmin && peerRelayTarget"
     v-model="peerRelayDialogOpen"
-    :tenant-id="tenantId"
+    :tenant-id="rowTenantId(peerRelayTarget)"
     :agent="peerRelayTarget"
   />
 
@@ -1561,10 +2002,86 @@
       </v-card-actions>
     </v-card>
   </v-dialog>
+
+  <!-- Admin Batch Edit Tags dialog -->
+  <v-dialog v-model="batchTagsDialogOpen" max-width="460" :fullscreen="fullscreen">
+    <v-card data-testid="batch-tags-dialog">
+      <v-card-title class="d-flex align-center">
+        <span>{{ trOr('mh.dev.batch.tagsTitle', 'Batch Edit Tags ({n} devices)', '批量编辑标签（{n} 台设备）', { n: selectedRows.length }) }}</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" :aria-label="$t('common.close')" @click="batchTagsDialogOpen = false" />
+      </v-card-title>
+      <v-card-text class="d-flex flex-column ga-3">
+        <v-combobox
+          v-model="batchTagsToAdd"
+          :items="tagFilterSuggestions"
+          multiple
+          chips
+          closable-chips
+          density="compact"
+          variant="outlined"
+          :label="trOr('mh.dev.batch.tagsAddLabel', 'Add tags', '添加标签')"
+          :hint="trOr('mh.dev.batch.tagsAddHint', 'Press Enter to add tags to every selected device', '按回车添加要追加到所选设备的标签')"
+          persistent-hint
+          data-testid="batch-tags-add-input"
+        />
+        <v-combobox
+          v-model="batchTagsToRemove"
+          :items="selectedExistingTags"
+          multiple
+          chips
+          closable-chips
+          density="compact"
+          variant="outlined"
+          :label="trOr('mh.dev.batch.tagsRemoveLabel', 'Remove tags', '移除标签')"
+          :hint="trOr('mh.dev.batch.tagsRemoveHint', 'Select tags to remove from selected devices', '选择要从所选设备移除的标签')"
+          persistent-hint
+          data-testid="batch-tags-remove-input"
+        />
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn variant="text" @click="batchTagsDialogOpen = false">{{ $t('common.cancel') }}</v-btn>
+        <v-btn
+          color="primary"
+          variant="flat"
+          :loading="batchBusy === 'tags'"
+          :disabled="batchTagsToAdd.length === 0 && batchTagsToRemove.length === 0"
+          data-testid="batch-tags-apply-btn"
+          @click="applyBatchTags"
+        >
+          {{ trOr('mh.dev.batch.tagsApply', 'Apply Tags', '应用标签') }}
+        </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <!-- Admin Batch Revoke Invites confirmation dialog -->
+  <v-dialog v-model="batchRevokeDialogOpen" max-width="440">
+    <v-card data-testid="batch-revoke-dialog">
+      <v-card-title>{{ trOr('mh.dev.batch.revokeTitle', 'Revoke Selected Invites', '撤销选中邀请') }}</v-card-title>
+      <v-card-text>
+        {{ trOr('mh.dev.batch.revokeConfirm', 'Revoke active invitations for {n} invited devices? They will immediately lose access to this organization.', '确定撤销 {n} 台受邀设备的有效邀请吗？撤销后将立即移除其访问权限。', { n: selectedInvitedRows.length }) }}
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn variant="text" @click="batchRevokeDialogOpen = false">{{ $t('common.cancel') }}</v-btn>
+        <v-btn
+          color="error"
+          variant="flat"
+          :loading="batchBusy === 'revoke'"
+          data-testid="batch-revoke-confirm-btn"
+          @click="confirmBatchRevokeInvites"
+        >
+          {{ trOr('mh.dev.batch.revokeConfirmBtn', 'Revoke Invites', '确认撤销') }}
+        </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { useSnackbar } from '@/composables/useSnackbar'
@@ -1579,6 +2096,7 @@ import {
 import { codecChips, permissionWarnings } from './agentCodecChips'
 import { keepBusyBriefTitle } from '@/composables/keepBusy'
 import { appPath } from '@/utils/deployment'
+import { formatDisplayVersion } from '@/utils/format'
 import { credentialChip } from '@/utils/credentialExpiry'
 import { updateStallChip } from '@/utils/updateStall'
 import { refusalShort, updateRefusal } from '@/utils/updateRefusal'
@@ -1603,7 +2121,17 @@ import {
   type TunnelClient,
   type TunnelEnrollmentToken,
 } from '@/stores/tunnelClients'
-import { useDeviceStore, type DeviceRow } from '@/stores/devices'
+import {
+  useDeviceStore,
+  type DeviceAccessFilter,
+  type DeviceOsFilter,
+  type DeviceOwnerFacet,
+  type DevicePresenceFilter,
+  type DeviceRoleFilter,
+  type DeviceRow,
+  type DeviceVersionStateFilter,
+} from '@/stores/devices'
+import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { usePeerRelaysStore, type RelayDeviceView } from '@/stores/peerRelays'
@@ -1652,18 +2180,33 @@ const auth = useAuthStore()
 const tenantStore = useTenantStore()
 const peerRelayStore = usePeerRelaysStore()
 const networkZonesStore = useNetworkZonesStore()
+const isPlatformAdmin = computed(() => Boolean(auth.user?.is_platform_admin))
 const mayManageAgents = computed(() =>
-  canManageAgents(tenantStore.myPermissions, tenantStore.isOwner),
+  isPlatformAdmin.value || canManageAgents(tenantStore.myPermissions, tenantStore.isOwner),
 )
 const isAdmin = computed(() =>
-  canManageRelays(tenantStore.myPermissions, tenantStore.isOwner),
+  isPlatformAdmin.value || canManageRelays(tenantStore.myPermissions, tenantStore.isOwner),
 )
+function rowTenantId(target?: { tenant_id?: string | null } | null): string {
+  return target?.tenant_id || props.tenantId
+}
 // Declared before the grid state below — gridKind's initializer reads
 // route.query.
 const route = useRoute()
 const router = useRouter()
 // `tr`, not `t`: the template already uses `t` for a tag.
-const { t: tr, locale } = useI18n()
+const { t: tr, te, locale } = useI18n()
+function trOr(
+  key: string,
+  enFallback: string,
+  zhFallback: string,
+  params?: Record<string, unknown>,
+): string {
+  if (te(key)) return params ? tr(key, params) : tr(key)
+  const raw = String(locale.value).toLowerCase().startsWith('zh') ? zhFallback : enFallback
+  if (!params) return raw
+  return raw.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? ''))
+}
 const snackbar = useSnackbar()
 
 // ── Unified server-driven grid state ─────────────────────────────
@@ -1679,26 +2222,522 @@ const gridDir = ref<'asc' | 'desc' | undefined>(undefined)
  *  dashboard's Tunnels tile can land here pre-filtered and the URL stays
  *  shareable. */
 const gridKind = ref<'agent' | 'tunnel_client' | 'both'>(kindFromQuery(route.query.type))
+/** Owner account filter (platform-admin cross-account view + multi-owner fleets).
+ *  Mirrored to/from `?owner=` so the filtered view is shareable and survives reloads. */
+const gridOwner = ref<string | null>(ownerFromQuery(route.query.owner))
+/** Two-tier multi-dimensional filters — all mirrored bidirectionally with URL query params. */
+const gridPresence = ref<DevicePresenceFilter | null>(presenceFromQuery(route.query.presence))
+const gridAccess = ref<DeviceAccessFilter | null>(accessFromQuery(route.query.access))
+const gridOs = ref<DeviceOsFilter | null>(osFromQuery(route.query.os))
+const gridRole = ref<DeviceRoleFilter | null>(roleFromQuery(route.query.role))
+const gridVersionState = ref<DeviceVersionStateFilter | null>(versionStateFromQuery(route.query.version_state))
+const gridCountry = ref<string | null>(strFromQuery(route.query.country)?.toUpperCase() ?? null)
+const gridZone = ref<string | null>(strFromQuery(route.query.zone))
+const gridTag = ref<string | null>(strFromQuery(route.query.tag))
+const gridScope = ref<'all' | 'tenant'>(scopeFromQuery(route.query.scope))
+const moreFiltersOpen = ref(false)
 const colDialogOpen = ref(false)
 
+/** Admin multi-select batch action state. */
+const selectedDeviceIds = ref<string[]>([])
+const batchBusy = ref<null | 'update' | 'tags' | 'revoke'>(null)
+const batchTagsDialogOpen = ref(false)
+const batchTagsToAdd = ref<string[]>([])
+const batchTagsToRemove = ref<string[]>([])
+const batchRevokeDialogOpen = ref(false)
+
+function strFromQuery(v: unknown): string | null {
+  return typeof v === 'string' && v.trim() ? v.trim() : null
+}
 function kindFromQuery(v: unknown): 'agent' | 'tunnel_client' | 'both' {
   return v === 'tunnel' ? 'tunnel_client' : v === 'both' ? 'both' : 'agent'
 }
-// Query → radio (e.g. in-app navigation to ?type=tunnel while mounted).
+function ownerFromQuery(v: unknown): string | null {
+  return strFromQuery(v)
+}
+function presenceFromQuery(v: unknown): DevicePresenceFilter | null {
+  const s = strFromQuery(v)?.toLowerCase()
+  return s === 'online' || s === 'stale' || s === 'offline' || s === 'unhealthy' ? s : null
+}
+function accessFromQuery(v: unknown): DeviceAccessFilter | null {
+  const s = strFromQuery(v)?.toLowerCase()
+  return s === 'owned' || s === 'invited' || s === 'ephemeral' ? s : null
+}
+function osFromQuery(v: unknown): DeviceOsFilter | null {
+  const s = strFromQuery(v)?.toLowerCase()
+  return s === 'linux' || s === 'windows' || s === 'macos' || s === 'android' || s === 'ios' ? s : null
+}
+function roleFromQuery(v: unknown): DeviceRoleFilter | null {
+  const s = strFromQuery(v)?.toLowerCase()
+  return s === 'vpn_exit' ||
+    s === 'vpn_entry' ||
+    s === 'vpn' ||
+    s === 'relay' ||
+    s === 'gpu' ||
+    s === 'overlay' ||
+    s === 'no_overlay'
+    ? s
+    : null
+}
+function versionStateFromQuery(v: unknown): DeviceVersionStateFilter | null {
+  const s = strFromQuery(v)?.toLowerCase()
+  return s === 'outdated' || s === 'current' ? s : null
+}
+function scopeFromQuery(v: unknown): 'all' | 'tenant' {
+  return strFromQuery(v)?.toLowerCase() === 'tenant' ? 'tenant' : 'all'
+}
+
+const gridTagDraft = computed<string | null>({
+  get: () => gridTag.value,
+  set: (val) => {
+    gridTag.value = typeof val === 'string' && val.trim() ? val.trim() : null
+  },
+})
+
+const isAllQuickChipActive = computed(
+  () =>
+    !gridPresence.value &&
+    !gridAccess.value &&
+    !gridRole.value &&
+    !gridVersionState.value,
+)
+
+const activeFilterCount = computed(() => {
+  let n = 0
+  if (gridPresence.value) n += 1
+  if (gridAccess.value) n += 1
+  if (gridOs.value) n += 1
+  if (gridRole.value) n += 1
+  if (gridVersionState.value) n += 1
+  if (gridCountry.value) n += 1
+  if (gridZone.value) n += 1
+  if (gridTag.value) n += 1
+  if (gridOwner.value) n += 1
+  if (isPlatformAdmin.value && gridScope.value === 'tenant') n += 1
+  return n
+})
+
+function togglePresenceChip(val: DevicePresenceFilter) {
+  gridPresence.value = gridPresence.value === val ? null : val
+}
+function toggleAccessChip(val: DeviceAccessFilter) {
+  gridAccess.value = gridAccess.value === val ? null : val
+}
+function toggleRoleChip(val: DeviceRoleFilter) {
+  gridRole.value = gridRole.value === val ? null : val
+}
+function toggleVersionStateChip(val: DeviceVersionStateFilter) {
+  gridVersionState.value = gridVersionState.value === val ? null : val
+}
+function clearQuickFacets() {
+  gridPresence.value = null
+  gridAccess.value = null
+  gridRole.value = null
+  gridVersionState.value = null
+}
+function resetAllFilters() {
+  gridPresence.value = null
+  gridAccess.value = null
+  gridOs.value = null
+  gridRole.value = null
+  gridVersionState.value = null
+  gridCountry.value = null
+  gridZone.value = null
+  gridTag.value = null
+  gridOwner.value = null
+  gridScope.value = 'all'
+}
+
+const presenceOptions = computed(() => [
+  { title: trOr('mh.dev.filters.online', 'Online', '在线'), value: 'online' },
+  { title: trOr('mh.dev.filters.stale', 'Stale', '失联'), value: 'stale' },
+  { title: trOr('mh.dev.filters.offline', 'Offline', '离线'), value: 'offline' },
+  { title: trOr('mh.dev.filters.unhealthy', 'Stale / Offline', '异常 / 离线'), value: 'unhealthy' },
+])
+const accessOptions = computed(() => [
+  { title: trOr('mh.dev.filters.owned', 'Owned', '自有'), value: 'owned' },
+  { title: trOr('mh.dev.filters.invited', 'Invited', '受邀'), value: 'invited' },
+  { title: trOr('mh.dev.filters.ephemeral', 'Ephemeral', '临时'), value: 'ephemeral' },
+])
+const osFilterOptions = computed(() => {
+  const counts = new Map((deviceStore.facets?.os_counts ?? []).map((b) => [b.value.toLowerCase(), b.count]))
+  const allOs: DeviceOsFilter[] = ['linux', 'windows', 'macos', 'android', 'ios']
+  return allOs.map((code) => {
+    const c = counts.get(code)
+    const label = osName(code)
+    return { title: c != null ? `${label} · ${c}` : label, value: code }
+  })
+})
+const tagFilterSuggestions = computed(() =>
+  (deviceStore.facets?.tag_counts ?? []).map((b) => b.value),
+)
+const scopeOptions = computed(() => [
+  { title: trOr('mh.dev.filters.scopeAll', 'All Accounts', '全部账号'), value: 'all' },
+  { title: trOr('mh.dev.filters.scopeTenant', 'Current Organization', '当前组织'), value: 'tenant' },
+])
+const roleOptions = computed(() => [
+  { title: trOr('mh.dev.filters.vpnExit', 'VPN Exit', 'VPN 出口'), value: 'vpn_exit' },
+  { title: trOr('mh.dev.filters.vpnEntry', 'VPN Entry', 'VPN 入口'), value: 'vpn_entry' },
+  { title: trOr('mh.dev.filters.vpnAny', 'Any VPN', '任意 VPN 节点'), value: 'vpn' },
+  { title: trOr('mh.dev.filters.relay', 'Relay', '转发节点'), value: 'relay' },
+  { title: trOr('mh.dev.filters.gpuServer', 'GPU Server', 'GPU 服务器'), value: 'gpu' },
+  { title: trOr('mh.dev.filters.overlay', 'Has Overlay', '已入网'), value: 'overlay' },
+  { title: trOr('mh.dev.filters.noOverlay', 'No Overlay', '未入网'), value: 'no_overlay' },
+])
+const versionStateOptions = computed(() => [
+  { title: trOr('mh.dev.filters.outdated', 'Outdated', '待更新'), value: 'outdated' },
+  { title: trOr('mh.dev.filters.current', 'Up to date', '最新版本'), value: 'current' },
+])
+const countryFilterOptions = computed(() => {
+  const items = (deviceStore.facets?.country_counts ?? []).map((b) => ({
+    title: b.label ? `${b.value} · ${b.label} (${b.count})` : `${b.value} (${b.count})`,
+    value: b.value,
+  }))
+  if (gridCountry.value && !items.some((i) => i.value === gridCountry.value)) {
+    items.push({ title: gridCountry.value, value: gridCountry.value })
+  }
+  return items
+})
+const zoneFilterOptions = computed(() => {
+  const items = (deviceStore.facets?.zone_counts ?? []).map((b) => ({
+    title: b.label ? `${b.label} (${b.count})` : `${b.value} (${b.count})`,
+    value: b.value,
+  }))
+  if (gridZone.value && !items.some((i) => i.value === gridZone.value)) {
+    items.push({ title: gridZone.value, value: gridZone.value })
+  }
+  return items
+})
+
+// Bidirectional URL query sync (replace, not push — a filter flip is not a history entry).
+let syncingFiltersFromRoute = false
 watch(
-  () => route.query.type,
-  (t) => {
-    const k = kindFromQuery(t)
+  () => route.query,
+  (q) => {
+    syncingFiltersFromRoute = true
+    const k = kindFromQuery(q.type)
     if (k !== gridKind.value) gridKind.value = k
+    const own = ownerFromQuery(q.owner)
+    if (own !== gridOwner.value) gridOwner.value = own
+    const pres = presenceFromQuery(q.presence)
+    if (pres !== gridPresence.value) gridPresence.value = pres
+    const acc = accessFromQuery(q.access)
+    if (acc !== gridAccess.value) gridAccess.value = acc
+    const os = osFromQuery(q.os)
+    if (os !== gridOs.value) gridOs.value = os
+    const role = roleFromQuery(q.role)
+    if (role !== gridRole.value) gridRole.value = role
+    const vs = versionStateFromQuery(q.version_state)
+    if (vs !== gridVersionState.value) gridVersionState.value = vs
+    const cc = strFromQuery(q.country)?.toUpperCase() ?? null
+    if (cc !== gridCountry.value) gridCountry.value = cc
+    const zn = strFromQuery(q.zone)
+    if (zn !== gridZone.value) gridZone.value = zn
+    const tg = strFromQuery(q.tag)
+    if (tg !== gridTag.value) gridTag.value = tg
+    const sc = scopeFromQuery(q.scope)
+    if (sc !== gridScope.value) gridScope.value = sc
+    nextTick(() => {
+      syncingFiltersFromRoute = false
+    })
   },
 )
-// Radio → query (replace, not push — a filter flip is not a history entry).
+
 watch(gridKind, (k) => {
+  if (syncingFiltersFromRoute) return
   const wanted = k === 'tunnel_client' ? 'tunnel' : k === 'both' ? 'both' : undefined
   if ((route.query.type ?? undefined) !== wanted) {
     router.replace({ query: { ...route.query, type: wanted } })
   }
 })
+
+watch(
+  [
+    gridOwner,
+    gridPresence,
+    gridAccess,
+    gridOs,
+    gridRole,
+    gridVersionState,
+    gridCountry,
+    gridZone,
+    gridTag,
+    gridScope,
+  ],
+  () => {
+    selectedDeviceIds.value = []
+    if (!syncingFiltersFromRoute) {
+      const nextQuery: Record<string, unknown> = { ...route.query }
+      const pairs: Array<[string, string | undefined]> = [
+        ['owner', gridOwner.value || undefined],
+        ['presence', gridPresence.value || undefined],
+        ['access', gridAccess.value || undefined],
+        ['os', gridOs.value || undefined],
+        ['role', gridRole.value || undefined],
+        ['version_state', gridVersionState.value || undefined],
+        ['country', gridCountry.value || undefined],
+        ['zone', gridZone.value || undefined],
+        ['tag', gridTag.value || undefined],
+        ['scope', isPlatformAdmin.value && gridScope.value === 'tenant' ? 'tenant' : undefined],
+      ]
+      let changed = false
+      for (const [k, v] of pairs) {
+        if ((route.query[k] ?? undefined) !== v) {
+          changed = true
+        }
+        if (v === undefined) delete nextQuery[k]
+        else nextQuery[k] = v
+      }
+      if (changed) {
+        router.replace({ query: nextQuery as Record<string, string> })
+      }
+    }
+    if (gridPage.value !== 1) gridPage.value = 1
+    else fetchGrid()
+  },
+)
+
+// Keep selected IDs restricted to rows currently visible on the active page.
+watch(
+  () => deviceStore.items,
+  (rows) => {
+    if (selectedDeviceIds.value.length === 0) return
+    const valid = new Set(rows.map((r) => r.id))
+    const pruned = selectedDeviceIds.value.filter((id) => valid.has(id))
+    if (pruned.length !== selectedDeviceIds.value.length) {
+      selectedDeviceIds.value = pruned
+    }
+  },
+)
+
+const selectedRows = computed<DeviceRow[]>(() => {
+  const wanted = new Set(selectedDeviceIds.value)
+  return deviceStore.items.filter((r) => wanted.has(r.id))
+})
+const selectedOnlineAgents = computed<DeviceRow[]>(() =>
+  selectedRows.value.filter((r) => r.kind === 'agent' && r.is_online),
+)
+const selectedInvitedRows = computed<DeviceRow[]>(() =>
+  selectedRows.value.filter((r) => Boolean(r.invite)),
+)
+const selectedExistingTags = computed<string[]>(() => {
+  const set = new Set<string>()
+  for (const r of selectedRows.value) {
+    for (const tag of r.tags ?? []) {
+      if (tag.trim()) set.add(tag.trim())
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b))
+})
+
+async function runBatchUpdate() {
+  const targets = selectedOnlineAgents.value
+  if (targets.length === 0) {
+    snackbar.showError(trOr('mh.dev.batch.updateNoneOnline', 'No selected agents are currently online.', '选中的设备中没有在线客户端。'))
+    return
+  }
+  batchBusy.value = 'update'
+  try {
+    let okCount = 0
+    const failedIds: string[] = []
+    for (const row of targets) {
+      try {
+        const delivered = await agentStore.triggerUpdate(rowTenantId(row), row.id)
+        if (delivered) okCount += 1
+        else failedIds.push(row.id)
+      } catch {
+        failedIds.push(row.id)
+      }
+    }
+    const updateMsg = trOr(
+      'mh.dev.batch.updateDone',
+      'Triggered update on {ok} of {total} online agents.',
+      '已向 {ok}/{total} 台在线设备下发更新。',
+      { ok: okCount, total: targets.length },
+    )
+    if (okCount === 0) {
+      snackbar.showError(updateMsg)
+    } else if (failedIds.length > 0) {
+      snackbar.showSnackbar(updateMsg, 'warning', 5000)
+    } else {
+      snackbar.showSuccess(updateMsg)
+    }
+    selectedDeviceIds.value = failedIds
+    await fetchGrid()
+  } finally {
+    batchBusy.value = null
+  }
+}
+
+function openBatchTagsDialog() {
+  batchTagsToAdd.value = []
+  batchTagsToRemove.value = []
+  batchTagsDialogOpen.value = true
+}
+
+async function applyBatchTags() {
+  const toAdd = batchTagsToAdd.value.map((t) => String(t).trim()).filter(Boolean)
+  const toRemoveLower = new Set(batchTagsToRemove.value.map((t) => String(t).trim().toLowerCase()).filter(Boolean))
+  if (toAdd.length === 0 && toRemoveLower.size === 0) return
+  batchBusy.value = 'tags'
+  try {
+    let okCount = 0
+    const failedIds: string[] = []
+    const rows = selectedRows.value
+    for (const row of rows) {
+      const existing = (row.tags ?? []).filter((t) => !toRemoveLower.has(t.trim().toLowerCase()))
+      const lowerSet = new Set(existing.map((t) => t.trim().toLowerCase()))
+      const nextTags = [...existing]
+      for (const add of toAdd) {
+        if (!lowerSet.has(add.toLowerCase())) {
+          lowerSet.add(add.toLowerCase())
+          nextTags.push(add)
+        }
+      }
+      try {
+        const tid = rowTenantId(row)
+        if (row.kind === 'agent') {
+          await agentStore.updateDevice(tid, row.id, { tags: nextTags })
+        } else {
+          await tunnelClientStore.updateClient(tid, row.id, { tags: nextTags })
+        }
+        deviceStore.patchRow({ id: row.id, tags: nextTags })
+        okCount += 1
+      } catch {
+        failedIds.push(row.id)
+      }
+    }
+    batchTagsDialogOpen.value = false
+    selectedDeviceIds.value = failedIds
+    const tagsMsg = trOr(
+      'mh.dev.batch.tagsDone',
+      'Updated tags on {ok} devices.',
+      '已更新 {ok} 台设备的标签。',
+      { ok: okCount },
+    )
+    if (okCount === 0) {
+      snackbar.showError(tagsMsg)
+    } else if (failedIds.length > 0) {
+      snackbar.showSnackbar(
+        trOr(
+          'mh.dev.batch.tagsPartial',
+          'Updated tags on {ok} devices ({failed} failed).',
+          '已更新 {ok} 台设备的标签（{failed} 台失败）。',
+          { ok: okCount, failed: failedIds.length },
+        ),
+        'warning',
+        5000,
+      )
+    } else {
+      snackbar.showSuccess(tagsMsg)
+    }
+    await fetchGrid()
+  } finally {
+    batchBusy.value = null
+  }
+}
+
+async function confirmBatchRevokeInvites() {
+  const invited = selectedInvitedRows.value
+  if (invited.length === 0) {
+    batchRevokeDialogOpen.value = false
+    return
+  }
+  batchBusy.value = 'revoke'
+  try {
+    const byTenant = new Map<string, Set<string>>()
+    for (const row of invited) {
+      const tid = rowTenantId(row)
+      if (!byTenant.has(tid)) byTenant.set(tid, new Set())
+      byTenant.get(tid)!.add(row.id)
+    }
+    let revokedCount = 0
+    for (const [tid, agentIds] of byTenant.entries()) {
+      const resp = await api.get<{
+        items?: Array<{ id: string; agent_id?: string | null; state?: string }>
+      }>(`/tenant/${tid}/device-invite`)
+      const matching = (resp.items ?? []).filter(
+        (inv) => inv.state !== 'ended' && inv.agent_id && agentIds.has(inv.agent_id),
+      )
+      for (const inv of matching) {
+        await api.delete(`/tenant/${tid}/device-invite/${inv.id}`)
+        revokedCount += 1
+      }
+    }
+    batchRevokeDialogOpen.value = false
+    selectedDeviceIds.value = []
+    if (revokedCount > 0) {
+      snackbar.showSuccess(
+        trOr(
+          'mh.dev.batch.revokeDone',
+          'Revoked {n} active device invitations.',
+          '已撤销 {n} 条有效设备邀请。',
+          { n: revokedCount },
+        ),
+      )
+    } else {
+      snackbar.showError(
+        trOr(
+          'mh.dev.batch.revokeNoneFound',
+          'No active invitations found for the selected devices.',
+          '未找到所选设备对应的有效邀请。',
+        ),
+      )
+    }
+    await fetchGrid()
+  } catch (e) {
+    snackbar.showError((e as Error).message)
+  } finally {
+    batchBusy.value = null
+  }
+}
+
+const showOwnerFilter = computed(
+  () => isPlatformAdmin.value || deviceStore.owners.length > 1 || Boolean(gridOwner.value),
+)
+
+function formatOwnerFacetTitle(o: DeviceOwnerFacet): string {
+  const name = o.display_name?.trim() || o.username?.trim() || shortId(o.user_id)
+  const email = o.email?.trim()
+  const identity = email && email !== name ? `${name} (${email})` : name
+  return `${identity} · ${o.count}`
+}
+
+const ownerFilterItems = computed(() => {
+  const totalDevices = deviceStore.owners.reduce((sum, o) => sum + o.count, 0)
+  const allLabel = trOr('mh.dev.ownerFilter.all', 'All accounts', '全部账号')
+  const allTitle = totalDevices > 0 ? `${allLabel} · ${totalDevices}` : allLabel
+  const items: Array<{ title: string; value: string | null }> = [
+    { title: allTitle, value: null },
+    ...deviceStore.owners.map((o) => ({
+      title: formatOwnerFacetTitle(o),
+      value: o.user_id,
+    })),
+  ]
+  if (gridOwner.value && !items.some((i) => i.value === gridOwner.value)) {
+    items.push({ title: `${shortId(gridOwner.value)} · 0`, value: gridOwner.value })
+  }
+  return items
+})
+
+function ownerPrimaryLabel(row: DeviceRow): string {
+  if (row.owner_display_name?.trim()) return row.owner_display_name.trim()
+  if (row.owner_email?.trim()) return row.owner_email.trim()
+  if (row.owner_username?.trim()) return row.owner_username.trim()
+  const m = agentStore.tenantMembers.find((x) => x.user_id === row.owner_user_id)
+  if (m) return m.display_name || m.nickname || m.user_id
+  return row.owner_user_id ? shortId(row.owner_user_id) : '—'
+}
+
+function ownerEmailSubtext(row: DeviceRow): string | null {
+  const primary = ownerPrimaryLabel(row)
+  const email = row.owner_email?.trim()
+  return email && email !== primary ? email : null
+}
+
+function isForeignTenantRow(row: DeviceRow): boolean {
+  return Boolean(row.tenant_id && row.tenant_id !== props.tenantId)
+}
 
 /** Column-picker extra: collapse the Name cell to the display name alone
  *  when one is set (default ON — the machine-reported title is noise once
@@ -1710,6 +2749,9 @@ const deviceHeaders = computed(() => [
   // Leftmost on purpose — see the template comment (field bug 2026-05-01).
   { title: tr('mh.dev.col.actions'), key: 'actions', sortable: false, width: 96 },
   { title: tr('mh.dev.col.name'), key: 'name', sortable: true },
+  ...(showOwnerFilter.value
+    ? [{ title: trOr('mh.dev.col.owner', 'Account', '所属账号'), key: 'owner', sortable: false }]
+    : []),
   { title: tr('mh.dev.col.kind'), key: 'kind', sortable: true },
   { title: tr('mh.dev.col.status'), key: 'status', sortable: true },
   { title: tr('mh.mine.col.os'), key: 'os', sortable: true },
@@ -1743,6 +2785,16 @@ function fetchGrid() {
       sort: gridSort.value,
       dir: gridDir.value,
       kind: gridKind.value === 'both' ? undefined : gridKind.value,
+      ownerUserId: gridOwner.value || undefined,
+      scope: isPlatformAdmin.value ? gridScope.value : undefined,
+      presence: gridPresence.value || undefined,
+      access: gridAccess.value || undefined,
+      os: gridOs.value || undefined,
+      role: gridRole.value || undefined,
+      versionState: gridVersionState.value || undefined,
+      country: gridCountry.value || undefined,
+      zone: gridZone.value || undefined,
+      tag: gridTag.value || undefined,
     })
     .catch(() => {})
 }
@@ -1873,21 +2925,32 @@ function mayAssignZoneFor(_row: DeviceRow): boolean {
   return mayManageAgents.value
 }
 
+async function ensureAgentFor(row: DeviceRow): Promise<Agent | undefined> {
+  if (row.kind !== 'agent') return undefined
+  const cached = agentFor(row)
+  if (cached) return cached
+  try {
+    return await agentStore.fetchAgent(rowTenantId(row), row.id)
+  } catch {
+    return undefined
+  }
+}
+
 /** The one place a menu pick becomes the settings drawer, a dialog, or a
  *  request — the grid and the cards render the same `DeviceActionsMenu`, so
  *  they cannot offer different things for the same device. */
-function onDeviceAction(row: DeviceRow, action: DeviceAction) {
-  const a = agentFor(row)
+async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
   const node = nodeFor(row)
   switch (action) {
-    case 'settings': return openSettingsDrawer(row)
+    case 'settings': return void openSettingsDrawer(row)
     case 'edit': return openEdit(row)
-    case 'evict': return node ? confirmEvict(node) : undefined
+    case 'evict': return node ? confirmEvict(node, rowTenantId(row)) : undefined
     case 'delete-tunnel': {
       const c = clientFor(row)
       return c ? confirmTunnelDelete(c) : undefined
     }
   }
+  const a = await ensureAgentFor(row)
   if (!a) return
   switch (action) {
     case 'update': return void triggerUpdate(a)
@@ -1903,6 +2966,8 @@ function onDeviceAction(row: DeviceRow, action: DeviceAction) {
  *  padding. Mirrors the chip row's own conditions. */
 function cardHasChips(row: DeviceRow): boolean {
   if (
+    (showOwnerFilter.value && !!row.owner_user_id) ||
+    (isForeignTenantRow(row) && !!row.tenant_name) ||
     row.kind === 'tunnel_client' ||
     row.ephemeral ||
     rowZone(row).hasZone ||
@@ -1959,7 +3024,9 @@ function osName(os: string): string {
 // ── Edit name & tags ─────────────────────────────────────────────
 const editDialogOpen = ref(false)
 const editTarget = ref<EditableDevice | null>(null)
+const editTargetTenantId = ref(props.tenantId)
 function openEdit(row: DeviceRow) {
+  editTargetTenantId.value = rowTenantId(row)
   editTarget.value = {
     kind: row.kind,
     id: row.id,
@@ -2027,8 +3094,10 @@ function nodeLabel(n: OverlayNode | null | undefined): string {
 // ── Overlay eviction (lifted from MachinesSection) ───────────────
 const evictDialogOpen = ref(false)
 const evictTarget = ref<OverlayNode | null>(null)
+const evictTargetTenantId = ref(props.tenantId)
 const evicting = ref(false)
-function confirmEvict(node: OverlayNode) {
+function confirmEvict(node: OverlayNode, tid = props.tenantId) {
+  evictTargetTenantId.value = tid
   evictTarget.value = node
   evictDialogOpen.value = true
 }
@@ -2036,7 +3105,8 @@ async function performEvict() {
   if (!evictTarget.value) return
   evicting.value = true
   try {
-    await overlayStore.evictNode(props.tenantId, evictTarget.value.id)
+    const tid = evictTargetTenantId.value
+    await overlayStore.evictNode(tid, evictTarget.value.id)
     evictDialogOpen.value = false
     evictTarget.value = null
     await overlayStore.fetchNodes(props.tenantId)
@@ -2083,7 +3153,10 @@ async function performTunnelDelete() {
   if (!tunnelDeleteTarget.value) return
   tunnelDeleting.value = true
   try {
-    await tunnelClientStore.deleteTunnelClient(props.tenantId, tunnelDeleteTarget.value.id)
+    await tunnelClientStore.deleteTunnelClient(
+      rowTenantId(tunnelDeleteTarget.value),
+      tunnelDeleteTarget.value.id,
+    )
     tunnelDeleteDialogOpen.value = false
     tunnelDeleteTarget.value = null
     await Promise.all([
@@ -2121,14 +3194,23 @@ const settingsRelayEntry = computed(() =>
   settingsRow.value ? relayEntryFor(settingsRow.value) : undefined,
 )
 const settingsOwnerName = computed(() => {
+  if (settingsRow.value) {
+    const label =
+      settingsRow.value.owner_display_name?.trim() ||
+      settingsRow.value.owner_email?.trim() ||
+      settingsRow.value.owner_username?.trim()
+    if (label) return label
+  }
   const ownerId = settingsAgent.value?.owner_user_id
   if (!ownerId) return undefined
   const m = agentStore.tenantMembers.find((x) => x.user_id === ownerId)
   return m ? (m.display_name || m.nickname || m.user_id) : undefined
 })
 
-function openSettingsDrawer(row: DeviceRow) {
-  if (row.kind !== 'agent' || !agentFor(row)) return
+async function openSettingsDrawer(row: DeviceRow) {
+  if (row.kind !== 'agent') return
+  const a = await ensureAgentFor(row)
+  if (!a) return
   settingsAgentId.value = row.id
   settingsDrawerOpen.value = true
 }
@@ -2177,7 +3259,7 @@ async function onConsentModeChange(a: Agent, mode: ConsentMode) {
   if ((a.access_policy.consent_mode ?? 'prompt') === mode) return
   consentBusy.value = a.id
   try {
-    await agentStore.updateAccessPolicy(props.tenantId, a.id, {
+    await agentStore.updateAccessPolicy(rowTenantId(a), a.id, {
       ...a.access_policy,
       consent_mode: mode,
     })
@@ -2201,7 +3283,7 @@ async function onPromptOwnerChange(a: Agent, prompt_owner: boolean) {
   if ((a.access_policy.prompt_owner ?? false) === prompt_owner) return
   consentBusy.value = a.id
   try {
-    await agentStore.updateAccessPolicy(props.tenantId, a.id, {
+    await agentStore.updateAccessPolicy(rowTenantId(a), a.id, {
       ...a.access_policy,
       prompt_owner,
     })
@@ -2216,7 +3298,7 @@ async function onInputModeChange(a: Agent, mode: 'free' | 'exclusive') {
   if ((a.access_policy.input_mode ?? 'free') === mode) return
   consentBusy.value = a.id
   try {
-    await agentStore.updateAccessPolicy(props.tenantId, a.id, {
+    await agentStore.updateAccessPolicy(rowTenantId(a), a.id, {
       ...a.access_policy,
       input_mode: mode,
     })
@@ -2234,7 +3316,7 @@ async function onIdleMinutesChange(a: Agent, minutes: number) {
   if ((a.access_policy.auto_terminate_idle_minutes ?? null) === next) return
   consentBusy.value = a.id
   try {
-    await agentStore.updateAccessPolicy(props.tenantId, a.id, {
+    await agentStore.updateAccessPolicy(rowTenantId(a), a.id, {
       ...a.access_policy,
       auto_terminate_idle_minutes: next,
     })
@@ -2252,7 +3334,7 @@ async function onLockOnEndChange(a: Agent, lock: LockOnEnd) {
   if ((a.access_policy.lock_on_end ?? null) === next) return
   consentBusy.value = a.id
   try {
-    await agentStore.updateAccessPolicy(props.tenantId, a.id, {
+    await agentStore.updateAccessPolicy(rowTenantId(a), a.id, {
       ...a.access_policy,
       lock_on_end: next,
     })
@@ -2267,7 +3349,7 @@ async function onRcOverlayChange(a: Agent, rc_overlay: boolean) {
   if ((a.access_policy.rc_overlay ?? false) === rc_overlay) return
   consentBusy.value = a.id
   try {
-    await agentStore.updateAccessPolicy(props.tenantId, a.id, {
+    await agentStore.updateAccessPolicy(rowTenantId(a), a.id, {
       ...a.access_policy,
       rc_overlay,
     })
@@ -2338,7 +3420,7 @@ async function doRotateKey() {
   if (!a) return
   rotateKeyBusy.value = a.id
   try {
-    const res = await agentStore.rotateOverlayKey(props.tenantId, a.id)
+    const res = await agentStore.rotateOverlayKey(rowTenantId(a), a.id)
     updateNotice.value = res.delivered
       ? tr('mh.dev.rotate.ordered', { name: deviceLabel(a) })
       : tr('mh.dev.rotate.queuedOffline', { name: deviceLabel(a) })
@@ -2428,7 +3510,7 @@ function keyRotationChip(
 async function triggerUpdate(a: Agent) {
   updateBusy.value = a.id
   try {
-    const delivered = await agentStore.triggerUpdate(props.tenantId, a.id)
+    const delivered = await agentStore.triggerUpdate(rowTenantId(a), a.id)
     updateNotice.value = delivered
       ? tr('mh.dev.upd.pushed', { name: deviceLabel(a) })
       : tr('mh.dev.upd.offline', { name: deviceLabel(a) })
@@ -2620,10 +3702,12 @@ function remoteConfigChip(
 }
 
 function osIcon(os: string) {
-  switch (os) {
+  switch (os?.toLowerCase?.()) {
     case 'linux': return 'mdi-linux'
     case 'macos': return 'mdi-apple'
     case 'windows': return 'mdi-microsoft-windows'
+    case 'android': return 'mdi-android'
+    case 'ios': return 'mdi-apple-ios'
     default: return 'mdi-desktop-classic'
   }
 }
@@ -2717,7 +3801,7 @@ function gpuDetectedHint(row: DeviceRow): string | null {
 async function toggleGpuServer(agent: Agent) {
   const next = !agent.gpu_server
   try {
-    await agentStore.setGpuServer(props.tenantId, agent.id, next)
+    await agentStore.setGpuServer(rowTenantId(agent), agent.id, next)
     deviceStore.patchRow({ id: agent.id, gpu_server: next })
   } catch (e) {
     snackbar.showError((e as Error).message)
@@ -2801,7 +3885,7 @@ async function performDelete() {
   deleting.value = true
   try {
     const deletedId = deleteTarget.value.id
-    await agentStore.deleteAgent(props.tenantId, deletedId)
+    await agentStore.deleteAgent(rowTenantId(deleteTarget.value), deletedId)
     if (settingsAgentId.value === deletedId) {
       settingsDrawerOpen.value = false
       settingsAgentId.value = null
@@ -2829,14 +3913,23 @@ const memberSelectItems = computed(() =>
 function openReassign(a: Agent) {
   reassignTarget.value = a
   reassignOwnerId.value = a.owner_user_id
+  const tid = rowTenantId(a)
+  if (tid !== props.tenantId) {
+    void agentStore.fetchTenantMembers(tid)
+  }
   reassignDialogOpen.value = true
 }
 async function confirmReassign() {
   if (!reassignTarget.value || !reassignOwnerId.value) return
   reassignBusy.value = true
   try {
-    await agentStore.updateOwner(props.tenantId, reassignTarget.value.id, reassignOwnerId.value)
+    await agentStore.updateOwner(
+      rowTenantId(reassignTarget.value),
+      reassignTarget.value.id,
+      reassignOwnerId.value,
+    )
     reassignDialogOpen.value = false
+    fetchGrid()
   } catch (e) {
     agentStore.error = (e as Error).message
   } finally {
@@ -2936,7 +4029,11 @@ async function saveRoutes() {
   if (!routesTarget.value) return
   routesBusy.value = true
   try {
-    await agentStore.updateRoutes(props.tenantId, routesTarget.value.id, routesDraft.value)
+    await agentStore.updateRoutes(
+      rowTenantId(routesTarget.value),
+      routesTarget.value.id,
+      routesDraft.value,
+    )
     routesDialogOpen.value = false
   } catch (e) {
     agentStore.error = (e as Error).message
@@ -2978,6 +4075,13 @@ onMounted(() => {
   agentStore.fetchReleases()
 })
 
+watch(isPlatformAdmin, (admin, prev) => {
+  if (admin && !prev && props.tenantId) {
+    agentStore.fetchAgents(props.tenantId, { scope: 'all' })
+    fetchGrid()
+  }
+})
+
 watch(() => props.tenantId, (tid) => {
   settingsDrawerOpen.value = false
   settingsAgentId.value = null
@@ -2986,6 +4090,7 @@ watch(() => props.tenantId, (tid) => {
     loadNetworkStores(tid)
     // Reset the grid to a clean first page for the new org.
     gridSearch.value = ''
+    selectedDeviceIds.value = []
     if (gridPage.value !== 1) gridPage.value = 1
     else fetchGrid()
   }
@@ -3074,6 +4179,12 @@ watch(() => props.tenantId, (tid) => {
   color: rgb(var(--v-theme-warning));
 }
 
+.device-owner-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  line-height: 1.25;
+}
 .device-loc-cell {
   display: flex;
   flex-direction: column;
@@ -3105,5 +4216,24 @@ watch(() => props.tenantId, (tid) => {
   letter-spacing: 0.4px;
   background: rgba(var(--v-theme-on-surface), 0.07);
   border: 1px solid rgba(var(--v-theme-on-surface), 0.14);
+}
+.device-quick-facets {
+  min-height: 28px;
+}
+.device-facet-chip {
+  font-weight: 500;
+  cursor: pointer;
+}
+.device-facet-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+  font-size: 11px;
+}
+.device-batch-bar {
+  background: rgba(var(--v-theme-primary), 0.06);
+  border-color: rgba(var(--v-theme-primary), 0.24) !important;
+}
+.device-filters-popover {
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
 }
 </style>

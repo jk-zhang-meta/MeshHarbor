@@ -12485,6 +12485,40 @@ pub(crate) fn file_child_control_reply_finished(
     }
 }
 
+/// Maximum raw JSON payload bytes accepted for `rc:annotate` on the control DC.
+const ANNOTATE_MAX_PAYLOAD_BYTES: usize = 4096;
+/// Maximum `rc:annotate` messages accepted per session in any 1-second window.
+const ANNOTATE_MAX_PER_SEC: usize = 30;
+
+/// Per-session sliding-window rate limiter for `rc:annotate` messages.
+struct AnnotationRateLimiter {
+    window: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl AnnotationRateLimiter {
+    fn new() -> Self {
+        Self {
+            window: std::collections::VecDeque::with_capacity(ANNOTATE_MAX_PER_SEC),
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        let cutoff = now.checked_sub(Duration::from_secs(1));
+        while let Some(&oldest) = self.window.front() {
+            if cutoff.is_some_and(|c| oldest <= c) {
+                self.window.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.window.len() >= ANNOTATE_MAX_PER_SEC {
+            return false;
+        }
+        self.window.push_back(now);
+        true
+    }
+}
+
 /// `control` data-channel handler. Parses JSON `rc:*` envelopes and
 /// applies them. Today the only message is `rc:quality` (mutating the
 /// shared atomic that the media pump polls before each encode); future
@@ -12518,6 +12552,7 @@ fn attach_control_handler(
     // bounds a misbehaving/old controller to one forced IDR per gap so a
     // resync storm can't pile the LARGEST frames onto a congested link.
     let last_kf_request = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let annotate_limiter = Arc::new(std::sync::Mutex::new(AnnotationRateLimiter::new()));
     // rc.191 — display-match cleanup: restore the host's original display
     // mode when the session's control channel closes (normal disconnect,
     // browser tab gone, watchdog pc.close() — all funnel here). The
@@ -12533,6 +12568,7 @@ fn attach_control_handler(
         let file_child_authorization = file_child_for_close.clone();
         Box::pin(async move {
             close_file_child_control(&file_child_authorization);
+            crate::indicator::clear_annotations(session_id);
             // P6 — the control DC's close is the canonical session-death
             // signal: deregister from the InputArbiter (release-all any
             // held keys, drop off the participants rail, hand the
@@ -12555,6 +12591,7 @@ fn attach_control_handler(
         let viewer_report = viewer_report.clone();
         let priority = priority.clone();
         let last_kf_request = last_kf_request.clone();
+        let annotate_limiter = annotate_limiter.clone();
         let dc_for_reply = dc_for_reply.clone();
         Box::pin(async move {
             // Trust-but-verify: a malformed message must never crash
@@ -13094,6 +13131,46 @@ fn attach_control_handler(
                     }
                     info!(%session_id, hkl, "control: rc:layout.set — switching remote keyboard layout");
                     crate::input::arbiter::global().layout_set(session_id, hkl.to_string());
+                }
+                "rc:annotate" => {
+                    // Meeting-style live screen annotation: allowed on the
+                    // `"control"` DC in ANY non-silent-monitor `VIEW` session,
+                    // completely isolated from `Permissions::INPUT`.
+                    if msg.data.len() > ANNOTATE_MAX_PAYLOAD_BYTES {
+                        debug!(
+                            %session_id,
+                            bytes = msg.data.len(),
+                            "control: rc:annotate oversized payload, dropped"
+                        );
+                        return;
+                    }
+                    let allowed = annotate_limiter
+                        .lock()
+                        .map(|mut lim| lim.allow(std::time::Instant::now()))
+                        .unwrap_or(false);
+                    if !allowed {
+                        debug!(%session_id, "control: rc:annotate rate limited, dropped");
+                        return;
+                    }
+                    match serde_json::from_value::<
+                        meshharbor_remote_control::signaling::AnnotationMsg,
+                    >(val)
+                    .map_err(|_| "malformed rc:annotate payload")
+                    .and_then(|m| m.validate_and_normalize())
+                    {
+                        Ok(ann) => {
+                            if ann.kind
+                                == meshharbor_remote_control::signaling::AnnotationKind::Clear
+                            {
+                                crate::indicator::clear_annotations(session_id);
+                            } else {
+                                crate::indicator::push_annotation(session_id, ann);
+                            }
+                        }
+                        Err(reason) => {
+                            debug!(%session_id, reason, "control: rc:annotate rejected");
+                        }
+                    }
                 }
                 other => {
                     debug!(%session_id, t = other, "control: unknown message type");
@@ -20988,5 +21065,25 @@ mod stopped_at_screen_tests {
             "default handle_offer must embed gathered host candidates in rc:sdp.answer, got sdp:\n{answer_sdp}"
         );
         peer.close().await;
+    }
+
+    #[test]
+    fn annotation_rate_limiter_enforces_30_msgs_per_sec() {
+        let mut lim = AnnotationRateLimiter::new();
+        let t0 = std::time::Instant::now();
+        for i in 0..ANNOTATE_MAX_PER_SEC {
+            assert!(
+                lim.allow(t0 + Duration::from_millis(i as u64 * 10)),
+                "message {i} within 30/s budget should be allowed"
+            );
+        }
+        assert!(
+            !lim.allow(t0 + Duration::from_millis(500)),
+            "31st message within 1s window must be dropped"
+        );
+        assert!(
+            lim.allow(t0 + Duration::from_millis(1001)),
+            "message after 1s window slides must be allowed again"
+        );
     }
 }

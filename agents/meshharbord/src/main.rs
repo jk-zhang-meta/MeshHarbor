@@ -6333,11 +6333,19 @@ async fn run_cmd(
     let primary_rc_session_ids = std::sync::Arc::new(std::sync::Mutex::new(
         std::collections::HashSet::<bson::oid::ObjectId>::new(),
     ));
+    // Unified Smart Mesh VPN runtime manager (default-off on headless servers;
+    // reconciled live by control-plane WS pushes and LocalAPI `Vpn*` verbs).
+    let vpn_mgr = meshharbord::vpn::VpnRuntimeManager::new(
+        &cfg,
+        overlay_view_tx.subscribe(),
+        Some((config_path.clone(), cfg_write_lock.clone())),
+    );
     let primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
         .with_renewal(token_renewal)
         .with_supervision(supervision)
         .with_retired(primary_retired_flag.clone())
         .with_active_rc_sessions(primary_rc_session_ids.clone())
+        .with_vpn(vpn_mgr.clone())
         .unenrolled(unenrolled_worker);
     let mut org_spawns: Vec<OrgSpawn> = Vec::new();
     // Multi-org — every secondary org.s live overlay view, so `peers` can
@@ -6542,7 +6550,9 @@ async fn run_cmd(
     // companion's device list and mesh.
     .with_org_http(org_http.clone())
     // FR-51 P4 — surface the enrollment's nature in `mh status`.
-    .with_ephemeral(cfg.ephemeral);
+    .with_ephemeral(cfg.ephemeral)
+    // Unified Smart Mesh VPN LocalAPI state.
+    .with_vpn(vpn_mgr.clone());
     // FR-85 — the local recording verbs: this daemon launches `meshharbord
     // record` (its own image, resolved now, before any package upgrade can
     // leave `/proc/self/exe` pointing at a deleted inode).
@@ -6619,6 +6629,9 @@ async fn run_cmd(
     // for which device, so the connection for that device offers
     // `exec-system` (Windows; nothing elsewhere).
     meshharbord::exec_service::spawn_health_watch();
+    // Safe no-op when `cfg.vpn_enabled == false` (headless server default);
+    // starts configured proxy/gateway when explicitly enabled in config.toml.
+    vpn_mgr.bootstrap_from_config().await;
     let localapi_state: std::sync::Arc<dyn tunnel_core::localapi::LocalApiState> =
         std::sync::Arc::new(daemon_state);
     #[cfg(target_os = "macos")]
@@ -7280,6 +7293,7 @@ async fn run_cmd(
             }
             if let Ok(Err(e)) = res {
                 if !restarting {
+                    vpn_mgr.shutdown().await;
                     tracing::error!(error = %e, "signaling task exited with error");
                     return Err(e);
                 }
@@ -7328,6 +7342,7 @@ async fn run_cmd(
     }
     crash_drain_task.abort();
     localapi_task.abort();
+    vpn_mgr.shutdown().await;
     #[cfg(target_os = "macos")]
     tcc_recovery_task.abort();
     // Multi-org P1 — the secondary org loops observe the same shutdown

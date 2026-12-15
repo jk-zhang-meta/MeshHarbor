@@ -146,6 +146,39 @@ export const useGpuStore = defineStore('gpu', () => {
   let changeIdSeq = 0
   let lastTrackAt = 0
   let prevHosts = new Map<string, PrevHostSnap>()
+  let hostIndexById = new Map<string, number>()
+
+  function rebuildHostIndex(list: GpuHostView[]) {
+    hostIndexById = new Map()
+    for (let i = 0; i < list.length; i += 1) {
+      hostIndexById.set(list[i].agent_id, i)
+    }
+  }
+
+  function applySummaryDelta(
+    base: GpuFleetResponse['summary'],
+    prevHost: GpuHostView | null,
+    nextHost: GpuHostView,
+  ): GpuFleetResponse['summary'] {
+    const sub = prevHost ? computeFleetSummary([prevHost]) : null
+    const add = computeFleetSummary([nextHost])
+    const diff = (cur: number | undefined, oldVal: number | undefined, newVal: number | undefined) =>
+      Math.max(0, (cur ?? 0) - (oldVal ?? 0) + (newVal ?? 0))
+    return {
+      hosts_total: diff(base.hosts_total, sub?.hosts_total, add.hosts_total),
+      hosts_online: diff(base.hosts_online, sub?.hosts_online, add.hosts_online),
+      gpus_total: diff(base.gpus_total, sub?.gpus_total, add.gpus_total),
+      gpus_free: diff(base.gpus_free, sub?.gpus_free, add.gpus_free),
+      gpus_busy: diff(base.gpus_busy, sub?.gpus_busy, add.gpus_busy),
+      gpus_held_idle: diff(base.gpus_held_idle, sub?.gpus_held_idle, add.gpus_held_idle),
+      gpus_fault: diff(base.gpus_fault, sub?.gpus_fault, add.gpus_fault),
+      gpus_warning: diff(base.gpus_warning, sub?.gpus_warning, add.gpus_warning),
+      gpus_unknown: diff(base.gpus_unknown, sub?.gpus_unknown, add.gpus_unknown),
+      gpus_offline: diff(base.gpus_offline, sub?.gpus_offline, add.gpus_offline),
+      fault_hosts: diff(base.fault_hosts, sub?.fault_hosts, add.fault_hosts),
+      fault_cards: diff(base.fault_cards, sub?.fault_cards, add.fault_cards),
+    }
+  }
 
   const hosts = computed(() => fleet.value?.hosts ?? [])
   const liveIntervalMs = computed(() => {
@@ -203,6 +236,7 @@ export const useGpuStore = defineStore('gpu', () => {
     wsIntervalMs.value = null
     lastTrackAt = 0
     prevHosts = new Map()
+    hostIndexById = new Map()
   }
 
   function isTabHidden(): boolean {
@@ -274,9 +308,14 @@ export const useGpuStore = defineStore('gpu', () => {
     }
     const incoming = payload.host
     const serverMs = payload.server_time_ms > 0 ? payload.server_time_ms : Date.now()
-    const existingIdx = fleet.value.hosts.findIndex((h) => h.agent_id === incoming.agent_id)
+    const currentHosts = fleet.value.hosts
+    let existingIdx = hostIndexById.get(incoming.agent_id) ?? -1
+    if (existingIdx < 0 || existingIdx >= currentHosts.length || currentHosts[existingIdx]?.agent_id !== incoming.agent_id) {
+      existingIdx = currentHosts.findIndex((h) => h.agent_id === incoming.agent_id)
+    }
+    let prevHost: GpuHostView | null = null
     if (existingIdx !== -1) {
-      const prev = fleet.value.hosts[existingIdx]
+      const prev = currentHosts[existingIdx]
       const prevSeq = prev.seq ?? 0
       const nextSeq = incoming.seq ?? 0
       if (
@@ -287,27 +326,34 @@ export const useGpuStore = defineStore('gpu', () => {
       ) {
         return
       }
+      prevHost = prev
     }
 
-    const nextHosts: GpuHostView[] = fleet.value.hosts.map((h) => {
-      if (h.agent_id === incoming.agent_id) return incoming
-      if (h.received_at_ms != null && h.received_at_ms > 0) {
-        return { ...h, age_ms: Math.max(0, serverMs - h.received_at_ms) }
-      }
-      return h
-    })
-    if (existingIdx === -1) {
+    // O(1) incremental host replacement (avoid cloning all H-1 untouched hosts
+    // and O(H*G) full fleet rescan on every single-host WS telemetry frame).
+    const nextHosts = currentHosts.slice()
+    if (existingIdx !== -1) {
+      nextHosts[existingIdx] = incoming
+    } else {
       nextHosts.push(incoming)
       nextHosts.sort((a, b) => a.name.localeCompare(b.name))
+      rebuildHostIndex(nextHosts)
+    }
+    // Keep sibling age_ms aligned with server_time_ms in place (zero object allocations).
+    for (let i = 0; i < nextHosts.length; i += 1) {
+      const h = nextHosts[i]
+      if (h !== incoming && h.received_at_ms != null && h.received_at_ms > 0) {
+        h.age_ms = Math.max(0, serverMs - h.received_at_ms)
+      }
     }
 
     const nextFleet: GpuFleetResponse = {
       hosts: nextHosts,
-      summary: computeFleetSummary(nextHosts),
+      summary: applySummaryDelta(fleet.value.summary, prevHost, incoming),
       server_time_ms: serverMs,
       live_interval_ms: payload.live_interval_ms ?? fleet.value.live_interval_ms ?? requestedIntervalMs.value,
     }
-    trackChanges(nextFleet)
+    trackSingleHostUpdate(incoming)
     fleet.value = nextFleet
     wsLive.value = nextFleet.live_interval_ms !== 0
     if (payload.live_interval_ms != null) {
@@ -339,6 +385,126 @@ export const useGpuStore = defineStore('gpu', () => {
     recentChanges.value = []
   }
 
+  function trackHostInto(
+    h: GpuHostView,
+    now: number,
+    emitTransitions: boolean,
+    nextDeltas: Record<string, GpuCardDelta>,
+  ): { snap: PrevHostSnap; deltaChanged: boolean } {
+    const prev = prevHosts.get(h.agent_id)
+    const hName = h.display_name?.trim() || h.name
+    const nowOnline = h.is_online && h.freshness !== 'offline'
+    let deltaChanged = false
+
+    const curGpus = new Map<
+      string,
+      { state: GpuState; util_pct: number | null; mem_used_mb: number | null; fault_severity: string | null }
+    >()
+    for (const g of h.gpus) {
+      const sev = g.fault_severity ?? (cardHasFault(g) ? 'critical' : cardHasWarning(g) ? 'warning' : null)
+      curGpus.set(g.uuid, {
+        state: g.state,
+        util_pct: g.util_pct ?? null,
+        mem_used_mb: g.mem_used_mb ?? null,
+        fault_severity: sev,
+      })
+    }
+    const snap: PrevHostSnap = {
+      seq: h.seq ?? 0,
+      received_at_ms: h.received_at_ms ?? 0,
+      is_online: nowOnline,
+      status: h.status,
+      gpus: curGpus,
+    }
+
+    if (!prev || !emitTransitions) return { snap, deltaChanged }
+
+    if (prev.is_online !== nowOnline) {
+      pushChange({
+        kind: nowOnline ? 'host_online' : 'host_offline',
+        severity: nowOnline ? 'success' : 'warning',
+        host: hName,
+      })
+    } else if (prev.status !== h.status) {
+      pushChange({
+        kind: 'host_status',
+        severity: h.host_fault_severity === 'critical' ? 'error' : h.status === 'ok' ? 'success' : 'warning',
+        host: hName,
+        to: h.status,
+        detail: h.status_detail ?? undefined,
+      })
+    }
+
+    const advanced =
+      (h.seq != null && h.seq > 0 && h.seq > prev.seq) ||
+      (h.received_at_ms != null && h.received_at_ms > 0 && h.received_at_ms > prev.received_at_ms)
+    if (!advanced) return { snap, deltaChanged }
+
+    for (const g of h.gpus) {
+      const pg = prev.gpus.get(g.uuid)
+      if (!pg) continue
+      const utilDelta = g.util_pct != null && pg.util_pct != null ? g.util_pct - pg.util_pct : 0
+      const memDeltaMb = g.mem_used_mb != null && pg.mem_used_mb != null ? g.mem_used_mb - pg.mem_used_mb : 0
+      const curSev = g.fault_severity ?? (cardHasFault(g) ? 'critical' : cardHasWarning(g) ? 'warning' : null)
+      const stateChanged = pg.state !== g.state || pg.fault_severity !== curSev
+      if (Math.abs(utilDelta) >= 2 || Math.abs(memDeltaMb) >= 128 || stateChanged) {
+        nextDeltas[`${h.agent_id}:${g.uuid}`] = {
+          utilDelta: Math.abs(utilDelta) >= 2 ? utilDelta : 0,
+          memDeltaMb: Math.abs(memDeltaMb) >= 128 ? memDeltaMb : 0,
+          stateChanged,
+          at: now,
+        }
+        deltaChanged = true
+      }
+      const rt = cardRuntimeKind(h, g)
+      const slot = rt === 'ascend' ? `NPU${g.vendor_index ?? g.idx}` : rt === 'tpu' ? `TPU${g.idx}` : `#${g.idx}`
+      if (pg.fault_severity !== 'critical' && curSev === 'critical') {
+        const reason = cardFaultReasons(g)[0]?.summary ?? 'Fault'
+        pushChange({
+          kind: 'fault_detected',
+          severity: 'error',
+          host: hName,
+          slot,
+          detail: reason,
+        })
+      } else if (pg.fault_severity === 'critical' && curSev !== 'critical') {
+        pushChange({
+          kind: 'fault_cleared',
+          severity: 'success',
+          host: hName,
+          slot,
+        })
+      } else if (pg.state !== g.state) {
+        pushChange({
+          kind: 'card_state',
+          severity: g.state === 'free' ? 'success' : g.state === 'held_idle' ? 'warning' : 'info',
+          host: hName,
+          slot,
+          from: pg.state,
+          to: g.state,
+        })
+      }
+    }
+    return { snap, deltaChanged }
+  }
+
+  function trackSingleHostUpdate(h: GpuHostView) {
+    const now = Date.now()
+    const emitTransitions = lastTrackAt > 0 && now - lastTrackAt <= 30_000
+    lastTrackAt = now
+    const nextDeltas: Record<string, GpuCardDelta> = {}
+    let prunedAny = false
+    for (const [k, d] of Object.entries(cardDeltas.value)) {
+      if (now - d.at <= DELTA_TTL_MS) nextDeltas[k] = d
+      else prunedAny = true
+    }
+    const { snap, deltaChanged } = trackHostInto(h, now, emitTransitions, nextDeltas)
+    prevHosts.set(h.agent_id, snap)
+    if (prunedAny || deltaChanged) {
+      cardDeltas.value = nextDeltas
+    }
+  }
+
   function trackChanges(resp: GpuFleetResponse) {
     const now = Date.now()
     // Suppress false bursts of "recent changes" after a long tab-sleep or poll gap.
@@ -351,100 +517,8 @@ export const useGpuStore = defineStore('gpu', () => {
 
     const nextSnaps = new Map<string, PrevHostSnap>()
     for (const h of resp.hosts) {
-      const prev = prevHosts.get(h.agent_id)
-      const hName = h.display_name?.trim() || h.name
-      const nowOnline = h.is_online && h.freshness !== 'offline'
-
-      const curGpus = new Map<
-        string,
-        { state: GpuState; util_pct: number | null; mem_used_mb: number | null; fault_severity: string | null }
-      >()
-      for (const g of h.gpus) {
-        const sev = g.fault_severity ?? (cardHasFault(g) ? 'critical' : cardHasWarning(g) ? 'warning' : null)
-        curGpus.set(g.uuid, {
-          state: g.state,
-          util_pct: g.util_pct ?? null,
-          mem_used_mb: g.mem_used_mb ?? null,
-          fault_severity: sev,
-        })
-      }
-      nextSnaps.set(h.agent_id, {
-        seq: h.seq ?? 0,
-        received_at_ms: h.received_at_ms ?? 0,
-        is_online: nowOnline,
-        status: h.status,
-        gpus: curGpus,
-      })
-
-      if (!prev || !emitTransitions) continue
-
-      if (prev.is_online !== nowOnline) {
-        pushChange({
-          kind: nowOnline ? 'host_online' : 'host_offline',
-          severity: nowOnline ? 'success' : 'warning',
-          host: hName,
-        })
-      } else if (prev.status !== h.status) {
-        pushChange({
-          kind: 'host_status',
-          severity: h.host_fault_severity === 'critical' ? 'error' : h.status === 'ok' ? 'success' : 'warning',
-          host: hName,
-          to: h.status,
-          detail: h.status_detail ?? undefined,
-        })
-      }
-
-      const advanced =
-        (h.seq != null && h.seq > 0 && h.seq > prev.seq) ||
-        (h.received_at_ms != null && h.received_at_ms > 0 && h.received_at_ms > prev.received_at_ms)
-      if (!advanced) continue
-
-      for (const g of h.gpus) {
-        const pg = prev.gpus.get(g.uuid)
-        if (!pg) continue
-        const utilDelta =
-          g.util_pct != null && pg.util_pct != null ? g.util_pct - pg.util_pct : 0
-        const memDeltaMb =
-          g.mem_used_mb != null && pg.mem_used_mb != null ? g.mem_used_mb - pg.mem_used_mb : 0
-        const curSev = g.fault_severity ?? (cardHasFault(g) ? 'critical' : cardHasWarning(g) ? 'warning' : null)
-        const stateChanged = pg.state !== g.state || pg.fault_severity !== curSev
-        if (Math.abs(utilDelta) >= 2 || Math.abs(memDeltaMb) >= 128 || stateChanged) {
-          nextDeltas[`${h.agent_id}:${g.uuid}`] = {
-            utilDelta: Math.abs(utilDelta) >= 2 ? utilDelta : 0,
-            memDeltaMb: Math.abs(memDeltaMb) >= 128 ? memDeltaMb : 0,
-            stateChanged,
-            at: now,
-          }
-        }
-        const rt = cardRuntimeKind(h, g)
-        const slot = rt === 'ascend' ? `NPU${g.vendor_index ?? g.idx}` : rt === 'tpu' ? `TPU${g.idx}` : `#${g.idx}`
-        if (pg.fault_severity !== 'critical' && curSev === 'critical') {
-          const reason = cardFaultReasons(g)[0]?.summary ?? 'Fault'
-          pushChange({
-            kind: 'fault_detected',
-            severity: 'error',
-            host: hName,
-            slot,
-            detail: reason,
-          })
-        } else if (pg.fault_severity === 'critical' && curSev !== 'critical') {
-          pushChange({
-            kind: 'fault_cleared',
-            severity: 'success',
-            host: hName,
-            slot,
-          })
-        } else if (pg.state !== g.state) {
-          pushChange({
-            kind: 'card_state',
-            severity: g.state === 'free' ? 'success' : g.state === 'held_idle' ? 'warning' : 'info',
-            host: hName,
-            slot,
-            from: pg.state,
-            to: g.state,
-          })
-        }
-      }
+      const { snap } = trackHostInto(h, now, emitTransitions, nextDeltas)
+      nextSnaps.set(h.agent_id, snap)
     }
 
     prevHosts = nextSnaps
@@ -496,6 +570,7 @@ export const useGpuStore = defineStore('gpu', () => {
       if (seq !== pollSeq) return
       const resp = mergeNewerWsFrames(rawResp)
       trackChanges(resp)
+      rebuildHostIndex(resp.hosts)
       fleet.value = resp
       if (resp.live_interval_ms === 0) {
         wsLive.value = false

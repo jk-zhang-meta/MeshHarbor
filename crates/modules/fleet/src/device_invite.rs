@@ -368,7 +368,7 @@ fn valid_device_name(s: &str) -> bool {
 }
 
 fn valid_os(s: &str) -> bool {
-    matches!(s, "windows" | "macos" | "linux")
+    matches!(s, "windows" | "macos" | "linux" | "android" | "ios")
 }
 
 fn valid_label(s: &str) -> bool {
@@ -1665,11 +1665,23 @@ pub async fn invite_windows_in_tenant(
     state: &FleetState,
     tenant_id: ObjectId,
 ) -> Result<HashMap<ObjectId, InviteWindow>, ApiError> {
+    invite_windows_in_tenants(state, &[tenant_id]).await
+}
+
+/// Batched cross-tenant twin of [`invite_windows_in_tenant`] for the
+/// platform-admin cross-account device listing.
+pub async fn invite_windows_in_tenants(
+    state: &FleetState,
+    tenant_ids: &[ObjectId],
+) -> Result<HashMap<ObjectId, InviteWindow>, ApiError> {
     use futures::TryStreamExt;
+    if tenant_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let raw = state.core.db.collection::<bson::Document>(COLLECTION);
     let mut cursor = storage(
         raw.find(doc! {
-            "tenant_id": tenant_id,
+            "tenant_id": { "$in": tenant_ids },
             "agent_id": { "$ne": null },
             "state": STATE_ENROLLED,
             "access_until": { "$gt": DateTime::now() },
@@ -1728,9 +1740,30 @@ fn widen_invite_span(
         .or_insert((joined, until));
 }
 
+/// Pure ceiling decision for a personal-access device (`personal_access_owner_id`
+/// set on the agent document): the device's owner and platform admins always
+/// retain full capabilities; all other callers get none.
+pub(crate) fn personal_access_features_for_caller(
+    personal_access_owner_id: ObjectId,
+    agent_owner_user_id: Option<ObjectId>,
+    caller_user_id: ObjectId,
+    is_platform_admin: bool,
+) -> DeviceAccessFeatures {
+    if is_platform_admin
+        || (personal_access_owner_id == caller_user_id
+            && agent_owner_user_id == Some(personal_access_owner_id))
+    {
+        DeviceAccessFeatures::all()
+    } else {
+        DeviceAccessFeatures::none()
+    }
+}
+
 /// The host's ceiling for THIS caller. Never union another inviter's rights.
 /// None means an ordinary device with no selected access profile. Legacy
 /// invitations retain their old service gates; they do not enable services.
+/// Platform admins bypass personal-access and temporary-invite caller ceilings
+/// so they retain full operational control over active devices.
 pub async fn features_for_caller(
     state: &FleetState,
     agent_id: ObjectId,
@@ -1738,6 +1771,10 @@ pub async fn features_for_caller(
 ) -> Result<Option<DeviceAccessFeatures>, ApiError> {
     if host_revocation_pending(state, agent_id).await? {
         return Ok(Some(DeviceAccessFeatures::none()));
+    }
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, user_id);
+    if is_padmin {
+        return Ok(None);
     }
     let rows = live_for_agent(state, agent_id).await?;
     if rows.is_empty() {
@@ -1755,13 +1792,12 @@ pub async fn features_for_caller(
         if let Some(raw) = raw
             && let Ok(owner) = raw.get_object_id("personal_access_owner_id")
         {
-            return Ok(Some(
-                if owner == user_id && raw.get_object_id("owner_user_id").ok() == Some(owner) {
-                    DeviceAccessFeatures::all()
-                } else {
-                    DeviceAccessFeatures::none()
-                },
-            ));
+            return Ok(Some(personal_access_features_for_caller(
+                owner,
+                raw.get_object_id("owner_user_id").ok(),
+                user_id,
+                is_padmin,
+            )));
         }
         return Ok(None);
     }
@@ -3375,5 +3411,33 @@ mod tests {
         assert!(!classify_pure_invite_temporary(true, true, false));
         assert!(!classify_pure_invite_temporary(true, false, true));
         assert!(!classify_pure_invite_temporary(true, true, true));
+    }
+
+    #[test]
+    fn platform_admin_bypasses_personal_access_owner_restriction() {
+        let owner = ObjectId::new();
+        let other_user = ObjectId::new();
+        let platform_admin = ObjectId::new();
+
+        // Non-admin non-owner is blocked on all features.
+        let blocked =
+            personal_access_features_for_caller(owner, Some(owner), other_user, false);
+        assert!(!blocked.allows(DeviceAccessFeature::Exec));
+        assert!(!blocked.allows(DeviceAccessFeature::Ssh));
+        assert!(!blocked.allows(DeviceAccessFeature::DesktopControl));
+
+        // Owner retains full features.
+        let owned = personal_access_features_for_caller(owner, Some(owner), owner, false);
+        assert!(owned.allows(DeviceAccessFeature::Exec));
+        assert!(owned.allows(DeviceAccessFeature::Ssh));
+        assert!(owned.allows(DeviceAccessFeature::DesktopControl));
+
+        // Platform admin bypasses personal_access_owner_id restriction completely.
+        let admin =
+            personal_access_features_for_caller(owner, Some(owner), platform_admin, true);
+        assert!(admin.allows(DeviceAccessFeature::Exec));
+        assert!(admin.allows(DeviceAccessFeature::Ssh));
+        assert!(admin.allows(DeviceAccessFeature::DesktopControl));
+        assert!(admin.allows(DeviceAccessFeature::Files));
     }
 }

@@ -83,7 +83,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_Globalization",
     # Companion singleton version handover: scan stale per-user tray processes.
     "Win32_System_Diagnostics_ToolHelp",
+    # Event-driven directory change watch for quit-sentinel + handover PID files.
+    "Win32_Storage_FileSystem",
 ] }
+# WebView2 low-memory target + TrySuspend/Resume when hidden in tray. Both
+# crates are already in Cargo.lock via tauri/wry (no new supply-chain surface).
+webview2-com = "0.38"
+windows-core = "0.61"
 
 # FR-27 P9 — the session banner shown WITHOUT taking key status
 # (`orderFrontRegardless`), `NSWindowSharingNone` on the panels, and the red

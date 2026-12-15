@@ -639,11 +639,18 @@ pub fn attach(dc: Arc<RTCDataChannel>, ctx: PrivacyCtx) {
     // The session's end, two ways: `on_close` when the far end closed the
     // channel, and a look at the channel's state for when this side did. The
     // overlay also drops a session's curtain when the session leaves it.
+    // Clear `dc`'s callbacks on end (via Weak) so `session` and `dc` cannot
+    // retain each other past session close.
     let end = {
         let session = session.clone();
         let gone = gone.clone();
+        let dc_weak = Arc::downgrade(&dc);
         move || {
             if !gone.swap(true, Ordering::AcqRel) {
+                if let Some(dc) = dc_weak.upgrade() {
+                    dc.on_message(Box::new(|_| Box::pin(async {})));
+                    dc.on_close(Box::new(|| Box::pin(async {})));
+                }
                 let session = session.clone();
                 tokio::task::spawn_blocking(move || session.end());
             }
@@ -657,7 +664,7 @@ pub fn attach(dc: Arc<RTCDataChannel>, ctx: PrivacyCtx) {
 
     // Watch the channel, and the owner's gate: OFF takes the curtain down.
     {
-        let dc = dc.clone();
+        let dc_weak = Arc::downgrade(&dc);
         let session = session.clone();
         let gone = gone.clone();
         let end = end.clone();
@@ -672,7 +679,9 @@ pub fn attach(dc: Arc<RTCDataChannel>, ctx: PrivacyCtx) {
                         let now = *allowed.borrow_and_update();
                         if !now {
                             let s = session.clone();
-                            if let Some(Some(msg)) = blocking(move || s.owner_switched_off()).await {
+                            if let Some(Some(msg)) = blocking(move || s.owner_switched_off()).await
+                                && let Some(dc) = dc_weak.upgrade()
+                            {
                                 send(&dc, &msg).await;
                             }
                         }
@@ -682,6 +691,10 @@ pub fn attach(dc: Arc<RTCDataChannel>, ctx: PrivacyCtx) {
                 if gone.load(Ordering::Acquire) {
                     return;
                 }
+                let Some(dc) = dc_weak.upgrade() else {
+                    end();
+                    return;
+                };
                 if channel_gone(&dc) {
                     end();
                     return;
@@ -690,11 +703,14 @@ pub fn attach(dc: Arc<RTCDataChannel>, ctx: PrivacyCtx) {
         });
     }
 
-    let dc_for_handler = dc.clone();
+    let dc_for_handler = Arc::downgrade(&dc);
     dc.on_message(Box::new(move |msg| {
-        let dc = dc_for_handler.clone();
+        let dc_weak = dc_for_handler.clone();
         let session = session.clone();
         Box::pin(async move {
+            let Some(dc) = dc_weak.upgrade() else {
+                return;
+            };
             if !msg.is_string {
                 return;
             }
@@ -729,10 +745,21 @@ pub fn attach(dc: Arc<RTCDataChannel>, ctx: PrivacyCtx) {
 /// no privacy context.
 pub fn attach_refusing(dc: Arc<RTCDataChannel>, session_id: ObjectId, reason: &'static str) {
     info!(session = %session_id, reason, "privacy DC attached in REFUSE mode");
-    let dc_for_handler = dc.clone();
+    let dc_for_close = Arc::downgrade(&dc);
+    dc.on_close(Box::new(move || {
+        if let Some(dc) = dc_for_close.upgrade() {
+            dc.on_message(Box::new(|_| Box::pin(async {})));
+            dc.on_close(Box::new(|| Box::pin(async {})));
+        }
+        Box::pin(async {})
+    }));
+    let dc_for_handler = Arc::downgrade(&dc);
     dc.on_message(Box::new(move |msg| {
-        let dc = dc_for_handler.clone();
+        let dc_weak = dc_for_handler.clone();
         Box::pin(async move {
+            let Some(dc) = dc_weak.upgrade() else {
+                return;
+            };
             if !msg.is_string {
                 return;
             }
@@ -1220,5 +1247,23 @@ mod tests {
         assert!(!curtain_possible());
         // Whatever the owner's gate says: there is nothing to offer.
         assert!(current_words().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attach_refusing_does_not_leak_data_channel() {
+        let api = webrtc::api::APIBuilder::new().build();
+        let pc = api
+            .new_peer_connection(webrtc::peer_connection::configuration::RTCConfiguration::default())
+            .await
+            .unwrap();
+        let dc = pc.create_data_channel("privacy", None).await.unwrap();
+        let weak = Arc::downgrade(&dc);
+        attach_refusing(dc, ObjectId::new(), "not_granted");
+        let _ = pc.close().await;
+        drop(pc);
+        assert!(
+            weak.upgrade().is_none(),
+            "attach_refusing must not retain a strong Arc<RTCDataChannel> reference cycle"
+        );
     }
 }

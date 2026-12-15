@@ -26,7 +26,7 @@
 //! rebuilding a webview per prompt would put a visible delay in front of a
 //! 30-second decision.
 
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -59,7 +59,9 @@ const FIRST_SHOW: Duration = Duration::from_millis(4000);
 const TICK: Duration = Duration::from_millis(120);
 
 /// A session wants the banner (the session watch in `main.rs` says so).
-static BANNER_WANTED: AtomicBool = AtomicBool::new(false);
+/// Paired with a [`Condvar`] so `reveal_watch` parks completely with zero CPU
+/// wakeups whenever no remote-control banner is active.
+static BANNER_SIGNAL: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 /// The banner was just brought up for a new session: the reveal watch starts
 /// from "visible, shown now".
 static BANNER_FRESH: AtomicBool = AtomicBool::new(false);
@@ -127,7 +129,11 @@ pub fn show_banner<R: Runtime>(app: &AppHandle<R>) {
     #[cfg(target_os = "linux")]
     std::thread::spawn(|| crate::pin::ensure_kwin_pin(BANNER_TITLE));
     BANNER_FRESH.store(true, Ordering::SeqCst);
-    BANNER_WANTED.store(true, Ordering::SeqCst);
+    {
+        let mut wanted = BANNER_SIGNAL.0.lock().unwrap_or_else(|e| e.into_inner());
+        *wanted = true;
+        BANNER_SIGNAL.1.notify_all();
+    }
     if !switched_off("MESHHARBOR_DESKTOP_FRAME") {
         frame::show(app);
     }
@@ -138,9 +144,12 @@ pub fn show_banner<R: Runtime>(app: &AppHandle<R>) {
 
 pub fn hide<R: Runtime>(app: &AppHandle<R>, label: &str) {
     if label == VIEWING {
-        // The session is over: the watch must not bring the banner back, and
-        // the frame goes with it.
-        BANNER_WANTED.store(false, Ordering::SeqCst);
+        // The session is over: park the reveal watch immediately and hide the frame.
+        {
+            let mut wanted = BANNER_SIGNAL.0.lock().unwrap_or_else(|e| e.into_inner());
+            *wanted = false;
+            BANNER_SIGNAL.1.notify_all();
+        }
         frame::hide(app);
     }
     if let Some(w) = app.get_webview_window(label) {
@@ -170,10 +179,25 @@ fn spawn_reveal_watch<R: Runtime>(app: &AppHandle<R>) {
 fn reveal_watch<R: Runtime>(app: AppHandle<R>) {
     let mut state = Reveal::default();
     loop {
-        std::thread::sleep(TICK);
-        if !BANNER_WANTED.load(Ordering::SeqCst) {
-            state = Reveal::default();
-            continue;
+        // Park completely with zero CPU wakeups while no session wants the banner.
+        {
+            let mut wanted = BANNER_SIGNAL.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*wanted {
+                state = Reveal::default();
+                wanted = BANNER_SIGNAL
+                    .1
+                    .wait(wanted)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            // Wait up to TICK, waking early if hide() clears `wanted`.
+            let (guard, _) = BANNER_SIGNAL
+                .1
+                .wait_timeout(wanted, TICK)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*guard {
+                state = Reveal::default();
+                continue;
+            }
         }
         let Some(win) = app.get_webview_window(VIEWING) else {
             continue;

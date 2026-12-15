@@ -200,9 +200,12 @@ pub async fn ingest_browser(
     let tid = ObjectId::parse_str(&payload.tenant_id)
         .map_err(|_| ApiError::BadRequest("invalid tenant_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::Forbidden("Not a tenant member".to_string()));
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await
+        .map_err(|err| match err {
+            ApiError::NotAMember => ApiError::Forbidden("Not a tenant member".to_string()),
+            other => other,
+        })?;
 
     // Browser route only accepts Browser source.
     if payload.inner.source != LogSource::Browser {
@@ -244,9 +247,8 @@ pub async fn list_for_agent(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
 
     let limit = q.limit.clamp(1, 500);
     let records = state

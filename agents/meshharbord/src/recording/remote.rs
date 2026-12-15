@@ -846,10 +846,21 @@ pub fn attach(dc: Arc<RTCDataChannel>, ctx: SessionCtx) {
 /// where the session was not given a recording context.
 pub fn attach_refusing(dc: Arc<RTCDataChannel>, session_id: ObjectId, reason: &'static str) {
     info!(session = %session_id, reason, "record DC attached in REFUSE mode");
-    let dc_for_handler = dc.clone();
+    let dc_for_close = Arc::downgrade(&dc);
+    dc.on_close(Box::new(move || {
+        if let Some(dc) = dc_for_close.upgrade() {
+            dc.on_message(Box::new(|_| Box::pin(async {})));
+            dc.on_close(Box::new(|| Box::pin(async {})));
+        }
+        Box::pin(async {})
+    }));
+    let dc_for_handler = Arc::downgrade(&dc);
     dc.on_message(Box::new(move |msg| {
-        let dc = dc_for_handler.clone();
+        let dc_weak = dc_for_handler.clone();
         Box::pin(async move {
+            let Some(dc) = dc_weak.upgrade() else {
+                return;
+            };
             if !msg.is_string {
                 return;
             }
@@ -2330,5 +2341,23 @@ mod tests {
             "an OFF must reach a recording in progress"
         );
         assert_eq!(gates(), Gates::default());
+    }
+
+    #[tokio::test]
+    async fn attach_refusing_does_not_leak_data_channel() {
+        let api = webrtc::api::APIBuilder::new().build();
+        let pc = api
+            .new_peer_connection(webrtc::peer_connection::configuration::RTCConfiguration::default())
+            .await
+            .unwrap();
+        let dc = pc.create_data_channel("record", None).await.unwrap();
+        let weak = Arc::downgrade(&dc);
+        attach_refusing(dc, ObjectId::new(), "not_granted");
+        let _ = pc.close().await;
+        drop(pc);
+        assert!(
+            weak.upgrade().is_none(),
+            "attach_refusing must not retain a strong Arc<RTCDataChannel> reference cycle"
+        );
     }
 }

@@ -61,6 +61,75 @@ pub struct DevicesQuery {
     /// `asc` (default) | `desc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    /// `online` | `stale` | `offline` | `unhealthy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<String>,
+    /// `owned` | `invited` | `ephemeral`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    /// `linux` | `windows` | `macos` | `android` | `ios`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// `vpn_exit` | `vpn_entry` | `vpn` | `relay` | `gpu` | `overlay` | `no_overlay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Case-insensitive tag filter (comma-separated multi-tag AND match).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// Leaf mirror of the server's `FacetBucket`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeviceFacetBucket {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub count: u64,
+}
+
+/// Leaf mirror of the server's `DeviceListFacets` (pre-pagination fleet counts).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeviceListFacetsLite {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub total: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub online: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub stale: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub offline: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub owned: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub invited: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ephemeral: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub vpn_nodes: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub vpn_exits: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub vpn_entries: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub relay_nodes: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub gpu_servers: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub outdated: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub with_overlay: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub without_overlay: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub os_counts: Vec<DeviceFacetBucket>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub country_counts: Vec<DeviceFacetBucket>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub zone_counts: Vec<DeviceFacetBucket>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tag_counts: Vec<DeviceFacetBucket>,
 }
 
 /// The leaf mirror of the server's `InviteWindow`: an invited device's access
@@ -178,6 +247,27 @@ pub struct DeviceRowLite {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub default_route_vpn: bool,
+    /// Smart Mesh VPN role (`"entry"` | `"exit"` | `"both"`), omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_role: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_relay: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub gpu_server: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_outdated: bool,
 }
 
 /// One page of [`DeviceRowLite`]s plus the envelope — the answer to
@@ -215,6 +305,9 @@ pub struct DevicesPage {
     /// device (absent from an older server, and for a temporary device).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_name: Option<String>,
+    /// Pre-pagination fleet counts (omitted by older servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facets: Option<DeviceListFacetsLite>,
 }
 
 /// The centre of the mesh graph — the control plane.
@@ -477,6 +570,10 @@ mod tests {
             effective_zone_name: None,
             zone_source: None,
             default_route_vpn: false,
+            vpn_role: None,
+            is_relay: false,
+            gpu_server: false,
+            is_outdated: false,
         }
     }
 
@@ -492,6 +589,7 @@ mod tests {
             acl_mode: "enforce".into(),
             self_node_id: Some("aaaaaaaaaaaaaaaaaaaaaaaa".into()),
             org_name: None,
+            facets: None,
         }
     }
 
@@ -508,9 +606,31 @@ mod tests {
                 q: Some("kilo".into()),
                 sort: Some("name".into()),
                 dir: Some("desc".into()),
+                presence: None,
+                access: None,
+                os: None,
+                role: None,
+                tag: None,
             })
             .unwrap(),
             r#"{"t":"devices","d":{"page":2,"per_page":10,"q":"kilo","sort":"name","dir":"desc"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::Devices {
+                org: String::new(),
+                page: 1,
+                per_page: 25,
+                q: None,
+                sort: None,
+                dir: None,
+                presence: Some("online".into()),
+                access: Some("owned".into()),
+                os: Some("linux".into()),
+                role: Some("vpn".into()),
+                tag: Some("prod".into()),
+            })
+            .unwrap(),
+            r#"{"t":"devices","d":{"page":1,"per_page":25,"presence":"online","access":"owned","os":"linux","role":"vpn","tag":"prod"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::Mesh { org: "acme".into() }).unwrap(),
@@ -526,6 +646,11 @@ mod tests {
                 q: None,
                 sort: None,
                 dir: None,
+                presence: None,
+                access: None,
+                os: None,
+                role: None,
+                tag: None,
             }
         );
         assert_eq!(
@@ -674,10 +799,15 @@ mod tests {
             p.page = query.page;
             p.per_page = query.per_page;
             p.items[0].name = format!(
-                "{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}",
                 query.q.as_deref().unwrap_or("-"),
                 query.sort.as_deref().unwrap_or("-"),
-                query.dir.as_deref().unwrap_or("-")
+                query.dir.as_deref().unwrap_or("-"),
+                query.presence.as_deref().unwrap_or("-"),
+                query.access.as_deref().unwrap_or("-"),
+                query.os.as_deref().unwrap_or("-"),
+                query.role.as_deref().unwrap_or("-"),
+                query.tag.as_deref().unwrap_or("-")
             );
             Response::Devices(Box::new(p))
         }
@@ -702,11 +832,16 @@ mod tests {
             q: Some("kilo".into()),
             sort: Some("name".into()),
             dir: Some("desc".into()),
+            presence: Some("online".into()),
+            access: Some("owned".into()),
+            os: Some("linux".into()),
+            role: Some("gpu".into()),
+            tag: Some("prod".into()),
         };
         let got = client.devices("acme", &query).await.unwrap();
         assert_eq!(got.org, "acme");
         assert_eq!((got.page, got.per_page), (3, 10));
-        assert_eq!(got.items[0].name, "kilo|name|desc");
+        assert_eq!(got.items[0].name, "kilo|name|desc|online|owned|linux|gpu|prod");
 
         match client.devices("ghost", &DevicesQuery::default()).await {
             Err(e @ DirectoryError::Upstream { .. }) => {

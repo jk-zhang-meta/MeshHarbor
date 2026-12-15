@@ -17,138 +17,6 @@
       "methods": "GET,HEAD,PUT"
     },
     {
-      "path": "/api/admin/growth/alerts",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/alerts/evaluate",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/growth/billing/backfill",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/growth/campaigns",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/channels",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/cohorts",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/content",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/digest",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/digest/preview",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/digest/run",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/growth/digests",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/exclusions",
-      "methods": "GET,HEAD,PUT"
-    },
-    {
-      "path": "/api/admin/growth/funnel",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/ingest/posts",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/growth/ingest/snapshots",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/growth/keys",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/admin/growth/keys/{key_id}",
-      "methods": "DELETE"
-    },
-    {
-      "path": "/api/admin/growth/newsletter",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/org-daily/backfill",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/growth/org/{tenant_id}/timeline",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/orgs",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/quality",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/quality/backfill",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/growth/revenue",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/weeklies",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/weekly",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/growth/weekly/run",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/newsletter/issues",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/admin/newsletter/issues/{slug}",
-      "methods": "GET,HEAD,PUT"
-    },
-    {
-      "path": "/api/admin/newsletter/issues/{slug}/preview",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/newsletter/issues/{slug}/send",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/admin/newsletter/issues/{slug}/status",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/newsletter/issues/{slug}/test-send",
-      "methods": "POST"
-    },
-    {
       "path": "/api/admin/overlay-block/reclaim",
       "methods": "POST"
     },
@@ -157,24 +25,12 @@
       "methods": "POST"
     },
     {
-      "path": "/api/admin/plan-compliance",
-      "methods": "GET,HEAD"
-    },
-    {
       "path": "/api/admin/rc-resume-scope",
       "methods": "GET,HEAD,PUT"
     },
     {
       "path": "/api/admin/rc-sessions/close-dead",
       "methods": "POST"
-    },
-    {
-      "path": "/api/admin/stats/attribution",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/admin/stats/calls",
-      "methods": "GET,HEAD"
     },
     {
       "path": "/api/admin/stats/cost",
@@ -273,6 +129,14 @@
       "methods": "POST"
     },
     {
+      "path": "/api/agent/self/services",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/agent/self/services/{name}",
+      "methods": "DELETE,GET,HEAD"
+    },
+    {
       "path": "/api/agent/self/temporary",
       "methods": "GET,HEAD"
     },
@@ -291,6 +155,10 @@
     {
       "path": "/api/agent/self/unenroll",
       "methods": "POST"
+    },
+    {
+      "path": "/api/agent/self/vpn/topology",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/agent/service/renew",
@@ -409,14 +277,6 @@
       "methods": "POST"
     },
     {
-      "path": "/api/giphy/search",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/giphy/trending",
-      "methods": "GET,HEAD"
-    },
-    {
       "path": "/api/invite/{code}",
       "methods": "GET,HEAD"
     },
@@ -517,6 +377,14 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/overlay/services",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/overlay/services/{name}",
+      "methods": "DELETE,GET,HEAD"
+    },
+    {
       "path": "/api/push/config",
       "methods": "GET,HEAD"
     },
@@ -534,10 +402,6 @@
     },
     {
       "path": "/api/releases/refresh",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/sendgrid/webhook",
       "methods": "POST"
     },
     {
@@ -567,42 +431,6 @@
     {
       "path": "/api/stats/pageview",
       "methods": "POST"
-    },
-    {
-      "path": "/api/stripe/change-plan",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/stripe/checkout",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/stripe/plans",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/stripe/portal",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/stripe/summary",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/stripe/webhook",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/subscribe",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/subscribe/confirm/{token}",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/subscribe/unsubscribe/{token}",
-      "methods": "GET,HEAD,POST"
     },
     {
       "path": "/api/tenant",
@@ -773,35 +601,11 @@
       "methods": "GET,HEAD,PUT"
     },
     {
-      "path": "/api/tenant/{tenant_id}/export/conversation",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/export/conversation-pdf",
-      "methods": "POST"
-    },
-    {
       "path": "/api/tenant/{tenant_id}/external-access",
       "methods": "GET,HEAD,PUT"
     },
     {
       "path": "/api/tenant/{tenant_id}/external-rc-audit",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/file",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/file/upload",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/file/{file_id}",
-      "methods": "DELETE,GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/file/{file_id}/download",
       "methods": "GET,HEAD"
     },
     {
@@ -835,62 +639,6 @@
     {
       "path": "/api/tenant/{tenant_id}/gpu/users",
       "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/brain",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/brain/{fact_id}",
-      "methods": "DELETE,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/policy",
-      "methods": "GET,HEAD,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}",
-      "methods": "DELETE,GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/fork",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/manage",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/participant",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/participant/{user_id}",
-      "methods": "DELETE,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/promote",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/purge",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/stop",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/teleport",
-      "methods": "POST"
     },
     {
       "path": "/api/tenant/{tenant_id}/invite",
@@ -939,6 +687,26 @@
     {
       "path": "/api/tenant/{tenant_id}/member/{user_id}",
       "methods": "DELETE"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/monitoring/disconnect",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/monitoring/history",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/monitoring/live",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/monitoring/ssh-grant/{grant_id}/activities",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/monitoring/takeover",
+      "methods": "POST"
     },
     {
       "path": "/api/tenant/{tenant_id}/net-inventory",
@@ -1037,110 +805,6 @@
       "methods": "DELETE,POST"
     },
     {
-      "path": "/api/tenant/{tenant_id}/room",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/explore",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}",
-      "methods": "DELETE,GET,HEAD,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/call/end",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/call/join",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/call/leave",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/call/participant",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/call/start",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/file",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/file/upload",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/join",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/leave",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/member",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/pin",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/read",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/read-all",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/unread-count",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/{message_id}",
-      "methods": "DELETE,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/{message_id}/pin",
-      "methods": "PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/{message_id}/reaction",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/{message_id}/reaction/{emoji}",
-      "methods": "DELETE"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/message/{message_id}/thread",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/recording",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/room/{room_id}/recording/{recording_id}",
-      "methods": "DELETE"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/search",
-      "methods": "GET,HEAD"
-    },
-    {
       "path": "/api/tenant/{tenant_id}/server-link",
       "methods": "GET,HEAD,PUT"
     },
@@ -1175,10 +839,6 @@
     {
       "path": "/api/tenant/{tenant_id}/ssh-settings",
       "methods": "GET,HEAD,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/stats/calls",
-      "methods": "GET,HEAD"
     },
     {
       "path": "/api/tenant/{tenant_id}/stats/machines",
@@ -1257,64 +917,48 @@
       "methods": "POST"
     },
     {
-      "path": "/api/tenant/{tenant_id}/vault",
+      "path": "/api/tenant/{tenant_id}/vpn/admin/grants",
       "methods": "GET,HEAD"
     },
     {
-      "path": "/api/tenant/{tenant_id}/vault/activity",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/approval/{approval_id}",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/audit",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/policy",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/policy/{policy_id}",
-      "methods": "DELETE,GET,HEAD,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/role",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/role/{name}",
-      "methods": "DELETE"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/schema",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/secret",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/secret/{secret_id}",
-      "methods": "DELETE,GET,HEAD,PATCH"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/vault/secret/{secret_id}/value",
+      "path": "/api/tenant/{tenant_id}/vpn/admin/grants/{user_id}",
       "methods": "PUT"
     },
     {
-      "path": "/api/tenant/{tenant_id}/vault/simulate",
+      "path": "/api/tenant/{tenant_id}/vpn/admin/grants/{user_id}/reset-traffic",
       "methods": "POST"
     },
     {
-      "path": "/api/tenant/{tenant_id}/vault/simulate/replay",
+      "path": "/api/tenant/{tenant_id}/vpn/admin/nodes",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/nodes/{node_id}",
+      "methods": "PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/admin/transit-policies",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/gateway/{agent_id}",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/gateway/{agent_id}/config",
+      "methods": "PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/gateway/{agent_id}/probe",
       "methods": "POST"
     },
     {
-      "path": "/api/tenant/{tenant_id}/vault/verify",
-      "methods": "POST"
+      "path": "/api/tenant/{tenant_id}/vpn/profile",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/topology",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/tunnel-client/agents",
@@ -1347,10 +991,6 @@
     {
       "path": "/api/user/me",
       "methods": "PUT"
-    },
-    {
-      "path": "/api/user/newsletter",
-      "methods": "GET,HEAD,PUT"
     },
     {
       "path": "/api/user/tutorial",
@@ -1400,30 +1040,6 @@
         ]
       },
       {
-        "collection": "agent_approvals",
-        "indexes": [
-          {
-            "key": {
-              "session_id": 1,
-              "approval_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "requested_at": -1
-            }
-          },
-          {
-            "key": {
-              "requested_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
         "collection": "agent_crashes",
         "indexes": [
           {
@@ -1443,6 +1059,26 @@
       },
       {
         "collection": "agent_logs",
+        "pre_ops": [
+          {
+            "op": "drop_text_index_if_present",
+            "index": "lines.msg_text",
+            "field": "lines.msg",
+            "why": "drop unused full-text index to cut write amplification and WiredTiger cache pressure"
+          },
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "created_at_1",
+            "keys": {
+              "created_at": 1
+            },
+            "expected_legacy_ttls_secs": [
+              604800
+            ],
+            "expire_after_secs": 259200,
+            "why": "shorten agent_logs TTL from 7d to 3d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -1473,39 +1109,9 @@
           },
           {
             "key": {
-              "lines.msg": "text"
-            }
-          },
-          {
-            "key": {
               "created_at": 1
             },
-            "expireAfterSeconds": 604800
-          }
-        ]
-      },
-      {
-        "collection": "agent_sessions",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "owner_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "location.device_id": 1,
-              "status": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "status": 1
-            }
+            "expireAfterSeconds": 259200
           }
         ]
       },
@@ -1575,67 +1181,6 @@
         ]
       },
       {
-        "collection": "billing_events",
-        "indexes": [
-          {
-            "key": {
-              "event_id": 1
-            },
-            "sparse": true,
-            "unique": true
-          },
-          {
-            "key": {
-              "kind": 1,
-              "stripe_id": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "kind": "invoice_paid"
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "kind": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "brain_budgets",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "scope": 1,
-              "owner_id": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "brain_facts",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "scope": 1,
-              "owner_id": 1,
-              "status": 1,
-              "created_at": 1
-            }
-          }
-        ]
-      },
-      {
         "collection": "business_connection_observations",
         "indexes": [
           {
@@ -1654,35 +1199,6 @@
               "expires_at": 1
             },
             "expireAfterSeconds": 0
-          }
-        ]
-      },
-      {
-        "collection": "call_sessions",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "started_at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "room_id": 1,
-              "started_at": -1
-            }
-          },
-          {
-            "key": {
-              "ended_at": 1
-            }
-          },
-          {
-            "key": {
-              "started_at": 1
-            },
-            "expireAfterSeconds": 63072000
           }
         ]
       },
@@ -1735,18 +1251,6 @@
               "expires_at": 1
             },
             "expireAfterSeconds": 0
-          }
-        ]
-      },
-      {
-        "collection": "custom_emojis",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "name": 1
-            },
-            "unique": true
           }
         ]
       },
@@ -1919,6 +1423,20 @@
       },
       {
         "collection": "exec_audit",
+        "pre_ops": [
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "at_1",
+            "keys": {
+              "at": 1
+            },
+            "expected_legacy_ttls_secs": [
+              7776000
+            ],
+            "expire_after_secs": 2592000,
+            "why": "shorten exec_audit TTL from 90d to 30d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -1943,7 +1461,7 @@
             "key": {
               "at": 1
             },
-            "expireAfterSeconds": 7776000
+            "expireAfterSeconds": 2592000
           }
         ]
       },
@@ -1995,38 +1513,6 @@
         ]
       },
       {
-        "collection": "files",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "context.context_type": 1,
-              "context.entity_id": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "uploaded_by": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "context.room_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "external_source.provider": 1,
-              "external_source.external_id": 1
-            }
-          }
-        ]
-      },
-      {
         "collection": "gpu_alert_channels",
         "indexes": [
           {
@@ -2057,246 +1543,6 @@
             "key": {
               "tenant_id": 1
             }
-          }
-        ]
-      },
-      {
-        "collection": "growth_alerts",
-        "indexes": [
-          {
-            "key": {
-              "rule": 1,
-              "key": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "cleared_at": {
-                "$type": "null"
-              }
-            }
-          },
-          {
-            "key": {
-              "fired_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "growth_content",
-        "indexes": [
-          {
-            "key": {
-              "published_at": -1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_daily",
-        "indexes": [
-          {
-            "key": {
-              "source": 1,
-              "metric": 1,
-              "day": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_digests",
-        "indexes": [
-          {
-            "key": {
-              "computed_at": 1
-            },
-            "expireAfterSeconds": 64800000
-          }
-        ]
-      },
-      {
-        "collection": "growth_exclusions",
-        "indexes": [
-          {
-            "key": {
-              "kind": 1,
-              "id": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "growth_keys",
-        "indexes": [
-          {
-            "key": {
-              "hash": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "kind": 1,
-              "created_at": -1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_org_daily",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "day": 1
-            }
-          },
-          {
-            "key": {
-              "day": 1
-            }
-          },
-          {
-            "key": {
-              "day_start": 1
-            },
-            "expireAfterSeconds": 64800000
-          }
-        ]
-      },
-      {
-        "collection": "growth_post_snapshots",
-        "indexes": [
-          {
-            "key": {
-              "platform": 1,
-              "platform_id": 1,
-              "snapshot": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "growth_posts",
-        "indexes": [
-          {
-            "key": {
-              "platform": 1,
-              "platform_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "published_at": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_pulls",
-        "indexes": [
-          {
-            "key": {
-              "source": 1,
-              "day": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_quality_daily",
-        "indexes": [
-          {
-            "key": {
-              "scope": 1,
-              "day": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_weekly",
-        "indexes": [
-          {
-            "key": {
-              "computed_at": 1
-            },
-            "expireAfterSeconds": 64800000
-          }
-        ]
-      },
-      {
-        "collection": "hive_audit",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "at": -1
-            }
-          },
-          {
-            "key": {
-              "session_id": 1,
-              "at": 1
-            }
-          },
-          {
-            "key": {
-              "at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "hive_policies",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "hive_purges",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "devices.device_id": 1,
-              "done_at": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "session_id": 1,
-              "owner_id": 1
-            }
-          },
-          {
-            "key": {
-              "done_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "hive_session_memory",
-        "indexes": [
-          {
-            "key": {
-              "created_at": 1
-            },
-            "expireAfterSeconds": 86400
           }
         ]
       },
@@ -2377,46 +1623,6 @@
             "key": {
               "tenant_id": 1,
               "deleted_at": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "messages",
-        "indexes": [
-          {
-            "key": {
-              "room_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "thread_id": 1,
-              "created_at": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "author_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "room_id": 1,
-              "is_pinned": 1
-            }
-          },
-          {
-            "key": {
-              "mentions.users": 1
-            }
-          },
-          {
-            "key": {
-              "content": "text"
             }
           }
         ]
@@ -2551,40 +1757,6 @@
               "expires_at": 1
             },
             "expireAfterSeconds": 0
-          }
-        ]
-      },
-      {
-        "collection": "newsletter_issues",
-        "indexes": [
-          {
-            "key": {
-              "slug": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "created_at": -1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "newsletter_sends",
-        "indexes": [
-          {
-            "key": {
-              "issue_id": 1,
-              "subscriber_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "issue_id": 1,
-              "status": 1
-            }
           }
         ]
       },
@@ -2780,6 +1952,24 @@
         ]
       },
       {
+        "collection": "overlay_services",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "name": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "vip_v4": 1
+            }
+          }
+        ]
+      },
+      {
         "collection": "page_views",
         "indexes": [
           {
@@ -2809,6 +1999,20 @@
       },
       {
         "collection": "peer_relay_audit",
+        "pre_ops": [
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "at_1",
+            "keys": {
+              "at": 1
+            },
+            "expected_legacy_ttls_secs": [
+              7776000
+            ],
+            "expire_after_secs": 1209600,
+            "why": "shorten peer_relay_audit TTL from 90d to 14d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -2834,7 +2038,7 @@
             "key": {
               "at": 1
             },
-            "expireAfterSeconds": 7776000
+            "expireAfterSeconds": 1209600
           }
         ]
       },
@@ -2875,19 +2079,6 @@
         ]
       },
       {
-        "collection": "reactions",
-        "indexes": [
-          {
-            "key": {
-              "message_id": 1,
-              "emoji.value": 1,
-              "user_id": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
         "collection": "recording_activity",
         "indexes": [
           {
@@ -2908,23 +2099,6 @@
               "at": 1
             },
             "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "recordings",
-        "indexes": [
-          {
-            "key": {
-              "room_id": 1,
-              "recording_type": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "status": 1
-            }
           }
         ]
       },
@@ -3023,69 +2197,6 @@
             "key": {
               "tenant_id": 1,
               "position": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "room_members",
-        "indexes": [
-          {
-            "key": {
-              "room_id": 1,
-              "user_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "user_id": 1,
-              "tenant_id": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "rooms",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "parent_id": 1,
-              "position": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "path": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "name": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "is_default": 1
-            }
-          },
-          {
-            "key": {
-              "meeting_code": 1
-            },
-            "sparse": true,
-            "unique": true
-          },
-          {
-            "key": {
-              "name": "text",
-              "purpose": "text",
-              "tags": "text"
             }
           }
         ]
@@ -3213,146 +2324,6 @@
         ]
       },
       {
-        "collection": "stats_call",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "room_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "call_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 604800
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_1d",
-        "indexes": [
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 63072000
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_1h",
-        "indexes": [
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 7776000
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_user",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "user_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "user_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 604800
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_user_1d",
-        "indexes": [
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 63072000
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "user_id": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_user_1h",
-        "indexes": [
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 7776000
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "user_id": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
         "collection": "stats_events",
         "indexes": [
           {
@@ -3372,6 +2343,20 @@
       },
       {
         "collection": "stats_gpu",
+        "pre_ops": [
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "ts_1",
+            "keys": {
+              "ts": 1
+            },
+            "expected_legacy_ttls_secs": [
+              604800
+            ],
+            "expire_after_secs": 259200,
+            "why": "shorten stats_gpu 1m bucket TTL from 7d to 3d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -3392,7 +2377,7 @@
             "key": {
               "ts": 1
             },
-            "expireAfterSeconds": 604800
+            "expireAfterSeconds": 259200
           }
         ]
       },
@@ -3450,6 +2435,20 @@
       },
       {
         "collection": "stats_machine",
+        "pre_ops": [
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "ts_1",
+            "keys": {
+              "ts": 1
+            },
+            "expected_legacy_ttls_secs": [
+              604800
+            ],
+            "expire_after_secs": 259200,
+            "why": "shorten stats_machine TTL from 7d to 3d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -3468,7 +2467,7 @@
             "key": {
               "ts": 1
             },
-            "expireAfterSeconds": 604800
+            "expireAfterSeconds": 259200
           }
         ]
       },
@@ -3622,44 +2621,6 @@
             "key": {
               "tenant_id": 1,
               "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "stripe_events",
-        "indexes": [
-          {
-            "key": {
-              "processed_at": 1
-            },
-            "expireAfterSeconds": 2592000
-          }
-        ]
-      },
-      {
-        "collection": "subscribers",
-        "indexes": [
-          {
-            "key": {
-              "email": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "unsubscribe_token": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "confirm_token": 1
-            }
-          },
-          {
-            "key": {
-              "created_at": -1
             }
           }
         ]
@@ -3872,200 +2833,62 @@
         ]
       },
       {
-        "collection": "vault_activity",
+        "collection": "vpn_gateway_configs",
         "indexes": [
           {
             "key": {
               "tenant_id": 1,
-              "at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "session_id": 1,
-              "at": -1
-            }
-          },
-          {
-            "key": {
-              "lease_ids": 1
-            }
-          },
-          {
-            "key": {
-              "at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "vault_approvals",
-        "indexes": [
-          {
-            "key": {
-              "session_id": 1,
-              "fence": 1,
-              "device_id": 1,
-              "secret_id": 1,
-              "field": 1,
-              "mode": 1,
-              "audience": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "status": "pending"
-            }
-          },
-          {
-            "key": {
-              "session_id": 1,
-              "secret_id": 1,
-              "requested_at": -1
-            }
-          },
-          {
-            "key": {
-              "requested_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "vault_audit",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "at": -1
-            }
-          },
-          {
-            "key": {
-              "secret_id": 1,
-              "at": 1
-            }
-          },
-          {
-            "key": {
-              "at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "vault_leases",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "session_id": 1
-            }
-          },
-          {
-            "key": {
-              "expires_at": 1
-            },
-            "expireAfterSeconds": 604800
-          },
-          {
-            "key": {
-              "device_id": 1,
-              "expires_at": 1
-            }
-          },
-          {
-            "key": {
-              "secret_id": 1,
-              "expires_at": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "vault_policies",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "name": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "deleted_at": {
-                "$type": "null"
-              }
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "deleted_at": 1,
-              "created_at": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "vault_roles",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "name": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "deleted_at": {
-                "$type": "null"
-              }
-            }
-          }
-        ]
-      },
-      {
-        "collection": "vault_secrets",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "path": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "deleted_at": {
-                "$type": "null"
-              }
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "deleted_at": 1,
-              "path": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "vault_versions",
-        "indexes": [
-          {
-            "key": {
-              "secret_id": 1,
-              "field": 1,
-              "n": 1
+              "agent_id": 1
             },
             "unique": true
           },
           {
             "key": {
               "tenant_id": 1,
-              "kek": 1
+              "entitlement_user_id": 1
             }
+          }
+        ]
+      },
+      {
+        "collection": "vpn_transit_policies",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "target_exit_node_id": 1,
+              "target_user_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "tenant_id": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "vpn_user_grants",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "user_id": 1
+            },
+            "unique": true
+          }
+        ]
+      },
+      {
+        "collection": "vpn_user_profiles",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "user_id": 1
+            },
+            "unique": true
           }
         ]
       },
@@ -4121,30 +2944,6 @@
         ]
       },
       {
-        "collection": "agent_approvals",
-        "indexes": [
-          {
-            "key": {
-              "session_id": 1,
-              "approval_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "requested_at": -1
-            }
-          },
-          {
-            "key": {
-              "requested_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
         "collection": "agent_crashes",
         "indexes": [
           {
@@ -4164,6 +2963,26 @@
       },
       {
         "collection": "agent_logs",
+        "pre_ops": [
+          {
+            "op": "drop_text_index_if_present",
+            "index": "lines.msg_text",
+            "field": "lines.msg",
+            "why": "drop unused full-text index to cut write amplification and WiredTiger cache pressure"
+          },
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "created_at_1",
+            "keys": {
+              "created_at": 1
+            },
+            "expected_legacy_ttls_secs": [
+              604800
+            ],
+            "expire_after_secs": 259200,
+            "why": "shorten agent_logs TTL from 7d to 3d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -4194,39 +3013,9 @@
           },
           {
             "key": {
-              "lines.msg": "text"
-            }
-          },
-          {
-            "key": {
               "created_at": 1
             },
-            "expireAfterSeconds": 604800
-          }
-        ]
-      },
-      {
-        "collection": "agent_sessions",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "owner_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "location.device_id": 1,
-              "status": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "status": 1
-            }
+            "expireAfterSeconds": 259200
           }
         ]
       },
@@ -4296,67 +3085,6 @@
         ]
       },
       {
-        "collection": "billing_events",
-        "indexes": [
-          {
-            "key": {
-              "event_id": 1
-            },
-            "sparse": true,
-            "unique": true
-          },
-          {
-            "key": {
-              "kind": 1,
-              "stripe_id": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "kind": "invoice_paid"
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "kind": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "brain_budgets",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "scope": 1,
-              "owner_id": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "brain_facts",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "scope": 1,
-              "owner_id": 1,
-              "status": 1,
-              "created_at": 1
-            }
-          }
-        ]
-      },
-      {
         "collection": "business_connection_observations",
         "indexes": [
           {
@@ -4375,35 +3103,6 @@
               "expires_at": 1
             },
             "expireAfterSeconds": 0
-          }
-        ]
-      },
-      {
-        "collection": "call_sessions",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "started_at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "room_id": 1,
-              "started_at": -1
-            }
-          },
-          {
-            "key": {
-              "ended_at": 1
-            }
-          },
-          {
-            "key": {
-              "started_at": 1
-            },
-            "expireAfterSeconds": 63072000
           }
         ]
       },
@@ -4456,18 +3155,6 @@
               "expires_at": 1
             },
             "expireAfterSeconds": 0
-          }
-        ]
-      },
-      {
-        "collection": "custom_emojis",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "name": 1
-            },
-            "unique": true
           }
         ]
       },
@@ -4640,6 +3327,20 @@
       },
       {
         "collection": "exec_audit",
+        "pre_ops": [
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "at_1",
+            "keys": {
+              "at": 1
+            },
+            "expected_legacy_ttls_secs": [
+              7776000
+            ],
+            "expire_after_secs": 2592000,
+            "why": "shorten exec_audit TTL from 90d to 30d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -4664,7 +3365,7 @@
             "key": {
               "at": 1
             },
-            "expireAfterSeconds": 7776000
+            "expireAfterSeconds": 2592000
           }
         ]
       },
@@ -4716,38 +3417,6 @@
         ]
       },
       {
-        "collection": "files",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "context.context_type": 1,
-              "context.entity_id": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "uploaded_by": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "context.room_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "external_source.provider": 1,
-              "external_source.external_id": 1
-            }
-          }
-        ]
-      },
-      {
         "collection": "gpu_alert_channels",
         "indexes": [
           {
@@ -4778,246 +3447,6 @@
             "key": {
               "tenant_id": 1
             }
-          }
-        ]
-      },
-      {
-        "collection": "growth_alerts",
-        "indexes": [
-          {
-            "key": {
-              "rule": 1,
-              "key": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "cleared_at": {
-                "$type": "null"
-              }
-            }
-          },
-          {
-            "key": {
-              "fired_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "growth_content",
-        "indexes": [
-          {
-            "key": {
-              "published_at": -1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_daily",
-        "indexes": [
-          {
-            "key": {
-              "source": 1,
-              "metric": 1,
-              "day": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_digests",
-        "indexes": [
-          {
-            "key": {
-              "computed_at": 1
-            },
-            "expireAfterSeconds": 64800000
-          }
-        ]
-      },
-      {
-        "collection": "growth_exclusions",
-        "indexes": [
-          {
-            "key": {
-              "kind": 1,
-              "id": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "growth_keys",
-        "indexes": [
-          {
-            "key": {
-              "hash": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "kind": 1,
-              "created_at": -1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_org_daily",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "day": 1
-            }
-          },
-          {
-            "key": {
-              "day": 1
-            }
-          },
-          {
-            "key": {
-              "day_start": 1
-            },
-            "expireAfterSeconds": 64800000
-          }
-        ]
-      },
-      {
-        "collection": "growth_post_snapshots",
-        "indexes": [
-          {
-            "key": {
-              "platform": 1,
-              "platform_id": 1,
-              "snapshot": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "growth_posts",
-        "indexes": [
-          {
-            "key": {
-              "platform": 1,
-              "platform_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "published_at": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_pulls",
-        "indexes": [
-          {
-            "key": {
-              "source": 1,
-              "day": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_quality_daily",
-        "indexes": [
-          {
-            "key": {
-              "scope": 1,
-              "day": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "growth_weekly",
-        "indexes": [
-          {
-            "key": {
-              "computed_at": 1
-            },
-            "expireAfterSeconds": 64800000
-          }
-        ]
-      },
-      {
-        "collection": "hive_audit",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "at": -1
-            }
-          },
-          {
-            "key": {
-              "session_id": 1,
-              "at": 1
-            }
-          },
-          {
-            "key": {
-              "at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "hive_policies",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "hive_purges",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "devices.device_id": 1,
-              "done_at": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "session_id": 1,
-              "owner_id": 1
-            }
-          },
-          {
-            "key": {
-              "done_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "hive_session_memory",
-        "indexes": [
-          {
-            "key": {
-              "created_at": 1
-            },
-            "expireAfterSeconds": 86400
           }
         ]
       },
@@ -5098,46 +3527,6 @@
             "key": {
               "tenant_id": 1,
               "deleted_at": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "messages",
-        "indexes": [
-          {
-            "key": {
-              "room_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "thread_id": 1,
-              "created_at": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "author_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "room_id": 1,
-              "is_pinned": 1
-            }
-          },
-          {
-            "key": {
-              "mentions.users": 1
-            }
-          },
-          {
-            "key": {
-              "content": "text"
             }
           }
         ]
@@ -5272,40 +3661,6 @@
               "expires_at": 1
             },
             "expireAfterSeconds": 0
-          }
-        ]
-      },
-      {
-        "collection": "newsletter_issues",
-        "indexes": [
-          {
-            "key": {
-              "slug": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "created_at": -1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "newsletter_sends",
-        "indexes": [
-          {
-            "key": {
-              "issue_id": 1,
-              "subscriber_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "issue_id": 1,
-              "status": 1
-            }
           }
         ]
       },
@@ -5499,6 +3854,24 @@
         ]
       },
       {
+        "collection": "overlay_services",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "name": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "vip_v4": 1
+            }
+          }
+        ]
+      },
+      {
         "collection": "page_views",
         "indexes": [
           {
@@ -5528,6 +3901,20 @@
       },
       {
         "collection": "peer_relay_audit",
+        "pre_ops": [
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "at_1",
+            "keys": {
+              "at": 1
+            },
+            "expected_legacy_ttls_secs": [
+              7776000
+            ],
+            "expire_after_secs": 1209600,
+            "why": "shorten peer_relay_audit TTL from 90d to 14d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -5553,7 +3940,7 @@
             "key": {
               "at": 1
             },
-            "expireAfterSeconds": 7776000
+            "expireAfterSeconds": 1209600
           }
         ]
       },
@@ -5594,19 +3981,6 @@
         ]
       },
       {
-        "collection": "reactions",
-        "indexes": [
-          {
-            "key": {
-              "message_id": 1,
-              "emoji.value": 1,
-              "user_id": 1
-            },
-            "unique": true
-          }
-        ]
-      },
-      {
         "collection": "recording_activity",
         "indexes": [
           {
@@ -5627,23 +4001,6 @@
               "at": 1
             },
             "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "recordings",
-        "indexes": [
-          {
-            "key": {
-              "room_id": 1,
-              "recording_type": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "status": 1
-            }
           }
         ]
       },
@@ -5742,69 +4099,6 @@
             "key": {
               "tenant_id": 1,
               "position": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "room_members",
-        "indexes": [
-          {
-            "key": {
-              "room_id": 1,
-              "user_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "user_id": 1,
-              "tenant_id": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "rooms",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "parent_id": 1,
-              "position": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "path": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "name": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "is_default": 1
-            }
-          },
-          {
-            "key": {
-              "meeting_code": 1
-            },
-            "sparse": true,
-            "unique": true
-          },
-          {
-            "key": {
-              "name": "text",
-              "purpose": "text",
-              "tags": "text"
             }
           }
         ]
@@ -5932,146 +4226,6 @@
         ]
       },
       {
-        "collection": "stats_call",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "room_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "call_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 604800
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_1d",
-        "indexes": [
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 63072000
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_1h",
-        "indexes": [
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 7776000
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_user",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "user_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "user_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 604800
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_user_1d",
-        "indexes": [
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 63072000
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "user_id": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "stats_call_user_1h",
-        "indexes": [
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 7776000
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "user_id": 1,
-              "ts": 1
-            }
-          }
-        ]
-      },
-      {
         "collection": "stats_events",
         "indexes": [
           {
@@ -6091,6 +4245,20 @@
       },
       {
         "collection": "stats_gpu",
+        "pre_ops": [
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "ts_1",
+            "keys": {
+              "ts": 1
+            },
+            "expected_legacy_ttls_secs": [
+              604800
+            ],
+            "expire_after_secs": 259200,
+            "why": "shorten stats_gpu 1m bucket TTL from 7d to 3d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -6111,7 +4279,7 @@
             "key": {
               "ts": 1
             },
-            "expireAfterSeconds": 604800
+            "expireAfterSeconds": 259200
           }
         ]
       },
@@ -6169,6 +4337,20 @@
       },
       {
         "collection": "stats_machine",
+        "pre_ops": [
+          {
+            "op": "update_ttl_if_present",
+            "expected_name": "ts_1",
+            "keys": {
+              "ts": 1
+            },
+            "expected_legacy_ttls_secs": [
+              604800
+            ],
+            "expire_after_secs": 259200,
+            "why": "shorten stats_machine TTL from 7d to 3d via collMod"
+          }
+        ],
         "indexes": [
           {
             "key": {
@@ -6187,7 +4369,7 @@
             "key": {
               "ts": 1
             },
-            "expireAfterSeconds": 604800
+            "expireAfterSeconds": 259200
           }
         ]
       },
@@ -6341,44 +4523,6 @@
             "key": {
               "tenant_id": 1,
               "ts": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "stripe_events",
-        "indexes": [
-          {
-            "key": {
-              "processed_at": 1
-            },
-            "expireAfterSeconds": 2592000
-          }
-        ]
-      },
-      {
-        "collection": "subscribers",
-        "indexes": [
-          {
-            "key": {
-              "email": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "unsubscribe_token": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "confirm_token": 1
-            }
-          },
-          {
-            "key": {
-              "created_at": -1
             }
           }
         ]
@@ -6591,200 +4735,62 @@
         ]
       },
       {
-        "collection": "vault_activity",
+        "collection": "vpn_gateway_configs",
         "indexes": [
           {
             "key": {
               "tenant_id": 1,
-              "at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "session_id": 1,
-              "at": -1
-            }
-          },
-          {
-            "key": {
-              "lease_ids": 1
-            }
-          },
-          {
-            "key": {
-              "at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "vault_approvals",
-        "indexes": [
-          {
-            "key": {
-              "session_id": 1,
-              "fence": 1,
-              "device_id": 1,
-              "secret_id": 1,
-              "field": 1,
-              "mode": 1,
-              "audience": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "status": "pending"
-            }
-          },
-          {
-            "key": {
-              "session_id": 1,
-              "secret_id": 1,
-              "requested_at": -1
-            }
-          },
-          {
-            "key": {
-              "requested_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "vault_audit",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "at": -1
-            }
-          },
-          {
-            "key": {
-              "secret_id": 1,
-              "at": 1
-            }
-          },
-          {
-            "key": {
-              "at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
-        "collection": "vault_leases",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "session_id": 1
-            }
-          },
-          {
-            "key": {
-              "expires_at": 1
-            },
-            "expireAfterSeconds": 604800
-          },
-          {
-            "key": {
-              "device_id": 1,
-              "expires_at": 1
-            }
-          },
-          {
-            "key": {
-              "secret_id": 1,
-              "expires_at": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "vault_policies",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "name": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "deleted_at": {
-                "$type": "null"
-              }
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "deleted_at": 1,
-              "created_at": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "vault_roles",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "name": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "deleted_at": {
-                "$type": "null"
-              }
-            }
-          }
-        ]
-      },
-      {
-        "collection": "vault_secrets",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "path": 1
-            },
-            "unique": true,
-            "partialFilterExpression": {
-              "deleted_at": {
-                "$type": "null"
-              }
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "deleted_at": 1,
-              "path": 1
-            }
-          }
-        ]
-      },
-      {
-        "collection": "vault_versions",
-        "indexes": [
-          {
-            "key": {
-              "secret_id": 1,
-              "field": 1,
-              "n": 1
+              "agent_id": 1
             },
             "unique": true
           },
           {
             "key": {
               "tenant_id": 1,
-              "kek": 1
+              "entitlement_user_id": 1
             }
+          }
+        ]
+      },
+      {
+        "collection": "vpn_transit_policies",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "target_exit_node_id": 1,
+              "target_user_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "tenant_id": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "vpn_user_grants",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "user_id": 1
+            },
+            "unique": true
+          }
+        ]
+      },
+      {
+        "collection": "vpn_user_profiles",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "user_id": 1
+            },
+            "unique": true
           }
         ]
       },
@@ -6836,6 +4842,7 @@
     "rc:forward.status",
     "rc:agent.net_inventory",
     "rc:session.stats",
+    "rc:session.quality",
     "rc:relay.derp_ticket_request",
     "rc:rpc.result",
     "rc:rpc.request",
@@ -6847,34 +4854,6 @@
     "rc:agent.name.ack",
     "rc:agent.config_status",
     "rc:agent.key_rotated",
-    "rc:hive.start_ack",
-    "rc:hive.state",
-    "rc:hive.turn",
-    "rc:hive.approval",
-    "rc:hive.manifest",
-    "rc:hive.adopt",
-    "rc:hive.replica.join_ack",
-    "rc:hive.replica.tip",
-    "rc:hive.replica.manifest",
-    "rc:hive.replica.want",
-    "rc:hive.replica.ready",
-    "rc:hive.replica.candidate",
-    "rc:hive.replica.close",
-    "rc:hive.prepare_ack",
-    "rc:hive.drained",
-    "rc:hive.purge_ack",
-    "rc:hive.retain_ask",
-    "rc:hive.view.grant_ack",
-    "rc:hive.view.answer",
-    "rc:hive.view.ice",
-    "rc:hive.view.closed",
-    "rc:vault.lease",
-    "rc:vault.list",
-    "rc:vault.describe",
-    "rc:vault.activity",
-    "rc:vault.net",
-    "rc:vault.ssh",
-    "rc:vault.connect",
     "rc:sdp.answer",
     "rc:consent",
     "rc:consent.pending",
@@ -6935,6 +4914,9 @@
     "rc:extauth.session",
     "rc:agent.gpu_inventory",
     "rc:agent.gpu_report",
+    "rc:vpn.gateway_status",
+    "rc:vpn.gateway_probe_result",
+    "rc:vpn.usage_report",
     "rc:accounts.request",
     "rc:agent.two_factor",
     "rc:share.ssh.setup",
@@ -6943,6 +4925,7 @@
     "rc:share.lease.renewal",
     "rc:session.created",
     "rc:request",
+    "rc:admin.takeover",
     "rc:sdp.offer",
     "rc:file.child.reserved",
     "rc:file.sdp.offer",
@@ -7023,39 +5006,13 @@
     "rc:extauth.ke3",
     "rc:extauth.challenge",
     "rc:extauth.result",
-    "rc:hive.start",
-    "rc:hive.replica.join",
-    "rc:hive.replica.grant",
-    "rc:hive.replica.dial",
-    "rc:hive.replica.candidate",
-    "rc:hive.replica.refused",
-    "rc:hive.replica.close",
-    "rc:hive.stop",
-    "rc:hive.lease",
-    "rc:hive.demote",
-    "rc:hive.purge",
-    "rc:hive.purge_all",
-    "rc:hive.retain",
-    "rc:hive.prepare",
-    "rc:hive.drain",
-    "rc:hive.move",
-    "rc:hive.memory",
-    "rc:hive.adopt_ack",
-    "rc:hive.view.grant",
-    "rc:hive.search.grant",
-    "rc:hive.view.renew",
-    "rc:hive.view.offer",
-    "rc:hive.view.ice",
-    "rc:hive.view.close",
-    "rc:vault.leased",
-    "rc:vault.refused",
-    "rc:vault.revoke",
-    "rc:vault.listed",
-    "rc:vault.described",
-    "rc:vault.net.granted",
-    "rc:vault.ssh.granted",
     "rc:gpu.lease",
     "rc:gpu.alert",
+    "rc:overlay.service_map",
+    "rc:vpn.topology",
+    "rc:vpn.node_auth",
+    "rc:vpn.gateway_config",
+    "rc:vpn.gateway_probe",
     "rc:pong",
     "rc:error",
     "rc:overlay.netmap"
@@ -7085,27 +5042,6 @@
     "rc:file.sdp.answer": "remote",
     "rc:file.sdp.offer": "remote",
     "rc:forward.status": "network",
-    "rc:hive.adopt": "hive",
-    "rc:hive.approval": "hive",
-    "rc:hive.drained": "hive",
-    "rc:hive.manifest": "hive",
-    "rc:hive.prepare_ack": "hive",
-    "rc:hive.purge_ack": "hive",
-    "rc:hive.replica.candidate": "hive",
-    "rc:hive.replica.close": "hive",
-    "rc:hive.replica.join_ack": "hive",
-    "rc:hive.replica.manifest": "hive",
-    "rc:hive.replica.ready": "hive",
-    "rc:hive.replica.tip": "hive",
-    "rc:hive.replica.want": "hive",
-    "rc:hive.retain_ask": "hive",
-    "rc:hive.start_ack": "hive",
-    "rc:hive.state": "hive",
-    "rc:hive.turn": "hive",
-    "rc:hive.view.answer": "hive",
-    "rc:hive.view.closed": "hive",
-    "rc:hive.view.grant_ack": "hive",
-    "rc:hive.view.ice": "hive",
     "rc:ice": "remote",
     "rc:overlay.endpoints": "network",
     "rc:overlay.join": "network",
@@ -7137,6 +5073,7 @@
     "rc:rpc.result": "fleet",
     "rc:sdp.answer": "remote",
     "rc:sdp.offer": "remote",
+    "rc:session.quality": "remote",
     "rc:session.rejoin": "remote",
     "rc:session.request": "remote",
     "rc:session.stats": "remote",
@@ -7165,12 +5102,8 @@
     "rc:tunnel.udp.closed": "network",
     "rc:tunnel.udp.reject": "network",
     "rc:tunnel.udp.request": "network",
-    "rc:vault.activity": "vault",
-    "rc:vault.connect": "vault",
-    "rc:vault.describe": "vault",
-    "rc:vault.lease": "vault",
-    "rc:vault.list": "vault",
-    "rc:vault.net": "vault",
-    "rc:vault.ssh": "vault"
+    "rc:vpn.gateway_probe_result": "network",
+    "rc:vpn.gateway_status": "network",
+    "rc:vpn.usage_report": "network"
   }
 }

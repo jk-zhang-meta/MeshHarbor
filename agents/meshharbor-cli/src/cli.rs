@@ -585,6 +585,16 @@ enum Command {
         #[command(subcommand)]
         action: DiagAction,
     },
+    /// Control and inspect the local Smart Mesh VPN gateway (proxy, TUN, or OpenWrt Mix).
+    Vpn {
+        #[command(subcommand)]
+        action: crate::vpncmd::VpnAction,
+    },
+    /// Inspect overlay exit-node and Smart VPN exit-path status.
+    Exit {
+        #[command(subcommand)]
+        action: crate::vpncmd::ExitAction,
+    },
 }
 
 /// `mh diag …` — remote evidence bundles over Fleet RPC.
@@ -1310,6 +1320,8 @@ where
             DiagAction::Host { device, fmt } => localclient::diag_bundle(&[device], fmt.json).await,
             DiagAction::Pair { a, b, fmt } => localclient::diag_bundle(&[a, b], fmt.json).await,
         },
+        Command::Vpn { action } => crate::vpncmd::run_vpn(action).await,
+        Command::Exit { action } => crate::vpncmd::run_exit(action).await,
     }
 }
 
@@ -2183,5 +2195,136 @@ mod tests {
                 "{a} and {b} must conflict"
             );
         }
+    }
+
+    #[test]
+    fn vpn_and_exit_subcommands_parse_correctly() {
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "vpn", "status"]).unwrap().command,
+            Command::Vpn {
+                action: crate::vpncmd::VpnAction::Status { json: false }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "vpn", "json"]).unwrap().command,
+            Command::Vpn {
+                action: crate::vpncmd::VpnAction::Json
+            }
+        ));
+        match Cli::try_parse_from([
+            "mh",
+            "vpn",
+            "on",
+            "--mode",
+            "rule",
+            "--transport",
+            "router-mix",
+            "--port",
+            "7890",
+            "--allow-lan",
+            "true",
+            "--json",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Vpn {
+                action:
+                    crate::vpncmd::VpnAction::On {
+                        mode,
+                        transport,
+                        port,
+                        allow_lan,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(mode.as_deref(), Some("rule"));
+                assert_eq!(transport.as_deref(), Some("router-mix"));
+                assert_eq!(port, Some(7890));
+                assert_eq!(allow_lan, Some(true));
+                assert!(json);
+            }
+            other => panic!("expected Vpn::On, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "vpn", "off"]).unwrap().command,
+            Command::Vpn {
+                action: crate::vpncmd::VpnAction::Off { json: false }
+            }
+        ));
+        match Cli::try_parse_from(["mh", "vpn", "mode", "global"])
+            .unwrap()
+            .command
+        {
+            Command::Vpn {
+                action: crate::vpncmd::VpnAction::Mode { mode, json: false },
+            } => assert_eq!(mode, "global"),
+            other => panic!("expected Vpn::Mode, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "vpn", "transport", "proxy"])
+            .unwrap()
+            .command
+        {
+            Command::Vpn {
+                action:
+                    crate::vpncmd::VpnAction::Transport {
+                        transport,
+                        json: false,
+                    },
+            } => assert_eq!(transport, "proxy"),
+            other => panic!("expected Vpn::Transport, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "vpn", "groups", "--json"])
+                .unwrap()
+                .command,
+            Command::Vpn {
+                action: crate::vpncmd::VpnAction::Groups { json: true }
+            }
+        ));
+        match Cli::try_parse_from(["mh", "vpn", "select", "🚀 节点选择", "🇭🇰 香港"])
+            .unwrap()
+            .command
+        {
+            Command::Vpn {
+                action:
+                    crate::vpncmd::VpnAction::Select {
+                        group,
+                        target,
+                        json: false,
+                    },
+            } => {
+                assert_eq!(group, "🚀 节点选择");
+                assert_eq!(target, "🇭🇰 香港");
+            }
+            other => panic!("expected Vpn::Select, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "vpn", "probe", "💬 OpenAI"])
+            .unwrap()
+            .command
+        {
+            Command::Vpn {
+                action: crate::vpncmd::VpnAction::Probe { group, json: false },
+            } => assert_eq!(group.as_deref(), Some("💬 OpenAI")),
+            other => panic!("expected Vpn::Probe, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "vpn", "probe"]).unwrap().command,
+            Command::Vpn {
+                action: crate::vpncmd::VpnAction::Probe {
+                    group: None,
+                    json: false,
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mh", "exit", "status", "--json"])
+                .unwrap()
+                .command,
+            Command::Exit {
+                action: crate::vpncmd::ExitAction::Status { json: true }
+            }
+        ));
     }
 }

@@ -2218,14 +2218,29 @@ pub async fn resolve_stun_server(stun_urls: &[String], exclude: &[Ipv4Addr]) -> 
     None
 }
 
+#[inline]
+fn cached_hot_flag(cache: &std::sync::atomic::AtomicU64, suffix: &str, default: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    let epoch = crate::env::env_epoch();
+    let packed = cache.load(Ordering::Relaxed);
+    if packed != 0 && (packed >> 1) == epoch {
+        return (packed & 1) != 0;
+    }
+    let val = crate::env::flag(suffix, default);
+    cache.store((epoch << 1) | u64::from(val), Ordering::Relaxed);
+    val
+}
+
 /// Diagnostic (`MESHHARBORD_OVERLAY_SESSION_TRACE`, default **off**): emit
 /// per-session INFO traces from the plane demux (inbound src vs expected_src
 /// vs verdict) and the carrier-health sweep (poke/proof/rx state per direct
 /// carrier). For field-diagnosing a specific peer's carrier (e.g. a
 /// uni-directional secondary-org srflx carrier that black-holes the initiator
 /// direction). Verbose — enable briefly on the affected host only.
+#[inline]
 pub fn session_trace_enabled() -> bool {
-    crate::env::flag("OVERLAY_SESSION_TRACE", false)
+    static CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    cached_hot_flag(&CACHE, "OVERLAY_SESSION_TRACE", false)
 }
 
 /// C2 — PROBE peers with out-of-tunnel disco echoes and record per-path
@@ -2287,8 +2302,10 @@ pub const PLANE_WATCHDOG_FAILS: u32 = 6;
 /// no-roam demux. Off ⇒ a symmetric-NAT peer whose real per-destination
 /// mapping differs from its advert stays on relay, and a mid-session NAT
 /// rebind waits out the rx-staleness rebuild.
+#[inline]
 pub fn roam_enabled() -> bool {
-    crate::env::flag("OVERLAY_ROAM", true)
+    static CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    cached_hot_flag(&CACHE, "OVERLAY_ROAM", true)
 }
 
 /// W5 — srflx SEEKING mode (`MESHHARBORD_OVERLAY_SRFLX_SEEK`; default **ON**):

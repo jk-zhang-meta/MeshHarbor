@@ -109,7 +109,14 @@
         "relativeMouse": "Relative mouse for 3D apps and games",
         "relativeMouseTitle": "Relative mouse: for 3D apps and games that capture the pointer. Esc releases the mouse.",
         "viewOnly": "View-only",
+        "viewOnlyIos": "View-only broadcast · iOS",
         "moreTools": "More tools"
+      },
+      "androidNav": {
+        "label": "Android navigation",
+        "back": "Back",
+        "home": "Home",
+        "recents": "Recents"
       },
       "phase": {
         "idle": "idle",
@@ -953,6 +960,7 @@
     "sshAudit": "SSH audit",
     "sshActivity": "SSH activity",
     "gpuServers": "GPU Servers",
+    "vpn": "VPN & Proxy",
     "sectionWorkspace": "Workspace",
     "sectionMonitoring": "Monitoring & Audit",
     "sectionOrganization": "Organization",
@@ -1105,6 +1113,245 @@
     }
   },
   "mh": {
+    "vpn": {
+      "title": "VPN & Proxy",
+      "subtitle": "Zero-subscription smart mesh routing, remote router gateways, and dual-dimension access control.",
+      "selectOrgFirst": "Select an organization to manage Smart Mesh VPN settings.",
+      "badge": {
+        "admin": "VPN Admin · All Nodes",
+        "member": "Member Scope"
+      },
+      "kpi": {
+        "visibleExits": "Visible Exits",
+        "availableEntries": "Available Entries",
+        "directExit": "Direct Exit",
+        "allowed": "Allowed",
+        "entryOnly": "Entry Relay Only",
+        "gateways": "Router Gateways"
+      },
+      "tabs": {
+        "profile": "Policy Groups",
+        "gateways": "Router Gateways",
+        "adminNodes": "Node Roles & Protocols",
+        "adminTransit": "Transit Policies",
+        "adminGrants": "Account Grants"
+      },
+      "profile": {
+        "title": "Personal Routing Profile",
+        "subtitle": "Changes sync automatically to your Desktop, Mobile, and bound devices.",
+        "saveBtn": "Save Profile",
+        "savedNotice": "Profile saved (rev {rev})."
+      },
+      "controls": {
+        "enabled": "Enable VPN",
+        "routeMode": "Route Mode",
+        "ipv6Policy": "IPv6 Policy",
+        "cnBypass": "CN Direct Bypass",
+        "adblock": "AdBlock"
+      },
+      "routeMode": {
+        "rule": "Rule",
+        "global": "Global",
+        "direct": "Direct"
+      },
+      "ipv6": {
+        "preferIpv4": "Prefer IPv4",
+        "dualStack": "Dual Stack",
+        "disable": "Disable IPv6"
+      },
+      "preset": {
+        "full": "Full (40+)",
+        "essential": "Essential",
+        "minimal": "Minimal"
+      },
+      "actions": {
+        "probe": "Probe Latency"
+      },
+      "groups": {
+        "title": "Template Policy Groups",
+        "subtitle": "{count} active zero-subscription groups scoped strictly to your authorized Exits & Regions.",
+        "searchPlaceholder": "Filter service or region group…",
+        "noExitsHint": "No authorized Exit nodes are currently visible for your account. Ask a VPN admin to grant access.",
+        "noNodes": "No visible exits"
+      },
+      "category": {
+        "all": "All",
+        "meta": "Core",
+        "region": "Regions",
+        "ai": "AI",
+        "devProd": "Dev & Academic",
+        "mediaSocial": "Media & Social",
+        "techGaming": "Tech & Gaming",
+        "base": "Base"
+      },
+      "kind": {
+        "select": "Select",
+        "urlTest": "Auto",
+        "fallback": "Fallback",
+        "loadBalance": "Balance"
+      },
+      "rules": {
+        "title": "Custom Rules",
+        "hint": "Evaluated before built-in template rules (e.g. DOMAIN-SUFFIX,example.com,🚀 节点选择).",
+        "placeholder": "DOMAIN-SUFFIX,example.com,DIRECT",
+        "add": "Add Rule",
+        "empty": "No custom rules configured."
+      },
+      "gateway": {
+        "none": "No manageable router gateways found in this organization.",
+        "savePush": "Save & Push",
+        "savedNotice": "Desired config rev {rev} saved and pushed to gateway.",
+        "modeLabel": "Gateway Mode",
+        "mode": {
+          "off": "Off",
+          "routerMix": "Router Mix (Transparent)",
+          "proxy": "Local Mixed Proxy",
+          "tun": "Single TUN"
+        },
+        "lanFailPolicy": "Failure Policy",
+        "failPolicy": {
+          "availabilityFirst": "Availability First (Fail-Open LAN)",
+          "strictVpn": "Strict VPN (Fail-Closed)"
+        },
+        "ipv6Redir": "IPv6 Redirect",
+        "allowLanProxy": "Allow LAN Proxy",
+        "dnsPort": "DNS Port",
+        "entitlementAccount": "Entitlement Account",
+        "firewallBackend": "Firewall: {backend}",
+        "activePaths": "Active Data-Plane Paths",
+        "noActivePaths": "No active paths reported by this gateway yet.",
+        "probeResults": "Live Gateway Probe",
+        "noProbeYet": "Click Probe Latency to measure live paths from this router."
+      },
+      "state": {
+        "pending": "Pending",
+        "applied": "Applied",
+        "failed": "Failed"
+      },
+      "status": {
+        "healthy": "Healthy",
+        "degraded": "Degraded",
+        "failed": "Failed"
+      },
+      "path": {
+        "viaEntry": "via {entry}",
+        "direct": "Direct"
+      },
+      "activePath": {
+        "title": "Active Data-Plane Path",
+        "configuredChains": "Configured Multi-Hop Chains"
+      },
+      "admin": {
+        "nodesTitle": "Node Roles & Multi-Protocol Ingress",
+        "nodesSub": "Assign Exit / Entry / Both roles, region tags, public hosts, and multi-protocol listeners.",
+        "noNodes": "No permanent overlay nodes available in this organization.",
+        "role": "VPN Role",
+        "regionCode": "Region Code",
+        "regionLabel": "Region Display Label",
+        "publicHost": "Public Host / IP",
+        "flowPort": "MHVF Flow Port",
+        "trafficMultiplier": "Traffic Multiplier",
+        "protocols": "Ingress Protocols"
+      },
+      "quota": {
+        "unlimitedAdmin": "Unlimited Speed · Unlimited Traffic (Admin)",
+        "unlimited": "Unlimited Speed · Unlimited Traffic",
+        "unlimitedShort": "Unlimited",
+        "usedOf": "Used {used} / {quota}",
+        "usedUnlimited": "Used {used} (Unlimited)",
+        "speedLimit": "Speed {mbps} Mbps",
+        "speedUnlimited": "Unlimited Speed",
+        "devicesOf": "Devices {active}/{limit}",
+        "devicesActive": "Devices {active}",
+        "resetDay": "Resets day {day}",
+        "expires": "Expires {date}",
+        "suspended": "Suspended",
+        "exceeded": "Quota Exceeded"
+      },
+      "role": {
+        "none": "None",
+        "exit": "Exit",
+        "entry": "Entry",
+        "both": "Entry + Exit"
+      },
+      "transit": {
+        "createTitle": "New Transit Path Policy",
+        "editTitle": "Edit Transit Path Policy",
+        "subtitle": "Control automatic path selection, define ordered multi-hop primary/backup chains, or force direct-only paths.",
+        "saveBtn": "Save Policy",
+        "targetExit": "Target Exit Scope",
+        "targetUser": "Target Account Scope",
+        "mode": "Transit Mode",
+        "pinnedEntries": "Pinned Entry Priority",
+        "legacyPinnedHint": "Optional single-hop candidate priority (legacy)",
+        "protocolOrder": "Protocol Priority",
+        "forbidDirectUdp": "Forbid Direct UDP to Exit",
+        "entryOrderHint": "Priority order:",
+        "listTitle": "Configured Transit Policies",
+        "empty": "No custom transit policies — using smart automatic selection.",
+        "anyExit": "All Exits (Default)",
+        "allUsers": "All Accounts (Default)",
+        "noDirectUdpChip": "No Direct UDP",
+        "chainsTitle": "Primary & Backup Multi-Hop Chains",
+        "chainsHint": "Define ordered 1–4 hop chains (excluding Exit) per client region. Tried strictly in priority order (#1 Primary → #2 Backup).",
+        "addChain": "Add Chain",
+        "chainsEmpty": "No explicit multi-hop chains configured. Add a primary/backup chain or leave empty for automatic selection.",
+        "chainsDisabledDirect": "Multi-hop transit chains are disabled in Direct Only mode.",
+        "primaryBadge": "#{index} Primary",
+        "backupBadge": "#{index} Backup",
+        "defaultChainName": "Chain #{index}",
+        "chainName": "Chain Name",
+        "chainNamePlaceholder": "e.g. Guangzhou PO0 Dedicated",
+        "clientRegions": "Client Regions",
+        "clientRegionsPlaceholder": "ALL (leave empty for all regions)",
+        "allRegions": "ALL",
+        "hopsLabel": "Ordered Hops ({count}/{max})",
+        "addHopPlaceholder": "Add hop #{index} (Entry / Both)…",
+        "maxHopsReached": "Maximum 4 hops reached",
+        "noAvailableHops": "No more eligible Entry/Both nodes available",
+        "exitSuffix": "Exit",
+        "exitAnyShort": "Exit (Any)",
+        "moveUp": "Move chain up",
+        "moveDown": "Move chain down",
+        "removeChain": "Remove chain",
+        "fallbackToAuto": "Allow automatic fallback when all chains fail",
+        "fallbackOffHint": "Strict fail-closed (default): when all configured chains fail or are unauthorized, traffic is blocked instead of falling back to automatic or direct paths.",
+        "fallbackOnHint": "Automatic fallback enabled: if every configured chain fails, the client may fall back to other authorized paths.",
+        "fallbackIdleHint": "Applies when explicit multi-hop chains are configured (defaults to off when chains are added).",
+        "strictFailClosedChip": "Strict Fail-Closed",
+        "autoFallbackChip": "Auto Fallback",
+        "validation": {
+          "emptyHops": "Chain #{index} ({name}) must have at least 1 intermediate hop.",
+          "tooManyHops": "Chain #{index} ({name}) exceeds the 4-hop maximum.",
+          "duplicateHop": "Chain #{index} ({name}) contains duplicate hop nodes.",
+          "exitAsHop": "Chain #{index} ({name}) cannot select the Target Exit as an intermediate hop."
+        },
+        "modes": {
+          "auto": "Auto",
+          "pin_chain": "Pin Chain",
+          "direct_only": "Direct Only"
+        }
+      },
+      "grants": {
+        "title": "Dual-Dimension Account Grants",
+        "subtitle": "Control which Exit nodes, Entry transit nodes, and direct-exit permissions each account receives. Saving rotates credential revision and revokes removed paths immediately.",
+        "empty": "No organization members found.",
+        "adminAllAccess": "All Devices & Nodes",
+        "adminNote": "Organization administrators automatically receive full access to all Exit nodes, Entry nodes, and direct egress.",
+        "allowedExits": "Allowed Exits",
+        "allowedEntries": "Allowed Entries",
+        "allowDirect": "Allow Direct",
+        "saveRevoke": "Save & Enforce",
+        "resetTraffic": "Reset Traffic",
+        "speedLimitMbps": "Speed Limit (Mbps)",
+        "trafficQuotaGb": "Monthly Quota (GB)",
+        "resetDay": "Reset Day (1–28)",
+        "deviceLimit": "Device Limit",
+        "maxFlows": "Max Flows",
+        "expiresAt": "Expires On",
+        "suspended": "Suspend VPN Access"
+      }
+    },
     "lang": {
       "label": "Language"
     },
@@ -1890,6 +2137,75 @@
       "copyDnsFor": "Copy MagicDNS name for {name}",
       "noDnsDomain": "Tenant has no MagicDNS domain configured — bare overlay label",
       "noMatch": "No devices match \"{q}\".",
+      "noMatchOwner": "No devices belong to this account.",
+      "noMatchFilters": "No devices match the active filters.",
+      "ownerFilter": {
+        "label": "Account",
+        "all": "All accounts",
+        "aria": "Filter by account"
+      },
+      "filters": {
+        "more": "Filters",
+        "moreCount": "Filters ({n})",
+        "reset": "Reset",
+        "quickAria": "Quick device filters",
+        "sectionCommon": "General",
+        "sectionAdmin": "Fleet & Admin",
+        "all": "All",
+        "online": "Online",
+        "stale": "Stale",
+        "offline": "Offline",
+        "unhealthy": "Stale / Offline",
+        "owned": "Owned",
+        "invited": "Invited",
+        "ephemeral": "Ephemeral",
+        "outdated": "Outdated",
+        "current": "Up to date",
+        "vpn": "VPN",
+        "vpnExit": "VPN Exit",
+        "vpnEntry": "VPN Entry",
+        "vpnAny": "Any VPN",
+        "gpu": "GPU",
+        "gpuServer": "GPU Server",
+        "relay": "Relay",
+        "overlay": "Has Overlay",
+        "noOverlay": "No Overlay",
+        "presenceLabel": "Presence",
+        "accessLabel": "Access",
+        "osLabel": "Operating System",
+        "tagLabel": "Tags",
+        "tagPlaceholder": "Select or type tags",
+        "scopeLabel": "Scope",
+        "scopeAll": "All Accounts",
+        "scopeTenant": "Current Organization",
+        "roleLabel": "Node Role",
+        "versionStateLabel": "Version Health",
+        "countryLabel": "Region / Country",
+        "zoneLabel": "Network Zone",
+        "any": "All"
+      },
+      "batch": {
+        "selected": "{n} selected",
+        "updateSelected": "Update Selected",
+        "editTags": "Edit Tags",
+        "revokeInvites": "Revoke Selected Invites",
+        "clear": "Clear selection",
+        "updateDone": "Triggered update on {ok} of {total} online agents.",
+        "updateNoneOnline": "No selected agents are currently online.",
+        "tagsTitle": "Batch Edit Tags ({n} devices)",
+        "tagsAddLabel": "Add tags",
+        "tagsAddHint": "Press Enter to add tags to every selected device",
+        "tagsRemoveLabel": "Remove tags",
+        "tagsRemoveHint": "Select tags to remove from selected devices",
+        "tagsApply": "Apply Tags",
+        "tagsDone": "Updated tags on {ok} devices.",
+        "tagsPartial": "Updated tags on {ok} devices ({failed} failed).",
+        "revokeTitle": "Revoke Selected Invites",
+        "revokeConfirm": "Revoke active invitations for {n} invited devices? They will immediately lose access to this organization.",
+        "revokeConfirmBtn": "Revoke Invites",
+        "revokeDone": "Revoked {n} active device invitations.",
+        "revokeNoneFound": "No active invitations found for the selected devices."
+      },
       "noneYet": "No devices enrolled yet.",
       "noneHint": "Use \"Enroll\" for a one-line installer per platform — the machine appears here as soon as it enrolls.",
       "walkThrough": "Walk me through it",
@@ -1928,6 +2244,7 @@
       "col": {
         "actions": "Actions",
         "name": "Name",
+        "owner": "Account",
         "kind": "Kind",
         "status": "Status",
         "location": "Public IP & Location",

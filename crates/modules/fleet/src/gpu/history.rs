@@ -15,7 +15,7 @@ pub const COLL_1M: &str = "stats_gpu";
 pub const COLL_1H: &str = "stats_gpu_1h";
 pub const COLL_1D: &str = "stats_gpu_1d";
 
-pub const TTL_1M_SECS: u64 = 7 * 24 * 60 * 60;
+pub const TTL_1M_SECS: u64 = 3 * 24 * 60 * 60;
 pub const TTL_1H_SECS: u64 = 90 * 24 * 60 * 60;
 pub const TTL_1D_SECS: u64 = 730 * 24 * 60 * 60;
 

@@ -114,3 +114,13 @@ agents/*/gen/schemas/linux-schema.json
 # were sitting in the same position when this rule landed. The pattern is the
 # guard, not anyone's diligence.
 HANDOVER-*.md
+
+# Mobile generated native libraries & build artifacts
+mobile/android/app/src/main/jniLibs/
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/local.properties
+mobile/ios/Frameworks/
+mobile/ios/MeshHarbor.xcodeproj/
+mobile/ios/DerivedData/

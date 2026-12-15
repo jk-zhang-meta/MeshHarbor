@@ -16,15 +16,18 @@
 //! perform. A tenant with no network simply lists devices with no overlay
 //! columns.
 
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use bson::oid::ObjectId;
+use bson::{doc, oid::ObjectId};
+use meshharbor_db::models::{Tenant, User};
 use meshharbor_remote_control::models::{
-    Agent, AgentStatus, InviteWindow, NodeRef, OsKind, TunnelClient,
+    Agent, AgentStatus, DeviceListFacets, FacetBucket, InviteWindow, NetworkZone, NodeRef, OsKind,
+    OverlayNode, TunnelClient, VpnNodeRole,
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +41,7 @@ use meshharbor_mod_fleet::agent::{AgentPresence, agent_presence_batch, derive_ag
 /// which hands every value to serde as a string, and `flatten` forces the
 /// fields behind it through `deserialize_any`, where `u64` then rejects
 /// `"1"`. The postmortem lives on `agent_exec.rs`'s `AuditQuery`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DeviceListQuery {
     #[serde(default = "default_page")]
     pub page: u64,
@@ -56,6 +59,55 @@ pub struct DeviceListQuery {
     pub dir: Option<String>,
     /// Restrict to `agent` | `tunnel_client`.
     pub kind: Option<String>,
+    /// Optional owner account filter (ObjectId hex).
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
+    /// `"all"` | `"tenant"`. Platform admins default to `"all"` across all
+    /// active (non-deleted, non-archived) tenants unless `"tenant"` is
+    /// requested. Non-admins are ALWAYS strictly scoped to `tenant_id`.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// `online` | `stale` | `offline` | `unhealthy` (`stale` or `offline`).
+    #[serde(default)]
+    pub presence: Option<String>,
+    /// `owned` | `invited` | `ephemeral`.
+    #[serde(default)]
+    pub access: Option<String>,
+    /// `linux` | `windows` | `macos` | `android` | `ios` (case-insensitive).
+    #[serde(default)]
+    pub os: Option<String>,
+    /// `vpn_exit` | `vpn_entry` | `vpn` | `relay` | `gpu` | `overlay` | `no_overlay`.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// `outdated` | `current` (semver comparison against server `CARGO_PKG_VERSION`).
+    #[serde(default)]
+    pub version_state: Option<String>,
+    /// Exact or prefix match on device version (optional leading `v` ignored).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Case-insensitive ISO-2 country code (e.g. `CN`, `HK`, `JP`, `US`).
+    #[serde(default)]
+    pub country: Option<String>,
+    /// `effective_zone_id` match (case-insensitive).
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// Case-insensitive tag match (comma-separated multi-tag AND match).
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+/// Distinct owner account entry for the Web UI Account Filter dropdown,
+/// computed pre-pagination so the filter retains all visible accounts.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DeviceOwnerFacet {
+    pub user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    pub count: u64,
 }
 
 fn default_page() -> u64 {
@@ -71,7 +123,16 @@ pub struct DeviceRow {
     /// `agent` | `tunnel_client`.
     pub kind: &'static str,
     pub id: String,
+    pub tenant_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_name: Option<String>,
     pub owner_user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_sync: Option<meshharbor_mod_fleet::name_sync::NameSyncView>,
@@ -149,10 +210,17 @@ pub struct DeviceRow {
     pub effective_zone_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone_source: Option<meshharbor_remote_control::models::ZoneSource>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_route_vpn: bool,
+    /// Smart Mesh VPN role (`"entry"` | `"exit"` | `"both"`), omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_role: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_relay: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpu_server: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_outdated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_inventory: Option<meshharbor_remote_control::gpu::GpuInventory>,
 }
@@ -169,6 +237,118 @@ pub struct DeviceRow {
 /// fleet` graph edge, which left every `remote` profile with a devices page
 /// whose listing 404'd; a view over two modules, one of them optional, is
 /// exactly what the host is for.
+/// Resolve whether `GET /api/tenant/{tid}/device` should aggregate across all
+/// active (non-deleted, non-archived) tenants.
+///
+/// Platform admins default to cross-account (`None` or `Some("all")`) unless
+/// they explicitly request `scope=tenant`. Non-platform-admins NEVER receive
+/// cross-tenant devices, even if they request `scope=all`.
+pub(crate) fn resolve_device_list_scope(
+    is_platform_admin: bool,
+    scope: Option<&str>,
+) -> Result<bool, ApiError> {
+    match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("all") => Ok(is_platform_admin),
+        Some("tenant") => Ok(false),
+        Some(other) => Err(ApiError::BadRequest(format!("Unknown scope: {other}"))),
+    }
+}
+
+/// Compute distinct pre-pagination owner facets for the Account Filter.
+/// Sorted with `current_user_id` first, then by device count descending, then
+/// display label / user_id ascending for deterministic tiebreaking.
+pub(crate) fn compute_owner_facets(
+    rows: &[DeviceRow],
+    current_user_id: &str,
+) -> Vec<DeviceOwnerFacet> {
+    let mut by_owner: HashMap<&str, DeviceOwnerFacet> = HashMap::new();
+    for row in rows {
+        if row.owner_user_id.is_empty() {
+            continue;
+        }
+        let entry = by_owner
+            .entry(row.owner_user_id.as_str())
+            .or_insert_with(|| DeviceOwnerFacet {
+                user_id: row.owner_user_id.clone(),
+                email: row.owner_email.clone(),
+                display_name: row.owner_display_name.clone(),
+                username: row.owner_username.clone(),
+                count: 0,
+            });
+        entry.count += 1;
+        if entry.email.is_none() {
+            entry.email = row.owner_email.clone();
+        }
+        if entry.display_name.is_none() {
+            entry.display_name = row.owner_display_name.clone();
+        }
+        if entry.username.is_none() {
+            entry.username = row.owner_username.clone();
+        }
+    }
+    let mut facets: Vec<DeviceOwnerFacet> = by_owner.into_values().collect();
+    facets.sort_by(|a, b| {
+        let a_self = a.user_id == current_user_id;
+        let b_self = b.user_id == current_user_id;
+        b_self
+            .cmp(&a_self)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| {
+                let a_label = a
+                    .display_name
+                    .as_deref()
+                    .or(a.email.as_deref())
+                    .or(a.username.as_deref())
+                    .unwrap_or(a.user_id.as_str())
+                    .to_lowercase();
+                let b_label = b
+                    .display_name
+                    .as_deref()
+                    .or(b.email.as_deref())
+                    .or(b.username.as_deref())
+                    .unwrap_or(b.user_id.as_str())
+                    .to_lowercase();
+                a_label.cmp(&b_label)
+            })
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+    facets
+}
+
+/// Filter assembled device rows by `owner_user_id` before pagination.
+pub(crate) fn filter_rows_by_owner(
+    mut rows: Vec<DeviceRow>,
+    owner_user_id: Option<&str>,
+) -> Vec<DeviceRow> {
+    if let Some(owner) = owner_user_id {
+        rows.retain(|r| r.owner_user_id == owner);
+    }
+    rows
+}
+
+fn enrich_row_metadata(
+    row: &mut DeviceRow,
+    tenants_by_id: &HashMap<ObjectId, Tenant>,
+    users_by_id: &HashMap<ObjectId, User>,
+    tenant_oid: ObjectId,
+    owner_oid: ObjectId,
+) {
+    if let Some(tenant) = tenants_by_id.get(&tenant_oid) {
+        row.tenant_name = Some(tenant.name.clone());
+    }
+    if let Some(user) = users_by_id.get(&owner_oid) {
+        if !user.email.trim().is_empty() {
+            row.owner_email = Some(user.email.clone());
+        }
+        if !user.display_name.trim().is_empty() {
+            row.owner_display_name = Some(user.display_name.clone());
+        }
+        if !user.username.trim().is_empty() {
+            row.owner_username = Some(user.username.clone());
+        }
+    }
+}
+
 pub async fn list_devices(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -177,9 +357,8 @@ pub async fn list_devices(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     let Some(fleet) = state.modules.fleet.as_ref() else {
         return Err(ApiError::ServiceUnavailable(
             "the fleet module is not mounted on this server".to_string(),
@@ -188,31 +367,135 @@ pub async fn list_devices(
 
     let query = parse_query(&params)?;
     let kind_filter = query.kind.clone();
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let cross_tenant = resolve_device_list_scope(is_padmin, params.scope.as_deref())?;
+    let owner_filter: Option<String> = params
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            ObjectId::parse_str(raw)
+                .map(|oid| oid.to_hex())
+                .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))
+        })
+        .transpose()?;
 
     // ── Fetch + join ────────────────────────────────────────────
-    // Fleet's agents always; the network module's tunnel clients and overlay
-    // nodes only when it is mounted — absent, the listing is exactly what a
-    // tenant with no overlay network sees (no client rows, no overlay
-    // columns), which every consumer already handles.
-    let agents = if kind_filter.as_deref() == Some("tunnel_client") {
-        Vec::new()
-    } else {
-        fleet.agents.list_all_active_for_tenant(tid).await?
-    };
+    let mut tenants_by_id: HashMap<ObjectId, Tenant> = HashMap::new();
+    let mut zones_by_tenant: HashMap<ObjectId, Vec<NetworkZone>> = HashMap::new();
+    let mut dns_domain_by_tenant: HashMap<ObjectId, String> = HashMap::new();
 
-    #[cfg(feature = "network")]
-    let (clients, nodes, dns_domain, zones) = match state.modules.network.as_ref() {
-        Some(network) => {
-            let clients = if kind_filter.as_deref() == Some("agent") {
-                Vec::new()
-            } else {
-                network
-                    .tunnel_clients
-                    .list_all_active_for_tenant(tid)
+    let (agents, clients, nodes, mut invites): (
+        Vec<Agent>,
+        Vec<TunnelClient>,
+        Vec<OverlayNode>,
+        HashMap<ObjectId, InviteWindow>,
+    ) = if cross_tenant {
+        let active_tenants = state
+            .tenants
+            .base
+            .find_many(doc! { "deleted_at": null, "is_archived": { "$ne": true } }, None)
+            .await?;
+        for t in active_tenants {
+            if let Some(id) = t.id {
+                if let Some(domain) = t.settings.magic_dns_domain.clone() {
+                    dns_domain_by_tenant.insert(id, domain);
+                }
+                tenants_by_id.insert(id, t);
+            }
+        }
+        let active_tids: Vec<ObjectId> = tenants_by_id.keys().copied().collect();
+
+        let agents: Vec<Agent> = if kind_filter.as_deref() == Some("tunnel_client") {
+            Vec::new()
+        } else {
+            fleet
+                .agents
+                .list_all_active()
+                .await?
+                .into_iter()
+                .filter(|a| tenants_by_id.contains_key(&a.tenant_id))
+                .collect()
+        };
+
+        let overlay_nets = if active_tids.is_empty() {
+            Vec::new()
+        } else {
+            meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db)
+                .base
+                .find_many(doc! { "tenant_id": { "$in": &active_tids } }, None)
+                .await?
+        };
+        let mut net_id_by_tenant: HashMap<ObjectId, ObjectId> = HashMap::new();
+        for net in overlay_nets {
+            if let Some(nid) = net.id {
+                net_id_by_tenant.insert(net.tenant_id, nid);
+            }
+            zones_by_tenant.insert(net.tenant_id, net.zones);
+        }
+
+        #[cfg(feature = "network")]
+        let (clients, nodes) = match state.modules.network.as_ref() {
+            Some(network) if !active_tids.is_empty() => {
+                let clients = if kind_filter.as_deref() == Some("agent") {
+                    Vec::new()
+                } else {
+                    network
+                        .tunnel_clients
+                        .base
+                        .find_many(
+                            doc! { "tenant_id": { "$in": &active_tids }, "deleted_at": null },
+                            None,
+                        )
+                        .await?
+                };
+                let nodes: Vec<OverlayNode> = network
+                    .overlay_nodes
+                    .base
+                    .find_many(
+                        doc! { "tenant_id": { "$in": &active_tids }, "deleted_at": null },
+                        Some(doc! { "created_at": 1 }),
+                    )
                     .await?
-            };
-            let (nodes, dns_domain, zones) =
-                match network.overlay_networks.find_for_tenant(tid).await? {
+                    .into_iter()
+                    .filter(|n| net_id_by_tenant.get(&n.tenant_id) == Some(&n.network_id))
+                    .collect();
+                (clients, nodes)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        #[cfg(not(feature = "network"))]
+        let (clients, nodes): (Vec<TunnelClient>, Vec<OverlayNode>) = (Vec::new(), Vec::new());
+
+        let invites = invite_windows_batch(fleet, &active_tids).await;
+        (agents, clients, nodes, invites)
+    } else {
+        if let Ok(tenant) = state.tenants.base.find_by_id(tid).await {
+            if let Some(domain) = tenant.settings.magic_dns_domain.clone() {
+                dns_domain_by_tenant.insert(tid, domain);
+            }
+            tenants_by_id.insert(tid, tenant);
+        }
+
+        let agents = if kind_filter.as_deref() == Some("tunnel_client") {
+            Vec::new()
+        } else {
+            fleet.agents.list_all_active_for_tenant(tid).await?
+        };
+
+        #[cfg(feature = "network")]
+        let (clients, nodes, zones) = match state.modules.network.as_ref() {
+            Some(network) => {
+                let clients = if kind_filter.as_deref() == Some("agent") {
+                    Vec::new()
+                } else {
+                    network
+                        .tunnel_clients
+                        .list_all_active_for_tenant(tid)
+                        .await?
+                };
+                let (nodes, zones) = match network.overlay_networks.find_for_tenant(tid).await? {
                     Some(net) => {
                         let nodes = match net.id {
                             Some(nid) => {
@@ -223,46 +506,61 @@ pub async fn list_devices(
                             }
                             None => Vec::new(),
                         };
-                        let domain = state
-                            .tenants
-                            .base
-                            .find_by_id(tid)
-                            .await
-                            .ok()
-                            .and_then(|t| t.settings.magic_dns_domain);
-                        (nodes, domain, net.zones)
+                        (nodes, net.zones)
                     }
-                    None => (Vec::new(), None, Vec::new()),
+                    None => (Vec::new(), Vec::new()),
                 };
-            (clients, nodes, dns_domain, zones)
-        }
-        None => {
+                (clients, nodes, zones)
+            }
+            None => {
+                let zones =
+                    meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db)
+                        .find_for_tenant(tid)
+                        .await?
+                        .map(|n| n.zones)
+                        .unwrap_or_default();
+                (Vec::new(), Vec::new(), zones)
+            }
+        };
+        #[cfg(not(feature = "network"))]
+        let (clients, nodes, zones): (Vec<TunnelClient>, Vec<OverlayNode>, Vec<NetworkZone>) = {
             let zones =
                 meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db)
                     .find_for_tenant(tid)
                     .await?
                     .map(|n| n.zones)
                     .unwrap_or_default();
-            (Vec::new(), Vec::new(), None, zones)
-        }
+            (Vec::new(), Vec::new(), zones)
+        };
+        zones_by_tenant.insert(tid, zones);
+        let invites = invite_windows(fleet, tid).await;
+        (agents, clients, nodes, invites)
     };
-    #[cfg(not(feature = "network"))]
-    let (clients, nodes, dns_domain, zones): (
-        Vec<TunnelClient>,
-        Vec<meshharbor_remote_control::models::OverlayNode>,
-        Option<String>,
-        Vec<meshharbor_remote_control::models::NetworkZone>,
-    ) = {
-        let zones =
-            meshharbor_services::dao::overlay_network::OverlayNetworkDao::new(&state.core.db)
-                .find_for_tenant(tid)
-                .await?
-                .map(|n| n.zones)
-                .unwrap_or_default();
-        (Vec::new(), Vec::new(), None, zones)
+
+    // Batch-load owner user records once across all rows (zero N+1 queries).
+    let owner_ids: Vec<ObjectId> = agents
+        .iter()
+        .map(|a| a.owner_user_id)
+        .chain(clients.iter().map(|c| c.owner_user_id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let users_by_id: HashMap<ObjectId, User> = if owner_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .users
+            .base
+            .find_by_ids(&owner_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|u| u.id.map(|id| (id, u)))
+            .collect()
     };
-    let mut node_by_agent = std::collections::HashMap::new();
-    let mut node_by_client = std::collections::HashMap::new();
+
+    let mut node_by_agent = HashMap::new();
+    let mut node_by_client = HashMap::new();
     for n in &nodes {
         match &n.node_ref {
             NodeRef::Agent { agent_id } => {
@@ -275,37 +573,42 @@ pub async fn list_devices(
     }
 
     let fresh = agent_presence_batch(fleet, &agents).await;
-    let mut invites = invite_windows(fleet, tid).await;
 
     let mut rows: Vec<DeviceRow> = Vec::with_capacity(agents.len() + clients.len());
     for a in agents {
         let aid = a.id;
+        let row_tid = a.tenant_id;
+        let owner_oid = a.owner_user_id;
         let redis_fresh = aid.map(|i| fresh.contains(&i)).unwrap_or(false);
         let (presence, is_online) = derive_agent_presence(fleet, &a, redis_fresh);
         let node = aid.and_then(|i| node_by_agent.get(&i).copied());
-        let mut row = agent_row(
-            fleet,
-            &zones,
-            a,
-            presence,
-            is_online,
-            node,
-            dns_domain.as_deref(),
-        );
+        let zones = zones_by_tenant
+            .get(&row_tid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let dns_domain = dns_domain_by_tenant.get(&row_tid).map(String::as_str);
+        let mut row = agent_row(fleet, zones, a, presence, is_online, node, dns_domain);
         row.invite = aid.and_then(|i| invites.remove(&i));
+        enrich_row_metadata(&mut row, &tenants_by_id, &users_by_id, row_tid, owner_oid);
         rows.push(row);
     }
     for c in clients {
+        let row_tid = c.tenant_id;
+        let owner_oid = c.owner_user_id;
         let node = c.id.and_then(|i| node_by_client.get(&i).copied());
-        rows.push(client_row(
-            &state.core.geoip,
-            &zones,
-            c,
-            node,
-            dns_domain.as_deref(),
-        ));
+        let zones = zones_by_tenant
+            .get(&row_tid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let dns_domain = dns_domain_by_tenant.get(&row_tid).map(String::as_str);
+        let mut row = client_row(&state.core.geoip, zones, c, node, dns_domain);
+        enrich_row_metadata(&mut row, &tenants_by_id, &users_by_id, row_tid, owner_oid);
+        rows.push(row);
     }
 
+    let owners = compute_owner_facets(&rows, &auth.user_id.to_hex());
+    let rows = filter_rows_by_owner(rows, owner_filter.as_deref());
+    let facets = compute_device_facets(&rows);
     let page = apply_query(rows, &query);
 
     Ok(Json(serde_json::json!({
@@ -314,7 +617,22 @@ pub async fn list_devices(
         "page": page.page,
         "per_page": page.per_page,
         "total_pages": page.total_pages,
+        "owners": owners,
+        "facets": facets,
     })))
+}
+
+async fn invite_windows_batch(
+    fleet: &meshharbor_mod_fleet::FleetState,
+    tenant_ids: &[ObjectId],
+) -> HashMap<ObjectId, InviteWindow> {
+    match meshharbor_mod_fleet::device_invite::invite_windows_in_tenants(fleet, tenant_ids).await {
+        Ok(windows) => windows,
+        Err(e) => {
+            tracing::warn!(error = %e, "device list: cross-tenant invitation windows unavailable");
+            HashMap::new()
+        }
+    }
 }
 
 /// The tenant's invited devices → their access windows, for the "invited"
@@ -347,6 +665,38 @@ pub const SORT_KEYS: &[&str] = &[
     "created_at",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenceFilter {
+    Online,
+    Stale,
+    Offline,
+    Unhealthy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessFilter {
+    Owned,
+    Invited,
+    Ephemeral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleFilter {
+    VpnExit,
+    VpnEntry,
+    Vpn,
+    Relay,
+    Gpu,
+    Overlay,
+    NoOverlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionStateFilter {
+    Outdated,
+    Current,
+}
+
 /// A [`DeviceListQuery`] validated and normalised — the grid's contract,
 /// shared by the admin listing and the device's own listing
 /// (`routes/agent_self.rs`, FR-84 D5a) so the two cannot drift.
@@ -360,8 +710,233 @@ pub struct DeviceQuery {
     pub kind: Option<String>,
     /// The lowercased, trimmed search needle; `None` when absent or blank.
     pub needle: Option<String>,
+    pub presence: Option<PresenceFilter>,
+    pub access: Option<AccessFilter>,
+    pub os: Option<OsKind>,
+    pub role: Option<RoleFilter>,
+    pub version_state: Option<VersionStateFilter>,
+    pub version: Option<String>,
+    pub country: Option<String>,
+    pub zone: Option<String>,
+    pub tags: Vec<String>,
     pub page: u64,
     pub per_page: u64,
+}
+
+/// Parse a semver core `(major, minor, patch, is_prerelease)` safely without
+/// panicking on arbitrary strings (`"dev"`, `""`, etc.).
+fn parse_semver_core(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let no_build = trimmed.split('+').next()?.trim();
+    if no_build.is_empty() {
+        return None;
+    }
+    let (core, has_pre) = match no_build.split_once('-') {
+        Some((c, pre)) => (c, !pre.trim().is_empty()),
+        None => (no_build, false),
+    };
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    let patch: u64 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, has_pre))
+}
+
+/// Returns `true` when `device_version` is strictly older than `server_version`
+/// according to numeric semver ordering (e.g. `0.7.2` < `7.0.0`,
+/// `7.0.0-rc.1` < `7.0.0`). Unparseable version strings safely return `false`.
+pub fn is_version_outdated(device_version: &str, server_version: &str) -> bool {
+    let (Some(dev), Some(cur)) = (
+        parse_semver_core(device_version),
+        parse_semver_core(server_version),
+    ) else {
+        return false;
+    };
+    let core_ord = (dev.0, dev.1, dev.2).cmp(&(cur.0, cur.1, cur.2));
+    match core_ord {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => dev.3 && !cur.3,
+    }
+}
+
+fn vpn_role_str(role: Option<VpnNodeRole>) -> Option<String> {
+    match role {
+        Some(VpnNodeRole::Entry) => Some("entry".to_string()),
+        Some(VpnNodeRole::Exit) => Some("exit".to_string()),
+        Some(VpnNodeRole::Both) => Some("both".to_string()),
+        Some(VpnNodeRole::None) | None => None,
+    }
+}
+
+fn os_wire(os: OsKind) -> &'static str {
+    match os {
+        OsKind::Linux => "linux",
+        OsKind::Macos => "macos",
+        OsKind::Windows => "windows",
+        OsKind::Android => "android",
+        OsKind::Ios => "ios",
+    }
+}
+
+fn sort_buckets(mut buckets: Vec<FacetBucket>) -> Vec<FacetBucket> {
+    buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+    buckets
+}
+
+/// Compute pre-pagination facet counts across all visible rows in scope.
+pub fn compute_device_facets(rows: &[DeviceRow]) -> DeviceListFacets {
+    let mut facets = DeviceListFacets {
+        total: rows.len() as u64,
+        ..Default::default()
+    };
+    let mut os_map: HashMap<&'static str, u64> = HashMap::new();
+    let mut country_map: HashMap<String, (Option<String>, u64)> = HashMap::new();
+    let mut zone_map: HashMap<String, (Option<String>, u64)> = HashMap::new();
+    let mut tag_map: HashMap<String, (String, u64)> = HashMap::new();
+
+    for r in rows {
+        match r.presence {
+            AgentPresence::Online => facets.online += 1,
+            AgentPresence::Stale => facets.stale += 1,
+            AgentPresence::Offline => facets.offline += 1,
+        }
+        if r.invite.is_some() {
+            facets.invited += 1;
+        }
+        if r.ephemeral {
+            facets.ephemeral += 1;
+        }
+        if r.invite.is_none() && !r.ephemeral {
+            facets.owned += 1;
+        }
+        if let Some(role) = r.vpn_role.as_deref() {
+            facets.vpn_nodes += 1;
+            if matches!(role, "exit" | "both") {
+                facets.vpn_exits += 1;
+            }
+            if matches!(role, "entry" | "both") {
+                facets.vpn_entries += 1;
+            }
+        }
+        if r.is_relay {
+            facets.relay_nodes += 1;
+        }
+        if r.gpu_server {
+            facets.gpu_servers += 1;
+        }
+        if r.is_outdated {
+            facets.outdated += 1;
+        }
+        if r.overlay_ip.is_some() {
+            facets.with_overlay += 1;
+        } else {
+            facets.without_overlay += 1;
+        }
+
+        *os_map.entry(os_wire(r.os)).or_insert(0) += 1;
+
+        if let Some(cc) = r
+            .country_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let key = cc.to_ascii_uppercase();
+            let entry = country_map
+                .entry(key)
+                .or_insert_with(|| (r.country.clone(), 0));
+            entry.1 += 1;
+            if entry.0.is_none() {
+                entry.0 = r.country.clone();
+            }
+        }
+
+        if let Some(zid) = r
+            .effective_zone_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let entry = zone_map
+                .entry(zid.to_string())
+                .or_insert_with(|| (r.effective_zone_name.clone(), 0));
+            entry.1 += 1;
+            if entry.0.is_none() {
+                entry.0 = r.effective_zone_name.clone();
+            }
+        }
+
+        let mut seen_tags: HashSet<String> = HashSet::new();
+        for raw_tag in &r.tags {
+            let trimmed = raw_tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            if seen_tags.insert(lower.clone()) {
+                let entry = tag_map
+                    .entry(lower)
+                    .or_insert_with(|| (trimmed.to_string(), 0));
+                entry.1 += 1;
+            }
+        }
+    }
+
+    facets.os_counts = sort_buckets(
+        os_map
+            .into_iter()
+            .map(|(value, count)| FacetBucket {
+                value: value.to_string(),
+                label: None,
+                count,
+            })
+            .collect(),
+    );
+    facets.country_counts = sort_buckets(
+        country_map
+            .into_iter()
+            .map(|(value, (label, count))| FacetBucket {
+                value,
+                label,
+                count,
+            })
+            .collect(),
+    );
+    facets.zone_counts = sort_buckets(
+        zone_map
+            .into_iter()
+            .map(|(value, (label, count))| FacetBucket {
+                value,
+                label,
+                count,
+            })
+            .collect(),
+    );
+    facets.tag_counts = sort_buckets(
+        tag_map
+            .into_iter()
+            .map(|(_, (display, count))| FacetBucket {
+                value: display,
+                label: None,
+                count,
+            })
+            .collect(),
+    );
+    facets
 }
 
 /// One page of rows plus the envelope every device listing serialises.
@@ -374,8 +949,8 @@ pub struct Page<T> {
     pub total_pages: u64,
 }
 
-/// Validate the query parameters. Unknown `sort` / `dir` / `kind` values are
-/// a 400; `page` and `per_page` are clamped.
+/// Validate the query parameters. Unknown `sort` / `dir` / `kind` / filter
+/// values are a 400; `page` and `per_page` are clamped.
 pub fn parse_query(params: &DeviceListQuery) -> Result<DeviceQuery, ApiError> {
     // FR-11: NO sort param = the compound default — online first, then
     // name (the sidebar's exact order). An explicit `sort=name` stays a
@@ -393,13 +968,124 @@ pub fn parse_query(params: &DeviceListQuery) -> Result<DeviceQuery, ApiError> {
             return Err(ApiError::BadRequest(format!("Unknown dir: {other}")));
         }
     };
-    let kind = match params.kind.as_deref() {
+    let kind = match params.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(k @ ("agent" | "tunnel_client")) => Some(k.to_string()),
         Some(other) => {
             return Err(ApiError::BadRequest(format!("Unknown kind: {other}")));
         }
     };
+    let presence = match params
+        .presence
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "online" => Some(PresenceFilter::Online),
+            "stale" => Some(PresenceFilter::Stale),
+            "offline" => Some(PresenceFilter::Offline),
+            "unhealthy" => Some(PresenceFilter::Unhealthy),
+            _ => return Err(ApiError::BadRequest(format!("Unknown presence: {raw}"))),
+        },
+    };
+    let access = match params
+        .access
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "owned" => Some(AccessFilter::Owned),
+            "invited" => Some(AccessFilter::Invited),
+            "ephemeral" => Some(AccessFilter::Ephemeral),
+            _ => return Err(ApiError::BadRequest(format!("Unknown access: {raw}"))),
+        },
+    };
+    let os = match params
+        .os
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "linux" => Some(OsKind::Linux),
+            "windows" => Some(OsKind::Windows),
+            "macos" => Some(OsKind::Macos),
+            "android" => Some(OsKind::Android),
+            "ios" => Some(OsKind::Ios),
+            _ => return Err(ApiError::BadRequest(format!("Unknown os: {raw}"))),
+        },
+    };
+    let role = match params
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "vpn_exit" => Some(RoleFilter::VpnExit),
+            "vpn_entry" => Some(RoleFilter::VpnEntry),
+            "vpn" => Some(RoleFilter::Vpn),
+            "relay" => Some(RoleFilter::Relay),
+            "gpu" => Some(RoleFilter::Gpu),
+            "overlay" => Some(RoleFilter::Overlay),
+            "no_overlay" => Some(RoleFilter::NoOverlay),
+            _ => return Err(ApiError::BadRequest(format!("Unknown role: {raw}"))),
+        },
+    };
+    let version_state = match params
+        .version_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "outdated" => Some(VersionStateFilter::Outdated),
+            "current" => Some(VersionStateFilter::Current),
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "Unknown version_state: {raw}"
+                )));
+            }
+        },
+    };
+    let version = params
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower.strip_prefix('v').unwrap_or(&lower).to_string()
+        })
+        .filter(|s| !s.is_empty());
+    let country = params
+        .country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+    let zone = params
+        .zone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+    let tags: Vec<String> = params
+        .tag
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
     Ok(DeviceQuery {
         sort: params.sort.clone(),
         desc,
@@ -410,9 +1096,121 @@ pub fn parse_query(params: &DeviceListQuery) -> Result<DeviceQuery, ApiError> {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase),
+        presence,
+        access,
+        os,
+        role,
+        version_state,
+        version,
+        country,
+        zone,
+        tags,
         page: params.page.max(1),
-        per_page: params.per_page.clamp(1, MAX_PER_PAGE),
+        per_page: if params.per_page == 0 {
+            default_per_page()
+        } else {
+            params.per_page.clamp(1, MAX_PER_PAGE)
+        },
     })
+}
+
+fn row_matches_filters(r: &DeviceRow, query: &DeviceQuery) -> bool {
+    if let Some(kind) = &query.kind
+        && r.kind != kind
+    {
+        return false;
+    }
+    if let Some(presence) = query.presence {
+        let ok = match presence {
+            PresenceFilter::Online => matches!(r.presence, AgentPresence::Online),
+            PresenceFilter::Stale => matches!(r.presence, AgentPresence::Stale),
+            PresenceFilter::Offline => matches!(r.presence, AgentPresence::Offline),
+            PresenceFilter::Unhealthy => {
+                matches!(r.presence, AgentPresence::Stale | AgentPresence::Offline)
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(access) = query.access {
+        let ok = match access {
+            AccessFilter::Owned => r.invite.is_none() && !r.ephemeral,
+            AccessFilter::Invited => r.invite.is_some(),
+            AccessFilter::Ephemeral => r.ephemeral,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(os) = query.os
+        && r.os != os
+    {
+        return false;
+    }
+    if let Some(role) = query.role {
+        let ok = match role {
+            RoleFilter::VpnExit => matches!(r.vpn_role.as_deref(), Some("exit" | "both")),
+            RoleFilter::VpnEntry => matches!(r.vpn_role.as_deref(), Some("entry" | "both")),
+            RoleFilter::Vpn => r.vpn_role.is_some(),
+            RoleFilter::Relay => r.is_relay,
+            RoleFilter::Gpu => r.gpu_server,
+            RoleFilter::Overlay => r.overlay_ip.is_some(),
+            RoleFilter::NoOverlay => r.overlay_ip.is_none(),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(vs) = query.version_state {
+        let ok = match vs {
+            VersionStateFilter::Outdated => r.is_outdated,
+            VersionStateFilter::Current => !r.is_outdated,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(ver) = &query.version {
+        let row_ver = r.version.trim().to_ascii_lowercase();
+        let row_ver = row_ver.strip_prefix('v').unwrap_or(&row_ver);
+        if !row_ver.starts_with(ver.as_str()) {
+            return false;
+        }
+    }
+    if let Some(country) = &query.country
+        && !r
+            .country_code
+            .as_deref()
+            .is_some_and(|cc| cc.trim().eq_ignore_ascii_case(country))
+    {
+        return false;
+    }
+    if let Some(zone) = &query.zone
+        && !r
+            .effective_zone_id
+            .as_deref()
+            .is_some_and(|zid| zid.trim().to_lowercase() == *zone)
+    {
+        return false;
+    }
+    if !query.tags.is_empty() {
+        for wanted in &query.tags {
+            if !r
+                .tags
+                .iter()
+                .any(|t| t.trim().to_lowercase() == *wanted)
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(needle) = &query.needle
+        && !row_matches(r, needle)
+    {
+        return false;
+    }
+    true
 }
 
 /// Filter, sort and page the rows — in memory, deliberately (see the module
@@ -420,12 +1218,7 @@ pub fn parse_query(params: &DeviceListQuery) -> Result<DeviceQuery, ApiError> {
 /// a field blanks it before calling this, so the needle cannot probe it.
 pub fn apply_query(mut rows: Vec<DeviceRow>, query: &DeviceQuery) -> Page<DeviceRow> {
     // ── Filter ──────────────────────────────────────────────────
-    if let Some(kind) = &query.kind {
-        rows.retain(|r| r.kind == kind);
-    }
-    if let Some(needle) = &query.needle {
-        rows.retain(|r| row_matches(r, needle));
-    }
+    rows.retain(|r| row_matches_filters(r, query));
 
     // ── Sort (stable; id tiebreak keeps pages disjoint) ─────────
     let sort_key = query.sort.as_deref();
@@ -450,13 +1243,14 @@ pub fn apply_query(mut rows: Vec<DeviceRow>, query: &DeviceQuery) -> Page<Device
     let (page, per_page) = (query.page, query.per_page);
     let total = rows.len() as u64;
     let total_pages = total.div_ceil(per_page).max(1);
-    let start = ((page - 1) * per_page) as usize;
+    let offset = page.saturating_sub(1).saturating_mul(per_page);
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
     let items: Vec<DeviceRow> = if start >= rows.len() {
         Vec::new()
     } else {
         rows.into_iter()
             .skip(start)
-            .take(per_page as usize)
+            .take(usize::try_from(per_page).unwrap_or(MAX_PER_PAGE as usize))
             .collect()
     };
     Page {
@@ -530,10 +1324,18 @@ pub(crate) fn agent_row(
         .physical_seen_at
         .and_then(|dt| dt.try_to_rfc3339_string().ok());
     let default_route_vpn = a.capabilities.default_route_vpn;
+    let vpn_role = vpn_role_str(node.map(|n| n.vpn_role));
+    let is_relay = a.peer_relay_policy.serve;
+    let is_outdated = is_version_outdated(&a.agent_version, env!("CARGO_PKG_VERSION"));
     DeviceRow {
         kind: "agent",
         id: a.id.map(|i| i.to_hex()).unwrap_or_default(),
+        tenant_id: a.tenant_id.to_hex(),
+        tenant_name: None,
         owner_user_id: a.owner_user_id.to_hex(),
+        owner_email: None,
+        owner_display_name: None,
+        owner_username: None,
         name_sync,
         name: a.name,
         display_name: a.display_name,
@@ -571,7 +1373,10 @@ pub(crate) fn agent_row(
         effective_zone_name,
         zone_source,
         default_route_vpn,
+        vpn_role,
+        is_relay,
         gpu_server: a.gpu_server,
+        is_outdated,
         gpu_inventory: a.gpu_inventory,
     }
 }
@@ -604,10 +1409,17 @@ pub(crate) fn client_row(
         }
         _ => (None, None),
     };
+    let vpn_role = vpn_role_str(node.map(|n| n.vpn_role));
+    let is_outdated = is_version_outdated(&c.client_version, env!("CARGO_PKG_VERSION"));
     DeviceRow {
         kind: "tunnel_client",
         id: c.id.map(|i| i.to_hex()).unwrap_or_default(),
+        tenant_id: c.tenant_id.to_hex(),
+        tenant_name: None,
         owner_user_id: c.owner_user_id.to_hex(),
+        owner_email: None,
+        owner_display_name: None,
+        owner_username: None,
         name_sync: None,
         name: c.name,
         display_name: c.display_name,
@@ -650,7 +1462,10 @@ pub(crate) fn client_row(
         effective_zone_name,
         zone_source,
         default_route_vpn: false,
+        vpn_role,
+        is_relay: false,
         gpu_server: false,
+        is_outdated,
         gpu_inventory: None,
     }
 }
@@ -728,6 +1543,18 @@ fn row_matches(r: &DeviceRow, needle: &str) -> bool {
         || r.effective_zone_name
             .as_deref()
             .is_some_and(|z| z.to_lowercase().contains(needle))
+        || r.owner_email
+            .as_deref()
+            .is_some_and(|e| e.to_lowercase().contains(needle))
+        || r.owner_display_name
+            .as_deref()
+            .is_some_and(|d| d.to_lowercase().contains(needle))
+        || r.owner_username
+            .as_deref()
+            .is_some_and(|u| u.to_lowercase().contains(needle))
+        || r.tenant_name
+            .as_deref()
+            .is_some_and(|t| t.to_lowercase().contains(needle))
 }
 
 /// `None` sorts LAST ascending — a grid sorted by overlay ip should lead
@@ -767,5 +1594,370 @@ fn cmp_rows(a: &DeviceRow, b: &DeviceRow, key: &str) -> std::cmp::Ordering {
         "created_at" => a.created_at.cmp(&b.created_at),
         // Default + "name".
         _ => effective_name(a).cmp(&effective_name(b)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_row(
+        id: &str,
+        tenant_id: &str,
+        tenant_name: Option<&str>,
+        owner_user_id: &str,
+        owner_email: Option<&str>,
+        owner_display_name: Option<&str>,
+    ) -> DeviceRow {
+        DeviceRow {
+            kind: "agent",
+            id: id.into(),
+            tenant_id: tenant_id.into(),
+            tenant_name: tenant_name.map(str::to_string),
+            owner_user_id: owner_user_id.into(),
+            owner_email: owner_email.map(str::to_string),
+            owner_display_name: owner_display_name.map(str::to_string),
+            owner_username: Some(format!("user_{owner_user_id}")),
+            name: format!("dev-{id}"),
+            name_sync: None,
+            display_name: None,
+            tags: Vec::new(),
+            machine_id: format!("m-{id}"),
+            os: OsKind::Linux,
+            version: "0.5.0".into(),
+            status: AgentStatus::Online,
+            presence: AgentPresence::Online,
+            is_online: true,
+            last_seen_at: "2026-12-14T00:00:00Z".into(),
+            created_at: "2026-12-14T00:00:00Z".into(),
+            overlay_ip: None,
+            overlay_node_id: None,
+            magic_dns_name: None,
+            magic_dns_fqdn: None,
+            overlay_public_key: None,
+            overlay_key_epoch: None,
+            ephemeral: false,
+            invite: None,
+            public_ip: None,
+            physical_public_ip: None,
+            physical_seen_at: None,
+            country_code: None,
+            country: None,
+            region: None,
+            city: None,
+            lat: None,
+            lon: None,
+            accuracy_radius_km: None,
+            geo_level: None,
+            pinned_zone_id: None,
+            effective_zone_id: None,
+            effective_zone_name: None,
+            zone_source: None,
+            default_route_vpn: false,
+            vpn_role: None,
+            is_relay: false,
+            gpu_server: false,
+            is_outdated: false,
+            gpu_inventory: None,
+        }
+    }
+
+    #[test]
+    fn non_platform_admin_never_gets_cross_tenant_scope_even_with_scope_all() {
+        assert!(!resolve_device_list_scope(false, None).unwrap());
+        assert!(!resolve_device_list_scope(false, Some("all")).unwrap());
+        assert!(!resolve_device_list_scope(false, Some("tenant")).unwrap());
+
+        assert!(resolve_device_list_scope(true, None).unwrap());
+        assert!(resolve_device_list_scope(true, Some("all")).unwrap());
+        assert!(!resolve_device_list_scope(true, Some("tenant")).unwrap());
+        assert!(resolve_device_list_scope(true, Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn owner_facets_count_accurately_put_admin_first_and_owner_filter_isolates_rows() {
+        let admin_id = "66f000000000000000000001";
+        let alice_id = "66f000000000000000000002";
+        let bob_id = "66f000000000000000000003";
+
+        let rows = vec![
+            sample_row("a1", "t1", Some("Admin Org"), admin_id, Some("admin@example.com"), Some("Admin")),
+            sample_row("b1", "t2", Some("Alice Org"), alice_id, Some("alice@example.com"), Some("Alice")),
+            sample_row("b2", "t2", Some("Alice Org"), alice_id, Some("alice@example.com"), Some("Alice")),
+            sample_row("b3", "t2", Some("Alice Org"), alice_id, Some("alice@example.com"), Some("Alice")),
+            sample_row("c1", "t3", Some("Bob Org"), bob_id, Some("bob@example.com"), Some("Bob")),
+            sample_row("c2", "t3", Some("Bob Org"), bob_id, Some("bob@example.com"), Some("Bob")),
+        ];
+
+        // Pre-pagination facets: admin first (count 1), then Alice (count 3), then Bob (count 2).
+        let facets = compute_owner_facets(&rows, admin_id);
+        assert_eq!(facets.len(), 3);
+        assert_eq!(facets[0].user_id, admin_id);
+        assert_eq!(facets[0].count, 1);
+        assert_eq!(facets[0].email.as_deref(), Some("admin@example.com"));
+        assert_eq!(facets[1].user_id, alice_id);
+        assert_eq!(facets[1].count, 3);
+        assert_eq!(facets[1].display_name.as_deref(), Some("Alice"));
+        assert_eq!(facets[2].user_id, bob_id);
+        assert_eq!(facets[2].count, 2);
+
+        // Filtering by owner_user_id returns only that owner's rows while facets stay intact.
+        let filtered = filter_rows_by_owner(rows, Some(alice_id));
+        assert_eq!(filtered.len(), 3);
+        assert!(filtered.iter().all(|r| r.owner_user_id == alice_id));
+
+        // Search matches owner_email, owner_display_name, and tenant_name.
+        let bob_row = sample_row("c1", "t3", Some("Bob Org"), bob_id, Some("bob@example.com"), Some("Bob"));
+        assert!(row_matches(&bob_row, "bob@example.com"));
+        assert!(row_matches(&bob_row, "bob org"));
+        assert!(!row_matches(&bob_row, "alice@example.com"));
+    }
+
+    #[test]
+    fn is_version_outdated_compares_semver_safely_including_generation_7() {
+        assert!(is_version_outdated("0.7.2", "7.0.0"));
+        assert!(is_version_outdated("v0.7.2", "7.0.0"));
+        assert!(is_version_outdated("6.9.9", "7.0.0"));
+        assert!(is_version_outdated("7.0.0-rc.1", "7.0.0"));
+        assert!(!is_version_outdated("7.0.0", "7.0.0"));
+        assert!(!is_version_outdated("v7.0.0", "7.0.0"));
+        assert!(!is_version_outdated("7.0.1", "7.0.0"));
+        assert!(!is_version_outdated("8.0.0", "7.0.0"));
+        assert!(!is_version_outdated("7.0.0", "7.0.0-rc.1"));
+        assert!(is_version_outdated("0.7.1", "0.7.2"));
+        assert!(!is_version_outdated("0.7.2", "0.7.2"));
+        // Malformed / non-semver strings never panic and safely return false.
+        assert!(!is_version_outdated("", "7.0.0"));
+        assert!(!is_version_outdated("dev", "7.0.0"));
+        assert!(!is_version_outdated("unknown-build", "7.0.0"));
+        assert!(!is_version_outdated("1.2.3.4", "7.0.0"));
+    }
+
+    #[test]
+    fn parse_query_rejects_unknown_filter_values_with_bad_request() {
+        let bad_cases = [
+            DeviceListQuery { presence: Some("awake".into()), ..Default::default() },
+            DeviceListQuery { access: Some("shared".into()), ..Default::default() },
+            DeviceListQuery { os: Some("freebsd".into()), ..Default::default() },
+            DeviceListQuery { role: Some("master".into()), ..Default::default() },
+            DeviceListQuery { version_state: Some("beta".into()), ..Default::default() },
+            DeviceListQuery { kind: Some("router".into()), ..Default::default() },
+            DeviceListQuery { sort: Some("bogus".into()), ..Default::default() },
+            DeviceListQuery { dir: Some("sideways".into()), ..Default::default() },
+        ];
+        for q in bad_cases {
+            let err = parse_query(&q).unwrap_err();
+            assert!(
+                matches!(err, ApiError::BadRequest(_)),
+                "expected 400 BadRequest, got {err:?}"
+            );
+        }
+
+        // Case-insensitive valid values and blank strings are accepted cleanly.
+        let valid = DeviceListQuery {
+            presence: Some(" UNHEALTHY ".into()),
+            access: Some("Invited".into()),
+            os: Some("MacOS".into()),
+            role: Some("VPN_EXIT".into()),
+            version_state: Some("OUTDATED".into()),
+            version: Some("v0.7".into()),
+            country: Some("jp".into()),
+            zone: Some("ap-east".into()),
+            tag: Some("Prod, GPU , ".into()),
+            ..Default::default()
+        };
+        let parsed = parse_query(&valid).unwrap();
+        assert_eq!(parsed.presence, Some(PresenceFilter::Unhealthy));
+        assert_eq!(parsed.access, Some(AccessFilter::Invited));
+        assert_eq!(parsed.os, Some(OsKind::Macos));
+        assert_eq!(parsed.role, Some(RoleFilter::VpnExit));
+        assert_eq!(parsed.version_state, Some(VersionStateFilter::Outdated));
+        assert_eq!(parsed.version.as_deref(), Some("0.7"));
+        assert_eq!(parsed.country.as_deref(), Some("JP"));
+        assert_eq!(parsed.zone.as_deref(), Some("ap-east"));
+        assert_eq!(parsed.tags, vec!["prod", "gpu"]);
+    }
+
+    #[test]
+    fn multi_dimensional_filters_and_pre_pagination_facets_work_accurately() {
+        let mut r1 = sample_row("1", "t1", Some("Org"), "u1", None, None);
+        r1.os = OsKind::Linux;
+        r1.presence = AgentPresence::Online;
+        r1.is_online = true;
+        r1.vpn_role = Some("exit".into());
+        r1.is_relay = true;
+        r1.gpu_server = true;
+        r1.overlay_ip = Some("100.64.0.1".into());
+        r1.version = "0.7.2".into();
+        r1.is_outdated = true;
+        r1.country_code = Some("JP".into());
+        r1.country = Some("Japan".into());
+        r1.effective_zone_id = Some("ap-jp".into());
+        r1.effective_zone_name = Some("Tokyo".into());
+        r1.tags = vec!["Prod".into(), "GPU".into()];
+
+        let mut r2 = sample_row("2", "t1", Some("Org"), "u1", None, None);
+        r2.os = OsKind::Windows;
+        r2.presence = AgentPresence::Stale;
+        r2.is_online = false;
+        r2.vpn_role = Some("entry".into());
+        r2.overlay_ip = Some("100.64.0.2".into());
+        r2.version = "7.0.0".into();
+        r2.is_outdated = false;
+        r2.country_code = Some("CN".into());
+        r2.country = Some("China".into());
+        r2.effective_zone_id = Some("cn-gz".into());
+        r2.effective_zone_name = Some("Guangzhou".into());
+        r2.invite = Some(InviteWindow {
+            joined_at: "2026-12-01T00:00:00Z".into(),
+            access_until: "2026-12-31T00:00:00Z".into(),
+        });
+        r2.tags = vec!["prod".into(), "office".into()];
+
+        let mut r3 = sample_row("3", "t1", Some("Org"), "u1", None, None);
+        r3.os = OsKind::Macos;
+        r3.presence = AgentPresence::Offline;
+        r3.is_online = false;
+        r3.vpn_role = Some("both".into());
+        r3.ephemeral = true;
+        r3.overlay_ip = None;
+        r3.version = "7.0.0".into();
+        r3.is_outdated = false;
+        r3.country_code = Some("JP".into());
+        r3.country = Some("Japan".into());
+        r3.tags = vec!["lab".into()];
+
+        let mut r4 = sample_row("4", "t1", Some("Org"), "u1", None, None);
+        r4.os = OsKind::Android;
+        r4.presence = AgentPresence::Online;
+        r4.is_online = true;
+        r4.overlay_ip = Some("100.64.0.4".into());
+        r4.version = "7.0.0".into();
+        r4.is_outdated = false;
+
+        let fleet = vec![r1, r2, r3, r4];
+
+        // Pre-pagination facets across the full fleet.
+        let facets = compute_device_facets(&fleet);
+        assert_eq!(facets.total, 4);
+        assert_eq!(facets.online, 2);
+        assert_eq!(facets.stale, 1);
+        assert_eq!(facets.offline, 1);
+        assert_eq!(facets.owned, 2); // r1, r4
+        assert_eq!(facets.invited, 1); // r2
+        assert_eq!(facets.ephemeral, 1); // r3
+        assert_eq!(facets.vpn_nodes, 3); // r1, r2, r3
+        assert_eq!(facets.vpn_exits, 2); // r1, r3
+        assert_eq!(facets.vpn_entries, 2); // r2, r3
+        assert_eq!(facets.relay_nodes, 1); // r1
+        assert_eq!(facets.gpu_servers, 1); // r1
+        assert_eq!(facets.outdated, 1); // r1
+        assert_eq!(facets.with_overlay, 3);
+        assert_eq!(facets.without_overlay, 1);
+        assert_eq!(facets.country_counts[0].value, "JP");
+        assert_eq!(facets.country_counts[0].count, 2);
+        assert_eq!(facets.country_counts[0].label.as_deref(), Some("Japan"));
+        assert_eq!(facets.tag_counts[0].count, 2); // prod/Prod merged case-insensitively
+
+        let run = |q: DeviceListQuery| -> Vec<String> {
+            let parsed = parse_query(&q).unwrap();
+            let cloned: Vec<DeviceRow> = fleet.iter().map(clone_row).collect();
+            apply_query(cloned, &parsed)
+                .items
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+
+        // Presence filters
+        assert_eq!(run(DeviceListQuery { presence: Some("online".into()), ..Default::default() }), vec!["1", "4"]);
+        assert_eq!(run(DeviceListQuery { presence: Some("stale".into()), ..Default::default() }), vec!["2"]);
+        assert_eq!(run(DeviceListQuery { presence: Some("offline".into()), ..Default::default() }), vec!["3"]);
+        assert_eq!(run(DeviceListQuery { presence: Some("unhealthy".into()), ..Default::default() }), vec!["2", "3"]);
+
+        // Access filters
+        assert_eq!(run(DeviceListQuery { access: Some("owned".into()), ..Default::default() }), vec!["1", "4"]);
+        assert_eq!(run(DeviceListQuery { access: Some("invited".into()), ..Default::default() }), vec!["2"]);
+        assert_eq!(run(DeviceListQuery { access: Some("ephemeral".into()), ..Default::default() }), vec!["3"]);
+
+        // OS filter (case-insensitive)
+        assert_eq!(run(DeviceListQuery { os: Some("WINDOWS".into()), ..Default::default() }), vec!["2"]);
+        assert_eq!(run(DeviceListQuery { os: Some("android".into()), ..Default::default() }), vec!["4"]);
+
+        // Role filters
+        assert_eq!(run(DeviceListQuery { role: Some("vpn_exit".into()), ..Default::default() }), vec!["1", "3"]);
+        assert_eq!(run(DeviceListQuery { role: Some("vpn_entry".into()), ..Default::default() }), vec!["2", "3"]);
+        assert_eq!(run(DeviceListQuery { role: Some("vpn".into()), ..Default::default() }), vec!["1", "2", "3"]);
+        assert_eq!(run(DeviceListQuery { role: Some("relay".into()), ..Default::default() }), vec!["1"]);
+        assert_eq!(run(DeviceListQuery { role: Some("gpu".into()), ..Default::default() }), vec!["1"]);
+        assert_eq!(run(DeviceListQuery { role: Some("overlay".into()), ..Default::default() }), vec!["1", "4", "2"]);
+        assert_eq!(run(DeviceListQuery { role: Some("no_overlay".into()), ..Default::default() }), vec!["3"]);
+
+        // Version state & version prefix
+        assert_eq!(run(DeviceListQuery { version_state: Some("outdated".into()), ..Default::default() }), vec!["1"]);
+        assert_eq!(run(DeviceListQuery { version_state: Some("current".into()), ..Default::default() }), vec!["4", "2", "3"]);
+        assert_eq!(run(DeviceListQuery { version: Some("0.7".into()), ..Default::default() }), vec!["1"]);
+        assert_eq!(run(DeviceListQuery { version: Some("v7.0.0".into()), ..Default::default() }), vec!["4", "2", "3"]);
+
+        // Country, Zone, and multi-tag AND
+        assert_eq!(run(DeviceListQuery { country: Some("jp".into()), ..Default::default() }), vec!["1", "3"]);
+        assert_eq!(run(DeviceListQuery { zone: Some("CN-GZ".into()), ..Default::default() }), vec!["2"]);
+        assert_eq!(run(DeviceListQuery { tag: Some("prod".into()), ..Default::default() }), vec!["1", "2"]);
+        assert_eq!(run(DeviceListQuery { tag: Some("prod,gpu".into()), ..Default::default() }), vec!["1"]);
+        assert!(run(DeviceListQuery { tag: Some("prod,lab".into()), ..Default::default() }).is_empty());
+    }
+
+    fn clone_row(r: &DeviceRow) -> DeviceRow {
+        DeviceRow {
+            kind: r.kind,
+            id: r.id.clone(),
+            tenant_id: r.tenant_id.clone(),
+            tenant_name: r.tenant_name.clone(),
+            owner_user_id: r.owner_user_id.clone(),
+            owner_email: r.owner_email.clone(),
+            owner_display_name: r.owner_display_name.clone(),
+            owner_username: r.owner_username.clone(),
+            name: r.name.clone(),
+            name_sync: None,
+            display_name: r.display_name.clone(),
+            tags: r.tags.clone(),
+            machine_id: r.machine_id.clone(),
+            os: r.os,
+            version: r.version.clone(),
+            status: r.status.clone(),
+            presence: r.presence,
+            is_online: r.is_online,
+            last_seen_at: r.last_seen_at.clone(),
+            created_at: r.created_at.clone(),
+            overlay_ip: r.overlay_ip.clone(),
+            overlay_node_id: r.overlay_node_id.clone(),
+            magic_dns_name: r.magic_dns_name.clone(),
+            magic_dns_fqdn: r.magic_dns_fqdn.clone(),
+            overlay_public_key: r.overlay_public_key.clone(),
+            overlay_key_epoch: r.overlay_key_epoch,
+            ephemeral: r.ephemeral,
+            invite: r.invite.clone(),
+            public_ip: r.public_ip.clone(),
+            physical_public_ip: r.physical_public_ip.clone(),
+            physical_seen_at: r.physical_seen_at.clone(),
+            country_code: r.country_code.clone(),
+            country: r.country.clone(),
+            region: r.region.clone(),
+            city: r.city.clone(),
+            lat: r.lat,
+            lon: r.lon,
+            accuracy_radius_km: r.accuracy_radius_km,
+            geo_level: r.geo_level.clone(),
+            pinned_zone_id: r.pinned_zone_id.clone(),
+            effective_zone_id: r.effective_zone_id.clone(),
+            effective_zone_name: r.effective_zone_name.clone(),
+            zone_source: r.zone_source.clone(),
+            default_route_vpn: r.default_route_vpn,
+            vpn_role: r.vpn_role.clone(),
+            is_relay: r.is_relay,
+            gpu_server: r.gpu_server,
+            is_outdated: r.is_outdated,
+            gpu_inventory: r.gpu_inventory.clone(),
+        }
     }
 }

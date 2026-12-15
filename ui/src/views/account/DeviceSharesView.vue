@@ -101,7 +101,10 @@ const deviceId = ref(''), recipientId = ref(''), amount = ref(1), unit = ref<Sha
 // chosen account, exactly as SSH does; a Windows device runs them as its own (per-user) user.
 // An OS the listing did not report is treated as Linux/macOS — the server decides in the end.
 const unitItems = computed(() => SHARE_UNITS.map(u => ({ value: u, title: t(`mh.shares.unit.${u}`) })))
-const unixDevice = computed(() => owned.value.find(d => d.id === deviceId.value)?.os !== 'windows')
+const unixDevice = computed(() => {
+  const os = owned.value.find(d => d.id === deviceId.value)?.os
+  return os !== 'windows' && os !== 'android' && os !== 'ios'
+})
 const needsAccount = computed(() => ssh.value || (files.value && unixDevice.value))
 // The server's rule for a share account (a portable POSIX user name), checked here to answer early.
 const SHARE_ACCOUNT = /^[a-z_][a-z0-9_-]{0,31}$/
@@ -138,7 +141,7 @@ async function createAccount() {
 }
 const pendingRevoke = ref<DeviceShare | null>(null)
 // The share form picks from the devices this account owns — no one should need to know an id.
-interface OwnedDevice { id: string; name: string; status: string; os?: 'linux' | 'macos' | 'windows' }
+interface OwnedDevice { id: string; name: string; status: string; os?: 'linux' | 'macos' | 'windows' | 'android' | 'ios' }
 const owned = ref<OwnedDevice[]>([]), ownedLoading = ref(false), panel = ref<string[]>([])
 const ownedChoices = computed(() => owned.value.map(d => ({ title: `${d.name} (${deviceStatusLabel(d.status)})`, value: d.id })))
 const OBJECT_ID = /^[a-f\d]{24}$/i

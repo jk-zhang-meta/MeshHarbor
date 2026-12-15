@@ -254,7 +254,7 @@ fn valid_device_name(s: &str) -> bool {
 }
 
 fn valid_os(s: &str) -> bool {
-    matches!(s, "windows" | "macos" | "linux")
+    matches!(s, "windows" | "macos" | "linux" | "android" | "ios")
 }
 
 fn mask_ip(ip: IpAddr) -> String {

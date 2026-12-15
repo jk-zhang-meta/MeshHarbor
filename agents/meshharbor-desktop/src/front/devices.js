@@ -127,6 +127,11 @@
     q: '',
     sort: null, // a server sort key, or null = online first, then name
     dir: 'asc',
+    presence: '', // '' | 'online' | 'offline' | 'stale' | 'unhealthy'
+    access: '', // '' | 'owned' | 'invited' | 'ephemeral'
+    os: '', // '' | 'linux' | 'windows' | 'macos' | 'android' | 'ios'
+    role: '', // '' | 'vpn' | 'gpu' | 'relay'
+    link: '', // '' | 'direct' | 'relay' | 'tunnel' | 'blocked' (local peer link filter)
     mode: 'server', // 'server' | 'legacy'
     vizMode: 'globe', // 'globe' | 'mesh'
     lastPage: null, // the last GOOD page for this org + query
@@ -141,6 +146,79 @@
     timer: null,
     viewerNote: null, // why the last Connect landed in a browser tab, if it did
   };
+
+  function hasActiveFilters(stateObj) {
+    const s = stateObj || st;
+    return Boolean(s.presence || s.access || s.os || s.role || s.link);
+  }
+
+  function buildDevicesQueryPayload(stateObj, org) {
+    const s = stateObj || st;
+    return {
+      org: org === undefined ? orgArg() : org,
+      page: s.page,
+      perPage: s.perPage,
+      q: s.q || null,
+      sort: s.sort,
+      dir: s.sort ? s.dir : null,
+      presence: s.presence || null,
+      access: s.access || null,
+      os: s.os || null,
+      role: s.role || null,
+      tag: null,
+    };
+  }
+
+  function rowMatchesLinkFilter(row, linkFilter, peerForFn) {
+    if (!linkFilter) return true;
+    if (!row || row.is_self) return false;
+    const p = typeof peerForFn === 'function' ? peerForFn(row) : null;
+    if (!p) return false;
+    const raw = String(p.connection || p.connection_type || 'offline').toLowerCase();
+    const effective = p.stalled && (raw === 'direct' || raw === 'relay') ? 'blocked' : raw;
+    return effective === String(linkFilter).toLowerCase();
+  }
+
+  function rowMatchesServerFilters(row, filters) {
+    const f = filters || st;
+    if (f.presence) {
+      const pres = String(row.presence || '').toLowerCase();
+      if (f.presence === 'unhealthy') {
+        if (pres !== 'stale' && pres !== 'offline') return false;
+      } else if (pres !== f.presence) {
+        return false;
+      }
+    }
+    if (f.access) {
+      const invited = Boolean(row.invite);
+      const ephemeral = Boolean(row.ephemeral);
+      if (f.access === 'owned' && (invited || ephemeral)) return false;
+      if (f.access === 'invited' && !invited) return false;
+      if (f.access === 'ephemeral' && !ephemeral) return false;
+    }
+    if (f.os && String(row.os || '').toLowerCase() !== String(f.os).toLowerCase()) {
+      return false;
+    }
+    if (f.role) {
+      const vpnRole = row.vpn_role ? String(row.vpn_role).toLowerCase() : '';
+      if (f.role === 'vpn' && !vpnRole) return false;
+      if (f.role === 'vpn_exit' && vpnRole !== 'exit' && vpnRole !== 'both') return false;
+      if (f.role === 'vpn_entry' && vpnRole !== 'entry' && vpnRole !== 'both') return false;
+      if (f.role === 'gpu' && !row.gpu_server) return false;
+      if (f.role === 'relay' && !row.is_relay) return false;
+    }
+    return true;
+  }
+
+  function filterRowsLocally(rows, filters, peerForFn, includeServerDims) {
+    const list = Array.isArray(rows) ? rows : [];
+    const f = filters || st;
+    return list.filter((row) => {
+      if (includeServerDims && !rowMatchesServerFilters(row, f)) return false;
+      if (f.link && !rowMatchesLinkFilter(row, f.link, peerForFn)) return false;
+      return true;
+    });
+  }
 
   /**
    * What `cmd_open_remote` answered. The remote screen opens in a window of
@@ -167,6 +245,7 @@
     applied: 0,
     inFlight: 0,
     timer: null,
+    renderDirty: false,
   };
   const mapFeed = {
     rows: null,
@@ -972,7 +1051,11 @@
       },
     },
     textCol('os', () => t('dv.col.os', null, 'OS'), 'os', (r) => r.os),
-    textCol('version', () => t('dv.col.version', null, 'Version'), 'version', (r) => r.version, 'mono'),
+    textCol('version', () => t('dv.col.version', null, 'Version'), 'version', (r) => {
+      if (!r.version) return '';
+      const d = typeof R.formatDisplayVersion === 'function' ? R.formatDisplayVersion(r.version) : String(r.version);
+      return /^[1-9]\d*(\.[1-9]\d*)?$/.test(d) ? 'v' + d : d;
+    }, 'mono'),
     {
       key: 'location',
       title: () => t('dv.col.location', null, 'Public IP & Location'),
@@ -1333,14 +1416,7 @@
     let page = null;
     let failure = null;
     try {
-      page = await invoke('cmd_devices', {
-        org: orgArg(),
-        page: st.page,
-        perPage: st.perPage,
-        q: st.q || null,
-        sort: st.sort,
-        dir: st.sort ? st.dir : null,
-      });
+      page = await invoke('cmd_devices', buildDevicesQueryPayload(st, orgArg()));
     } catch (err) {
       failure = parseFailure(err);
     } finally {
@@ -1487,7 +1563,12 @@
         .concat(r.tags || [])
         .filter(Boolean)
         .map((v) => String(v).toLowerCase());
-    const out = q ? rows.filter((r) => hay(r).some((v) => v.includes(q))) : rows.slice();
+    const out = filterRowsLocally(
+      q ? rows.filter((r) => hay(r).some((v) => v.includes(q))) : rows.slice(),
+      st,
+      liveContext().peerFor,
+      true,
+    );
     out.sort((a, b) => {
       let o;
       if (!st.sort) {
@@ -1504,8 +1585,24 @@
   function currentRows(dv) {
     if (st.mode === 'server' && st.lastPage) {
       const p = st.lastPage;
+      const rawRows = p.items || [];
+      if (st.link) {
+        const ctx = liveContext();
+        const filtered = filterRowsLocally(rawRows, st, ctx.peerFor, false);
+        const totalPages = Math.max(1, Number(p.total_pages) || 1);
+        return {
+          rows: filtered,
+          total: totalPages <= 1 ? filtered.length : Number(p.total) || filtered.length,
+          page: Number(p.page) || st.page,
+          totalPages,
+          perPage: Number(p.per_page) || st.perPage,
+          source: 'server',
+          envelope: p,
+          filteredLocally: true,
+        };
+      }
       return {
-        rows: p.items || [],
+        rows: rawRows,
         total: Number(p.total) || 0,
         page: Number(p.page) || st.page,
         totalPages: Math.max(1, Number(p.total_pages) || 1),
@@ -1553,6 +1650,11 @@
             ? t('dv.note.noSearchMatch', { q: st.q.trim() }, 'No devices match “' + st.q.trim() + '”.')
             : null;
         }
+        if (hasActiveFilters()) {
+          return (Number(p.total) || 0) === 0
+            ? t('dv.note.noFilterMatch', null, 'No devices match the active filters.')
+            : null;
+        }
         if ((Number(p.total) || 0) > 1) return null;
         return p.acl_mode === 'enforce'
           ? t('dv.note.aclEmpty', null, 'Your organization’s access rules (ACL enforce) let this device see no other device.')
@@ -1591,7 +1693,10 @@
           ' to see every device your private network lets it see.',
       );
     } else if (v.source === 'server') {
-      note = overlayNote(v.envelope, searched);
+      note =
+        v.filteredLocally && v.rows.length === 0
+          ? t('dv.note.noFilterMatch', null, 'No devices match the active filters.')
+          : overlayNote(v.envelope, searched);
       if (st.error) {
         warn = t(
           'dv.note.stale',
@@ -1711,7 +1816,7 @@
     if (st.mode === 'server' && st.lastPage) {
       const items = st.lastPage.items || [];
       const total = Number(st.lastPage.total || 0);
-      if (!st.q.trim() && items.length >= total) {
+      if (!st.q.trim() && !hasActiveFilters() && items.length >= total) {
         mapFeed.rows = items;
         mapFeed.lastAskAt = st.lastGoodAt || Date.now();
         networkMap.setDevices(items);
@@ -1750,8 +1855,14 @@
     st.org = PRIMARY;
     st.page = 1;
     st.q = '';
+    st.presence = '';
+    st.access = '';
+    st.os = '';
+    st.role = '';
+    st.link = '';
     st.nextAt = 0;
     st.viewerNote = null;
+    paintFilterControls();
     mesh.view = null;
     mesh.error = null;
     mesh.failures = 0;
@@ -1849,6 +1960,7 @@
     hide($('devices-unavailable'));
     show($('devices-content'));
     paintOrgs(dv);
+    paintFilterControls();
     const v = currentRows(dv);
     grid.render(v.rows);
     paintPager(v);
@@ -1897,11 +2009,20 @@
       }
     } else {
       if (networkMap) networkMap.setActive(false);
-      if (mesh.view && graph && graph.rerender) {
+      if (mesh.view && graph) {
+        const drawNow = () => {
+          if (st.vizMode !== 'mesh' || !mesh.view) return;
+          if (mesh.renderDirty && typeof graph.render === 'function') {
+            mesh.renderDirty = false;
+            graph.render(mesh.view);
+          } else if (typeof graph.rerender === 'function') {
+            graph.rerender();
+          }
+        };
         if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => graph.rerender());
+          requestAnimationFrame(drawNow);
         } else {
-          graph.rerender();
+          drawNow();
         }
       } else if (active() && st.org && !mesh.inFlight) {
         void refreshMesh({ force: true });
@@ -1994,8 +2115,14 @@
     }
     if (draw) {
       show(body);
-      graph.render(v);
+      if (st.vizMode === 'mesh' && active()) {
+        mesh.renderDirty = false;
+        graph.render(v);
+      } else {
+        mesh.renderDirty = true;
+      }
     } else {
+      mesh.renderDirty = false;
       hide(body);
     }
     setText(note, text || '');
@@ -2045,6 +2172,77 @@
     void refresh({ force: true, loading: true });
   }
 
+  function paintFilterControls() {
+    const facets = st.lastPage && st.lastPage.facets ? st.lastPage.facets : null;
+    const pillLabels = {
+      all: { key: 'dv.filters.all', fallback: 'All', count: facets ? facets.total : null },
+      online: { key: 'dv.filters.online', fallback: 'Online', count: facets ? facets.online : null },
+      offline: { key: 'dv.filters.offline', fallback: 'Offline', count: facets ? facets.offline : null },
+      owned: { key: 'dv.filters.owned', fallback: 'Owned', count: facets ? facets.owned : null },
+      invited: { key: 'dv.filters.invited', fallback: 'Invited', count: facets ? facets.invited : null },
+    };
+    const isAllPill = !st.presence && !st.access;
+    const pillsRoot = $('dv-filter-pills');
+    const pills = pillsRoot && typeof pillsRoot.querySelectorAll === 'function'
+      ? pillsRoot.querySelectorAll('.dv-pill')
+      : [];
+    for (const btn of pills) {
+      const kind = btn.dataset && btn.dataset.dvPill;
+      if (!kind || !pillLabels[kind]) continue;
+      const isActive =
+        (kind === 'all' && isAllPill) ||
+        (kind === 'online' && st.presence === 'online') ||
+        (kind === 'offline' && st.presence === 'offline') ||
+        (kind === 'owned' && st.access === 'owned') ||
+        (kind === 'invited' && st.access === 'invited');
+      if (btn.classList) btn.classList.toggle('is-active', isActive);
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      const spec = pillLabels[kind];
+      const lbl = t(spec.key, null, spec.fallback);
+      if (spec.count != null) {
+        const span = el('span', 'dv-pill-count', String(spec.count));
+        btn.replaceChildren(document.createTextNode(lbl), span);
+      } else {
+        setText(btn, lbl);
+      }
+    }
+    const osSel = $('dv-filter-os');
+    if (osSel) {
+      if (osSel.value !== st.os) osSel.value = st.os;
+      if (osSel.classList) osSel.classList.toggle('is-active', Boolean(st.os));
+    }
+    const linkSel = $('dv-filter-link');
+    if (linkSel) {
+      if (linkSel.value !== st.link) linkSel.value = st.link;
+      if (linkSel.classList) linkSel.classList.toggle('is-active', Boolean(st.link));
+    }
+    const roleSel = $('dv-filter-role');
+    if (roleSel) {
+      if (roleSel.value !== st.role) roleSel.value = st.role;
+      if (roleSel.classList) roleSel.classList.toggle('is-active', Boolean(st.role));
+    }
+    const resetBtn = $('dv-filter-reset');
+    if (resetBtn) {
+      resetBtn.hidden = !hasActiveFilters();
+    }
+  }
+
+  function resetFilters() {
+    const serverChanged = Boolean(st.presence || st.access || st.os || st.role);
+    const localChanged = Boolean(st.link);
+    st.presence = '';
+    st.access = '';
+    st.os = '';
+    st.role = '';
+    st.link = '';
+    paintFilterControls();
+    if (serverChanged) {
+      requery(true);
+    } else if (localChanged) {
+      paint();
+    }
+  }
+
   function wireControls() {
     const search = $('dv-search');
     search.addEventListener('input', () => {
@@ -2056,6 +2254,55 @@
         requery(true);
       }, SEARCH_DEBOUNCE_MS);
     });
+
+    const pillsRoot = $('dv-filter-pills');
+    const pills = pillsRoot && typeof pillsRoot.querySelectorAll === 'function'
+      ? pillsRoot.querySelectorAll('.dv-pill')
+      : [];
+    for (const btn of pills) {
+      btn.addEventListener('click', () => {
+        const kind = btn.dataset && btn.dataset.dvPill;
+        if (kind === 'all') {
+          st.presence = '';
+          st.access = '';
+        } else if (kind === 'online' || kind === 'offline') {
+          st.presence = st.presence === kind ? '' : kind;
+        } else if (kind === 'owned' || kind === 'invited') {
+          st.access = st.access === kind ? '' : kind;
+        }
+        paintFilterControls();
+        requery(true);
+      });
+    }
+
+    const osSel = $('dv-filter-os');
+    if (osSel) {
+      osSel.addEventListener('change', () => {
+        st.os = osSel.value || '';
+        paintFilterControls();
+        requery(true);
+      });
+    }
+    const linkSel = $('dv-filter-link');
+    if (linkSel) {
+      linkSel.addEventListener('change', () => {
+        st.link = linkSel.value || '';
+        paintFilterControls();
+        paint();
+      });
+    }
+    const roleSel = $('dv-filter-role');
+    if (roleSel) {
+      roleSel.addEventListener('change', () => {
+        st.role = roleSel.value || '';
+        paintFilterControls();
+        requery(true);
+      });
+    }
+    const resetBtn = $('dv-filter-reset');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => resetFilters());
+    }
 
     const size = $('dv-page-size');
     size.value = String(st.perPage);
@@ -2224,6 +2471,13 @@
       }
       const recovered = !!dv.available && wasDvAvailable === false;
       wasDvAvailable = !!dv.available;
+      // Keep the org dropdown synchronized (cheap, O(orgs)), but skip expensive
+      // grid patching, note formatting, and map projection while Devices is off-route
+      // or hidden; navigating back to Devices runs paint() immediately.
+      if (!active()) {
+        if (dv.available) paintOrgs(dv);
+        return;
+      }
       const content = $('devices-content');
       if (!dv.available || st.mode === 'legacy' || !st.lastPage || (content && content.hidden)) {
         paint();
@@ -2234,8 +2488,15 @@
         return;
       }
       paintOrgs(dv);
-      grid.patchLive();
-      paintNotes(currentRows(dv)); // keeps "N min ago" / "retrying in" current
+      if (st.link) {
+        const v = currentRows(dv);
+        grid.render(v.rows);
+        paintPager(v);
+        paintNotes(v);
+      } else {
+        grid.patchLive();
+        paintNotes(currentRows(dv)); // keeps "N min ago" / "retrying in" current
+      }
       if (networkMap) networkMap.setLiveContext(liveContext(), orgPeers(dv));
       if (recovered && active()) {
         if (!st.inFlight && !st.timer) void refresh({ force: true });
@@ -2291,6 +2552,18 @@
     inviteTooltip,
     viewerNoteFor,
     normalizeVizMode,
+    hasActiveFilters,
+    buildDevicesQueryPayload,
+    rowMatchesLinkFilter,
+    filterRowsLocally,
+    resetFilters,
+    getFilterState: () => ({
+      presence: st.presence,
+      access: st.access,
+      os: st.os,
+      role: st.role,
+      link: st.link,
+    }),
     PREF_VIZ_MODE,
     CONN_PROBE_CONCURRENCY,
     PING_RESULT_TTL_MS,

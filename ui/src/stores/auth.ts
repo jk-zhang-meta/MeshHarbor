@@ -43,6 +43,7 @@ export const useAuthStore = defineStore('auth', () => {
    */
   const signedIn = ref(looksSignedIn())
   const isAuthenticated = computed(() => signedIn.value)
+  const isPlatformAdmin = computed(() => Boolean(user.value?.is_platform_admin))
 
   async function login(email: string, password: string) {
     loading.value = true
@@ -238,6 +239,7 @@ export const useAuthStore = defineStore('auth', () => {
     loading,
     error,
     isAuthenticated,
+    isPlatformAdmin,
     login,
     register,
     adoptCookieSession,

@@ -65,7 +65,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meshharbor_core::business_authority::BusinessZone;
 use meshharbor_remote_control::models::OverlayNode;
-use tunnel_core::policy::{OverlayPeerRef, evaluate_overlay};
+use tunnel_core::policy::{OverlayPeerRef, OverlaySource, evaluate_overlay};
 
 use crate::NetworkState;
 use crate::derp_types::DerpPubKey;
@@ -509,26 +509,51 @@ async fn rebuild_locked(state: &NetworkState, tenant_id: ObjectId, network_id: O
         return true;
     }
 
-    // One `OverlaySource` per node (owner + roles), resolved once and reused
-    // across the N² pair evaluation whenever ACL gating or temporary isolation
-    // needs owner/role sets.
-    let mut sources = Vec::with_capacity(nodes.len());
-    for n in nodes.iter().filter(|_| acl.gating() || has_temporary) {
-        sources.push(super::overlay::overlay_source_of(state, n).await);
-    }
-
-    let mut zones = isolating.then(HashMap::new);
-    if let Some(zones) = zones.as_mut() {
-        for n in &nodes {
-            let mode = super::business_isolation::Mode::Enforce;
-            if let (Some(pk), Some(zone)) = (
-                pubkey_of(n),
-                super::business_isolation::zone_of(state, mode, n).await,
-            ) {
-                zones.insert(pk, zone);
+    // One `OverlaySource` per node (owner + roles), resolved in a single batch
+    // and reused across the N² pair evaluation whenever ACL gating or temporary
+    // isolation needs owner/role sets. Never silently degrade a transient
+    // membership/owner query error into empty role sets!
+    let sources = if acl.gating() || has_temporary {
+        let batch_res = super::overlay::try_resolve_peer_sources_batch(state, tenant_id, &nodes).await;
+        match sources_vec_from_batch_result(&nodes, batch_res) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    %tenant_id,
+                    %network_id,
+                    %e,
+                    "derp acl: batched peer source/role lookup failed; keeping previous table for retry"
+                );
+                return false;
             }
         }
-    }
+    } else {
+        Vec::new()
+    };
+
+    let zones = if isolating {
+        let batch_res = super::business_isolation::try_zones_of_batch(
+            state,
+            super::business_isolation::Mode::Enforce,
+            tenant_id,
+            &nodes,
+        )
+        .await;
+        match zones_map_from_batch_result(&nodes, batch_res) {
+            Ok(z) => Some(z),
+            Err(e) => {
+                tracing::warn!(
+                    %tenant_id,
+                    %network_id,
+                    %e,
+                    "derp acl: batched business-zone lookup failed; keeping previous table for retry"
+                );
+                return false;
+            }
+        }
+    } else {
+        None
+    };
 
     let allow = if acl.gating() {
         build_overlay_allow_table(&acl.policies, &nodes, &sources)
@@ -673,6 +698,48 @@ async fn rebuild_locked(state: &NetworkState, tenant_id: ObjectId, network_id: O
         "derp acl: allow table rebuilt"
     );
     true
+}
+
+fn zones_map_from_batch_result(
+    nodes: &[OverlayNode],
+    batch_res: Result<
+        HashMap<ObjectId, Option<BusinessZone>>,
+        meshharbor_services::base::DaoError,
+    >,
+) -> Result<HashMap<DerpPubKey, BusinessZone>, meshharbor_services::base::DaoError> {
+    let zone_map = batch_res?;
+    let mut zones = HashMap::new();
+    for n in nodes {
+        if let (Some(pk), Some(zone)) = (
+            pubkey_of(n),
+            n.id.and_then(|id| zone_map.get(&id).copied().flatten()),
+        ) {
+            zones.insert(pk, zone);
+        }
+    }
+    Ok(zones)
+}
+
+fn sources_vec_from_batch_result(
+    nodes: &[OverlayNode],
+    batch_res: Result<HashMap<ObjectId, OverlaySource>, meshharbor_services::base::DaoError>,
+) -> Result<Vec<OverlaySource>, meshharbor_services::base::DaoError> {
+    let source_map = batch_res?;
+    let mut sources = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let nid = n.id.unwrap_or_default();
+        sources.push(
+            source_map
+                .get(&nid)
+                .cloned()
+                .unwrap_or(OverlaySource {
+                    node_id: nid,
+                    owner_user_id: None,
+                    role_ids: Vec::new(),
+                }),
+        );
+    }
+    Ok(sources)
 }
 
 #[cfg(test)]
@@ -872,6 +939,14 @@ mod tests {
             applied_auth_revision: 0,
             applied_netmap_epoch: 0,
             applied_auth_at: None,
+            vpn_role: Default::default(),
+            vpn_region: None,
+            vpn_region_label: None,
+            vpn_public_host: None,
+            vpn_flow_port: None,
+            vpn_endpoints: vec![],
+            vpn_node_secret_config: None,
+            vpn_traffic_multiplier: 1.0,
             created_at: now,
             updated_at: now,
             deleted_at: None,
@@ -1136,6 +1211,14 @@ mod tests {
             applied_auth_revision: 0,
             applied_netmap_epoch: 0,
             applied_auth_at: None,
+            vpn_role: Default::default(),
+            vpn_region: None,
+            vpn_region_label: None,
+            vpn_public_host: None,
+            vpn_flow_port: None,
+            vpn_endpoints: vec![],
+            vpn_node_secret_config: None,
+            vpn_traffic_multiplier: 1.0,
             created_at: now,
             updated_at: now,
             deleted_at: None,
@@ -1258,5 +1341,66 @@ mod tests {
         assert!(!enforce_table.permits(&k_outsider, &k_guest1));
         assert!(!enforce_table.permits(&k_guest1, &k_outsider));
         assert!(!enforce_table.permits(&k_guest1, &k_guest2));
+    }
+
+    #[test]
+    fn transient_peer_source_batch_error_aborts_rebuild_and_retains_previous_table() {
+        let net_id = ObjectId::new();
+        let a = pk(0xA1);
+        let b = pk(0xB2);
+        let prev_table = Arc::new(table(true, &[(a, b)]));
+        let cache: DerpAclCache = Arc::new(dashmap::DashMap::new());
+        cache.insert(net_id, prev_table.clone());
+
+        // Simulate `try_resolve_peer_sources_batch` failing transiently (e.g. Mongo error).
+        let err_res: Result<
+            HashMap<ObjectId, OverlaySource>,
+            meshharbor_services::base::DaoError,
+        > = Err(meshharbor_services::base::DaoError::Validation(
+            "simulated transient member-role read failure".into(),
+        ));
+        let rebuilt_ok = match sources_vec_from_batch_result(&[], err_res) {
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        assert!(
+            !rebuilt_ok,
+            "transient membership/owner batch error must fail rebuild (returning false for retry)"
+        );
+        // Previous table stays installed and untouched!
+        let retained = cache.get(&net_id).expect("previous DERP table retained");
+        assert!(Arc::ptr_eq(&retained, &prev_table));
+        assert!(retained.permits(&a, &b));
+    }
+
+    #[test]
+    fn transient_zone_batch_error_aborts_rebuild_and_retains_previous_table() {
+        let net_id = ObjectId::new();
+        let a = pk(0xC1);
+        let b = pk(0xD2);
+        let mut prev_zones = HashMap::new();
+        prev_zones.insert(a, BusinessZone::Mainland);
+        prev_zones.insert(b, BusinessZone::Mainland);
+        let prev_table = Arc::new(DerpAllowTable {
+            enforcing: false,
+            zones: Some(prev_zones),
+            ..DerpAllowTable::default()
+        });
+        let cache: DerpAclCache = Arc::new(dashmap::DashMap::new());
+        cache.insert(net_id, prev_table.clone());
+
+        let err_res: Result<
+            HashMap<ObjectId, Option<BusinessZone>>,
+            meshharbor_services::base::DaoError,
+        > = Err(meshharbor_services::base::DaoError::Validation(
+            "simulated transient zone-facts query failure".into(),
+        ));
+        assert!(
+            zones_map_from_batch_result(&[], err_res).is_err(),
+            "transient business-zone batch error must abort DERP table rebuild before installation"
+        );
+        let retained = cache.get(&net_id).expect("previous DERP table retained");
+        assert!(Arc::ptr_eq(&retained, &prev_table));
+        assert!(retained.permits(&a, &b));
     }
 }

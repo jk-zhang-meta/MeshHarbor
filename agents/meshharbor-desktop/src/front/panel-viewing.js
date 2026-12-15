@@ -471,19 +471,35 @@
   const isDocHidden = () =>
     typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')
 
+  let viewingPollTimer = null
+  function stopViewingPoll() {
+    if (viewingPollTimer !== null) {
+      clearInterval(viewingPollTimer)
+      viewingPollTimer = null
+    }
+  }
+  function startViewingPoll() {
+    if (isDocHidden() || viewingPollTimer !== null) return
+    viewingPollTimer = setInterval(() => {
+      if (!isDocHidden()) void poll()
+    }, 1000)
+  }
+
   clearViewingUi()
   void initAppearance()
   void initAuth()
-  setInterval(() => {
-    if (!isDocHidden()) void poll()
-  }, 1000)
   document.addEventListener('visibilitychange', () => {
     if (isDocHidden()) {
+      stopViewingPoll()
       pollSeq += 1
       clearViewingUi()
     } else {
+      startViewingPoll()
       void poll()
     }
   })
-  if (!isDocHidden()) poll()
+  if (!isDocHidden()) {
+    startViewingPoll()
+    poll()
+  }
 })()

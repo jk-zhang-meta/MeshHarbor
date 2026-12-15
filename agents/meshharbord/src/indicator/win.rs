@@ -29,20 +29,23 @@
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread;
 use std::time::Instant;
 
 use bson::oid::ObjectId;
+use meshharbor_remote_control::signaling::AnnotationKind;
 
 use windows::Win32::Foundation::{
     BOOL, COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, EnumDisplayMonitors, FW_BOLD,
-    FW_NORMAL, FillRect, FrameRect, GetStockObject, HBRUSH, HDC, HGDIOBJ, HMONITOR, InvalidateRect,
-    NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, EnumDisplayMonitors,
+    FW_BOLD, FW_NORMAL, FillRect, FrameRect, GetStockObject, HBRUSH, HDC, HGDIOBJ, HMONITOR,
+    InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -67,6 +70,22 @@ use super::{KillSender, initials_of};
 // Windows promises not to send anything in this range to our WndProc.
 const WM_APP_REDRAW: u32 = WM_APP + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
+
+/// Global handle to the live click-through border/annotation overlay window so
+/// `indicator::push_annotation` / `clear_annotations` can trigger immediate
+/// repaints without needing a `ViewerIndicator` clone on every DataChannel.
+static BORDER_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub(super) fn notify_annotations() {
+    let raw = BORDER_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_APP_REDRAW, WPARAM(0), LPARAM(0));
+    }
+}
 
 /// Border thickness in pixels. Kept thin (2 px) — a visible-but-subtle
 /// frame that doesn't occlude window chrome; the reveal-on-hover badge
@@ -251,6 +270,9 @@ struct PumpState {
     /// The virtual desktop the curtain was last fitted to.
     curtain_rect: RECT,
     curtain_ticks: u32,
+    /// True while meeting annotations were visible on the previous tick so
+    /// their expiration triggers one clean erase repaint.
+    annotations_active: bool,
 }
 
 impl Inner {
@@ -655,12 +677,14 @@ fn run_pump(
             curtain_hwnd: HWND::default(),
             curtain_rect: RECT::default(),
             curtain_ticks: 0,
+            annotations_active: false,
         });
         let pump_ptr_val = Box::into_raw(pump) as isize;
         SetWindowLongPtrW(border_hwnd, GWLP_USERDATA, pump_ptr_val);
         SetWindowLongPtrW(badge_hwnd, GWLP_USERDATA, pump_ptr_val);
         SetWindowLongPtrW(consent_hwnd, GWLP_USERDATA, pump_ptr_val);
 
+        BORDER_HWND.store(border_hwnd.0 as isize, Ordering::Release);
         *hwnd_out.lock().unwrap() = Some(border_hwnd.0 as isize);
 
         let _ = ShowWindow(border_hwnd, SW_HIDE);
@@ -685,6 +709,7 @@ fn run_pump(
         if pump_ptr_val != 0 {
             drop(Box::from_raw(pump_ptr_val as *mut PumpState));
         }
+        BORDER_HWND.store(0, Ordering::Release);
         *hwnd_out.lock().unwrap() = None;
         Ok(())
     }
@@ -1338,7 +1363,9 @@ unsafe extern "system" fn border_wnd_proc(
                 // FR-99 — the curtain follows `State.privacy`, and the names on
                 // it may have changed.
                 sync_curtain(p, hwnd, true);
-                if has_session(p) {
+                let has_ann = super::has_annotations(Instant::now());
+                (*p).annotations_active = has_ann;
+                if has_session(p) || has_ann {
                     let _ = SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
@@ -1346,7 +1373,7 @@ unsafe extern "system" fn border_wnd_proc(
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = InvalidateRect(hwnd, None, true);
@@ -1373,9 +1400,18 @@ unsafe extern "system" fn border_wnd_proc(
                 // FR-99 — before the early returns below: a curtain is kept on
                 // top and fitted to the desktop while anything records too.
                 sync_curtain(p, hwnd, false);
+                let has_ann = super::has_annotations(Instant::now());
+                if has_ann || (*p).annotations_active {
+                    (*p).annotations_active = has_ann;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 if !has_session(p) {
                     if (*p).badge_visible {
                         hide_badge(p);
+                    }
+                    if !has_ann {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = KillTimer(hwnd, TIMER_ID);
                     }
                     return LRESULT(0);
                 }
@@ -1471,38 +1507,133 @@ unsafe fn paint_border(hwnd: HWND) {
 
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let red = CreateSolidBrush(COLORREF(BORDER_RGB));
-        let bars = [
-            RECT {
-                left: 0,
-                top: 0,
-                right: screen_w,
-                bottom: BORDER_PX,
-            },
-            RECT {
-                left: 0,
-                top: screen_h - BORDER_PX,
-                right: screen_w,
-                bottom: screen_h,
-            },
-            RECT {
-                left: 0,
-                top: 0,
-                right: BORDER_PX,
-                bottom: screen_h,
-            },
-            RECT {
-                left: screen_w - BORDER_PX,
-                top: 0,
-                right: screen_w,
-                bottom: screen_h,
-            },
-        ];
-        for b in &bars {
-            FillRect(hdc, b, red);
+        let p = pump_ptr(hwnd);
+        if !p.is_null() && has_session(p) {
+            let red = CreateSolidBrush(COLORREF(BORDER_RGB));
+            let bars = [
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: screen_w,
+                    bottom: BORDER_PX,
+                },
+                RECT {
+                    left: 0,
+                    top: screen_h - BORDER_PX,
+                    right: screen_w,
+                    bottom: screen_h,
+                },
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: BORDER_PX,
+                    bottom: screen_h,
+                },
+                RECT {
+                    left: screen_w - BORDER_PX,
+                    top: 0,
+                    right: screen_w,
+                    bottom: screen_h,
+                },
+            ];
+            for b in &bars {
+                FillRect(hdc, b, red);
+            }
+            let _ = DeleteObject(HGDIOBJ(red.0));
         }
-        let _ = DeleteObject(HGDIOBJ(red.0));
+        paint_annotations(hdc, screen_w, screen_h);
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// Convert RGB to Win32 `COLORREF` (`0x00BBGGRR`), avoiding exact magenta
+/// colorkey (`0x00FF00FF`) so a magenta stroke never punches a transparent hole.
+fn rgb_to_colorref((r, mut g, b): (u8, u8, u8)) -> u32 {
+    if r == 0xFF && g == 0x00 && b == 0xFF {
+        g = 0x01;
+    }
+    (u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r)
+}
+
+unsafe fn paint_annotations(hdc: HDC, screen_w: i32, screen_h: i32) {
+    if screen_w <= 0 || screen_h <= 0 {
+        return;
+    }
+    let items = super::snapshot_annotations(Instant::now());
+    if items.is_empty() {
+        return;
+    }
+    let to_px = |[nx, ny]: [f32; 2]| -> (i32, i32) {
+        let x = (nx.clamp(0.0, 1.0) * (screen_w - 1) as f32).round() as i32;
+        let y = (ny.clamp(0.0, 1.0) * (screen_h - 1) as f32).round() as i32;
+        (x, y)
+    };
+    unsafe {
+        for ann in &items {
+            let color = COLORREF(rgb_to_colorref(ann.rgb));
+            match ann.kind {
+                AnnotationKind::Laser => {
+                    if let Some(&pt) = ann.points.last() {
+                        let (cx, cy) = to_px(pt);
+                        let ring_pen = CreatePen(PS_SOLID, 2, COLORREF(TEXT_RGB));
+                        let dot_brush = CreateSolidBrush(color);
+                        let old_pen = SelectObject(hdc, HGDIOBJ(ring_pen.0));
+                        let old_brush = SelectObject(hdc, HGDIOBJ(dot_brush.0));
+                        let r = 9;
+                        let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+                        let _ = SelectObject(hdc, old_brush);
+                        let _ = SelectObject(hdc, old_pen);
+                        let _ = DeleteObject(HGDIOBJ(dot_brush.0));
+                        let _ = DeleteObject(HGDIOBJ(ring_pen.0));
+                    }
+                }
+                AnnotationKind::Circle => {
+                    if let Some(&center) = ann.points.first() {
+                        let (cx, cy) = to_px(center);
+                        let radius = if let Some(&edge) = ann.points.get(1) {
+                            let (ex, ey) = to_px(edge);
+                            let dx = (ex - cx) as f32;
+                            let dy = (ey - cy) as f32;
+                            (dx.hypot(dy).round() as i32).clamp(12, screen_w.max(screen_h))
+                        } else {
+                            36
+                        };
+                        let pen = CreatePen(PS_SOLID, 4, color);
+                        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                        let _ = Ellipse(
+                            hdc,
+                            cx - radius,
+                            cy - radius,
+                            cx + radius,
+                            cy + radius,
+                        );
+                        let _ = SelectObject(hdc, old_brush);
+                        let _ = SelectObject(hdc, old_pen);
+                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                    }
+                }
+                AnnotationKind::Stroke => {
+                    if let Some(&first) = ann.points.first() {
+                        let pen = CreatePen(PS_SOLID, 4, color);
+                        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                        let (x0, y0) = to_px(first);
+                        let _ = MoveToEx(hdc, x0, y0, None);
+                        if ann.points.len() == 1 {
+                            let _ = LineTo(hdc, x0 + 1, y0 + 1);
+                        } else {
+                            for &pt in &ann.points[1..] {
+                                let (x, y) = to_px(pt);
+                                let _ = LineTo(hdc, x, y);
+                            }
+                        }
+                        let _ = SelectObject(hdc, old_pen);
+                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                    }
+                }
+                AnnotationKind::Clear => {}
+            }
+        }
     }
 }
 

@@ -269,6 +269,51 @@ pub struct Caller {
     pub source: &'static str,
 }
 
+/// Pure policy check for Gates 1–3 of [`authorize`].
+///
+/// Platform admins bypass Gate 2 (`EXEC_DEVICE`) and Gate 3 caller allowlists
+/// (`allowed_user_ids` / `allowed_role_ids`) on active (non-deleted,
+/// non-archived) tenants while still honoring org/device enable switches and
+/// shell restrictions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_policy_gates(
+    tenant_active: bool,
+    remote_exec_enabled: bool,
+    is_platform_admin: bool,
+    member_perms: u64,
+    policy: &ExecPolicy,
+    caller_user_id: ObjectId,
+    caller_role_ids: &[ObjectId],
+    shell: &str,
+) -> Result<(), ExecDenyReason> {
+    if !tenant_active || !remote_exec_enabled {
+        return Err(ExecDenyReason::OrgDisabled);
+    }
+    if !is_platform_admin && !permissions::has(member_perms, permissions::EXEC_DEVICE) {
+        return Err(ExecDenyReason::NoPermission);
+    }
+    if policy.mode != ExecMode::On {
+        return Err(ExecDenyReason::DeviceDisabled);
+    }
+    if !is_platform_admin {
+        if !policy.allowed_user_ids.is_empty() && !policy.allowed_user_ids.contains(&caller_user_id)
+        {
+            return Err(ExecDenyReason::CallerNotAllowed);
+        }
+        if !policy.allowed_role_ids.is_empty()
+            && !caller_role_ids
+                .iter()
+                .any(|r| policy.allowed_role_ids.contains(r))
+        {
+            return Err(ExecDenyReason::CallerNotAllowed);
+        }
+    }
+    if !policy.allows_shell(shell) {
+        return Err(ExecDenyReason::ShellNotAllowed);
+    }
+    Ok(())
+}
+
 /// Evaluate gates 1–3. `Ok(())` means the command may be pushed; `Err` carries
 /// the reason, which the caller must audit before returning it.
 ///
@@ -293,47 +338,49 @@ pub async fn authorize(
     {
         return Err(ExecDenyReason::CallerNotAllowed);
     }
-    // Gate 1 — the org kill-switch. Checked first because it is the cheapest
-    // and the most likely reason a fleet says no.
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
+
+    // Gate 1 — active tenant + org kill-switch. Checked first because it is the
+    // cheapest and the most likely reason a fleet says no.
     let tenant = match state.tenants.base.find_by_id(tenant_id).await {
         Ok(t) => t,
         Err(_) => return Err(ExecDenyReason::OrgDisabled),
     };
-    if !tenant.settings.remote_exec_enabled {
-        return Err(ExecDenyReason::OrgDisabled);
-    }
+    let tenant_active = tenant.deleted_at.is_none() && !tenant.is_archived;
 
-    // Gate 2 — the caller's role.
-    let perms = state
-        .tenants
-        .get_member_permissions(tenant_id, caller.user_id)
-        .await
-        .unwrap_or(0);
-    if !permissions::has(perms, permissions::EXEC_DEVICE) {
-        return Err(ExecDenyReason::NoPermission);
-    }
+    // Gate 2 — the caller's role (platform admins hold effective ADMINISTRATOR).
+    let perms = if is_padmin {
+        permissions::ADMINISTRATOR
+    } else {
+        state
+            .tenants
+            .get_member_permissions(tenant_id, caller.user_id)
+            .await
+            .unwrap_or(0)
+    };
 
-    // Gate 3 — the target device's own policy.
+    // Gate 3 — the target device's own policy (platform admins bypass caller
+    // allowlists while honoring mode & shell checks).
     let policy = &agent.exec_policy;
-    if policy.mode != ExecMode::On {
-        return Err(ExecDenyReason::DeviceDisabled);
-    }
-    if !policy.allowed_user_ids.is_empty() && !policy.allowed_user_ids.contains(&caller.user_id) {
-        return Err(ExecDenyReason::CallerNotAllowed);
-    }
-    if !policy.allowed_role_ids.is_empty() {
-        let role_ids = state
+    let role_ids = if is_padmin || policy.allowed_role_ids.is_empty() {
+        Vec::new()
+    } else {
+        state
             .tenants
             .member_role_ids(tenant_id, caller.user_id)
             .await
-            .unwrap_or_default();
-        if !role_ids.iter().any(|r| policy.allowed_role_ids.contains(r)) {
-            return Err(ExecDenyReason::CallerNotAllowed);
-        }
-    }
-    if !policy.allows_shell(shell) {
-        return Err(ExecDenyReason::ShellNotAllowed);
-    }
+            .unwrap_or_default()
+    };
+    authorize_policy_gates(
+        tenant_active,
+        tenant.settings.remote_exec_enabled,
+        is_padmin,
+        perms,
+        policy,
+        caller.user_id,
+        &role_ids,
+        shell,
+    )?;
 
     // The CLI leg only: the ORIGINATING device must be blessed. Without this,
     // compromising any enrolled laptop would inherit its owner's exec rights
@@ -353,14 +400,7 @@ pub async fn authorize(
     // entry point only would be a courtesy.
     if matches!(agent.os, OsKind::Windows)
         && !crate::exec_service::routes_via_service(state, agent)
-        && state
-            .tenants
-            .base
-            .find_by_id(tenant_id)
-            .await
-            .map(|t| t.settings.exec_require_system)
-            // A failed read cannot prove the org allows the worker. Refuse.
-            .unwrap_or(true)
+        && tenant.settings.exec_require_system
     {
         return Err(ExecDenyReason::SystemRequired);
     }
@@ -782,7 +822,7 @@ fn deny_message(reason: ExecDenyReason, os: OsKind) -> String {
 /// the word again at the push (`Hub::exec_on_agent`). Windows reaches that
 /// person only through its SYSTEM service (FR-94).
 fn drops_to_console_user(state: &FleetState, agent: &Agent) -> bool {
-    if matches!(agent.os, OsKind::Windows) {
+    if !matches!(agent.os, OsKind::Linux | OsKind::Macos) {
         return false;
     }
     // Not connected here (`None`): let the push say "offline".
@@ -828,9 +868,8 @@ async fn member_tenant(
     auth: &AuthUser,
 ) -> Result<ObjectId, ApiError> {
     let tid = tenant_of(tenant_id).await?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
+        .await?;
     Ok(tid)
 }
 
@@ -1319,5 +1358,55 @@ mod tests {
             assert!(m.contains("person at its screen"), "{m}");
             assert!(!m.contains("anchor"), "{m}");
         }
+    }
+
+    #[test]
+    fn platform_admin_bypasses_exec_permission_and_allowlists_on_active_tenant() {
+        let allowed_user = ObjectId::new();
+        let allowed_role = ObjectId::new();
+        let admin_id = ObjectId::new();
+        let regular_id = ObjectId::new();
+        let policy = ExecPolicy {
+            mode: ExecMode::On,
+            can_originate: false,
+            allowed_user_ids: vec![allowed_user],
+            allowed_role_ids: vec![allowed_role],
+            consent_mode: None,
+            shells: vec!["bash".into()],
+            run_as: ExecRunAs::System,
+        };
+
+        // Platform admin bypasses missing EXEC_DEVICE and strict user/role allowlists.
+        assert_eq!(
+            authorize_policy_gates(true, true, true, 0, &policy, admin_id, &[], "bash"),
+            Ok(())
+        );
+        // Shell restriction and device/org switches remain enforced.
+        assert_eq!(
+            authorize_policy_gates(true, true, true, 0, &policy, admin_id, &[], "powershell"),
+            Err(ExecDenyReason::ShellNotAllowed)
+        );
+        assert_eq!(
+            authorize_policy_gates(false, true, true, 0, &policy, admin_id, &[], "bash"),
+            Err(ExecDenyReason::OrgDisabled)
+        );
+        // Non-admin without EXEC_DEVICE or outside allowlists is rejected.
+        assert_eq!(
+            authorize_policy_gates(true, true, false, 0, &policy, regular_id, &[], "bash"),
+            Err(ExecDenyReason::NoPermission)
+        );
+        assert_eq!(
+            authorize_policy_gates(
+                true,
+                true,
+                false,
+                permissions::EXEC_DEVICE,
+                &policy,
+                regular_id,
+                &[],
+                "bash"
+            ),
+            Err(ExecDenyReason::CallerNotAllowed)
+        );
     }
 }

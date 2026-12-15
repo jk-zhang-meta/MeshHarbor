@@ -52,7 +52,8 @@ use crate::extractors::auth_agent::HostAuthAgent;
 #[cfg(feature = "network")]
 use crate::routes::device::client_row;
 use crate::routes::device::{
-    DeviceListQuery, DeviceRow, agent_row, apply_query, invite_windows, parse_query,
+    DeviceListQuery, DeviceRow, agent_row, apply_query, compute_device_facets, invite_windows,
+    parse_query,
 };
 use crate::routes::stats::{BuiltMesh, build_mesh, disabled_payload, to_payload};
 use crate::state::AppState;
@@ -436,9 +437,13 @@ pub async fn devices(
             r.effective_zone_name = None;
             r.zone_source = None;
             r.default_route_vpn = false;
+            r.vpn_role = None;
+            r.is_relay = false;
+            r.gpu_server = false;
         }
     }
 
+    let facets = compute_device_facets(&rows);
     let page = apply_query(rows, &query);
     let visible = reach_by_node.len();
     tracing::debug!(
@@ -491,6 +496,10 @@ pub async fn devices(
                 effective_zone_name: r.effective_zone_name,
                 zone_source: r.zone_source,
                 default_route_vpn: r.default_route_vpn,
+                vpn_role: r.vpn_role,
+                is_relay: r.is_relay,
+                gpu_server: r.gpu_server,
+                is_outdated: r.is_outdated,
             }
         })
         .collect();
@@ -504,6 +513,7 @@ pub async fn devices(
         acl_mode: vis.acl_mode.to_string(),
         self_node_id: vis.self_node_id,
         org_name,
+        facets: Some(facets),
     }))
 }
 

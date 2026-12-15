@@ -309,22 +309,36 @@ impl GpuSupervisor {
 
     /// Compute `(need_inventory, min_active_interval_ms)` across all registered orgs.
     fn demand(&self, now: Instant) -> (bool, Option<u32>) {
+        let (need_inv, min_iv, _) = self.demand_with_next_change(now);
+        (need_inv, min_iv)
+    }
+
+    /// Compute `(need_inventory, min_active_interval_ms, earliest_lease_expiry)`
+    /// so the child supervisor sleeps until the exact next lease transition or
+    /// frame watchdog deadline instead of clamping to 50 ms (~20 Hz).
+    fn demand_with_next_change(&self, now: Instant) -> (bool, Option<u32>, Option<Instant>) {
         let Ok(g) = self.inner.lock() else {
-            return (false, None);
+            return (false, None, None);
         };
         let mut need_inv = false;
         let mut min_iv: Option<u32> = None;
+        let mut next_expiry: Option<Instant> = None;
         for entry in g.orgs.values() {
             if !entry.inventory_sent {
                 need_inv = true;
             }
-            if let Some(lease) = &entry.lease
-                && let Some(iv) = lease.effective_interval(now)
-            {
-                min_iv = Some(min_iv.map_or(iv, |cur| cur.min(iv)));
+            if let Some(lease) = &entry.lease {
+                if let Some(iv) = lease.effective_interval(now) {
+                    min_iv = Some(min_iv.map_or(iv, |cur| cur.min(iv)));
+                }
+                if let Some(exp) = lease.expires_at
+                    && exp > now
+                {
+                    next_expiry = Some(next_expiry.map_or(exp, |cur| cur.min(exp)));
+                }
             }
         }
-        (need_inv, min_iv)
+        (need_inv, min_iv, next_expiry)
     }
 
     fn fanout_inventory(&self, inv: GpuInventory) {
@@ -673,7 +687,7 @@ impl GpuSupervisor {
             }
 
             let now = Instant::now();
-            let (need_inv, active_iv) = self.demand(now);
+            let (need_inv, active_iv, next_lease_expiry) = self.demand_with_next_change(now);
             let include_procs = self.gpu_processes.load(Ordering::Relaxed);
             let desired_iv = active_iv.unwrap_or(0);
 
@@ -699,14 +713,18 @@ impl GpuSupervisor {
 
             // Frame deadline: max(3 * interval, min_deadline), plus a generous
             // 30 s first-frame grace in production so large multi-card hosts
-            // never get killed during initial probe.
+            // never get killed during initial probe. Sleep until the exact
+            // earliest lease expiry or frame watchdog deadline (no 50 ms spin).
             let mut deadline = Duration::from_millis(u64::from(desired_iv).saturating_mul(3))
                 .max(self.timings.min_deadline);
             if !saw_inventory && self.timings.min_deadline >= Duration::from_secs(5) {
                 deadline = deadline.max(Duration::from_secs(30));
             }
             let remaining = deadline.saturating_sub(last_frame_at.elapsed());
-            let wake_in = remaining.min(Duration::from_millis(50));
+            let wake_in = match next_lease_expiry {
+                Some(exp) => remaining.min(exp.saturating_duration_since(now)),
+                None => remaining,
+            };
 
             tokio::select! {
                 _ = shutdown_rx.changed() => {

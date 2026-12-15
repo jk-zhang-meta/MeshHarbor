@@ -142,9 +142,9 @@
               在您的账户处于活跃状态期间，我们会保留您的账户数据。除此之外：
             </p>
             <ul class="text-body-1 legal-muted ml-6 mb-2">
-              <li class="mb-1">访问与审计记录（远程会话、命令执行、SSH 授权决策及设备上报活动）在写入 <strong>90 天</strong>后自动删除。</li>
+              <li class="mb-1">访问与审计记录（远程会话、配置与隧道变更、SSH 授权决策及设备上报活动）在写入 <strong>90 天</strong>后自动删除；命令执行审计记录在写入 <strong>30 天</strong>后自动删除；对等中继（Peer Relay）决策审计记录在写入 <strong>14 天</strong>后自动删除。</li>
               <li class="mb-1">远程桌面会话本身的记录（谁在何时控制了哪台设备、持续时长、连接质量及网络路径类型）在会话开始 <strong>25 个月</strong>后自动删除；由此派生的匿名每日汇总计数不包含任何个人标识并会被保留。</li>
-              <li class="mb-1">短期运行数据（如连接诊断）按更短周期自动清除，通常为 <strong>7 天</strong>；崩溃报告（第 2.7 节）在收到 <strong>30 天</strong>后自动删除。</li>
+              <li class="mb-1">短期运行数据（如 Agent 诊断日志与分钟级主机/GPU 原始遥测）在写入 <strong>3 天</strong>后自动删除（其余短期连接诊断通常在 <strong>7 天</strong>内清除）；崩溃报告（第 2.7 节）在收到 <strong>30 天</strong>后自动删除。</li>
               <li class="mb-1">注册令牌及类似一次性凭据会在数分钟至数小时内过期。管理员签发令牌及设备是否使用的记录（绝不包含令牌本身）在 <strong>90 天</strong>后自动删除。</li>
               <li class="mb-1">经您同意发送的安装诊断（第 2.9 节）在写入 <strong>90 天</strong>后自动删除。</li>
               <li class="mb-1">您在查看器中提交的远程桌面体验评价（第 2.9 节）保留 <strong>25 个月</strong>，并在账户删除时一并清除。</li>
@@ -400,9 +400,9 @@
               We retain your account data for as long as your account is active. Beyond that:
             </p>
             <ul class="text-body-1 legal-muted ml-6 mb-2">
-              <li class="mb-1">Access and audit records — the audit trail of remote sessions, command execution, SSH decisions and device-reported activity — are deleted automatically <strong>90 days</strong> after they are written.</li>
+              <li class="mb-1">Access and audit records — remote sessions, configuration and tunnel trails, SSH decisions and device-reported activity — are deleted automatically <strong>90 days</strong> after they are written; command execution audit records are deleted automatically after <strong>30 days</strong>, and peer-relay decision audit records after <strong>14 days</strong>.</li>
               <li class="mb-1">The record of a remote-desktop session itself — who controlled which device, when, for how long, its connection quality and the kind of network path it used — is deleted automatically <strong>25 months</strong> after the session began. Daily counts derived from these records name no one and are kept.</li>
-              <li class="mb-1">Short-lived operational data such as connection diagnostics is deleted automatically on a shorter cycle, typically <strong>7 days</strong>. Crash reports (2.7) are deleted automatically <strong>30 days</strong> after we receive them.</li>
+              <li class="mb-1">Short-lived operational data such as agent diagnostic logs and raw per-minute host/GPU telemetry is deleted automatically after <strong>3 days</strong> (other short-lived connection diagnostics typically within <strong>7 days</strong>). Crash reports (2.7) are deleted automatically <strong>30 days</strong> after we receive them.</li>
               <li class="mb-1">Enrollment tokens and similar one-time credentials expire within minutes to hours. The record that an administrator issued one, and whether a device used it — never the token itself — is deleted automatically after <strong>90 days</strong>.</li>
               <li class="mb-1">Setup diagnostics sent with your consent (2.9) are deleted automatically <strong>90 days</strong> after they are written.</li>
               <li class="mb-1">A rating you give a remote-desktop session from the viewer (2.9) is kept for <strong>25 months</strong> and deleted with your account.</li>

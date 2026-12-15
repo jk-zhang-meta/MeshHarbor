@@ -20,11 +20,64 @@ import type { InviteWindow } from '@/utils/inviteWindow'
  */
 
 export type DevicePresence = 'online' | 'stale' | 'offline'
+export type DevicePresenceFilter = 'online' | 'stale' | 'offline' | 'unhealthy'
+export type DeviceAccessFilter = 'owned' | 'invited' | 'ephemeral'
+export type DeviceOsFilter = 'linux' | 'windows' | 'macos' | 'android' | 'ios'
+export type DeviceRoleFilter =
+  | 'vpn_exit'
+  | 'vpn_entry'
+  | 'vpn'
+  | 'relay'
+  | 'gpu'
+  | 'overlay'
+  | 'no_overlay'
+export type DeviceVersionStateFilter = 'outdated' | 'current'
+
+export interface DeviceOwnerFacet {
+  user_id: string
+  email?: string | null
+  display_name?: string | null
+  username?: string | null
+  count: number
+}
+
+export interface FacetBucket {
+  value: string
+  label?: string | null
+  count: number
+}
+
+export interface DeviceListFacets {
+  total: number
+  online: number
+  stale: number
+  offline: number
+  owned: number
+  invited: number
+  ephemeral: number
+  vpn_nodes: number
+  vpn_exits: number
+  vpn_entries: number
+  relay_nodes: number
+  gpu_servers: number
+  outdated: number
+  with_overlay: number
+  without_overlay: number
+  os_counts: FacetBucket[]
+  country_counts: FacetBucket[]
+  zone_counts: FacetBucket[]
+  tag_counts: FacetBucket[]
+}
 
 export interface DeviceRow {
   kind: 'agent' | 'tunnel_client'
   id: string
+  tenant_id?: string
+  tenant_name?: string | null
   owner_user_id: string
+  owner_email?: string | null
+  owner_display_name?: string | null
+  owner_username?: string | null
   name: string
   name_sync?: NameSync
   display_name?: string
@@ -73,6 +126,10 @@ export interface DeviceRow {
   /** FR-139 — marked as a GPU server and optional detected hardware inventory. */
   gpu_server?: boolean
   gpu_inventory?: import('@/api/gpu').GpuInventory | null
+  /** Smart Mesh VPN node role (`entry` | `exit` | `both`), omitted when none. */
+  vpn_role?: 'entry' | 'exit' | 'both' | string | null
+  is_relay?: boolean
+  is_outdated?: boolean
 }
 
 interface DeviceListResponse {
@@ -81,6 +138,8 @@ interface DeviceListResponse {
   page: number
   per_page: number
   total_pages: number
+  owners?: DeviceOwnerFacet[]
+  facets?: DeviceListFacets | null
 }
 
 export interface DeviceFetchOpts {
@@ -90,10 +149,23 @@ export interface DeviceFetchOpts {
   sort?: string
   dir?: 'asc' | 'desc'
   kind?: 'agent' | 'tunnel_client'
+  ownerUserId?: string
+  scope?: 'all' | 'tenant'
+  presence?: DevicePresenceFilter
+  access?: DeviceAccessFilter
+  os?: DeviceOsFilter
+  role?: DeviceRoleFilter
+  versionState?: DeviceVersionStateFilter
+  version?: string
+  country?: string
+  zone?: string
+  tag?: string
 }
 
 export const useDeviceStore = defineStore('devices', () => {
   const items = ref<DeviceRow[]>([])
+  const owners = ref<DeviceOwnerFacet[]>([])
+  const facets = ref<DeviceListFacets | null>(null)
   const total = ref(0)
   const page = ref(1)
   const perPage = ref(25)
@@ -116,6 +188,22 @@ export const useDeviceStore = defineStore('devices', () => {
       if (opts.sort) params.set('sort', opts.sort)
       if (opts.dir) params.set('dir', opts.dir)
       if (opts.kind) params.set('kind', opts.kind)
+      const ownerUserId = opts.ownerUserId?.trim()
+      if (ownerUserId) params.set('owner_user_id', ownerUserId)
+      if (opts.scope) params.set('scope', opts.scope)
+      if (opts.presence) params.set('presence', opts.presence)
+      if (opts.access) params.set('access', opts.access)
+      if (opts.os) params.set('os', opts.os)
+      if (opts.role) params.set('role', opts.role)
+      if (opts.versionState) params.set('version_state', opts.versionState)
+      const version = opts.version?.trim()
+      if (version) params.set('version', version)
+      const country = opts.country?.trim()
+      if (country) params.set('country', country)
+      const zone = opts.zone?.trim()
+      if (zone) params.set('zone', zone)
+      const tag = opts.tag?.trim()
+      if (tag) params.set('tag', tag)
       const data = await api.get<DeviceListResponse>(
         `/tenant/${tenantId}/device?${params.toString()}`,
       )
@@ -124,6 +212,8 @@ export const useDeviceStore = defineStore('devices', () => {
         const current = items.value.find((row) => row.id === incoming.id && row.kind === incoming.kind)
         return current ? mergeNameSync(current, incoming) : incoming
       })
+      owners.value = Array.isArray(data.owners) ? data.owners : []
+      facets.value = data.facets ?? null
       total.value = data.total
       page.value = data.page
       perPage.value = data.per_page
@@ -161,6 +251,8 @@ export const useDeviceStore = defineStore('devices', () => {
 
   return {
     items,
+    owners,
+    facets,
     total,
     page,
     perPage,

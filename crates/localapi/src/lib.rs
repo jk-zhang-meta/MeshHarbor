@@ -36,8 +36,9 @@ use tokio::sync::watch;
 // mesh), in its own file so the verbs' types don't sprawl through this one.
 mod devices;
 pub use devices::{
-    DeviceInviteWindow, DeviceRowLite, DevicesPage, DevicesQuery, DirectoryError, MeshAgentLite,
-    MeshCenter, MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView,
+    DeviceFacetBucket, DeviceInviteWindow, DeviceListFacetsLite, DeviceRowLite, DevicesPage,
+    DevicesQuery, DirectoryError, MeshAgentLite, MeshCenter, MeshEdgeEndLite, MeshEdgeLite,
+    MeshNodeLite, MeshView,
 };
 
 /// How this node currently reaches a peer — the Tailscale-style connection
@@ -1650,6 +1651,16 @@ pub enum Request {
         sort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presence: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        os: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
     },
     /// FR-84 D5b — the org mesh graph restricted to the same set
     /// (`GET /api/agent/self/mesh`). Returns [`Response::Mesh`] (whose
@@ -1842,6 +1853,91 @@ pub enum Request {
         #[serde(default)]
         mode: WhyMode,
     },
+    /// Smart Mesh VPN — read live local VPN engine status, policy groups, and active paths.
+    VpnStatus,
+    /// Smart Mesh VPN — apply gateway mode, route mode, local proxy/system proxy, rules, or topology.
+    VpnApply(LocalVpnApplyReq),
+    /// Smart Mesh VPN — manually select a member in a policy group.
+    VpnSelectGroup {
+        group: String,
+        member: String,
+    },
+    /// Smart Mesh VPN — probe member latencies in a policy group.
+    VpnProbe {
+        group: String,
+    },
+}
+
+/// Active Smart Multi-Hop path entry reported by [`LocalVpnStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnActivePath {
+    pub group: String,
+    pub target: String,
+    pub exit_node_id: String,
+    pub entry_node_id: Option<String>,
+    pub entry_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hop_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_name: Option<String>,
+    pub transport: String,
+    pub rtt_ms: Option<u32>,
+    pub healthy: bool,
+}
+
+/// Live Smart Mesh VPN runtime status returned by [`Client::vpn_status`],
+/// [`Client::vpn_apply`], and [`Client::vpn_select_group`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnStatus {
+    pub running: bool,
+    pub gateway_mode: String,
+    pub route_mode: String,
+    pub listen_addr: Option<String>,
+    pub system_proxy_enabled: bool,
+    pub allow_lan: bool,
+    pub template_preset: String,
+    pub active_flows_tcp: u64,
+    pub active_flows_udp: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub applied_rev: u64,
+    pub apply_state: String,
+    pub apply_error: Option<String>,
+    pub active_paths: Vec<LocalVpnActivePath>,
+    pub groups: serde_json::Value,
+    pub topology_loaded: bool,
+    pub last_error: Option<String>,
+}
+
+/// Declarative patch request for [`Request::VpnApply`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnApplyReq {
+    pub enabled: Option<bool>,
+    pub gateway_mode: Option<String>,
+    pub route_mode: Option<String>,
+    pub listen_port: Option<u16>,
+    pub allow_lan: Option<bool>,
+    pub system_proxy: Option<bool>,
+    pub template_preset: Option<String>,
+    pub group_selections: Option<std::collections::BTreeMap<String, String>>,
+    pub custom_rules: Option<Vec<String>>,
+    pub cn_bypass: Option<bool>,
+    pub adblock_enabled: Option<bool>,
+    pub ipv6_policy: Option<String>,
+    pub topology_json: Option<serde_json::Value>,
+}
+
+/// One latency probe sample returned by [`Client::vpn_probe`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnProbeItem {
+    pub target: String,
+    pub rtt_ms: Option<u32>,
+    pub ok: bool,
+    pub error: Option<String>,
 }
 
 fn default_service_proto() -> String {
@@ -2666,6 +2762,10 @@ pub enum Response {
     },
     /// Answer to [`Request::WhyDiag`].
     WhyDiag(WhyDiagReport),
+    /// Answer to [`Request::VpnStatus`], [`Request::VpnApply`], and [`Request::VpnSelectGroup`].
+    VpnStatus(Box<LocalVpnStatus>),
+    /// Answer to [`Request::VpnProbe`].
+    VpnProbe(Vec<LocalVpnProbeItem>),
 }
 
 /// FR-85 — options for a LOCAL recording. The microphone and system audio are
@@ -3974,6 +4074,30 @@ pub trait LocalApiState: Send + Sync {
             ),
         }
     }
+    /// Smart Mesh VPN — read live local VPN runtime status.
+    async fn vpn_status(&self) -> Response {
+        Response::Error {
+            message: "smart VPN status is not supported on this daemon".into(),
+        }
+    }
+    /// Smart Mesh VPN — apply gateway / proxy / routing settings.
+    async fn vpn_apply(&self, _req: LocalVpnApplyReq) -> Response {
+        Response::Error {
+            message: "smart VPN apply is not supported on this daemon".into(),
+        }
+    }
+    /// Smart Mesh VPN — manually select a member in a policy group.
+    async fn vpn_select_group(&self, _group: &str, _member: &str) -> Response {
+        Response::Error {
+            message: "smart VPN group selection is not supported on this daemon".into(),
+        }
+    }
+    /// Smart Mesh VPN — probe member latencies in a policy group.
+    async fn vpn_probe(&self, _group: &str) -> Response {
+        Response::Error {
+            message: "smart VPN probe is not supported on this daemon".into(),
+        }
+    }
 }
 
 /// FR-85 — the refusal a non-console caller gets for a recording verb.
@@ -4127,7 +4251,13 @@ pub fn person_may(req: &Request) -> bool {
         | Request::Ping { .. }
         | Request::ServiceList
         | Request::ServiceStatus { .. }
-        | Request::WhyDiag { .. } => true,
+        | Request::WhyDiag { .. }
+        // Smart Mesh VPN local desktop controls: allowed on the person-at-the-device
+        // socket so the desktop companion and `mh vpn` work without `sudo` on system installs.
+        | Request::VpnStatus
+        | Request::VpnApply(_)
+        | Request::VpnSelectGroup { .. }
+        | Request::VpnProbe { .. } => true,
         Request::Flows
         | Request::CreateForward { .. }
         | Request::CreateSocks5 { .. }
@@ -4312,7 +4442,11 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::ServiceList
         | Request::ServiceStatus { .. }
         | Request::ServiceRemove { .. }
-        | Request::WhyDiag { .. } => Response::Error {
+        | Request::WhyDiag { .. }
+        | Request::VpnStatus
+        | Request::VpnApply(_)
+        | Request::VpnSelectGroup { .. }
+        | Request::VpnProbe { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
     }
@@ -4624,6 +4758,11 @@ where
                     q,
                     sort,
                     dir,
+                    presence,
+                    access,
+                    os,
+                    role,
+                    tag,
                 }) => {
                     let query = DevicesQuery {
                         page,
@@ -4631,6 +4770,11 @@ where
                         q,
                         sort,
                         dir,
+                        presence,
+                        access,
+                        os,
+                        role,
+                        tag,
                     };
                     state.devices(&org, &query).await
                 }
@@ -4762,6 +4906,12 @@ where
                 Ok(Request::ServiceStatus { name }) => state.service_status(&name).await,
                 Ok(Request::ServiceRemove { name }) => state.service_remove(&name).await,
                 Ok(Request::WhyDiag { target, mode }) => state.why_diag(&target, mode).await,
+                Ok(Request::VpnStatus) => state.vpn_status().await,
+                Ok(Request::VpnApply(req)) => state.vpn_apply(req).await,
+                Ok(Request::VpnSelectGroup { group, member }) => {
+                    state.vpn_select_group(&group, &member).await
+                }
+                Ok(Request::VpnProbe { group }) => state.vpn_probe(&group).await,
                 Ok(req) => handle(&req, state),
                 Err(e) => Response::Error {
                     message: format!("bad request: {e}"),
@@ -4895,6 +5045,25 @@ pub fn effective_pipe_pool(configured: Option<u32>) -> u32 {
 #[cfg(windows)]
 const LOCALAPI_PIPE_NAME: &str = r"\\.\pipe\meshharbor";
 
+/// Resolved LocalAPI named-pipe path on Windows. Honors an explicit
+/// `MESHHARBOR_LOCALAPI_PIPE` override only when it stays within the
+/// `\\.\pipe\meshharbor-<suffix>` namespace (`[A-Za-z0-9_-]{1,32}`) so
+/// isolated side-by-side instances cannot target arbitrary Windows pipes.
+#[cfg(windows)]
+fn windows_pipe_name() -> String {
+    if let Ok(val) = std::env::var("MESHHARBOR_LOCALAPI_PIPE")
+        && let Some(suffix) = val.strip_prefix(r"\\.\pipe\meshharbor-")
+        && !suffix.is_empty()
+        && suffix.len() <= 32
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return val;
+    }
+    LOCALAPI_PIPE_NAME.to_string()
+}
+
 /// SDDL for the pipe. DACL: allow (`A`) generic-all (`GA`) to Local `SY`stem,
 /// `B`uiltin `A`dministrators, and `I`nteractive `U`sers — and, by omission,
 /// deny everyone else. IU covers the desktop app / CLI running in the operator's
@@ -4989,7 +5158,8 @@ async fn serve_windows(
     shutdown: watch::Receiver<bool>,
     pipe_pool: u32,
 ) -> std::io::Result<()> {
-    serve_windows_at(LOCALAPI_PIPE_NAME, state, shutdown, pipe_pool).await
+    let pipe = windows_pipe_name();
+    serve_windows_at(&pipe, state, shutdown, pipe_pool).await
 }
 
 /// The named-pipe listener, parameterised on the pipe name so tests can use a
@@ -5725,7 +5895,8 @@ pub type LocalApiClient = Client;
 pub async fn connect() -> std::io::Result<Client> {
     #[cfg(windows)]
     {
-        connect_windows_at(LOCALAPI_PIPE_NAME).await
+        let pipe = windows_pipe_name();
+        connect_windows_at(&pipe).await
     }
     #[cfg(not(windows))]
     {
@@ -6367,6 +6538,11 @@ impl Client {
             q: query.q.clone(),
             sort: query.sort.clone(),
             dir: query.dir.clone(),
+            presence: query.presence.clone(),
+            access: query.access.clone(),
+            os: query.os.clone(),
+            role: query.role.clone(),
+            tag: query.tag.clone(),
         };
         match self.request(&req).await? {
             Response::Devices(page) => Ok(*page),
@@ -6794,6 +6970,44 @@ impl Client {
         };
         match self.request(&req).await? {
             Response::WhyDiag(report) => Ok(report),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Smart Mesh VPN — read live local VPN runtime status.
+    pub async fn vpn_status(&mut self) -> std::io::Result<LocalVpnStatus> {
+        match self.request(&Request::VpnStatus).await? {
+            Response::VpnStatus(status) => Ok(*status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Smart Mesh VPN — apply gateway / proxy / routing settings.
+    pub async fn vpn_apply(&mut self, req: LocalVpnApplyReq) -> std::io::Result<LocalVpnStatus> {
+        match self.request(&Request::VpnApply(req)).await? {
+            Response::VpnStatus(status) => Ok(*status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Smart Mesh VPN — manually select a member in a policy group.
+    pub async fn vpn_select_group(
+        &mut self,
+        group: String,
+        member: String,
+    ) -> std::io::Result<LocalVpnStatus> {
+        let req = Request::VpnSelectGroup { group, member };
+        match self.request(&req).await? {
+            Response::VpnStatus(status) => Ok(*status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Smart Mesh VPN — probe member latencies in a policy group.
+    pub async fn vpn_probe(&mut self, group: String) -> std::io::Result<Vec<LocalVpnProbeItem>> {
+        let req = Request::VpnProbe { group };
+        match self.request(&req).await? {
+            Response::VpnProbe(items) => Ok(items),
             other => Err(unexpected_response(other)),
         }
     }
@@ -9392,6 +9606,11 @@ mod tests {
             r#"{"t":"profile_list"}"#,
             r#"{"t":"profile_switch","d":{"profile_id":"p1","expected_generation":1}}"#,
             r#"{"t":"profile_delete","d":{"profile_id":"p1"}}"#,
+            // Smart Mesh VPN local controls: person-socket allowed so Desktop & `mh vpn` work without sudo.
+            r#"{"t":"vpn_status"}"#,
+            r#"{"t":"vpn_apply","d":{"enabled":true,"gateway_mode":"proxy","route_mode":"rule"}}"#,
+            r#"{"t":"vpn_select_group","d":{"group":"🚀 节点选择","member":"♻️ 自动选择"}}"#,
+            r#"{"t":"vpn_probe","d":{"group":"🚀 节点选择"}}"#,
         ];
         for j in allowed {
             let req: Request = serde_json::from_str(j).unwrap();
@@ -11819,5 +12038,149 @@ mod personal_system_status_tests {
         assert!(rm_err.to_string().contains("person-at-the-device"), "{rm_err}");
         drop(p_client);
         p_srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn vpn_localapi_verbs_roundtrip_and_allow_person_scope() {
+        struct VpnMock;
+        #[async_trait]
+        impl LocalApiState for VpnMock {
+            fn status(&self) -> NodeStatus {
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "n1",
+                    "name": "devbox",
+                    "version": "0.7.2",
+                    "mode": "service",
+                    "connected": true
+                }))
+                .unwrap()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            async fn vpn_status(&self) -> Response {
+                Response::VpnStatus(Box::new(LocalVpnStatus {
+                    running: true,
+                    gateway_mode: "proxy".into(),
+                    route_mode: "rule".into(),
+                    listen_addr: Some("127.0.0.1:7890".into()),
+                    system_proxy_enabled: true,
+                    allow_lan: false,
+                    template_preset: "full".into(),
+                    active_flows_tcp: 4,
+                    active_flows_udp: 1,
+                    bytes_tx: 1024,
+                    bytes_rx: 4096,
+                    applied_rev: 2,
+                    apply_state: "applied".into(),
+                    apply_error: None,
+                    active_paths: vec![LocalVpnActivePath {
+                        group: "🚀 节点选择".into(),
+                        target: "🇭🇰 香港".into(),
+                        exit_node_id: "exit-hk-1".into(),
+                        entry_node_id: Some("entry-sz-1".into()),
+                        entry_name: Some("SZ-IEPL".into()),
+                        hop_names: vec!["SZ-IEPL".into(), "HK-BGP".into()],
+                        chain_name: Some("Primary".into()),
+                        transport: "vless-reality".into(),
+                        rtt_ms: Some(28),
+                        healthy: true,
+                    }],
+                    groups: serde_json::json!({ "groups": [] }),
+                    topology_loaded: true,
+                    last_error: None,
+                }))
+            }
+            async fn vpn_apply(&self, req: LocalVpnApplyReq) -> Response {
+                Response::VpnStatus(Box::new(LocalVpnStatus {
+                    running: req.enabled.unwrap_or(true),
+                    gateway_mode: req.gateway_mode.unwrap_or_else(|| "proxy".into()),
+                    route_mode: req.route_mode.unwrap_or_else(|| "rule".into()),
+                    listen_addr: Some(format!("127.0.0.1:{}", req.listen_port.unwrap_or(7890))),
+                    system_proxy_enabled: req.system_proxy.unwrap_or(false),
+                    allow_lan: req.allow_lan.unwrap_or(false),
+                    template_preset: req.template_preset.unwrap_or_else(|| "full".into()),
+                    apply_state: "applied".into(),
+                    topology_loaded: req.topology_json.is_some(),
+                    ..Default::default()
+                }))
+            }
+            async fn vpn_select_group(&self, group: &str, member: &str) -> Response {
+                Response::VpnStatus(Box::new(LocalVpnStatus {
+                    running: true,
+                    gateway_mode: "proxy".into(),
+                    route_mode: "rule".into(),
+                    active_paths: vec![LocalVpnActivePath {
+                        group: group.into(),
+                        target: member.into(),
+                        exit_node_id: "exit-jp-1".into(),
+                        transport: "mhvf1".into(),
+                        healthy: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }))
+            }
+            async fn vpn_probe(&self, group: &str) -> Response {
+                Response::VpnProbe(vec![LocalVpnProbeItem {
+                    target: format!("{group}/hk-1"),
+                    rtt_ms: Some(22),
+                    ok: true,
+                    error: None,
+                }])
+            }
+        }
+
+        // Verify all 4 VPN verbs work cleanly over Scope::Person (no sudo required).
+        let state = std::sync::Arc::new(VpnMock);
+        let (c_stream, s_stream) = tokio::io::duplex(32 * 1024);
+        let srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_stream,
+                &*state,
+                ClientPeer {
+                    uid: Some(1000),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Person,
+            )
+            .await
+        });
+        let mut client = Client::new(Box::new(c_stream));
+        let st = client.vpn_status().await.unwrap();
+        assert!(st.running);
+        assert_eq!(st.gateway_mode, "proxy");
+        assert_eq!(st.active_paths.len(), 1);
+        assert_eq!(st.active_paths[0].entry_name.as_deref(), Some("SZ-IEPL"));
+
+        let applied = client
+            .vpn_apply(LocalVpnApplyReq {
+                enabled: Some(true),
+                gateway_mode: Some("proxy".into()),
+                route_mode: Some("global".into()),
+                listen_port: Some(7891),
+                system_proxy: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(applied.route_mode, "global");
+        assert_eq!(applied.listen_addr.as_deref(), Some("127.0.0.1:7891"));
+
+        let selected = client
+            .vpn_select_group("🚀 节点选择".into(), "🇯🇵 日本".into())
+            .await
+            .unwrap();
+        assert_eq!(selected.active_paths[0].target, "🇯🇵 日本");
+
+        let probes = client.vpn_probe("🚀 节点选择".into()).await.unwrap();
+        assert_eq!(probes.len(), 1);
+        assert!(probes[0].ok);
+        assert_eq!(probes[0].rtt_ms, Some(22));
+        drop(client);
+        srv.await.unwrap().unwrap();
     }
 }

@@ -190,6 +190,164 @@ fn proto_matches(rule: &OverlayRule, proto: L4Proto) -> bool {
     }
 }
 
+/// Pre-parsed ingress ACL rule so the hot inbound packet path checks `IpNet`
+/// containment in O(1) without reparsing CIDR strings on every packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompiledRule {
+    net: Option<ipnet::IpNet>,
+    proto: ProtocolKind,
+    port_low: u16,
+    port_high: u16,
+    narrows_ports: bool,
+    expires_at_ms: Option<u64>,
+}
+
+impl CompiledRule {
+    fn compile(r: &OverlayRule) -> Self {
+        Self {
+            net: r.cidr.trim().parse::<ipnet::IpNet>().ok(),
+            proto: r.proto,
+            port_low: r.port_range.low,
+            port_high: r.port_range.high,
+            narrows_ports: narrows_ports(r),
+            expires_at_ms: r.expires_at_ms,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, dst: IpAddr, l4: Option<&L4>, now_ms: Option<u64>) -> bool {
+        if self
+            .expires_at_ms
+            .zip(now_ms)
+            .is_some_and(|(deadline, now)| now >= deadline)
+        {
+            return false;
+        }
+        let Some(net) = self.net else {
+            return false;
+        };
+        if !net.contains(&dst) {
+            return false;
+        }
+        let Some(l4) = l4 else {
+            return matches!(self.proto, ProtocolKind::Any) && !self.narrows_ports;
+        };
+        let proto_ok = match self.proto {
+            ProtocolKind::Any => true,
+            ProtocolKind::Tcp => l4.proto == L4Proto::Tcp,
+            ProtocolKind::Udp => l4.proto == L4Proto::Udp,
+        };
+        if !proto_ok {
+            return false;
+        }
+        if !self.narrows_ports {
+            return true;
+        }
+        match l4.dst_port {
+            Some(p) => p >= self.port_low && p <= self.port_high,
+            None => false,
+        }
+    }
+}
+
+/// Pre-compiled per-peer ingress rule set constructed once on netmap update
+/// (`WgDevice::set_ingress_rules`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledRules {
+    rules: Vec<CompiledRule>,
+    has_expiring: bool,
+}
+
+impl CompiledRules {
+    /// Compile raw wire [`OverlayRule`]s once into pre-parsed `ipnet::IpNet` matchers.
+    pub fn compile(rules: &[OverlayRule]) -> Self {
+        let mut compiled = Vec::with_capacity(rules.len());
+        let mut has_expiring = false;
+        for r in rules {
+            if r.expires_at_ms.is_some() {
+                has_expiring = true;
+            }
+            compiled.push(CompiledRule::compile(r));
+        }
+        Self {
+            rules: compiled,
+            has_expiring,
+        }
+    }
+
+    /// Does this pre-compiled rule set permit a packet to `dst` with `l4`?
+    #[inline]
+    pub fn permits(&self, dst: IpAddr, l4: Option<&L4>) -> bool {
+        self.permits_at(dst, l4, wall_ms_now())
+    }
+
+    #[inline]
+    pub(crate) fn permits_at(&self, dst: IpAddr, l4: Option<&L4>, now_ms: u64) -> bool {
+        self.matches_at(dst, l4, Some(now_ms))
+    }
+
+    #[inline]
+    fn matches_at(&self, dst: IpAddr, l4: Option<&L4>, now_ms: Option<u64>) -> bool {
+        self.rules.iter().any(|r| r.matches(dst, l4, now_ms))
+    }
+
+    /// Pre-compiled equivalent of `timed_reply_permitted`.
+    pub(crate) fn timed_reply_permitted(
+        &self,
+        packet: &[u8],
+        flows: &ReplyFlows,
+        mono_ms: u64,
+        wall_ms: u64,
+    ) -> bool {
+        if !self.has_expiring {
+            return admitted_reply(packet, flows, mono_ms);
+        }
+        let Some(dst) = dst_ip_of(packet) else {
+            return false;
+        };
+        let l4 = parse_l4(packet);
+        if self.permits_at(dst, l4.as_ref(), wall_ms) {
+            return true;
+        }
+        if self.matches_at(dst, l4.as_ref(), None)
+            || !self
+                .rules
+                .iter()
+                .any(|r| r.expires_at_ms.is_none_or(|t| wall_ms < t))
+        {
+            return false;
+        }
+        let Some((nh, Some(off))) = l4_header(packet) else {
+            return false;
+        };
+        if nh == 6 {
+            let (Some(remote), Some(local), Some(remote_id), Some(local_id)) = (
+                src_ip_of(packet),
+                dst_ip_of(packet),
+                u16_at(packet, off),
+                u16_at(packet, off + 2),
+            ) else {
+                return false;
+            };
+            return admitted_reply(packet, flows, mono_ms)
+                && flows.admits(
+                    FlowKey {
+                        proto: nh,
+                        local,
+                        remote,
+                        local_id,
+                        remote_id,
+                    },
+                    mono_ms,
+                );
+        }
+        if matches!(nh, 1 | 58) && packet.get(off) == Some(&if nh == 1 { 8 } else { 128 }) {
+            return false;
+        }
+        admitted_reply(packet, flows, mono_ms)
+    }
+}
+
 fn cidr_contains(cidr: &str, ip: IpAddr) -> bool {
     cidr.trim()
         .parse::<ipnet::IpNet>()
@@ -443,6 +601,7 @@ pub fn admitted_reply(packet: &[u8], flows: &ReplyFlows, now_ms: u64) -> bool {
 /// Timed invitation rules are checked before the legacy reply shortcut.
 /// A matching, expired grant cannot borrow an unrelated grant's lifetime.
 /// True locally initiated flows retain reply semantics while a peer grant lives.
+#[cfg(test)]
 pub(crate) fn timed_reply_permitted(
     packet: &[u8],
     rules: &[OverlayRule],
@@ -1131,5 +1290,63 @@ mod tests {
         assert_eq!(ic6[40], 1);
         assert_eq!(ic6[41], 1);
         assert!(admitted_reply(&ic6, &flows, 0));
+    }
+
+    #[test]
+    fn compiled_rules_match_raw_rules_across_cidrs_ports_and_expiry() {
+        let raw = vec![
+            OverlayRule {
+                cidr: " 10.66.0.0/24 ".into(),
+                proto: ProtocolKind::Tcp,
+                port_range: PortRange { low: 22, high: 22 },
+                expires_at_ms: None,
+            },
+            OverlayRule {
+                cidr: "fd72:6f6f:6d6c::/96".into(),
+                proto: ProtocolKind::Udp,
+                port_range: PortRange {
+                    low: 53,
+                    high: 5353,
+                },
+                expires_at_ms: Some(1_000),
+            },
+            OverlayRule {
+                cidr: "not-a-cidr".into(),
+                proto: ProtocolKind::Any,
+                port_range: PortRange { low: 1, high: 65535 },
+                expires_at_ms: None,
+            },
+        ];
+        let compiled = CompiledRules::compile(&raw);
+        let v4_in: IpAddr = "10.66.0.9".parse().unwrap();
+        let v4_out: IpAddr = "10.67.0.9".parse().unwrap();
+        let v6_in: IpAddr = "fd72:6f6f:6d6c::6440:2".parse().unwrap();
+        let ssh = L4 {
+            proto: L4Proto::Tcp,
+            dst_port: Some(22),
+        };
+        let https = L4 {
+            proto: L4Proto::Tcp,
+            dst_port: Some(443),
+        };
+        let dns = L4 {
+            proto: L4Proto::Udp,
+            dst_port: Some(53),
+        };
+        for dst in [v4_in, v4_out, v6_in] {
+            for l4 in [None, Some(ssh), Some(https), Some(dns)] {
+                for now_ms in [500u64, 1_000, 2_000] {
+                    assert_eq!(
+                        compiled.permits_at(dst, l4.as_ref(), now_ms),
+                        rules_permit_at(&raw, dst, l4.as_ref(), now_ms),
+                        "mismatch for dst={dst} l4={l4:?} now_ms={now_ms}"
+                    );
+                }
+            }
+        }
+        assert!(compiled.permits_at(v4_in, Some(&ssh), 500));
+        assert!(!compiled.permits_at(v4_in, Some(&https), 500));
+        assert!(compiled.permits_at(v6_in, Some(&dns), 999));
+        assert!(!compiled.permits_at(v6_in, Some(&dns), 1_000));
     }
 }
