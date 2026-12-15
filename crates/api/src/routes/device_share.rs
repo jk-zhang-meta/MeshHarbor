@@ -373,6 +373,15 @@ fn account_rule_for_os(
         _ => Ok(()),
     }
 }
+fn ensure_share_still_live(expires_at: DateTime, now: DateTime) -> Result<(), ApiError> {
+    if expires_at <= now {
+        return Err(ApiError::Forbidden(
+            "Device invitation expired before the share could be created".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn create(
     State(core): State<Core>,
     auth: AuthUser,
@@ -460,7 +469,21 @@ pub async fn create(
         ));
     }
     let now = DateTime::now();
-    let expires_at = DateTime::from_millis(expires_at_ms(&body, now.timestamp_millis())?);
+    let mut expires_at = DateTime::from_millis(expires_at_ms(&body, now.timestamp_millis())?);
+    if let Some(ceiling) = meshharbor_core::device_share::invite_ceiling_for_owner(
+        &core,
+        device,
+        agent.tenant_id,
+        auth.user_id,
+        now,
+    )
+    .await?
+    {
+        expires_at =
+            ceiling.verify_and_clamp_share(&body.permissions, &body.tcp_ports, expires_at)?;
+    }
+    let post_now = DateTime::now();
+    ensure_share_still_live(expires_at, post_now)?;
     let grant = DeviceShareGrant {
         id: None,
         device_id: device,
@@ -469,7 +492,7 @@ pub async fn create(
         recipient_user_id: recipient,
         permissions: body.permissions,
         tcp_ports: body.tcp_ports,
-        created_at: now,
+        created_at: post_now,
         expires_at,
         revoked_at: None,
         revision: 0,
@@ -727,5 +750,13 @@ mod tests {
             assert!(account_rule_for_os(mobile, &files, Some("alice")).is_err());
             assert!(account_rule_for_os(mobile, &view, None).is_ok());
         }
+    }
+
+    #[test]
+    fn post_resolution_expiry_guard_rejects_expired_grants() {
+        let t = DateTime::from_millis(10_000);
+        assert!(ensure_share_still_live(DateTime::from_millis(9_999), t).is_err());
+        assert!(ensure_share_still_live(DateTime::from_millis(10_000), t).is_err());
+        assert!(ensure_share_still_live(DateTime::from_millis(10_001), t).is_ok());
     }
 }

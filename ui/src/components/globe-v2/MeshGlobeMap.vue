@@ -1301,6 +1301,7 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import { Protocol } from 'pmtiles'
 import { appPath } from '@/utils/deployment'
+import { formatDisplayVersion } from '@/utils/format'
 import { edgeSides, qualifiedCarrier } from '@/utils/mesh'
 import type { GlobeArc, GlobeCenter, GlobeNode } from '@/components/globe/types'
 import type { BackboneZoneView } from '@/stores/serverTopology'
@@ -2007,7 +2008,8 @@ const selectedNodeOsVersion = computed(() => {
   if (!n) return ''
   const parts: string[] = []
   if (n.os) parts.push(n.os)
-  if (n.version) parts.push(n.version.startsWith('v') ? n.version : `v${n.version}`)
+  const displayVersion = formatDisplayVersion(n.version)
+  if (displayVersion) parts.push(`v${displayVersion}`)
   return parts.join(' · ')
 })
 

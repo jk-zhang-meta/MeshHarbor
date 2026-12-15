@@ -107,6 +107,22 @@ impl VpnEngine {
             .map_err(Into::into)
     }
 
+    /// Compile and apply a server-downloaded [`templates::VpnTemplatePayload`]
+    /// (falling back to the zero-service-group `none` template when `None`).
+    pub async fn apply_topology_with_template(
+        &self,
+        snapshot: topology::VpnTopologySnapshot,
+        template: Option<&templates::VpnTemplatePayload>,
+        selections: &HashMap<String, String>,
+        custom_rules: &[String],
+        preset: templates::TemplatePreset,
+    ) -> Result<()> {
+        self.inner
+            .apply_topology_with_template(snapshot, template, selections, custom_rules, preset)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Manually select a member inside a `Select` policy group.
     pub fn select_group_member(&self, group_name: &str, member: &str) -> Result<()> {
         self.inner
@@ -164,7 +180,10 @@ mod tests {
     use crate::vpn::rules::{RuleAction, RuleEngine};
     use crate::vpn::smart_route::{HysteresisConfig, SmartPathSelector};
     use crate::vpn::subscription::{MESHHARBOR_EXIT_GROUP, OutboundConfig, OutboundProtocol};
-    use crate::vpn::templates::{TemplatePreset, compile_native_profile, service_template_count};
+    use crate::vpn::templates::{
+        GROUP_DOMESTIC, GROUP_FINAL, GROUP_NODE_SELECT, TemplatePreset, VpnTemplateGroupDef,
+        VpnTemplatePayload, compile_dynamic_template, compile_native_profile,
+    };
     use crate::vpn::tun_loop::build_udp_ip_packet;
     use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr};
@@ -474,7 +493,6 @@ mod tests {
 
     #[test]
     fn built_in_templates_compile_zero_subscription_profile() {
-        assert!(service_template_count() >= 40);
         let topo = topology::VpnTopologySnapshot {
             tenant_id: String::new(),
             visible_exits: vec![topology::VpnExitNodeInfo {
@@ -500,8 +518,9 @@ mod tests {
             mesh_subnet_cidrs: vec![],
             client_region_code: None,
         };
-        let compiled = compile_native_profile(&topo, &HashMap::new(), &[], TemplatePreset::Full);
-        assert!(compiled.groups.len() >= 45);
+        let compiled = compile_native_profile(&topo, &HashMap::new(), &[], TemplatePreset::None);
+        // 4 meta + 1 visible region (SG) + 2 base (Domestic, Final) = 7 groups
+        assert_eq!(compiled.groups.len(), 7);
         assert_eq!(compiled.outbounds.len(), 1);
     }
 
@@ -573,10 +592,10 @@ mod tests {
             client_region_code: None,
         };
         engine
-            .apply_topology_snapshot(topo, &HashMap::new(), &[], TemplatePreset::Full)
+            .apply_topology_snapshot(topo, &HashMap::new(), &[], TemplatePreset::None)
             .await
             .unwrap();
-        engine.select_group_member("🛡 广告拦截", "DIRECT").unwrap();
+        engine.select_group_member(GROUP_DOMESTIC, "DIRECT").unwrap();
         let snap = engine.status_snapshot();
         assert!(snap.active_path.is_some());
     }
@@ -737,13 +756,48 @@ mod tests {
     }
 
     #[test]
-    fn template_presets_reduce_group_count_monotonically() {
+    fn dynamic_server_template_adds_service_groups_over_none_preset() {
         let topo = topology::VpnTopologySnapshot::default();
-        let full = compile_native_profile(&topo, &HashMap::new(), &[], TemplatePreset::Full);
-        let ess = compile_native_profile(&topo, &HashMap::new(), &[], TemplatePreset::Essential);
-        let min = compile_native_profile(&topo, &HashMap::new(), &[], TemplatePreset::Minimal);
-        assert!(full.groups.len() > ess.groups.len());
-        assert!(ess.groups.len() > min.groups.len());
+        let none_profile = compile_native_profile(&topo, &HashMap::new(), &[], TemplatePreset::None);
+        let tpl = VpnTemplatePayload {
+            id: "xboard".into(),
+            name: "XBoard".into(),
+            description: String::new(),
+            sha256: "abc".into(),
+            updated_at: None,
+            groups: vec![
+                VpnTemplateGroupDef {
+                    name: "OpenAI · ChatGPT".into(),
+                    category: "ai".into(),
+                    default_target: GROUP_NODE_SELECT.into(),
+                    preferred_candidates: vec![GROUP_NODE_SELECT.into()],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+                VpnTemplateGroupDef {
+                    name: GROUP_DOMESTIC.into(),
+                    category: "base".into(),
+                    default_target: "DIRECT".into(),
+                    preferred_candidates: vec!["DIRECT".into()],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+                VpnTemplateGroupDef {
+                    name: GROUP_FINAL.into(),
+                    category: "base".into(),
+                    default_target: GROUP_NODE_SELECT.into(),
+                    preferred_candidates: vec![GROUP_NODE_SELECT.into()],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+            ],
+            rules: vec![format!("MATCH,{GROUP_FINAL}")],
+        };
+        let xboard_profile = compile_dynamic_template(&topo, &tpl, &HashMap::new(), &[]);
+        assert!(xboard_profile.groups.len() > none_profile.groups.len());
     }
 
     #[test]

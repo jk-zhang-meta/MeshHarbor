@@ -51,7 +51,7 @@
           <template v-if="secondaryDeviceName(agent, hideDeviceName)">
             {{ agent.name }} ·
           </template>
-          {{ agent.os }} · {{ agent.agent_version || '—' }}
+          {{ agent.os }} · {{ formatDisplayVersion(agent.agent_version) ? `v${formatDisplayVersion(agent.agent_version)}` : '—' }}
         </span>
       </v-toolbar-title>
       <v-spacer />
@@ -1200,8 +1200,8 @@
           <v-progress-circular indeterminate size="20" width="2" color="warning" class="mr-3 flex-shrink-0" />
           <div class="rc-restart-banner-text">
             <div class="text-body-2 font-weight-medium">
-              {{ rc.restartingDevice.value.toVersion
-                ? t('remote.viewer.stage.restartingToVersion', { version: rc.restartingDevice.value.toVersion })
+              {{ restartingToVersionLabel
+                ? t('remote.viewer.stage.restartingToVersion', { version: restartingToVersionLabel })
                 : t('remote.viewer.stage.restartingTitle') }}
             </div>
             <div class="text-caption text-medium-emphasis">
@@ -1318,8 +1318,8 @@
             <v-progress-circular indeterminate size="20" width="2" color="warning" class="mr-3 flex-shrink-0" />
             <div class="rc-restart-banner-text">
               <div class="text-body-2 font-weight-medium">
-                {{ rc.restartingDevice.value.toVersion
-                  ? t('remote.viewer.stage.restartingToVersion', { version: rc.restartingDevice.value.toVersion })
+                {{ restartingToVersionLabel
+                  ? t('remote.viewer.stage.restartingToVersion', { version: restartingToVersionLabel })
                   : t('remote.viewer.stage.restartingTitle') }}
               </div>
               <div class="text-caption text-medium-emphasis">
@@ -2645,6 +2645,7 @@ import { useAgentStore, type Agent } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
 import { useWsStore } from '@/stores/ws'
 import { peerAuthBadge } from '@/utils/peerAuth'
+import { formatDisplayVersion } from '@/utils/format'
 import {
   useRemoteControl,
   nextDirPath,
@@ -5545,6 +5546,11 @@ function captureFrozenFrame() {
     // OffscreenCanvas / cross-origin / headless DOM: degrade gracefully to banner only.
   }
 }
+const restartingToVersionLabel = computed(() => {
+  const formatted = formatDisplayVersion(rc.restartingDevice.value?.toVersion)
+  return formatted ? `v${formatted}` : ''
+})
+
 watch(
   () => rc.restartingDevice.value,
   (val) => {

@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 use bson::{DateTime, oid::ObjectId};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_TEMPLATE_PRESET: &str = "full";
+pub const DEFAULT_TEMPLATE_PRESET: &str = "xboard";
+pub const NONE_TEMPLATE_PRESET: &str = "none";
+pub const MAX_TEMPLATE_ID_LEN: usize = 64;
+pub const MAX_TEMPLATE_YAML_BYTES: usize = 512 * 1024;
 pub const DEFAULT_IPV6_POLICY: &str = "prefer_ipv4";
 pub const DEFAULT_GATEWAY_DNS_PORT: u16 = 5353;
 pub const DEFAULT_TRAFFIC_RESET_DAY: u8 = 1;
@@ -354,22 +357,89 @@ impl VpnGatewayConfig {
     pub const COLLECTION: &'static str = "vpn_gateway_configs";
 }
 
-/// Validate template preset (`"full"` | `"essential"` | `"minimal"`).
+/// Server-hosted ClashMeta YAML routing template (`vpn_templates`, unique `(tenant_id, template_id)`).
+///
+/// Admins can upload/update a tenant's ClashMeta YAML template via
+/// `PUT /api/tenant/{tid}/vpn/admin/templates/{id}`; clients download the parsed
+/// compact JSON with ETag caching without rebuilding binaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnTemplateDoc {
+    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub template_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub raw_yaml: String,
+    pub sha256: String,
+    pub group_count: u32,
+    pub rule_count: u32,
+    pub updated_by: ObjectId,
+    pub updated_at: DateTime,
+}
+
+impl VpnTemplateDoc {
+    pub const COLLECTION: &'static str = "vpn_templates";
+}
+
+/// Validate built-in template preset (`"xboard"` | `"none"`), normalizing legacy aliases
+/// (`"full"` | `"essential"` → `"xboard"`, `"minimal"` → `"none"`).
 pub fn validate_template_preset(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     match trimmed.as_str() {
-        "full" | "essential" | "minimal" => Ok(trimmed),
+        "xboard" | "full" | "essential" => Ok(DEFAULT_TEMPLATE_PRESET.to_string()),
+        "none" | "minimal" => Ok(NONE_TEMPLATE_PRESET.to_string()),
         _ => Err(format!(
-            "unsupported template_preset {raw:?}; expected full, essential, or minimal"
+            "unsupported template_preset {raw:?}; expected xboard or none"
         )),
     }
 }
 
-/// Validate IPv6 routing policy (`"prefer_ipv4"` | `"dual_stack"` | `"disable"`).
+/// Validate a server-hosted template ID slug (`^[a-z0-9][a-z0-9_-]{0,63}$`), normalizing
+/// legacy aliases (`"full"` | `"essential"` → `"xboard"`, `"minimal"` → `"none"`).
+pub fn validate_template_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "xboard" | "full" | "essential" => return Ok(DEFAULT_TEMPLATE_PRESET.to_string()),
+        "none" | "minimal" => return Ok(NONE_TEMPLATE_PRESET.to_string()),
+        _ => {}
+    }
+    if trimmed.is_empty() || trimmed.len() > MAX_TEMPLATE_ID_LEN {
+        return Err(format!(
+            "template_id must be 1..={MAX_TEMPLATE_ID_LEN} characters"
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err(format!(
+            "invalid template_id {raw:?}; must start with an ASCII letter or digit"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(format!(
+            "invalid template_id {raw:?}; allowed characters are a-z, 0-9, '-', '_'"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validate IPv6 routing policy (`"prefer_ipv4"` | `"dual_stack"` | `"disable"`),
+/// accepting canonical engine aliases (`"allow_direct"` → `"prefer_ipv4"`,
+/// `"proxy"` → `"dual_stack"`, `"block_on_v4_only"` → `"disable"`).
 pub fn validate_ipv6_policy(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     match trimmed.as_str() {
-        "prefer_ipv4" | "dual_stack" | "disable" => Ok(trimmed),
+        "prefer_ipv4" | "prefer-ipv4" | "allow_direct" | "allow-direct" => {
+            Ok("prefer_ipv4".to_string())
+        }
+        "dual_stack" | "dual-stack" | "proxy" => Ok("dual_stack".to_string()),
+        "disable" | "disabled" | "block_on_v4_only" | "block-on-v4-only" => {
+            Ok("disable".to_string())
+        }
         _ => Err(format!(
             "unsupported ipv6_policy {raw:?}; expected prefer_ipv4, dual_stack, or disable"
         )),
@@ -501,5 +571,44 @@ mod tests {
             Ok("wireguard")
         );
         assert!(validate_vpn_protocol("unknown_proto").is_err());
+    }
+
+    #[test]
+    fn validate_template_preset_and_id_normalize_legacy_aliases() {
+        assert_eq!(validate_template_preset("xboard").as_deref(), Ok("xboard"));
+        assert_eq!(validate_template_preset("full").as_deref(), Ok("xboard"));
+        assert_eq!(
+            validate_template_preset("essential").as_deref(),
+            Ok("xboard")
+        );
+        assert_eq!(validate_template_preset("none").as_deref(), Ok("none"));
+        assert_eq!(validate_template_preset("minimal").as_deref(), Ok("none"));
+        assert!(validate_template_preset("huge").is_err());
+
+        assert_eq!(validate_template_id("corp-vpn_1").as_deref(), Ok("corp-vpn_1"));
+        assert_eq!(validate_template_id("FULL").as_deref(), Ok("xboard"));
+        assert_eq!(validate_template_id("minimal").as_deref(), Ok("none"));
+        assert!(validate_template_id("../etc").is_err());
+        assert!(validate_template_id("").is_err());
+
+        assert_eq!(
+            validate_ipv6_policy("prefer_ipv4").as_deref(),
+            Ok("prefer_ipv4")
+        );
+        assert_eq!(
+            validate_ipv6_policy("allow_direct").as_deref(),
+            Ok("prefer_ipv4")
+        );
+        assert_eq!(
+            validate_ipv6_policy("dual_stack").as_deref(),
+            Ok("dual_stack")
+        );
+        assert_eq!(validate_ipv6_policy("proxy").as_deref(), Ok("dual_stack"));
+        assert_eq!(validate_ipv6_policy("disable").as_deref(), Ok("disable"));
+        assert_eq!(
+            validate_ipv6_policy("block_on_v4_only").as_deref(),
+            Ok("disable")
+        );
+        assert!(validate_ipv6_policy("ipv9").is_err());
     }
 }

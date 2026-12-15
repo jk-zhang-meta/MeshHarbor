@@ -18,6 +18,61 @@ use crate::localclient;
 const DASH: &str = "—";
 const DEFAULT_PROBE_GROUP: &str = "🚀 节点选择";
 
+/// Subcommands under `mh vpn template`.
+#[derive(Debug, Subcommand)]
+pub enum VpnTemplateAction {
+    /// Show the active server-hosted template preset and available default templates (`xboard`, `none`).
+    List {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch the local VPN routing template (`xboard` or `none`; accepts `full` / `minimal` aliases).
+    Set {
+        /// Target template ID (`xboard` | `none` | custom server template slug).
+        template: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Force-refresh the active server-hosted template from the MeshHarbor control plane.
+    Sync {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `mh vpn rules`.
+#[derive(Debug, Subcommand)]
+pub enum VpnRulesAction {
+    /// List configured custom rules (and optionally all compiled server template rules).
+    List {
+        /// Include all compiled active rules (safety bypasses + custom + server template rules).
+        #[arg(long)]
+        all: bool,
+        /// Emit raw JSON instead of a human-readable list.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a custom split-routing rule evaluated ahead of built-in/server template rules.
+    Add {
+        /// Rule entry (e.g. `DOMAIN-SUFFIX,example.com,DIRECT`).
+        rule: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an exact custom split-routing rule.
+    Rm {
+        /// Exact rule entry to remove.
+        rule: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Subcommands under `mh vpn`.
 #[derive(Debug, Subcommand)]
 pub enum VpnAction {
@@ -70,6 +125,58 @@ pub enum VpnAction {
         #[arg(long)]
         json: bool,
     },
+    /// Manage the server-hosted VPN routing template (`list`, `set <none|xboard>`, `sync`).
+    Template {
+        #[command(subcommand)]
+        action: Option<VpnTemplateAction>,
+        /// Emit raw JSON when invoked without a subcommand (`mh vpn template --json`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, add, or remove local custom routing rules (`list`, `add <RULE>`, `rm <RULE>`).
+    Rules {
+        #[command(subcommand)]
+        action: Option<VpnRulesAction>,
+        /// Emit raw JSON when invoked without a subcommand (`mh vpn rules --json`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// One-stop local VPN settings setter (critical for headless Linux & OpenWrt routers).
+    Set {
+        /// Routing template: `xboard` (default, alias `full`) or `none` (alias `minimal`).
+        #[arg(long)]
+        template: Option<String>,
+        /// Routing mode: `rule`, `global`, or `direct`.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Gateway transport: `off`, `proxy`, `tun`, or `router-mix`.
+        #[arg(long)]
+        transport: Option<String>,
+        /// Mixed HTTP/SOCKS5 listen port (`1..=65535`).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Automatically set/clear OS desktop system proxy (`true` or `false`).
+        #[arg(long)]
+        system_proxy: Option<bool>,
+        /// Bind the mixed proxy on `0.0.0.0` so LAN/WSL clients can connect (`true` or `false`).
+        #[arg(long)]
+        allow_lan: Option<bool>,
+        /// Bypass mainland China domains/IPs directly in rule mode (`true` or `false`).
+        #[arg(long)]
+        cn_bypass: Option<bool>,
+        /// Reject known ad/tracker domains (`true` or `false`).
+        #[arg(long)]
+        adblock: Option<bool>,
+        /// IPv6 routing policy: `prefer_ipv4`, `dual_stack`, or `disable`.
+        #[arg(long)]
+        ipv6: Option<String>,
+        /// Force-refresh the server-hosted template while applying settings.
+        #[arg(long)]
+        sync_template: bool,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// List compiled policy groups, current selections, and available members.
     Groups {
         /// Emit raw JSON instead of a human-readable table.
@@ -78,7 +185,7 @@ pub enum VpnAction {
     },
     /// Pin a member inside a policy group (persisted across daemon restarts).
     Select {
-        /// Policy group name (e.g. `🚀 节点选择`, `💬 OpenAI`).
+        /// Policy group name (e.g. `🚀 节点选择`, `OpenAI · ChatGPT`).
         group: String,
         /// Member name to select (e.g. `♻️ 自动选择`, `🇭🇰 香港`, or a node name).
         target: String,
@@ -130,6 +237,214 @@ pub fn normalize_transport(raw: &str) -> Result<String> {
             bail!("invalid VPN transport {other:?}: expected off, proxy, tun, or router-mix")
         }
     }
+}
+
+/// Validate and normalize a VPN template preset/ID (`xboard` | `none` | custom slug),
+/// mapping legacy aliases `"full"` / `"essential"` → `"xboard"` and `"minimal"` → `"none"`.
+pub fn normalize_template_preset(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "xboard" | "full" | "essential" => Ok("xboard".to_string()),
+        "none" | "minimal" => Ok("none".to_string()),
+        "" => bail!("template preset cannot be empty: expected xboard or none"),
+        slug if slug.len() <= 64
+            && slug
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') =>
+        {
+            Ok(slug.to_string())
+        }
+        other => bail!("invalid VPN template {other:?}: expected xboard, none, or a template slug"),
+    }
+}
+
+/// Validate and normalize an IPv6 routing policy (`prefer_ipv4 | dual_stack | disable`),
+/// accepting canonical engine aliases (`allow_direct`, `proxy`, `block_on_v4_only`).
+pub fn normalize_ipv6_policy(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "disable" | "disabled" | "block_on_v4_only" | "block-on-v4-only" => {
+            Ok("disable".to_string())
+        }
+        "prefer_ipv4" | "prefer-ipv4" | "allow_direct" | "allow-direct" | "direct" => {
+            Ok("prefer_ipv4".to_string())
+        }
+        "dual_stack" | "dual-stack" | "proxy" => Ok("dual_stack".to_string()),
+        other => bail!(
+            "invalid IPv6 policy {other:?}: expected prefer_ipv4, dual_stack, or disable"
+        ),
+    }
+}
+
+/// Validate a custom rule line strictly before persisting to the daemon.
+pub fn normalize_custom_rule(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        bail!("custom rule cannot be empty or a comment");
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        bail!("custom rule contains invalid characters or exceeds 256 bytes");
+    }
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts.len() < 2 || parts[0].is_empty() {
+        bail!("invalid rule {trimmed:?}: expected e.g. DOMAIN-SUFFIX,example.com,DIRECT");
+    }
+    let kind = parts[0].to_ascii_uppercase();
+    match kind.as_str() {
+        "MATCH" | "FINAL" => {
+            if parts.len() != 2 || parts[1].is_empty() {
+                bail!("invalid {kind} rule {trimmed:?}: expected {kind},<TARGET>");
+            }
+        }
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-GLOB" | "DOMAIN-REGEX"
+        | "GEOSITE" => {
+            if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
+                bail!("invalid {kind} rule {trimmed:?}: expected {kind},<PATTERN>,<TARGET>");
+            }
+        }
+        "IP-CIDR" => {
+            let valid_len = parts.len() == 3
+                || (parts.len() == 4 && parts[3].eq_ignore_ascii_case("no-resolve"));
+            if !valid_len || parts[1].is_empty() || parts[2].is_empty() {
+                bail!("invalid IP-CIDR rule {trimmed:?}: expected IP-CIDR,<CIDR>,<TARGET>[,no-resolve]");
+            }
+            if parts[1].parse::<ipnet::Ipv4Net>().is_err() {
+                bail!("invalid IPv4 CIDR {:?} in rule {trimmed:?}", parts[1]);
+            }
+        }
+        "IP-CIDR6" => {
+            let valid_len = parts.len() == 3
+                || (parts.len() == 4 && parts[3].eq_ignore_ascii_case("no-resolve"));
+            if !valid_len || parts[1].is_empty() || parts[2].is_empty() {
+                bail!("invalid IP-CIDR6 rule {trimmed:?}: expected IP-CIDR6,<CIDR>,<TARGET>[,no-resolve]");
+            }
+            if parts[1].parse::<ipnet::Ipv6Net>().is_err() {
+                bail!("invalid IPv6 CIDR {:?} in rule {trimmed:?}", parts[1]);
+            }
+        }
+        "GEOIP" => {
+            let valid_len = parts.len() == 3
+                || (parts.len() == 4 && parts[3].eq_ignore_ascii_case("no-resolve"));
+            if !valid_len || parts[1].is_empty() || parts[2].is_empty() {
+                bail!("invalid GEOIP rule {trimmed:?}: expected GEOIP,<CC>,<TARGET>[,no-resolve]");
+            }
+        }
+        other => {
+            bail!(
+                "unsupported rule type {other:?}: expected DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-GLOB, DOMAIN-REGEX, IP-CIDR, IP-CIDR6, GEOIP, GEOSITE, or MATCH"
+            );
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn require_daemon_custom_rules(status: &LocalVpnStatus) -> Result<Vec<String>> {
+    status.custom_rules.clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "running meshharbord daemon did not report custom_rules (daemon upgrade required before mutating rules via CLI; refusing to overwrite existing rules)"
+        )
+    })
+}
+
+/// Compute the next `custom_rules` list for `mh vpn rules add`, refusing to
+/// blindly wipe rules when an older daemon omitted `custom_rules` from status.
+pub fn compute_rules_after_add(status: &LocalVpnStatus, raw_rule: &str) -> Result<Vec<String>> {
+    let clean = normalize_custom_rule(raw_rule)?;
+    let mut rules = require_daemon_custom_rules(status)?;
+    if !rules.iter().any(|r| r == &clean) {
+        rules.push(clean);
+    }
+    Ok(rules)
+}
+
+/// Compute the next `custom_rules` list for `mh vpn rules rm`, refusing to
+/// mutate when an older daemon omitted `custom_rules` from status.
+pub fn compute_rules_after_rm(status: &LocalVpnStatus, raw_rule: &str) -> Result<Vec<String>> {
+    let target = raw_rule.trim();
+    let current = require_daemon_custom_rules(status)?;
+    let before = current.len();
+    let rules: Vec<String> = current
+        .into_iter()
+        .filter(|r| r.trim() != target)
+        .collect();
+    if rules.len() == before {
+        bail!("custom rule {target:?} not found");
+    }
+    Ok(rules)
+}
+
+/// Build a [`LocalVpnApplyReq`] from `mh vpn set` flags (rejecting no-op invocations).
+#[allow(clippy::too_many_arguments)]
+pub fn build_set_apply_req(
+    template: Option<&str>,
+    mode: Option<&str>,
+    transport: Option<&str>,
+    port: Option<u16>,
+    system_proxy: Option<bool>,
+    allow_lan: Option<bool>,
+    cn_bypass: Option<bool>,
+    adblock: Option<bool>,
+    ipv6: Option<&str>,
+    sync_template: bool,
+) -> Result<LocalVpnApplyReq> {
+    let template_preset = match template {
+        Some(t) => Some(normalize_template_preset(t)?),
+        None => None,
+    };
+    let route_mode = match mode {
+        Some(m) => Some(normalize_route_mode(m)?),
+        None => None,
+    };
+    let (enabled, gateway_mode) = match transport {
+        Some(tr) => {
+            let norm = normalize_transport(tr)?;
+            let en = norm != "off";
+            (Some(en), Some(norm))
+        }
+        None => (None, None),
+    };
+    if port == Some(0) {
+        bail!("--port must be between 1 and 65535");
+    }
+    let ipv6_policy = match ipv6 {
+        Some(v) => Some(normalize_ipv6_policy(v)?),
+        None => None,
+    };
+    let force_template_sync = if sync_template { Some(true) } else { None };
+
+    if template_preset.is_none()
+        && route_mode.is_none()
+        && gateway_mode.is_none()
+        && port.is_none()
+        && system_proxy.is_none()
+        && allow_lan.is_none()
+        && cn_bypass.is_none()
+        && adblock.is_none()
+        && ipv6_policy.is_none()
+        && force_template_sync.is_none()
+    {
+        bail!(
+            "no settings specified: pass at least one flag (e.g. --template, --mode, --transport, --system-proxy, --allow-lan, --cn-bypass, --adblock, --ipv6)"
+        );
+    }
+
+    Ok(LocalVpnApplyReq {
+        enabled,
+        gateway_mode,
+        route_mode,
+        listen_port: port,
+        allow_lan,
+        system_proxy,
+        template_preset,
+        force_template_sync,
+        cn_bypass,
+        adblock_enabled: adblock,
+        ipv6_policy,
+        ..Default::default()
+    })
 }
 
 /// Execute `mh vpn <action>`.
@@ -203,6 +518,140 @@ pub async fn run_vpn(action: VpnAction) -> Result<()> {
             let status = localclient::vpn_apply_raw(req).await?;
             print_vpn_status(&status, json)
         }
+        VpnAction::Template { action, json } => match action {
+            None | Some(VpnTemplateAction::List { .. }) => {
+                let want_json = match action {
+                    Some(VpnTemplateAction::List { json: j }) => j || json,
+                    _ => json,
+                };
+                let status = localclient::vpn_status_raw().await?;
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "active": effective_template_label(&status),
+                            "sha256": status.template_sha256,
+                            "defaults": [
+                                { "id": "xboard", "name": "XBoard 完整分组", "default": true },
+                                { "id": "none", "name": "无分组模板", "default": false }
+                            ],
+                            "active_rule_count": status.active_rules.len(),
+                        }))?
+                    );
+                } else {
+                    print!("{}", format_vpn_templates(&status));
+                }
+                Ok(())
+            }
+            Some(VpnTemplateAction::Set { template, json: j }) => {
+                let norm = normalize_template_preset(&template)?;
+                let req = LocalVpnApplyReq {
+                    template_preset: Some(norm),
+                    force_template_sync: Some(true),
+                    ..Default::default()
+                };
+                let status = localclient::vpn_apply_raw(req).await?;
+                print_vpn_status(&status, j || json)
+            }
+            Some(VpnTemplateAction::Sync { json: j }) => {
+                let req = LocalVpnApplyReq {
+                    force_template_sync: Some(true),
+                    ..Default::default()
+                };
+                let status = localclient::vpn_apply_raw(req).await?;
+                print_vpn_status(&status, j || json)
+            }
+        },
+        VpnAction::Rules { action, json } => match action {
+            None | Some(VpnRulesAction::List { .. }) => {
+                let (show_all, want_json) = match action {
+                    Some(VpnRulesAction::List { all, json: j }) => (all, j || json),
+                    _ => (false, json),
+                };
+                let status = localclient::vpn_status_raw().await?;
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "custom_rules": status.custom_rules,
+                            "active_rules": if show_all { &status.active_rules } else { &[][..] },
+                            "active_rule_count": status.active_rules.len(),
+                        }))?
+                    );
+                } else {
+                    print!("{}", format_vpn_rules(&status, show_all));
+                }
+                Ok(())
+            }
+            Some(VpnRulesAction::Add { rule, json: j }) => {
+                let status = localclient::vpn_status_raw().await?;
+                let rules = compute_rules_after_add(&status, &rule)?;
+                let next = localclient::vpn_apply_raw(LocalVpnApplyReq {
+                    custom_rules: Some(rules),
+                    ..Default::default()
+                })
+                .await?;
+                if j || json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            next.custom_rules.as_deref().unwrap_or(&[])
+                        )?
+                    );
+                } else {
+                    print!("{}", format_vpn_rules(&next, false));
+                }
+                Ok(())
+            }
+            Some(VpnRulesAction::Rm { rule, json: j }) => {
+                let status = localclient::vpn_status_raw().await?;
+                let rules = compute_rules_after_rm(&status, &rule)?;
+                let next = localclient::vpn_apply_raw(LocalVpnApplyReq {
+                    custom_rules: Some(rules),
+                    ..Default::default()
+                })
+                .await?;
+                if j || json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            next.custom_rules.as_deref().unwrap_or(&[])
+                        )?
+                    );
+                } else {
+                    print!("{}", format_vpn_rules(&next, false));
+                }
+                Ok(())
+            }
+        },
+        VpnAction::Set {
+            template,
+            mode,
+            transport,
+            port,
+            system_proxy,
+            allow_lan,
+            cn_bypass,
+            adblock,
+            ipv6,
+            sync_template,
+            json,
+        } => {
+            let req = build_set_apply_req(
+                template.as_deref(),
+                mode.as_deref(),
+                transport.as_deref(),
+                port,
+                system_proxy,
+                allow_lan,
+                cn_bypass,
+                adblock,
+                ipv6.as_deref(),
+                sync_template,
+            )?;
+            let status = localclient::vpn_apply_raw(req).await?;
+            print_vpn_status(&status, json)
+        }
         VpnAction::Groups { json } => {
             let status = localclient::vpn_status_raw().await?;
             if json {
@@ -260,6 +709,14 @@ pub async fn run_exit(action: ExitAction) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+fn effective_template_label(st: &LocalVpnStatus) -> &str {
+    if st.template_preset.is_empty() {
+        "xboard"
+    } else {
+        st.template_preset.as_str()
     }
 }
 
@@ -327,14 +784,37 @@ pub fn format_vpn_status(st: &LocalVpnStatus) -> String {
         "allow lan:      {}",
         if st.allow_lan { "yes" } else { "no" }
     );
+    let tpl_sha = st
+        .template_sha256
+        .as_deref()
+        .map(|s| format!(" ({})", s.chars().take(8).collect::<String>()))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "template:       {}",
-        if st.template_preset.is_empty() {
-            "full"
+        "template:       {}{}",
+        effective_template_label(st),
+        tpl_sha
+    );
+    let _ = writeln!(
+        out,
+        "options:        cn_bypass={} adblock={} ipv6={}",
+        if st.cn_bypass { "on" } else { "off" },
+        if st.adblock_enabled { "on" } else { "off" },
+        if st.ipv6_policy.is_empty() {
+            "prefer_ipv4"
         } else {
-            st.template_preset.as_str()
+            st.ipv6_policy.as_str()
         }
+    );
+    let custom_count_label = match st.custom_rules.as_ref() {
+        Some(rules) => rules.len().to_string(),
+        None => "unknown".to_string(),
+    };
+    let _ = writeln!(
+        out,
+        "rules:          {} custom / {} active",
+        custom_count_label,
+        st.active_rules.len()
     );
     let _ = writeln!(
         out,
@@ -387,6 +867,64 @@ pub fn format_vpn_status(st: &LocalVpnStatus) -> String {
                 "{:<20} {:<24} {:<18} {:<16} {:<8} {health}",
                 p.group, p.target, via, p.transport, rtt
             );
+        }
+    }
+    out
+}
+
+/// Pure human-readable formatter for `mh vpn template list`.
+pub fn format_vpn_templates(st: &LocalVpnStatus) -> String {
+    let mut out = String::new();
+    let active = effective_template_label(st);
+    let _ = writeln!(out, "active template: {active}");
+    if let Some(sha) = st.template_sha256.as_deref() {
+        let _ = writeln!(out, "template sha256: {sha}");
+    }
+    let _ = writeln!(out, "active rules:    {}", st.active_rules.len());
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{:<12} {:<18} {:<8} DESCRIPTION", "ID", "NAME", "STATE");
+    for (id, name, desc) in [
+        (
+            "xboard",
+            "XBoard 完整分组",
+            "Server-hosted ClashMeta routing template (default)",
+        ),
+        (
+            "none",
+            "无分组模板",
+            "No service groups: Core + dynamic Regions + CN Direct + Final",
+        ),
+    ] {
+        let marker = if active == id { "active" } else { "" };
+        let _ = writeln!(out, "{id:<12} {name:<18} {marker:<8} {desc}");
+    }
+    out
+}
+
+/// Pure human-readable formatter for `mh vpn rules list`.
+pub fn format_vpn_rules(st: &LocalVpnStatus, show_all: bool) -> String {
+    let mut out = String::new();
+    match st.custom_rules.as_ref() {
+        None => {
+            let _ = writeln!(out, "custom rules (unavailable from older daemon):");
+            let _ = writeln!(out, "  (upgrade meshharbord to inspect or edit custom rules)");
+        }
+        Some(rules) => {
+            let _ = writeln!(out, "custom rules ({}):", rules.len());
+            if rules.is_empty() {
+                let _ = writeln!(out, "  (none)");
+            } else {
+                for (idx, r) in rules.iter().enumerate() {
+                    let _ = writeln!(out, "  {:>3}. {r}", idx + 1);
+                }
+            }
+        }
+    }
+    if show_all {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "active compiled rules ({}):", st.active_rules.len());
+        for (idx, r) in st.active_rules.iter().enumerate() {
+            let _ = writeln!(out, "  {:>3}. {r}", idx + 1);
         }
     }
     out
@@ -529,10 +1067,10 @@ pub fn format_exit_status(node: &NodeStatus, vpn: Option<&LocalVpnStatus>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tunnel_core::localapi::{ExitNodeStatus, LocalVpnActivePath};
+    use tunnel_core::localapi::LocalVpnActivePath;
 
     #[test]
-    fn route_mode_and_transport_normalization_validate_inputs() {
+    fn route_mode_transport_template_ipv6_and_rule_normalization_validate_inputs() {
         assert_eq!(normalize_route_mode("Rule").unwrap(), "rule");
         assert_eq!(normalize_route_mode("GLOBAL").unwrap(), "global");
         assert_eq!(normalize_route_mode("direct").unwrap(), "direct");
@@ -544,10 +1082,135 @@ mod tests {
         assert_eq!(normalize_transport("router-mix").unwrap(), "router_mix");
         assert_eq!(normalize_transport("router_mix").unwrap(), "router_mix");
         assert!(normalize_transport("rdp").is_err());
+
+        assert_eq!(normalize_template_preset("xboard").unwrap(), "xboard");
+        assert_eq!(normalize_template_preset("full").unwrap(), "xboard");
+        assert_eq!(normalize_template_preset("essential").unwrap(), "xboard");
+        assert_eq!(normalize_template_preset("none").unwrap(), "none");
+        assert_eq!(normalize_template_preset("minimal").unwrap(), "none");
+        assert_eq!(normalize_template_preset("corp-custom").unwrap(), "corp-custom");
+        assert!(normalize_template_preset("../evil").is_err());
+        assert!(normalize_template_preset("").is_err());
+
+        assert_eq!(normalize_ipv6_policy("prefer_ipv4").unwrap(), "prefer_ipv4");
+        assert_eq!(normalize_ipv6_policy("allow_direct").unwrap(), "prefer_ipv4");
+        assert_eq!(normalize_ipv6_policy("dual-stack").unwrap(), "dual_stack");
+        assert_eq!(normalize_ipv6_policy("proxy").unwrap(), "dual_stack");
+        assert_eq!(normalize_ipv6_policy("disable").unwrap(), "disable");
+        assert_eq!(normalize_ipv6_policy("block_on_v4_only").unwrap(), "disable");
+        assert!(normalize_ipv6_policy("ipv9").is_err());
+
+        assert_eq!(
+            normalize_custom_rule(" DOMAIN-SUFFIX,example.com,DIRECT ").unwrap(),
+            "DOMAIN-SUFFIX,example.com,DIRECT"
+        );
+        assert_eq!(
+            normalize_custom_rule("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve").unwrap(),
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+        );
+        assert_eq!(
+            normalize_custom_rule("IP-CIDR6,2001:db8::/32,DIRECT").unwrap(),
+            "IP-CIDR6,2001:db8::/32,DIRECT"
+        );
+        assert_eq!(normalize_custom_rule("MATCH,DIRECT").unwrap(), "MATCH,DIRECT");
+        assert!(normalize_custom_rule("# comment").is_err());
+        assert!(normalize_custom_rule("bad").is_err());
+        assert!(normalize_custom_rule("UNKNOWN-TYPE,foo,DIRECT").is_err());
+        assert!(normalize_custom_rule("DOMAIN,example.com").is_err());
+        assert!(normalize_custom_rule("DOMAIN,example.com,DIRECT,extra").is_err());
+        assert!(normalize_custom_rule("IP-CIDR,not-a-cidr,DIRECT").is_err());
+        assert!(normalize_custom_rule("IP-CIDR,10.0.0.0/8,DIRECT,bogus-flag").is_err());
+        assert!(normalize_custom_rule("IP-CIDR6,10.0.0.0/8,DIRECT").is_err());
     }
 
     #[test]
-    fn formatters_render_vpn_status_groups_probe_and_exit_cleanly() {
+    fn rules_add_rm_refuse_older_daemon_missing_custom_rules_and_utf8_sha_prefix_is_safe() {
+        let older_daemon = LocalVpnStatus {
+            template_preset: "xboard".into(),
+            template_sha256: Some("中文哈希值测试123456".into()),
+            custom_rules: None,
+            ..Default::default()
+        };
+        assert!(
+            compute_rules_after_add(&older_daemon, "DOMAIN,example.com,DIRECT").is_err(),
+            "CLI must refuse to mutate rules when older daemon omitted custom_rules"
+        );
+        assert!(
+            compute_rules_after_rm(&older_daemon, "DOMAIN,example.com,DIRECT").is_err(),
+            "CLI must refuse rm when older daemon omitted custom_rules"
+        );
+        // UTF-8 multi-byte SHA prefix formatting must NEVER panic!
+        let rendered = format_vpn_status(&older_daemon);
+        assert!(rendered.contains("xboard (中文哈希值测试1)"));
+        assert!(rendered.contains("unknown custom"));
+        let rules_rendered = format_vpn_rules(&older_daemon, false);
+        assert!(rules_rendered.contains("unavailable from older daemon"));
+
+        // Explicit empty custom_rules from modern daemon allows add cleanly.
+        let modern_empty = LocalVpnStatus {
+            custom_rules: Some(vec![]),
+            ..Default::default()
+        };
+        let added = compute_rules_after_add(&modern_empty, "DOMAIN,example.com,DIRECT").unwrap();
+        assert_eq!(added, vec!["DOMAIN,example.com,DIRECT".to_string()]);
+        let after_add = LocalVpnStatus {
+            custom_rules: Some(added),
+            ..Default::default()
+        };
+        let removed = compute_rules_after_rm(&after_add, "DOMAIN,example.com,DIRECT").unwrap();
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn build_set_apply_req_maps_all_flags_and_rejects_empty() {
+        assert!(
+            build_set_apply_req(None, None, None, None, None, None, None, None, None, false)
+                .is_err()
+        );
+        let req = build_set_apply_req(
+            Some("full"),
+            Some("rule"),
+            Some("router-mix"),
+            Some(7890),
+            Some(false),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some("dual-stack"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(req.template_preset.as_deref(), Some("xboard"));
+        assert_eq!(req.route_mode.as_deref(), Some("rule"));
+        assert_eq!(req.gateway_mode.as_deref(), Some("router_mix"));
+        assert_eq!(req.enabled, Some(true));
+        assert_eq!(req.listen_port, Some(7890));
+        assert_eq!(req.system_proxy, Some(false));
+        assert_eq!(req.allow_lan, Some(true));
+        assert_eq!(req.cn_bypass, Some(true));
+        assert_eq!(req.adblock_enabled, Some(true));
+        assert_eq!(req.ipv6_policy.as_deref(), Some("dual_stack"));
+        assert_eq!(req.force_template_sync, Some(true));
+
+        let off_req = build_set_apply_req(
+            None,
+            None,
+            Some("off"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(off_req.enabled, Some(false));
+        assert_eq!(off_req.gateway_mode.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn formatters_render_vpn_status_templates_rules_groups_probe_and_exit_cleanly() {
         let status = LocalVpnStatus {
             running: true,
             gateway_mode: "proxy".into(),
@@ -555,7 +1218,16 @@ mod tests {
             listen_addr: Some("127.0.0.1:7890".into()),
             system_proxy_enabled: true,
             allow_lan: false,
-            template_preset: "full".into(),
+            template_preset: "xboard".into(),
+            template_sha256: Some("abcdef0123456789".into()),
+            cn_bypass: true,
+            adblock_enabled: false,
+            ipv6_policy: "prefer_ipv4".into(),
+            custom_rules: Some(vec!["DOMAIN-SUFFIX,corp.internal,DIRECT".into()]),
+            active_rules: vec![
+                "DOMAIN-SUFFIX,corp.internal,DIRECT".into(),
+                "MATCH,🐟 漏网之鱼".into(),
+            ],
             active_flows_tcp: 4,
             active_flows_udp: 1,
             bytes_tx: 2048,
@@ -592,10 +1264,21 @@ mod tests {
         let s_text = format_vpn_status(&status);
         assert!(s_text.contains("running"));
         assert!(s_text.contains("127.0.0.1:7890"));
+        assert!(s_text.contains("xboard (abcdef01)"));
+        assert!(s_text.contains("1 custom / 2 active"));
         assert!(s_text.contains("2.0 KiB"));
         assert!(s_text.contains("2.00 MiB"));
         assert!(s_text.contains("exit-hk (via GZ-Entry)"));
         assert!(s_text.contains("38ms"));
+
+        let t_text = format_vpn_templates(&status);
+        assert!(t_text.contains("active template: xboard"));
+        assert!(t_text.contains("XBoard 完整分组"));
+        assert!(t_text.contains("无分组模板"));
+
+        let r_text = format_vpn_rules(&status, true);
+        assert!(r_text.contains("DOMAIN-SUFFIX,corp.internal,DIRECT"));
+        assert!(r_text.contains("MATCH,🐟 漏网之鱼"));
 
         let g_text = format_vpn_groups(&status);
         assert!(g_text.contains("🚀 节点选择"));
@@ -656,28 +1339,27 @@ mod tests {
         assert!(p_text.contains("32ms"));
         assert!(p_text.contains("timeout"));
 
-        let mut node: NodeStatus = serde_json::from_value(serde_json::json!({
-            "node_id": "node-1",
-            "name": "home-router",
-            "version": "0.7.2",
+        let node: NodeStatus = serde_json::from_value(serde_json::json!({
+            "node_id": "n-1",
+            "name": "my-exit",
+            "version": "7.0.0",
             "mode": "service",
             "connected": true,
-            "overlay_ip": "100.64.0.10",
-            "peer_count": 3
+            "overlay_ip": "100.64.0.1",
+            "exit_node": {
+                "selector": "auto",
+                "active": true,
+                "withheld_reason": null,
+                "v6_active": false,
+                "dns_steered": true,
+                "socks5_port": 1080
+            }
         }))
         .unwrap();
-        node.exit_node = Some(ExitNodeStatus {
-            selector: "hk-exit".into(),
-            active: true,
-            withheld_reason: None,
-            v6_active: false,
-            dns_steered: true,
-            socks5_port: None,
-        });
         let e_text = format_exit_status(&node, Some(&status));
-        assert!(e_text.contains("home-router"));
-        assert!(e_text.contains("hk-exit (active)"));
-        assert!(e_text.contains("smart vpn:      running"));
-        assert!(e_text.contains("hysteria2"));
+        assert!(e_text.contains("my-exit"));
+        assert!(e_text.contains("100.64.0.1"));
+        assert!(e_text.contains("smart vpn:      running (proxy, mode=rule)"));
+        assert!(e_text.contains("HK-Exit-01"));
     }
 }

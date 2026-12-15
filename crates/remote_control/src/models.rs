@@ -7633,6 +7633,59 @@ pub struct VpnUserUsageDelta {
     pub active_flows: u32,
 }
 
+/// Lightweight metadata for a server-hosted VPN routing template
+/// (`GET /api/tenant/{tid}/vpn/templates` and `VpnTopologyPayload.available_templates`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnTemplateSummaryWire {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub group_count: usize,
+    pub rule_count: usize,
+    pub sha256: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// One service or base policy group definition inside a server-hosted VPN template.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnTemplateGroupDefWire {
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    pub default_target: String,
+    #[serde(default)]
+    pub preferred_candidates: Vec<String>,
+    #[serde(default)]
+    pub offer_direct: bool,
+    #[serde(default)]
+    pub offer_reject: bool,
+    #[serde(default)]
+    pub manual_only: bool,
+}
+
+/// Downloadable compiled JSON representation of a server-hosted VPN routing template
+/// (`GET /api/tenant/{tid}/vpn/templates/{id}` / `GET /api/agent/self/vpn/templates/{id}`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnTemplatePayloadWire {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<VpnTemplateGroupDefWire>,
+    #[serde(default)]
+    pub rules: Vec<String>,
+}
+
 /// Strictly RBAC-filtered Smart Mesh VPN topology pushed via `rc:vpn.topology`
 /// and returned by `GET /api/tenant/{tid}/vpn/topology` & `GET /api/agent/self/vpn/topology`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -7666,6 +7719,15 @@ pub struct VpnTopologyPayload {
     /// multi-hop path selection (`CN` <-> overseas prefers a same-zone Entry relay).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_region_code: Option<String>,
+    /// Canonical active template ID resolved for this user's profile (`"xboard"`, `"none"`, or custom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    /// Current SHA-256 ETag of the active server-hosted template so clients detect updates cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_sha256: Option<String>,
+    /// Lightweight summary catalog of server-hosted templates selectable by this tenant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_templates: Vec<VpnTemplateSummaryWire>,
 }
 
 /// One authorized account entry pushed inside [`VpnNodeAuthTablePayload`].

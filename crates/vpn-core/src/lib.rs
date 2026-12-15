@@ -197,6 +197,12 @@ impl VpnEngine {
         Arc::clone(&self.stats)
     }
 
+    /// Return the currently compiled routing rules (including safety bypasses, custom rules,
+    /// and downloaded server template rules).
+    pub fn active_rules(&self) -> Vec<String> {
+        self.state.read().profile_rules.clone()
+    }
+
     /// Monotonic effective route generation incremented on hot-switches (`select_group_member`)
     /// and profile/topology switches so the TUN loop resets stale proxy-bound flows cleanly
     /// without wiping `FakeIpPool`.
@@ -319,7 +325,30 @@ impl VpnEngine {
         custom_rules: &[String],
         preset: templates::TemplatePreset,
     ) -> Result<()> {
-        let profile = templates::compile_native_profile(&topology, selections, custom_rules, preset);
+        self.apply_topology_with_template(topology, None, selections, custom_rules, preset)
+            .await
+    }
+
+    /// Compile and hot-apply a server-downloaded [`templates::VpnTemplatePayload`]
+    /// (falling back cleanly to the built-in zero-service-group `none` template when
+    /// `preset == TemplatePreset::None` or `template.is_none()`).
+    #[cfg(feature = "templates")]
+    pub async fn apply_topology_with_template(
+        &self,
+        topology: topology::VpnTopologySnapshot,
+        template: Option<&templates::VpnTemplatePayload>,
+        selections: &HashMap<String, String>,
+        custom_rules: &[String],
+        preset: templates::TemplatePreset,
+    ) -> Result<()> {
+        let profile = match (preset, template) {
+            (templates::TemplatePreset::None, _) | (_, None) => {
+                templates::compile_native_profile(&topology, selections, custom_rules, preset)
+            }
+            (_, Some(tpl)) => {
+                templates::compile_dynamic_template(&topology, tpl, selections, custom_rules)
+            }
+        };
 
         let mut transport_ips = Vec::new();
         for raw in &topology.transport_bypass_ips {
@@ -975,7 +1004,7 @@ mod tests {
         };
 
         engine
-            .apply_topology_snapshot(topo, &HashMap::new(), &[], templates::TemplatePreset::Full)
+            .apply_topology_snapshot(topo, &HashMap::new(), &[], templates::TemplatePreset::Xboard)
             .await
             .unwrap();
 
@@ -1038,7 +1067,7 @@ mod tests {
         };
 
         engine
-            .apply_topology_snapshot(topo, &HashMap::new(), &[], templates::TemplatePreset::Full)
+            .apply_topology_snapshot(topo, &HashMap::new(), &[], templates::TemplatePreset::Xboard)
             .await
             .unwrap();
 
@@ -1152,7 +1181,7 @@ mod tests {
                 topo.clone(),
                 &HashMap::new(),
                 &[],
-                templates::TemplatePreset::Full,
+                templates::TemplatePreset::Xboard,
             )
             .await
             .unwrap();
@@ -1165,7 +1194,7 @@ mod tests {
                 topo.clone(),
                 &HashMap::new(),
                 &[],
-                templates::TemplatePreset::Full,
+                templates::TemplatePreset::Xboard,
             )
             .await
             .unwrap();
@@ -1223,7 +1252,7 @@ mod tests {
                 topo.clone(),
                 &HashMap::new(),
                 &[],
-                templates::TemplatePreset::Full,
+                templates::TemplatePreset::Xboard,
             )
             .await
             .unwrap();
@@ -1240,7 +1269,7 @@ mod tests {
                 topo,
                 &HashMap::new(),
                 &[],
-                templates::TemplatePreset::Full,
+                templates::TemplatePreset::Xboard,
             )
             .await
             .unwrap();
@@ -1397,7 +1426,7 @@ mod tests {
                 topo.clone(),
                 &HashMap::new(),
                 &[],
-                templates::TemplatePreset::Full,
+                templates::TemplatePreset::Xboard,
             )
             .await
             .unwrap();
@@ -1428,7 +1457,7 @@ mod tests {
                 topo,
                 &HashMap::new(),
                 &[],
-                templates::TemplatePreset::Full,
+                templates::TemplatePreset::Xboard,
             )
             .await
             .unwrap();

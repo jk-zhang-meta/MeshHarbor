@@ -17,23 +17,26 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use axum::{
     Json,
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use bson::oid::ObjectId;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::vpn::{
     DEFAULT_GATEWAY_DNS_PORT, DEFAULT_TEMPLATE_PRESET, DEFAULT_TRAFFIC_RESET_DAY,
-    MAX_TRANSIT_CHAIN_HOPS, MAX_TRANSIT_CHAIN_NAME_LEN, MAX_TRANSIT_CHAINS_PER_POLICY,
-    VpnGatewayConfig, VpnTransitChainSpecDb, VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
-    validate_custom_rules, validate_group_selections, validate_ipv6_policy,
-    validate_template_preset, validate_traffic_multiplier, validate_traffic_reset_day,
-    validate_vpn_protocol, validate_vpn_region,
+    MAX_TEMPLATE_YAML_BYTES, MAX_TRANSIT_CHAIN_HOPS, MAX_TRANSIT_CHAIN_NAME_LEN,
+    MAX_TRANSIT_CHAINS_PER_POLICY, NONE_TEMPLATE_PRESET, VpnGatewayConfig, VpnTransitChainSpecDb,
+    VpnTransitPolicy, VpnUserGrant, VpnUserProfile, validate_custom_rules,
+    validate_group_selections, validate_ipv6_policy, validate_template_id,
+    validate_traffic_multiplier, validate_traffic_reset_day, validate_vpn_protocol,
+    validate_vpn_region,
 };
 use meshharbor_remote_control::error::Error as HubError;
 use meshharbor_remote_control::models::{
     Agent, AgentStatus, NodeRef, OverlayNode, VpnActivePathInfo, VpnCaps, VpnGatewayApplyState,
     VpnGatewayMode, VpnGatewayProbeAnswer, VpnIngressEndpointSpec, VpnLanFailPolicy, VpnNodeRole,
-    VpnRouteMode, VpnTopologyPayload, VpnTransitChainWire, VpnTransitMode, VpnUserProfileWire,
+    VpnRouteMode, VpnTemplatePayloadWire, VpnTemplateSummaryWire, VpnTopologyPayload,
+    VpnTransitChainWire, VpnTransitMode, VpnUserProfileWire,
 };
 use meshharbor_services::dao::vpn::{
     VpnGatewayDesiredUpdate, VpnGrantQuotaUpdate, VpnNodeProvisionUpdate, VpnUserProfileUpdate,
@@ -45,14 +48,14 @@ use serde::{Deserialize, Serialize};
 use crate::NetworkState;
 use crate::vpn::{
     active_device_count_for_user, active_path_to_wire, apply_state_to_wire, build_caps_map,
-    build_topology_for_user, can_manage_vpn_gateway, clear_exit_demotion_grace,
-    gateway_mode_to_db, gateway_mode_to_wire, is_vpn_admin, lan_fail_policy_to_db,
-    lan_fail_policy_to_wire, lookup_agent_personal_owner, node_supports_chain_exit,
-    node_supports_chain_intermediate, normalize_region_code, notify_vpn_sync, now_unix_ms,
-    profile_to_wire, push_demoted_node_auth_table_cluster, record_exit_demotion_grace,
-    resolve_agent_client_region_code, resolve_member_vpn_admin, route_mode_to_db,
-    route_mode_to_wire, transit_chain_to_wire, transit_mode_to_db, transit_mode_to_wire,
-    vpn_caps_to_wire,
+    build_topology_for_user, build_topology_for_user_with_template, can_manage_vpn_gateway,
+    clear_exit_demotion_grace, gateway_mode_to_db, gateway_mode_to_wire, is_vpn_admin,
+    lan_fail_policy_to_db, lan_fail_policy_to_wire, lookup_agent_personal_owner,
+    node_supports_chain_exit, node_supports_chain_intermediate, normalize_region_code,
+    notify_vpn_sync, now_unix_ms, profile_to_wire, push_demoted_node_auth_table_cluster,
+    record_exit_demotion_grace, resolve_agent_client_region_code, resolve_member_vpn_admin,
+    route_mode_to_db, route_mode_to_wire, transit_chain_to_wire, transit_mode_to_db,
+    transit_mode_to_wire, vpn_caps_to_wire,
 };
 
 fn parse_oid(raw: &str, label: &str) -> Result<ObjectId, ApiError> {
@@ -145,14 +148,15 @@ pub async fn get_agent_self_topology(
     }
 
     // If this agent is configured as a router gateway, resolve topology under
-    // its bound persistent `entitlement_user_id` (fail closed if that member left).
-    let entitlement_uid = match state
+    // its bound persistent `entitlement_user_id` AND emit the gateway's own
+    // selected `template_id`/`template_sha256` (NOT the entitlement user's).
+    let gw_cfg = state
         .vpn
         .find_gateway_config(auth_agent.tenant_id, auth_agent.agent_id)
-        .await?
-    {
-        Some(cfg) => cfg.entitlement_user_id,
-        None => auth_agent.agent.owner_user_id,
+        .await?;
+    let (entitlement_uid, template_override) = match gw_cfg.as_ref() {
+        Some(cfg) => (cfg.entitlement_user_id, Some(cfg.template_preset.as_str())),
+        None => (auth_agent.agent.owner_user_id, None),
     };
 
     let http_cc = http_request_country(&state, &headers, peer);
@@ -165,13 +169,14 @@ pub async fn get_agent_self_topology(
     )
     .await;
 
-    let payload = match build_topology_for_user(
+    let payload = match build_topology_for_user_with_template(
         &state,
         auth_agent.tenant_id,
         entitlement_uid,
         false,
         false,
         client_region_code,
+        template_override,
     )
     .await
     {
@@ -192,6 +197,9 @@ pub async fn get_agent_self_topology(
             manageable_gateways: Vec::new(),
             usage: None,
             client_region_code: None,
+            template_id: None,
+            template_sha256: None,
+            available_templates: Vec::new(),
         },
         Err(e) => return Err(e),
     };
@@ -263,8 +271,8 @@ pub async fn put_profile(
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let _ = state.tenants.get_member_permissions(tid, auth.user_id).await?;
 
-    let template_preset =
-        validate_template_preset(&body.template_preset).map_err(ApiError::Validation)?;
+    let template_preset = resolve_allowed_template_preset(&state, tid, &body.template_preset)
+        .await?;
     let ipv6_policy = validate_ipv6_policy(&body.ipv6_policy).map_err(ApiError::Validation)?;
     let group_selections =
         validate_group_selections(&body.group_selections).map_err(ApiError::Validation)?;
@@ -1556,8 +1564,8 @@ pub async fn put_gateway_config(
     let (tenant, agent, is_admin) =
         authorize_gateway_caller(&state, tid, aid, auth.user_id).await?;
 
-    let template_preset =
-        validate_template_preset(&body.template_preset).map_err(ApiError::Validation)?;
+    let template_preset = resolve_allowed_template_preset(&state, tid, &body.template_preset)
+        .await?;
     let group_selections =
         validate_group_selections(&body.group_selections).map_err(ApiError::Validation)?;
     let custom_rules = validate_custom_rules(&body.custom_rules).map_err(ApiError::Validation)?;
@@ -1684,6 +1692,215 @@ pub async fn probe_gateway(
         })?;
 
     Ok(Json(answer))
+}
+
+// ── 7. Server-Hosted Downloadable VPN Routing Templates ─────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct VpnTemplateListResponse {
+    pub templates: Vec<VpnTemplateSummaryWire>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutAdminVpnTemplateRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub raw_yaml: String,
+}
+
+async fn resolve_allowed_template_preset(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    raw: &str,
+) -> Result<String, ApiError> {
+    let slug = validate_template_id(raw).map_err(ApiError::Validation)?;
+    if slug == NONE_TEMPLATE_PRESET {
+        return Ok(slug);
+    }
+    match crate::vpn_templates::load_tenant_template(state, tenant_id, &slug).await {
+        Ok(Some(_)) => Ok(slug),
+        Ok(None) => Err(ApiError::Validation(format!(
+            "unsupported template_preset {raw:?}; expected xboard, none, or an uploaded server template id"
+        ))),
+        Err(err) => Err(ApiError::Internal(format!(
+            "VPN template '{slug}' is invalid or unavailable: {err}"
+        ))),
+    }
+}
+
+fn etag_matches(headers: &HeaderMap, sha256: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+        .any(|token| {
+            let cleaned = token
+                .trim()
+                .trim_start_matches("W/")
+                .trim_matches('"');
+            cleaned == "*" || cleaned.eq_ignore_ascii_case(sha256)
+        })
+}
+
+fn template_download_response(headers: &HeaderMap, tpl: VpnTemplatePayloadWire) -> Response {
+    // Emit an RFC 9110 weak ETag `W/"<sha256>"` because `tpl.sha256` hashes
+    // semantic routing content `(id, groups, rules)` rather than metadata bytes
+    // (`name`, `description`, `updated_at`). Weak comparison keeps `If-None-Match`
+    // 304 behavior intact for clients sending either `"<sha>"` or `W/"<sha>"`.
+    let etag_val = format!("W/\"{}\"", tpl.sha256);
+    if etag_matches(headers, &tpl.sha256) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+            resp.headers_mut().insert(header::ETAG, hv);
+        }
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, must-revalidate"),
+        );
+        return resp;
+    }
+    let mut resp = Json(tpl).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+        resp.headers_mut().insert(header::ETAG, hv);
+    }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, must-revalidate"),
+    );
+    resp
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/templates`
+pub async fn list_templates(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<VpnTemplateListResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let _ = state.tenants.get_member_permissions(tid, auth.user_id).await?;
+    let templates = crate::vpn_templates::load_tenant_templates(&state, tid).await;
+    let summaries = crate::vpn_templates::summarize_templates(&templates);
+    Ok(Json(VpnTemplateListResponse {
+        templates: summaries,
+    }))
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/templates/{template_id}` (supports `If-None-Match` → `304`).
+pub async fn get_template(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Path((tenant_id, template_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let _ = state.tenants.get_member_permissions(tid, auth.user_id).await?;
+    let id = validate_template_id(&template_id).map_err(ApiError::Validation)?;
+    let tpl = crate::vpn_templates::load_tenant_template(&state, tid, &id)
+        .await
+        .map_err(|err| ApiError::Internal(format!("VPN template '{id}' failed to load: {err}")))?
+        .ok_or_else(|| ApiError::NotFound(format!("VPN template '{id}' not found")))?;
+    Ok(template_download_response(&headers, tpl))
+}
+
+/// `GET /api/agent/self/vpn/templates/{template_id}`
+///
+/// Agent-JWT-authenticated template download for `meshharbord` daemons & OpenWrt routers
+/// (supports `If-None-Match` → `304`, unconditionally rejects invited/temporary agents).
+pub async fn get_agent_self_template(
+    State(state): State<NetworkState>,
+    headers: HeaderMap,
+    Path(template_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let auth_agent = meshharbor_mod_fleet::auth_agent::authenticate(&state.fleet, &headers).await?;
+    let invite_grant =
+        meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, auth_agent.agent_id)
+            .await
+            .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let node = state
+        .overlay_nodes
+        .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
+        .await?;
+    if invite_grant.is_some() || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+        return Err(ApiError::Forbidden(
+            "invited/guest (temporary) devices are forbidden from Smart Mesh VPN".to_string(),
+        ));
+    }
+
+    let id = validate_template_id(&template_id).map_err(ApiError::Validation)?;
+    let tpl = crate::vpn_templates::load_tenant_template(&state, auth_agent.tenant_id, &id)
+        .await
+        .map_err(|err| ApiError::Internal(format!("VPN template '{id}' failed to load: {err}")))?
+        .ok_or_else(|| ApiError::NotFound(format!("VPN template '{id}' not found")))?;
+    Ok(template_download_response(&headers, tpl))
+}
+
+/// `PUT /api/tenant/{tenant_id}/vpn/admin/templates/{template_id}`
+///
+/// Admin endpoint to upload or update a ClashMeta YAML routing template on the server.
+/// Validates & parses immediately, stores in `vpn_templates`, bumps `sha256`, and notifies
+/// connected VPN clients so they download the updated template without rebuilding binaries.
+pub async fn put_admin_template(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, template_id)): Path<(String, String)>,
+    Json(body): Json<PutAdminVpnTemplateRequest>,
+) -> Result<Json<VpnTemplatePayloadWire>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let _tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
+    let id = validate_template_id(&template_id).map_err(ApiError::Validation)?;
+    if id == NONE_TEMPLATE_PRESET {
+        return Err(ApiError::Validation(
+            "built-in 'none' template cannot be overwritten".to_string(),
+        ));
+    }
+    if body.raw_yaml.trim().is_empty() {
+        return Err(ApiError::Validation(
+            "raw_yaml must not be empty".to_string(),
+        ));
+    }
+    if body.raw_yaml.len() > MAX_TEMPLATE_YAML_BYTES {
+        return Err(ApiError::Validation(format!(
+            "raw_yaml exceeds maximum size of {MAX_TEMPLATE_YAML_BYTES} bytes"
+        )));
+    }
+
+    let parsed = crate::vpn_templates::parse_clashmeta_yaml(
+        &id,
+        body.name.as_deref(),
+        body.description.as_deref(),
+        &body.raw_yaml,
+        Some(chrono::Utc::now().to_rfc3339()),
+    )
+    .map_err(ApiError::Validation)?;
+
+    let saved = state
+        .vpn
+        .upsert_template(
+            tid,
+            &id,
+            &parsed.name,
+            &parsed.description,
+            &body.raw_yaml,
+            &parsed.sha256,
+            parsed.groups.len() as u32,
+            parsed.rules.len() as u32,
+            auth.user_id,
+        )
+        .await?;
+
+    let mut out = parsed;
+    out.updated_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        saved.updated_at.timestamp_millis(),
+    )
+    .map(|dt| dt.to_rfc3339());
+
+    // Notify tenant devices so clients pick up the updated template_sha256 immediately.
+    notify_vpn_sync(&state, tid, "topology", None, None).await;
+    Ok(Json(out))
 }
 
 #[cfg(test)]
@@ -2063,5 +2280,45 @@ mod tests {
             serde_json::from_str(r#"{"route_mode":"global"}"#)
                 .expect("omitted expected_revision must remain backward compatible");
         assert_eq!(without_rev.expected_revision, None);
+    }
+
+    #[test]
+    fn template_etag_emits_weak_validator_and_matches_multiple_if_none_match_headers() {
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let tpl = VpnTemplatePayloadWire {
+            id: "xboard".into(),
+            name: "XBoard".into(),
+            description: "desc".into(),
+            sha256: sha.into(),
+            updated_at: None,
+            groups: vec![],
+            rules: vec!["MATCH,DIRECT".into()],
+        };
+
+        // Multiple `If-None-Match` headers where the second header matches -> 304 with W/"<sha>".
+        let mut headers = HeaderMap::new();
+        headers.append(header::IF_NONE_MATCH, HeaderValue::from_static("\"deadbeef\""));
+        headers.append(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&format!("W/\"{sha}\"")).unwrap(),
+        );
+        assert!(etag_matches(&headers, sha));
+        let resp_304 = template_download_response(&headers, tpl.clone());
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_304.headers().get(header::ETAG).unwrap().to_str().unwrap(),
+            format!("W/\"{sha}\"")
+        );
+
+        // Non-matching header -> 200 with weak ETag W/"<sha>".
+        let mut miss_headers = HeaderMap::new();
+        miss_headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"other\""));
+        assert!(!etag_matches(&miss_headers, sha));
+        let resp_200 = template_download_response(&miss_headers, tpl);
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        assert_eq!(
+            resp_200.headers().get(header::ETAG).unwrap().to_str().unwrap(),
+            format!("W/\"{sha}\"")
+        );
     }
 }

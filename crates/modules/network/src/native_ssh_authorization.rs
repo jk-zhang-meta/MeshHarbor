@@ -147,8 +147,10 @@ async fn authorized_scope_with_expiry(
         return Err(refused());
     }
     let now = DateTime::now();
-    let request_expires_at = row.expires_at.min(access.grant.expires_at);
-    if access.grant.expires_at <= now || (require_unexpired_request && request_expires_at <= now) {
+    let request_expires_at = row.expires_at.min(access.effective_expires_at);
+    if access.effective_expires_at <= now
+        || (require_unexpired_request && request_expires_at <= now)
+    {
         return Err(refused());
     }
     let os = serde_json::to_value(access.agent.os).map_err(|_| refused())?;
@@ -197,7 +199,7 @@ async fn authorized_scope_with_expiry(
             device_name: access.agent.name,
             device_os: os.as_str().ok_or_else(refused)?.to_owned(),
             request_expires_at,
-            share_expires_at: access.grant.expires_at,
+            share_expires_at: access.effective_expires_at,
             session_secs: row.session_secs,
             security,
         }),

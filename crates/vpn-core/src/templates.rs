@@ -1,22 +1,29 @@
-//! Built-in Zero-Subscription ShellCrash-Grade 40+ Service Template Group Catalog.
+//! Generic Zero-Hardcode Smart Mesh VPN Template Compiler.
 //!
 //! Compiles a [`VpnTopologySnapshot`] (visible granted Exits, dynamic Regions,
 //! granted Entries, `allow_direct_exit`, Admin `TransitPolicy`, `user_vpn_token`,
-//! `credential_rev`) + user per-group selections + custom rules + [`TemplatePreset`]
-//! directly into a ready-to-run [`CompiledProfile`] without any external subscription!
+//! `credential_rev`) + a server-downloaded [`VpnTemplatePayload`] (or the tiny
+//! built-in zero-group `none` template) + user per-group selections + custom rules
+//! directly into a ready-to-run [`CompiledProfile`].
+//!
+//! **Architecture Invariant**:
+//! Service routing templates (such as `xboard` parsed from ClashMeta YAML) are
+//! hosted on the MeshHarbor control-plane server and downloaded on demand with
+//! ETag caching — client binaries NEVER hardcode 40+ service rule catalogs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::subscription::{
     COMPILED_PROFILE_VERSION, CompiledProfile, OutboundConfig, OutboundProtocol, PolicyGroupConfig,
     PolicyGroupKind,
 };
 pub use crate::topology::{
-    AdminTransitPolicy, TransitPolicyMode, VpnEntryNodeInfo, VpnExitNodeInfo, VpnProtocolEndpoint,
-    VpnTopologySnapshot, region_group_name,
+    AdminTransitPolicy, CANONICAL_REGION_ORDER, TransitPolicyMode, VpnEntryNodeInfo,
+    VpnExitNodeInfo, VpnProtocolEndpoint, VpnTopologySnapshot, region_group_name,
 };
 
 // Canonical Meta Group Names
@@ -30,776 +37,427 @@ pub const GROUP_DOMESTIC: &str = "🧭 国内优先";
 pub const GROUP_ADBLOCK: &str = "🛡 广告拦截";
 pub const GROUP_FINAL: &str = "🐟 漏网之鱼";
 
+/// Canonical default server-hosted template ID (`XBoard 完整分组`).
+pub const DEFAULT_TEMPLATE_ID: &str = "xboard";
+/// Canonical built-in zero-service-group template ID (`无分组模板`).
+pub const NONE_TEMPLATE_ID: &str = "none";
+/// Maximum allowed length of a server-hosted template ID slug.
+pub const MAX_TEMPLATE_ID_LEN: usize = 64;
+/// Maximum allowed policy groups inside a single server-hosted template payload.
+pub const MAX_TEMPLATE_GROUPS: usize = 128;
+/// Maximum allowed routing rules inside a single server-hosted template payload.
+pub const MAX_TEMPLATE_RULES: usize = 8_192;
+
+/// Built-in preset classification for selecting between the server-hosted
+/// full template (`xboard`) and the zero-service-group template (`none`).
+///
+/// Backward-compatible aliases:
+/// - `"full"`, `"essential"`, `"xboard"` → [`TemplatePreset::Xboard`]
+/// - `"minimal"`, `"none"` → [`TemplatePreset::None`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TemplatePreset {
-    /// Complete ShellCrash-grade 40+ service template catalog.
+    /// Server-hosted XBoard full routing template (downloaded dynamically from server).
     #[default]
-    Full,
-    /// Essential daily AI + Dev + Streaming + Social + Base groups.
-    Essential,
-    /// Minimal Meta + Region/Exit + Domestic + AdBlock + Final groups.
-    Minimal,
+    #[serde(alias = "full", alias = "essential")]
+    Xboard,
+    /// Built-in zero-service-group template: Meta + dynamic Regions + Domestic + Final only.
+    #[serde(alias = "minimal")]
+    None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TemplateCategory {
-    Ai,
-    DevProd,
-    MediaSocial,
-    TechCommerceGaming,
-    Base,
+impl TemplatePreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xboard => DEFAULT_TEMPLATE_ID,
+            Self::None => NONE_TEMPLATE_ID,
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "xboard" | "full" | "essential" => Ok(Self::Xboard),
+            "none" | "minimal" => Ok(Self::None),
+            other => Err(format!(
+                "unsupported template_preset {other:?}; expected xboard or none"
+            )),
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "minimal" => Self::None,
+            _ => Self::Xboard,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ServiceTemplateDef {
-    pub name: &'static str,
-    pub category: TemplateCategory,
-    pub essential: bool,
-    /// Default target if the user has not explicitly selected one.
-    pub default_target: &'static str,
-    /// Whether `DIRECT` should be offered in this group's options.
-    pub offer_direct: bool,
-    /// Whether `REJECT` should be offered in this group's options.
-    pub offer_reject: bool,
-    /// Rule patterns WITHOUT trailing action (target group is appended automatically,
-    /// unless a rule starts with `!RAW:` which emits the literal rule verbatim).
-    pub rules: &'static [&'static str],
+/// Strictly validate and normalize a template ID slug (`^[a-z0-9][a-z0-9_-]{0,63}$`),
+/// mapping legacy aliases:
+/// - `"full"`, `"essential"`, `"xboard"` → `"xboard"`
+/// - `"minimal"`, `"none"` → `"none"`
+/// - any other valid lowercase slug → preserved as-is.
+pub fn validate_template_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "xboard" | "full" | "essential" => return Ok(DEFAULT_TEMPLATE_ID.to_string()),
+        "none" | "minimal" => return Ok(NONE_TEMPLATE_ID.to_string()),
+        _ => {}
+    }
+    if trimmed.is_empty() || trimmed.len() > MAX_TEMPLATE_ID_LEN {
+        return Err(format!(
+            "template_id must be 1..={MAX_TEMPLATE_ID_LEN} characters"
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err(format!(
+            "invalid template_id {raw:?}; must start with an ASCII letter or digit"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(format!(
+            "invalid template_id {raw:?}; allowed characters are a-z, 0-9, '-', '_'"
+        ));
+    }
+    Ok(trimmed)
 }
 
-/// Complete ShellCrash-grade 40+ Service Template Group catalog.
+/// Normalize a template preset/ID string while preserving custom server template slugs.
 ///
-/// Order matters:
-/// - AdBlock runs first so ad trackers are rejected before service rules.
-/// - Specific AI/Dev/Media domains run BEFORE generic Google / Microsoft / Apple / CN rules.
-/// - Steam CN CDN rules route to `🧭 国内优先` BEFORE overseas Steam domains route to `🎮 Steam`.
-pub static SERVICE_TEMPLATE_CATALOG: &[ServiceTemplateDef] = &[
-    // ── Base: AdBlock (evaluated early) ───────────────────────────────────
-    ServiceTemplateDef {
-        name: GROUP_ADBLOCK,
-        category: TemplateCategory::Base,
-        essential: true,
-        default_target: "REJECT",
-        offer_direct: true,
-        offer_reject: true,
-        rules: &[
-            "GEOSITE,category-ads-all",
-            "DOMAIN-SUFFIX,doubleclick.net",
-            "DOMAIN-SUFFIX,googleadservices.com",
-            "DOMAIN-SUFFIX,googlesyndication.com",
-            "DOMAIN-SUFFIX,adservice.google.com",
-            "DOMAIN-SUFFIX,ads.facebook.com",
-            "DOMAIN-SUFFIX,ads.tiktok.com",
-            "DOMAIN-SUFFIX,ads.twitter.com",
-            "DOMAIN-SUFFIX,umeng.com",
-            "DOMAIN-SUFFIX,gdt.qq.com",
-        ],
-    },
-    // ── AI (9 groups) ─────────────────────────────────────────────────────
-    ServiceTemplateDef {
-        name: "OpenAI · ChatGPT",
-        category: TemplateCategory::Ai,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,openai.com",
-            "DOMAIN-SUFFIX,chatgpt.com",
-            "DOMAIN-SUFFIX,oaistatic.com",
-            "DOMAIN-SUFFIX,oaiusercontent.com",
-            "DOMAIN-SUFFIX,ai.com",
-            "DOMAIN-SUFFIX,sora.com",
-            "DOMAIN-KEYWORD,openai",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "Anthropic · Claude",
-        category: TemplateCategory::Ai,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,anthropic.com",
-            "DOMAIN-SUFFIX,claude.ai",
-            "DOMAIN-SUFFIX,claude.com",
-            "DOMAIN-SUFFIX,claudeusercontent.com",
-            "DOMAIN-KEYWORD,anthropic",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "Google · Gemini",
-        category: TemplateCategory::Ai,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN,gemini.google.com",
-            "DOMAIN,aistudio.google.com",
-            "DOMAIN,makersuite.google.com",
-            "DOMAIN,bard.google.com",
-            "DOMAIN,generativelanguage.googleapis.com",
-            "DOMAIN,alkalimakersuite-pa.clients6.google.com",
-            "DOMAIN-SUFFIX,deepmind.com",
-            "DOMAIN-SUFFIX,deepmind.google",
-            "DOMAIN-SUFFIX,notebooklm.google.com",
-            "DOMAIN-SUFFIX,jules.google.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "xAI · Grok",
-        category: TemplateCategory::Ai,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,x.ai",
-            "DOMAIN-SUFFIX,grok.com",
-            "DOMAIN-SUFFIX,grok.x.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "Cursor",
-        category: TemplateCategory::Ai,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,cursor.com",
-            "DOMAIN-SUFFIX,cursor.sh",
-            "DOMAIN-SUFFIX,cursor-cdn.com",
-            "DOMAIN-SUFFIX,cursorapi.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "Perplexity",
-        category: TemplateCategory::Ai,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,perplexity.ai",
-            "DOMAIN-SUFFIX,pplx.ai",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "Microsoft · Copilot",
-        category: TemplateCategory::Ai,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,copilot.microsoft.com",
-            "DOMAIN-SUFFIX,copilot.github.com",
-            "DOMAIN-SUFFIX,githubcopilot.com",
-            "DOMAIN,sydney.bing.com",
-            "DOMAIN,edgeservices.bing.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "Meta · AI",
-        category: TemplateCategory::Ai,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,meta.ai",
-            "DOMAIN-SUFFIX,llama.meta.com",
-            "DOMAIN-SUFFIX,ai.meta.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🤖 其它 AI",
-        category: TemplateCategory::Ai,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,mistral.ai",
-            "DOMAIN-SUFFIX,cohere.ai",
-            "DOMAIN-SUFFIX,cohere.com",
-            "DOMAIN-SUFFIX,poe.com",
-            "DOMAIN-SUFFIX,huggingface.co",
-            "DOMAIN-SUFFIX,hf.co",
-            "DOMAIN-SUFFIX,midjourney.com",
-            "DOMAIN-SUFFIX,replicate.com",
-            "DOMAIN-SUFFIX,together.ai",
-            "DOMAIN-SUFFIX,groq.com",
-            "DOMAIN-SUFFIX,openrouter.ai",
-            "DOMAIN-SUFFIX,civitai.com",
-            "DOMAIN-SUFFIX,character.ai",
-            "DOMAIN-SUFFIX,suno.ai",
-            "DOMAIN-SUFFIX,suno.com",
-            "DOMAIN-SUFFIX,runwayml.com",
-            "DOMAIN-SUFFIX,elevenlabs.io",
-            "DOMAIN-SUFFIX,v0.dev",
-            "DOMAIN-SUFFIX,windsurf.com",
-            "DOMAIN-SUFFIX,codeium.com",
-        ],
-    },
-    // ── Dev / Productivity (5 groups) ─────────────────────────────────────
-    ServiceTemplateDef {
-        name: "🐱 GitHub",
-        category: TemplateCategory::DevProd,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "GEOSITE,github",
-            "DOMAIN-SUFFIX,github.com",
-            "DOMAIN-SUFFIX,githubusercontent.com",
-            "DOMAIN-SUFFIX,githubassets.com",
-            "DOMAIN-SUFFIX,github.io",
-            "DOMAIN-SUFFIX,github.dev",
-            "DOMAIN-SUFFIX,ghcr.io",
-            "DOMAIN-SUFFIX,gist.github.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🎓 学术检索",
-        category: TemplateCategory::DevProd,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN,scholar.google.com",
-            "DOMAIN-SUFFIX,arxiv.org",
-            "DOMAIN-SUFFIX,ieee.org",
-            "DOMAIN-SUFFIX,acm.org",
-            "DOMAIN-SUFFIX,springer.com",
-            "DOMAIN-SUFFIX,sciencedirect.com",
-            "DOMAIN-SUFFIX,nature.com",
-            "DOMAIN-SUFFIX,science.org",
-            "DOMAIN-SUFFIX,semanticscholar.org",
-            "DOMAIN-SUFFIX,openreview.net",
-            "DOMAIN-SUFFIX,researchgate.net",
-            "DOMAIN-SUFFIX,orcid.org",
-            "DOMAIN-SUFFIX,doi.org",
-            "DOMAIN-SUFFIX,jstor.org",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "📝 Notion",
-        category: TemplateCategory::DevProd,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,notion.so",
-            "DOMAIN-SUFFIX,notion.site",
-            "DOMAIN-SUFFIX,notion.com",
-            "DOMAIN-SUFFIX,notion-static.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "📹 Zoom",
-        category: TemplateCategory::DevProd,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,zoom.us",
-            "DOMAIN-SUFFIX,zoom.com",
-            "DOMAIN-SUFFIX,zoomgov.com",
-            "DOMAIN-SUFFIX,zoomcdn.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🔐 共享认证",
-        category: TemplateCategory::DevProd,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,auth0.com",
-            "DOMAIN-SUFFIX,okta.com",
-            "DOMAIN-SUFFIX,oktacdn.com",
-            "DOMAIN-SUFFIX,clerk.com",
-            "DOMAIN-SUFFIX,clerk.dev",
-            "DOMAIN-SUFFIX,hcaptcha.com",
-            "DOMAIN-SUFFIX,recaptcha.net",
-            "DOMAIN-SUFFIX,challenges.cloudflare.com",
-            "DOMAIN-SUFFIX,turnstile.cloudflare.com",
-            "DOMAIN-SUFFIX,1password.com",
-            "DOMAIN-SUFFIX,bitwarden.com",
-        ],
-    },
-    // ── Media & Social (17 groups) ────────────────────────────────────────
-    ServiceTemplateDef {
-        name: "📺 YouTube",
-        category: TemplateCategory::MediaSocial,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,youtube.com",
-            "DOMAIN-SUFFIX,youtu.be",
-            "DOMAIN-SUFFIX,googlevideo.com",
-            "DOMAIN-SUFFIX,ytimg.com",
-            "DOMAIN-SUFFIX,ggpht.com",
-            "DOMAIN-SUFFIX,youtubei.googleapis.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🎬 Netflix",
-        category: TemplateCategory::MediaSocial,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,netflix.com",
-            "DOMAIN-SUFFIX,netflix.net",
-            "DOMAIN-SUFFIX,nflximg.com",
-            "DOMAIN-SUFFIX,nflximg.net",
-            "DOMAIN-SUFFIX,nflxso.net",
-            "DOMAIN-SUFFIX,nflxvideo.net",
-            "DOMAIN-SUFFIX,nflxext.com",
-            "DOMAIN-SUFFIX,fast.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🐭 Disney+",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,disneyplus.com",
-            "DOMAIN-SUFFIX,disney-plus.net",
-            "DOMAIN-SUFFIX,bamgrid.com",
-            "DOMAIN-SUFFIX,dssott.com",
-            "DOMAIN-SUFFIX,disneystreaming.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🍿 HBO",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,hbo.com",
-            "DOMAIN-SUFFIX,hbomax.com",
-            "DOMAIN-SUFFIX,hbomaxcdn.com",
-            "DOMAIN-SUFFIX,max.com",
-            "DOMAIN-SUFFIX,hbonow.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🎬 Prime Video",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,primevideo.com",
-            "DOMAIN-SUFFIX,aiv-cdn.net",
-            "DOMAIN-SUFFIX,aiv-delivery.net",
-            "DOMAIN-SUFFIX,amazonvideo.com",
-            "DOMAIN-SUFFIX,pv-cdn.net",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🎵 Spotify",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,spotify.com",
-            "DOMAIN-SUFFIX,scdn.co",
-            "DOMAIN-SUFFIX,spotifycdn.com",
-            "DOMAIN-SUFFIX,pscdn.co",
-            "DOMAIN-SUFFIX,spoti.fi",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "📱 TikTok",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,tiktok.com",
-            "DOMAIN-SUFFIX,tiktokcdn.com",
-            "DOMAIN-SUFFIX,tiktokv.com",
-            "DOMAIN-SUFFIX,musical.ly",
-            "DOMAIN-SUFFIX,byteoversea.com",
-            "DOMAIN-SUFFIX,ibytedtos.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "📲 Telegram",
-        category: TemplateCategory::MediaSocial,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "GEOSITE,telegram",
-            "DOMAIN-SUFFIX,telegram.org",
-            "DOMAIN-SUFFIX,telegram.me",
-            "DOMAIN-SUFFIX,t.me",
-            "DOMAIN-SUFFIX,tdesktop.com",
-            "DOMAIN-SUFFIX,telegra.ph",
-            "DOMAIN-SUFFIX,telesco.pe",
-            "IP-CIDR,91.108.4.0/22,no-resolve",
-            "IP-CIDR,91.108.8.0/22,no-resolve",
-            "IP-CIDR,91.108.12.0/22,no-resolve",
-            "IP-CIDR,91.108.16.0/22,no-resolve",
-            "IP-CIDR,91.108.56.0/22,no-resolve",
-            "IP-CIDR,149.154.160.0/20,no-resolve",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🐦 Twitter",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,twitter.com",
-            "DOMAIN-SUFFIX,x.com",
-            "DOMAIN-SUFFIX,twimg.com",
-            "DOMAIN-SUFFIX,t.co",
-            "DOMAIN-SUFFIX,tweetdeck.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "📸 Instagram",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,instagram.com",
-            "DOMAIN-SUFFIX,cdninstagram.com",
-            "DOMAIN-SUFFIX,instagr.am",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "💬 Facebook",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,facebook.com",
-            "DOMAIN-SUFFIX,fb.com",
-            "DOMAIN-SUFFIX,fbcdn.net",
-            "DOMAIN-SUFFIX,fbsbx.com",
-            "DOMAIN-SUFFIX,messenger.com",
-            "DOMAIN-SUFFIX,threads.net",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "💬 Discord",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,discord.com",
-            "DOMAIN-SUFFIX,discord.gg",
-            "DOMAIN-SUFFIX,discordapp.com",
-            "DOMAIN-SUFFIX,discordapp.net",
-            "DOMAIN-SUFFIX,discord.media",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "💬 WhatsApp",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,whatsapp.com",
-            "DOMAIN-SUFFIX,whatsapp.net",
-            "DOMAIN-SUFFIX,wa.me",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "👽 Reddit",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,reddit.com",
-            "DOMAIN-SUFFIX,redd.it",
-            "DOMAIN-SUFFIX,redditmedia.com",
-            "DOMAIN-SUFFIX,redditstatic.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🎮 Twitch",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,twitch.tv",
-            "DOMAIN-SUFFIX,ttvnw.net",
-            "DOMAIN-SUFFIX,jtvnw.net",
-            "DOMAIN-SUFFIX,twitchcdn.net",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "📺 Bilibili",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_DOMESTIC,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,bilibili.com",
-            "DOMAIN-SUFFIX,biliapi.com",
-            "DOMAIN-SUFFIX,biliapi.net",
-            "DOMAIN-SUFFIX,bilivideo.com",
-            "DOMAIN-SUFFIX,hdslb.com",
-            "DOMAIN-SUFFIX,b23.tv",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🎮 Bahamut",
-        category: TemplateCategory::MediaSocial,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,gamer.com.tw",
-            "DOMAIN-SUFFIX,bahamut.com.tw",
-            "DOMAIN-SUFFIX,hinet.net",
-            "DOMAIN,gamer-cds.cdn.hinet.net",
-            "DOMAIN,gamer2-cds.cdn.hinet.net",
-        ],
-    },
-    // ── Tech / Commerce / Gaming (8 groups) ───────────────────────────────
-    ServiceTemplateDef {
-        name: "🍎 Apple",
-        category: TemplateCategory::TechCommerceGaming,
-        essential: true,
-        default_target: GROUP_DOMESTIC,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "GEOSITE,apple",
-            "DOMAIN-SUFFIX,apple.com",
-            "DOMAIN-SUFFIX,icloud.com",
-            "DOMAIN-SUFFIX,icloud-content.com",
-            "DOMAIN-SUFFIX,mzstatic.com",
-            "DOMAIN-SUFFIX,cdn-apple.com",
-            "DOMAIN-SUFFIX,aaplimg.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "Ⓜ️ Microsoft",
-        category: TemplateCategory::TechCommerceGaming,
-        essential: true,
-        default_target: GROUP_DOMESTIC,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "GEOSITE,microsoft",
-            "DOMAIN-SUFFIX,microsoft.com",
-            "DOMAIN-SUFFIX,microsoftonline.com",
-            "DOMAIN-SUFFIX,live.com",
-            "DOMAIN-SUFFIX,office.com",
-            "DOMAIN-SUFFIX,office365.com",
-            "DOMAIN-SUFFIX,outlook.com",
-            "DOMAIN-SUFFIX,bing.com",
-            "DOMAIN-SUFFIX,azure.com",
-            "DOMAIN-SUFFIX,windowsupdate.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🌐 Google 服务",
-        category: TemplateCategory::TechCommerceGaming,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "GEOSITE,google",
-            "DOMAIN-SUFFIX,google.com",
-            "DOMAIN-SUFFIX,google.com.hk",
-            "DOMAIN-SUFFIX,google.co.jp",
-            "DOMAIN-SUFFIX,googleapis.com",
-            "DOMAIN-SUFFIX,googleusercontent.com",
-            "DOMAIN-SUFFIX,gstatic.com",
-            "DOMAIN-SUFFIX,gmail.com",
-            "DOMAIN-SUFFIX,android.com",
-            "DOMAIN-SUFFIX,chromium.org",
-            "DOMAIN-SUFFIX,g.co",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🛒 Amazon",
-        category: TemplateCategory::TechCommerceGaming,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,amazon.com",
-            "DOMAIN-SUFFIX,amazon.co.jp",
-            "DOMAIN-SUFFIX,amazon.co.uk",
-            "DOMAIN-SUFFIX,amazon.de",
-            "DOMAIN-SUFFIX,amazonaws.com",
-            "DOMAIN-SUFFIX,media-amazon.com",
-            "DOMAIN-SUFFIX,ssl-images-amazon.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "💰 PayPal",
-        category: TemplateCategory::TechCommerceGaming,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,paypal.com",
-            "DOMAIN-SUFFIX,paypalobjects.com",
-            "DOMAIN-SUFFIX,paypal.me",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🪙 加密货币",
-        category: TemplateCategory::TechCommerceGaming,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,binance.com",
-            "DOMAIN-SUFFIX,binance.us",
-            "DOMAIN-SUFFIX,bnbstatic.com",
-            "DOMAIN-SUFFIX,okx.com",
-            "DOMAIN-SUFFIX,coinbase.com",
-            "DOMAIN-SUFFIX,kraken.com",
-            "DOMAIN-SUFFIX,bybit.com",
-            "DOMAIN-SUFFIX,gate.io",
-            "DOMAIN-SUFFIX,coingecko.com",
-            "DOMAIN-SUFFIX,coinmarketcap.com",
-            "DOMAIN-SUFFIX,etherscan.io",
-            "DOMAIN-SUFFIX,metamask.io",
-            "DOMAIN-SUFFIX,uniswap.org",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "📰 国际媒体",
-        category: TemplateCategory::TechCommerceGaming,
-        essential: false,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            "DOMAIN-SUFFIX,bbc.com",
-            "DOMAIN-SUFFIX,bbc.co.uk",
-            "DOMAIN-SUFFIX,nytimes.com",
-            "DOMAIN-SUFFIX,wsj.com",
-            "DOMAIN-SUFFIX,economist.com",
-            "DOMAIN-SUFFIX,reuters.com",
-            "DOMAIN-SUFFIX,bloomberg.com",
-            "DOMAIN-SUFFIX,ft.com",
-            "DOMAIN-SUFFIX,theguardian.com",
-            "DOMAIN-SUFFIX,washingtonpost.com",
-            "DOMAIN-SUFFIX,cnn.com",
-            "DOMAIN-SUFFIX,apnews.com",
-            "DOMAIN-SUFFIX,wikipedia.org",
-            "DOMAIN-SUFFIX,wikimedia.org",
-            "DOMAIN-SUFFIX,medium.com",
-            "DOMAIN-SUFFIX,substack.com",
-        ],
-    },
-    ServiceTemplateDef {
-        name: "🎮 Steam",
-        category: TemplateCategory::TechCommerceGaming,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[
-            // Steam CN CDN MUST route to Domestic BEFORE general Steam rules!
-            "!RAW:DOMAIN-SUFFIX,steamserver.net,🧭 国内优先",
-            "!RAW:DOMAIN-SUFFIX,steamcontent.com,🧭 国内优先",
-            "!RAW:DOMAIN,dl.steam.clngaa.com,🧭 国内优先",
-            "!RAW:DOMAIN,dl.steam.ksyna.com,🧭 国内优先",
-            "!RAW:DOMAIN,st.dl.eccdnx.com,🧭 国内优先",
-            "!RAW:DOMAIN,st.dl.bscstorage.net,🧭 国内优先",
-            "!RAW:DOMAIN,st.dl.pinyuncloud.com,🧭 国内优先",
-            "!RAW:DOMAIN,xz.pphimalayanrt.com,🧭 国内优先",
-            "!RAW:DOMAIN,steamcdn-a.akamaihd.net,🧭 国内优先",
-            // Steam Store / Community / Auth -> 🎮 Steam
-            "DOMAIN-SUFFIX,steampowered.com",
-            "DOMAIN-SUFFIX,steamcommunity.com",
-            "DOMAIN-SUFFIX,steamstatic.com",
-            "DOMAIN-SUFFIX,steamgames.com",
-            "DOMAIN-SUFFIX,steam-chat.com",
-            "DOMAIN-SUFFIX,valvesoftware.com",
-        ],
-    },
-    // ── Base: Domestic & Final ────────────────────────────────────────────
-    ServiceTemplateDef {
-        name: GROUP_DOMESTIC,
-        category: TemplateCategory::Base,
-        essential: true,
-        default_target: "DIRECT",
-        offer_direct: true,
-        offer_reject: false,
-        rules: &["GEOSITE,cn", "GEOIP,CN"],
-    },
-    ServiceTemplateDef {
-        name: GROUP_FINAL,
-        category: TemplateCategory::Base,
-        essential: true,
-        default_target: GROUP_NODE_SELECT,
-        offer_direct: true,
-        offer_reject: false,
-        rules: &[],
-    },
-];
-
-/// Return the number of built-in service/base template groups (excluding Meta & dynamic Region/Exit groups).
-pub fn service_template_count() -> usize {
-    SERVICE_TEMPLATE_CATALOG.len()
+/// Maps legacy aliases:
+/// - `""`, `"full"`, `"essential"`, `"xboard"` → `"xboard"`
+/// - `"minimal"`, `"none"` → `"none"`
+/// - any other trimmed lowercase slug → preserved as-is.
+pub fn normalize_template_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return DEFAULT_TEMPLATE_ID.to_string();
+    }
+    validate_template_id(&trimmed).unwrap_or(trimmed)
 }
 
-/// Compile a zero-subscription native MeshHarbor [`CompiledProfile`] from the user's
-/// live [`VpnTopologySnapshot`], per-group user selections, custom rules, and [`TemplatePreset`].
-pub fn compile_native_profile(
+fn default_group_category() -> String {
+    "service".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One service or base policy group definition inside a server-hosted [`VpnTemplatePayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnTemplateGroupDef {
+    pub name: String,
+    /// UI category hint: `"ai"` | `"dev_prod"` | `"media_social"` | `"tech_commerce_gaming"` | `"base"` | `"service"`.
+    #[serde(default = "default_group_category")]
+    pub category: String,
+    /// Fallback default target when none of `preferred_candidates` exist in the visible topology.
+    pub default_target: String,
+    /// Ordered candidate preference list imported from the server ClashMeta template
+    /// (e.g. `["🇺🇸 美国", "🇯🇵 日本", "🇦🇺 澳大利亚", "🇭🇰 香港", "🚀 节点选择", "♻️ 自动选择", "DIRECT"]`).
+    #[serde(default)]
+    pub preferred_candidates: Vec<String>,
+    /// Whether `DIRECT` should be offered in this group's manual options.
+    #[serde(default = "default_true")]
+    pub offer_direct: bool,
+    /// Whether `REJECT` should be offered in this group's manual options.
+    #[serde(default)]
+    pub offer_reject: bool,
+    /// When `true` (e.g. `🔐 共享认证`), restrict candidates strictly to `preferred_candidates`
+    /// and never inject `♻️ 自动选择` / `🔄 故障转移` / `⚖️ 负载均衡`.
+    #[serde(default)]
+    pub manual_only: bool,
+}
+
+/// Lightweight metadata entry returned by `GET /api/tenant/{tid}/vpn/templates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnTemplateSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub group_count: usize,
+    pub rule_count: usize,
+    pub sha256: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Server-hosted downloadable VPN routing template JSON payload
+/// (`GET /api/tenant/{tid}/vpn/templates/{id}` / `GET /api/agent/self/vpn/templates/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnTemplatePayload {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<VpnTemplateGroupDef>,
+    #[serde(default)]
+    pub rules: Vec<String>,
+}
+
+impl VpnTemplatePayload {
+    /// Compute deterministic lowercase hex SHA-256 over `(id, groups, rules)`.
+    pub fn compute_sha256(id: &str, groups: &[VpnTemplateGroupDef], rules: &[String]) -> String {
+        let mut h = Sha256::new();
+        h.update(b"mh-vpn-template-v1\0");
+        h.update(id.as_bytes());
+        h.update(b"\0");
+        if let Ok(g_bytes) = serde_json::to_vec(groups) {
+            h.update(&g_bytes);
+        }
+        h.update(b"\0");
+        if let Ok(r_bytes) = serde_json::to_vec(rules) {
+            h.update(&r_bytes);
+        }
+        hex::encode(h.finalize())
+    }
+
+    pub fn summary(&self, is_default: bool, is_builtin: bool) -> VpnTemplateSummary {
+        VpnTemplateSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            group_count: self.groups.len(),
+            rule_count: self.rules.len(),
+            sha256: self.sha256.clone(),
+            is_default,
+            is_builtin,
+            updated_at: self.updated_at.clone(),
+        }
+    }
+
+    /// Validate template size limits, group reference acyclicity (DFS 3-color cycle check),
+    /// and rule syntax + target referential integrity (no dangling rule targets).
+    pub fn validate_structure(&self) -> Result<(), String> {
+        if self.groups.len() > MAX_TEMPLATE_GROUPS {
+            return Err(format!(
+                "template exceeds maximum group count ({} > {MAX_TEMPLATE_GROUPS})",
+                self.groups.len()
+            ));
+        }
+        if self.rules.len() > MAX_TEMPLATE_RULES {
+            return Err(format!(
+                "template exceeds maximum rule count ({} > {MAX_TEMPLATE_RULES})",
+                self.rules.len()
+            ));
+        }
+
+        let mut group_map: HashMap<&str, &VpnTemplateGroupDef> =
+            HashMap::with_capacity(self.groups.len());
+        for g in &self.groups {
+            let name = g.name.trim();
+            if name.is_empty() {
+                return Err("template contains a policy group with an empty name".to_string());
+            }
+            if group_map.insert(name, g).is_some() {
+                return Err(format!("template contains duplicate policy group '{name}'"));
+            }
+        }
+
+        // DFS 3-color cycle detection across declared template groups (`0=unvisited, 1=visiting, 2=done`).
+        let mut color: HashMap<&str, u8> = HashMap::with_capacity(group_map.len());
+        fn dfs<'a>(
+            node: &'a str,
+            group_map: &HashMap<&'a str, &'a VpnTemplateGroupDef>,
+            color: &mut HashMap<&'a str, u8>,
+            stack: &mut Vec<&'a str>,
+        ) -> Result<(), String> {
+            color.insert(node, 1);
+            stack.push(node);
+            if let Some(def) = group_map.get(node) {
+                let neighbors = def
+                    .preferred_candidates
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(def.default_target.as_str()));
+                for next in neighbors {
+                    let next = next.trim();
+                    if !group_map.contains_key(next) {
+                        continue;
+                    }
+                    match color.get(next).copied().unwrap_or(0) {
+                        1 => {
+                            let start = stack.iter().position(|&n| n == next).unwrap_or(0);
+                            let mut cycle: Vec<&str> = stack[start..].to_vec();
+                            cycle.push(next);
+                            return Err(format!(
+                                "cyclic policy group reference detected: {}",
+                                cycle.join(" -> ")
+                            ));
+                        }
+                        0 => dfs(next, group_map, color, stack)?,
+                        _ => {}
+                    }
+                }
+            }
+            stack.pop();
+            color.insert(node, 2);
+            Ok(())
+        }
+
+        let mut stack = Vec::new();
+        for &name in group_map.keys() {
+            if color.get(name).copied().unwrap_or(0) == 0 {
+                dfs(name, &group_map, &mut color, &mut stack)?;
+            }
+        }
+
+        // Verify rule syntax and that every rule target exists (declared group, meta group,
+        // canonical/flag region group, DIRECT, or REJECT).
+        let is_valid_target = |target: &str| -> bool {
+            matches!(
+                target,
+                GROUP_NODE_SELECT | GROUP_AUTO_SELECT | GROUP_FAILOVER | GROUP_LOAD_BALANCE
+            ) || group_map.contains_key(target)
+                || CANONICAL_REGION_ORDER.contains(&target)
+                || is_regional_flag_group(target)
+        };
+
+        for raw in &self.rules {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parsed = crate::rules::Rule::parse(trimmed)
+                .map_err(|e| format!("invalid template rule {trimmed:?}: {e}"))?;
+            if let crate::rules::RuleAction::Target(ref target) = parsed.action
+                && !is_valid_target(target.as_str())
+            {
+                return Err(format!(
+                    "template rule {trimmed:?} references unknown target group {target:?}"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Recompute and verify SHA-256 integrity, matching template `id`, and structural safety
+    /// (limits, acyclicity, no dangling rule targets) for any downloaded or disk-cached template.
+    pub fn verify_integrity(
+        &self,
+        expected_id: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<(), String> {
+        let want_id = validate_template_id(expected_id)?;
+        let got_id = validate_template_id(&self.id)?;
+        if got_id != want_id || self.id != want_id {
+            return Err(format!(
+                "template id mismatch: expected {want_id:?}, got {:?}",
+                self.id
+            ));
+        }
+        let computed = Self::compute_sha256(&self.id, &self.groups, &self.rules);
+        if self.sha256.trim().is_empty() || !self.sha256.eq_ignore_ascii_case(&computed) {
+            return Err(format!(
+                "template '{want_id}' SHA-256 mismatch: payload claims {:?}, computed {computed:?}",
+                self.sha256
+            ));
+        }
+        if let Some(want_sha) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
+            && !computed.eq_ignore_ascii_case(want_sha)
+        {
+            return Err(format!(
+                "template '{want_id}' SHA-256 mismatch against expected {want_sha:?} (got {computed:?})"
+            ));
+        }
+        self.validate_structure()
+    }
+}
+
+fn is_regional_flag_group(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('\u{1F1E6}'..='\u{1F1FF}'), Some('\u{1F1E6}'..='\u{1F1FF}'))
+    )
+}
+
+/// Return the tiny built-in zero-service-group `none` template:
+/// Meta + dynamic visible Regions + `🧭 国内优先` (private/LAN/CN direct) + `🐟 漏网之鱼` (final catch-all).
+pub fn builtin_none_template() -> VpnTemplatePayload {
+    let groups = vec![
+        VpnTemplateGroupDef {
+            name: GROUP_DOMESTIC.to_string(),
+            category: "base".to_string(),
+            default_target: "DIRECT".to_string(),
+            preferred_candidates: vec!["DIRECT".to_string(), GROUP_NODE_SELECT.to_string()],
+            offer_direct: true,
+            offer_reject: false,
+            manual_only: false,
+        },
+        VpnTemplateGroupDef {
+            name: GROUP_FINAL.to_string(),
+            category: "base".to_string(),
+            default_target: GROUP_NODE_SELECT.to_string(),
+            preferred_candidates: vec![GROUP_NODE_SELECT.to_string(), "DIRECT".to_string()],
+            offer_direct: true,
+            offer_reject: false,
+            manual_only: false,
+        },
+    ];
+    let rules = vec![
+        "GEOSITE,private,DIRECT".to_string(),
+        "GEOIP,PRIVATE,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".to_string(),
+        format!("GEOSITE,cn,{GROUP_DOMESTIC}"),
+        format!("GEOIP,CN,{GROUP_DOMESTIC},no-resolve"),
+        format!("MATCH,{GROUP_FINAL}"),
+    ];
+    let sha256 = VpnTemplatePayload::compute_sha256(NONE_TEMPLATE_ID, &groups, &rules);
+    VpnTemplatePayload {
+        id: NONE_TEMPLATE_ID.to_string(),
+        name: "无分组模板".to_string(),
+        description: "No service groups: Core + dynamic Regions + CN Direct + Final".to_string(),
+        sha256,
+        updated_at: None,
+        groups,
+        rules,
+    }
+}
+
+/// Sort region names in canonical XBoard 31-region order, followed by any custom labels alphabetically.
+fn ordered_region_names(region_buckets: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut out = Vec::with_capacity(region_buckets.len());
+    let mut placed = HashSet::with_capacity(region_buckets.len());
+    for &canonical in CANONICAL_REGION_ORDER {
+        if region_buckets.contains_key(canonical) {
+            out.push(canonical.to_string());
+            placed.insert(canonical.to_string());
+        }
+    }
+    for name in region_buckets.keys() {
+        if !placed.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+/// Compile ANY server-downloaded [`VpnTemplatePayload`] (or [`builtin_none_template`]) against
+/// the user's live RBAC-filtered [`VpnTopologySnapshot`], per-group user selections, and custom rules.
+pub fn compile_dynamic_template(
     topology: &VpnTopologySnapshot,
+    template: &VpnTemplatePayload,
     selections: &HashMap<String, String>,
     custom_rules: &[String],
-    preset: TemplatePreset,
 ) -> CompiledProfile {
     let token_hex = hex::encode(topology.user_vpn_token);
 
@@ -831,52 +489,180 @@ pub fn compile_native_profile(
             .push(display_name);
     }
 
-    let region_names: Vec<String> = region_buckets.keys().cloned().collect();
+    let region_names = ordered_region_names(&region_buckets);
 
-    // Helper to build standard selection candidates for service groups
-    let build_service_options =
-        |def: &ServiceTemplateDef, selected_override: Option<&str>| -> Vec<String> {
-            let mut opts: Vec<String> = Vec::new();
-            let mut push_unique = |val: &str| {
-                if !opts.iter().any(|x| x == val) {
+    // Complete set of valid selectable targets in this user's visible topology
+    let mut available_targets: HashSet<String> = HashSet::new();
+    for meta in [
+        GROUP_NODE_SELECT,
+        GROUP_AUTO_SELECT,
+        GROUP_FAILOVER,
+        GROUP_LOAD_BALANCE,
+        "DIRECT",
+        "REJECT",
+    ] {
+        available_targets.insert(meta.to_string());
+    }
+    for r in &region_names {
+        available_targets.insert(r.clone());
+    }
+    for e in &exit_display_names {
+        available_targets.insert(e.clone());
+    }
+    for g in &template.groups {
+        available_targets.insert(g.name.clone());
+    }
+
+    let region_set: HashSet<&str> = region_names.iter().map(String::as_str).collect();
+    let is_auto_switching_target = |cand: &str| -> bool {
+        matches!(
+            cand,
+            GROUP_NODE_SELECT | GROUP_AUTO_SELECT | GROUP_FAILOVER | GROUP_LOAD_BALANCE
+        ) || region_set.contains(cand)
+            || is_regional_flag_group(cand)
+    };
+
+    let build_group_options =
+        |def: &VpnTemplateGroupDef, selected_override: Option<&str>| -> Vec<String> {
+            fn push_unique(opts: &mut Vec<String>, val: &str) {
+                if !val.is_empty() && !opts.iter().any(|x| x == val) {
                     opts.push(val.to_string());
                 }
-            };
-
-            if let Some(sel) = selected_override {
-                push_unique(sel);
             }
-            push_unique(def.default_target);
 
-            if def.name == GROUP_ADBLOCK {
-                push_unique("REJECT");
-                push_unique("DIRECT");
-                return opts;
-            }
-            if def.name == GROUP_DOMESTIC {
-                push_unique("DIRECT");
-                push_unique(GROUP_NODE_SELECT);
-                for r in &region_names {
-                    push_unique(r);
+            let mut opts: Vec<String> = Vec::new();
+
+            if def.manual_only {
+                // Strictly manual-only (e.g. `🔐 共享认证`): NEVER route directly OR
+                // transitively through auto-switching groups (`🚀 节点选择` -> `♻️ 自动选择`,
+                // `🔄 故障转移`, `⚖️ 负载均衡`, or `UrlTest` region groups). Offer only
+                // explicit manual candidates (`DIRECT`, concrete fixed exits, etc.).
+                for cand in &def.preferred_candidates {
+                    if cand != &def.name
+                        && available_targets.contains(cand)
+                        && !is_auto_switching_target(cand)
+                    {
+                        push_unique(&mut opts, cand);
+                    }
+                }
+                if def.default_target != def.name
+                    && available_targets.contains(&def.default_target)
+                    && !is_auto_switching_target(&def.default_target)
+                {
+                    push_unique(&mut opts, &def.default_target);
+                }
+                if def.offer_direct {
+                    push_unique(&mut opts, "DIRECT");
+                }
+                for e in &exit_display_names {
+                    push_unique(&mut opts, e);
+                }
+                if def.offer_reject {
+                    push_unique(&mut opts, "REJECT");
+                }
+                if opts.is_empty() {
+                    push_unique(&mut opts, "DIRECT");
+                }
+                if let Some(sel) = selected_override
+                    && let Some(pos) = opts.iter().position(|x| x == sel)
+                {
+                    let item = opts.remove(pos);
+                    opts.insert(0, item);
                 }
                 return opts;
             }
 
-            push_unique(GROUP_NODE_SELECT);
-            push_unique(GROUP_AUTO_SELECT);
-            push_unique(GROUP_FAILOVER);
-            push_unique(GROUP_LOAD_BALANCE);
-            for r in &region_names {
-                push_unique(r);
+            if def.name == GROUP_ADBLOCK {
+                for cand in &def.preferred_candidates {
+                    if cand != &def.name && available_targets.contains(cand) {
+                        push_unique(&mut opts, cand);
+                    }
+                }
+                if opts.is_empty() {
+                    push_unique(&mut opts, "REJECT");
+                    push_unique(&mut opts, "DIRECT");
+                }
+                if let Some(sel) = selected_override
+                    && let Some(pos) = opts.iter().position(|x| x == sel)
+                {
+                    let item = opts.remove(pos);
+                    opts.insert(0, item);
+                }
+                return opts;
             }
-            for e in &exit_display_names {
-                push_unique(e);
+
+            if def.name == GROUP_DOMESTIC {
+                for cand in &def.preferred_candidates {
+                    if cand != &def.name && available_targets.contains(cand) {
+                        push_unique(&mut opts, cand);
+                    }
+                }
+                if opts.is_empty() {
+                    push_unique(&mut opts, "DIRECT");
+                    push_unique(&mut opts, GROUP_NODE_SELECT);
+                }
+                if let Some(sel) = selected_override
+                    && let Some(pos) = opts.iter().position(|x| x == sel)
+                {
+                    let item = opts.remove(pos);
+                    opts.insert(0, item);
+                }
+                return opts;
             }
-            if def.offer_direct {
-                push_unique("DIRECT");
+
+            // Explicit YAML service/base group: strictly honor the declared `preferred_candidates`
+            // list in exact template order without blindly injecting undeclared meta groups
+            // (Auto Select / Failover / Load Balance), regions, or exits.
+            if !def.preferred_candidates.is_empty() {
+                for cand in &def.preferred_candidates {
+                    if cand != &def.name && available_targets.contains(cand) {
+                        push_unique(&mut opts, cand);
+                    }
+                }
+                if opts.is_empty() {
+                    if def.default_target != def.name
+                        && available_targets.contains(&def.default_target)
+                    {
+                        push_unique(&mut opts, &def.default_target);
+                    } else {
+                        push_unique(&mut opts, GROUP_NODE_SELECT);
+                    }
+                }
+                if def.offer_direct {
+                    push_unique(&mut opts, "DIRECT");
+                }
+                if def.offer_reject {
+                    push_unique(&mut opts, "REJECT");
+                }
+            } else {
+                // Programmatic group with no explicit candidate list: provide standard fallback set.
+                if def.default_target != def.name && available_targets.contains(&def.default_target)
+                {
+                    push_unique(&mut opts, &def.default_target);
+                } else {
+                    push_unique(&mut opts, GROUP_NODE_SELECT);
+                }
+                push_unique(&mut opts, GROUP_NODE_SELECT);
+                for r in &region_names {
+                    push_unique(&mut opts, r);
+                }
+                for e in &exit_display_names {
+                    push_unique(&mut opts, e);
+                }
+                if def.offer_direct {
+                    push_unique(&mut opts, "DIRECT");
+                }
+                if def.offer_reject {
+                    push_unique(&mut opts, "REJECT");
+                }
             }
-            if def.offer_reject {
-                push_unique("REJECT");
+
+            // Apply explicit user selection ONLY if valid inside this user's visible options.
+            if let Some(sel) = selected_override
+                && let Some(pos) = opts.iter().position(|x| x == sel)
+            {
+                let item = opts.remove(pos);
+                opts.insert(0, item);
             }
             opts
         };
@@ -885,13 +671,8 @@ pub fn compile_native_profile(
 
     // 2. Meta Policy Groups (`🚀 节点选择`, `♻️ 自动选择`, `🔄 故障转移`, `⚖️ 负载均衡`)
     let mut main_select_members = Vec::new();
-    if let Some(sel) = selections.get(GROUP_NODE_SELECT) {
-        main_select_members.push(sel.clone());
-    }
     for item in [GROUP_AUTO_SELECT, GROUP_FAILOVER, GROUP_LOAD_BALANCE] {
-        if !main_select_members.iter().any(|x| x == item) {
-            main_select_members.push(item.to_string());
-        }
+        main_select_members.push(item.to_string());
     }
     for r in &region_names {
         if !main_select_members.iter().any(|x| x == r) {
@@ -905,6 +686,12 @@ pub fn compile_native_profile(
     }
     if !main_select_members.iter().any(|x| x == "DIRECT") {
         main_select_members.push("DIRECT".to_string());
+    }
+    if let Some(sel) = selections.get(GROUP_NODE_SELECT)
+        && let Some(pos) = main_select_members.iter().position(|x| x == sel)
+    {
+        let item = main_select_members.remove(pos);
+        main_select_members.insert(0, item);
     }
 
     groups.push(PolicyGroupConfig {
@@ -941,39 +728,36 @@ pub fn compile_native_profile(
     });
 
     // 3. Dynamic Region Groups (containing ONLY visible granted Exits in that region)
-    for (region_name, exits_in_region) in &region_buckets {
-        let mut members = exits_in_region.clone();
-        if let Some(sel) = selections.get(region_name) {
-            if let Some(pos) = members.iter().position(|m| m == sel) {
+    for region_name in &region_names {
+        if let Some(exits_in_region) = region_buckets.get(region_name) {
+            let mut members = exits_in_region.clone();
+            if let Some(sel) = selections.get(region_name)
+                && let Some(pos) = members.iter().position(|m| m == sel)
+            {
                 let item = members.remove(pos);
                 members.insert(0, item);
             }
+            groups.push(PolicyGroupConfig {
+                name: region_name.clone(),
+                kind: PolicyGroupKind::UrlTest,
+                proxies: members,
+                url: Some("http://www.gstatic.com/generate_204".to_string()),
+                interval_secs: 120,
+                tolerance_ms: 50,
+            });
         }
-        groups.push(PolicyGroupConfig {
-            name: region_name.clone(),
-            kind: PolicyGroupKind::UrlTest,
-            proxies: members,
-            url: Some("http://www.gstatic.com/generate_204".to_string()),
-            interval_secs: 120,
-            tolerance_ms: 50,
-        });
     }
 
-    // 4. Service & Base Template Groups filtered by preset
-    let active_defs: Vec<&ServiceTemplateDef> = SERVICE_TEMPLATE_CATALOG
-        .iter()
-        .filter(|def| match preset {
-            TemplatePreset::Full => true,
-            TemplatePreset::Essential => def.essential || def.category == TemplateCategory::Base,
-            TemplatePreset::Minimal => def.category == TemplateCategory::Base,
-        })
-        .collect();
-
-    for def in &active_defs {
-        let sel = selections.get(def.name).map(String::as_str);
-        let proxies = build_service_options(def, sel);
+    // 4. Dynamic Template Groups (from downloaded server template or built-in `none`)
+    let mut emitted_names: HashSet<String> = groups.iter().map(|g| g.name.clone()).collect();
+    for def in &template.groups {
+        if !emitted_names.insert(def.name.clone()) {
+            continue;
+        }
+        let sel = selections.get(&def.name).map(String::as_str);
+        let proxies = build_group_options(def, sel);
         groups.push(PolicyGroupConfig {
-            name: def.name.to_string(),
+            name: def.name.clone(),
             kind: PolicyGroupKind::Select,
             proxies,
             url: None,
@@ -983,7 +767,7 @@ pub fn compile_native_profile(
     }
 
     // 5. Build rules with NON-OVERRIDABLE SAFETY BYPASSES ALWAYS PREPENDED FIRST
-    let mut rules: Vec<String> = Vec::with_capacity(256);
+    let mut rules: Vec<String> = Vec::with_capacity(template.rules.len() + custom_rules.len() + 32);
     let mut seen_bypasses: HashSet<String> = HashSet::new();
     let mut push_bypass = |rule: String| {
         if seen_bypasses.insert(rule.clone()) {
@@ -1040,7 +824,7 @@ pub fn compile_native_profile(
         }
     }
 
-    // User custom rules (after safety bypasses, before built-in service templates)
+    // User custom rules (after safety bypasses, before server template rules)
     for r in custom_rules {
         let t = r.trim();
         if !t.is_empty() && !t.starts_with('#') {
@@ -1048,24 +832,35 @@ pub fn compile_native_profile(
         }
     }
 
-    // Service template rules (preserving exact precedence order)
-    for def in &active_defs {
-        for pat in def.rules {
-            if let Some(raw_rule) = pat.strip_prefix("!RAW:") {
-                rules.push(raw_rule.to_string());
-            } else if pat.ends_with(",no-resolve") {
-                let base = pat.trim_end_matches(",no-resolve");
-                rules.push(format!("{base},{},no-resolve", def.name));
-            } else {
-                rules.push(format!("{pat},{}", def.name));
-            }
+    // Server template rules (preserving exact precedence order verbatim)
+    let mut has_match_rule = false;
+    let mut has_private_geoip = false;
+    for r in &template.rules {
+        let t = r.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
         }
+        let upper = t.to_ascii_uppercase();
+        if upper.starts_with("MATCH,") || upper.starts_with("FINAL,") {
+            has_match_rule = true;
+        }
+        if upper.starts_with("GEOIP,PRIVATE,") {
+            has_private_geoip = true;
+        }
+        rules.push(t.to_string());
     }
 
-    // Connected LAN private bypass (advertised MeshHarbor subnet CIDRs are handled
-    // upstream by `overlay.is_overlay_or_service_ip` before RuleEngine runs)
-    rules.push("GEOIP,PRIVATE,DIRECT,no-resolve".to_string());
-    rules.push(format!("MATCH,{GROUP_FINAL}"));
+    if !has_private_geoip {
+        rules.push("GEOIP,PRIVATE,DIRECT,no-resolve".to_string());
+    }
+    if !has_match_rule {
+        let fallback_target = if emitted_names.contains(GROUP_FINAL) {
+            GROUP_FINAL
+        } else {
+            GROUP_NODE_SELECT
+        };
+        rules.push(format!("MATCH,{fallback_target}"));
+    }
 
     CompiledProfile {
         version: COMPILED_PROFILE_VERSION,
@@ -1073,6 +868,18 @@ pub fn compile_native_profile(
         groups,
         rules,
     }
+}
+
+/// Compile a built-in zero-group fallback profile when no server template has been
+/// downloaded yet or when [`TemplatePreset::None`] is active.
+pub fn compile_native_profile(
+    topology: &VpnTopologySnapshot,
+    selections: &HashMap<String, String>,
+    custom_rules: &[String],
+    _preset: TemplatePreset,
+) -> CompiledProfile {
+    let tpl = builtin_none_template();
+    compile_dynamic_template(topology, &tpl, selections, custom_rules)
 }
 
 #[cfg(test)]
@@ -1159,32 +966,31 @@ mod tests {
     }
 
     #[test]
-    fn built_in_40_plus_service_templates_compile_and_route_accurately() {
+    fn none_template_has_zero_service_groups_and_preserves_safety_bypasses() {
         let topo = sample_topology();
-        let mut selections = HashMap::new();
-        selections.insert("Anthropic · Claude".into(), "🇺🇸 美国".into());
-        selections.insert("OpenAI · ChatGPT".into(), "🇯🇵 日本".into());
+        let profile = compile_native_profile(&topo, &HashMap::new(), &[], TemplatePreset::None);
 
-        let profile = compile_native_profile(&topo, &selections, &[], TemplatePreset::Full);
-
-        // Must have 40+ service/base groups + 4 meta + 3 dynamic region groups
-        assert!(service_template_count() >= 40);
-        assert!(profile.groups.len() >= 45);
+        // 4 meta + 3 visible dynamic regions (HK, JP, US) + 2 base (Domestic, Final) = 9 groups
+        assert_eq!(profile.groups.len(), 9);
         assert_eq!(profile.outbounds.len(), 3);
-
-        // Dynamic region groups contain ONLY visible granted Exits in each region
-        let hk = profile.groups.iter().find(|g| g.name == "🇭🇰 香港").unwrap();
-        assert_eq!(hk.proxies, vec!["📍 HK-BGP-01"]);
-        let us = profile.groups.iter().find(|g| g.name == "🇺🇸 美国").unwrap();
-        assert_eq!(us.proxies, vec!["📍 US-LAX-01"]);
-
-        // User selection applied as first option
-        let claude = profile
-            .groups
-            .iter()
-            .find(|g| g.name == "Anthropic · Claude")
-            .unwrap();
-        assert_eq!(claude.proxies[0], "🇺🇸 美国");
+        let names: Vec<&str> = profile.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                GROUP_NODE_SELECT,
+                GROUP_AUTO_SELECT,
+                GROUP_FAILOVER,
+                GROUP_LOAD_BALANCE,
+                "🇭🇰 香港",
+                "🇯🇵 日本",
+                "🇺🇸 美国",
+                GROUP_DOMESTIC,
+                GROUP_FINAL,
+            ]
+        );
+        // Zero service groups and no AdBlock group in `none` mode
+        assert!(!names.contains(&GROUP_ADBLOCK));
+        assert!(!names.contains(&"OpenAI · ChatGPT"));
 
         let engine = RuleEngine::build(
             RouteMode::Rule,
@@ -1193,46 +999,6 @@ mod tests {
             &[],
             &profile.rules,
         );
-
-        // AI routing (distinct per provider, beats generic Google/Microsoft)
-        assert_eq!(
-            engine.evaluate(Some("api.anthropic.com"), None),
-            RuleAction::Target("Anthropic · Claude".into())
-        );
-        assert_eq!(
-            engine.evaluate(Some("claude.ai"), None),
-            RuleAction::Target("Anthropic · Claude".into())
-        );
-        assert_eq!(
-            engine.evaluate(Some("api.openai.com"), None),
-            RuleAction::Target("OpenAI · ChatGPT".into())
-        );
-        assert_eq!(
-            engine.evaluate(Some("gemini.google.com"), None),
-            RuleAction::Target("Google · Gemini".into())
-        );
-        assert_eq!(
-            engine.evaluate(Some("www.google.com"), None),
-            RuleAction::Target("🌐 Google 服务".into())
-        );
-
-        // Steam CN CDN -> Domestic BEFORE Steam Store -> Steam
-        assert_eq!(
-            engine.evaluate(Some("cdn.steamcontent.com"), None),
-            RuleAction::Target(GROUP_DOMESTIC.into())
-        );
-        assert_eq!(
-            engine.evaluate(Some("store.steampowered.com"), None),
-            RuleAction::Target("🎮 Steam".into())
-        );
-
-        // AdBlock -> 🛡 广告拦截
-        assert_eq!(
-            engine.evaluate(Some("ads.doubleclick.net"), None),
-            RuleAction::Target(GROUP_ADBLOCK.into())
-        );
-
-        // Non-overridable safety bypasses (control plane, Entry transport IP, CGNAT, loopback)
         assert_eq!(
             engine.evaluate(Some("www.itachi.fans"), None),
             RuleAction::Direct
@@ -1253,11 +1019,226 @@ mod tests {
             engine.evaluate(None, Some("127.0.0.1".parse().unwrap())),
             RuleAction::Direct
         );
+        assert_eq!(
+            engine.evaluate(Some("www.baidu.com"), None),
+            RuleAction::Target(GROUP_DOMESTIC.into())
+        );
+        assert_eq!(
+            engine.evaluate(Some("example.com"), None),
+            RuleAction::Target(GROUP_FINAL.into())
+        );
+    }
 
-        // Presets shrink cleanly
-        let essential = compile_native_profile(&topo, &selections, &[], TemplatePreset::Essential);
-        let minimal = compile_native_profile(&topo, &selections, &[], TemplatePreset::Minimal);
-        assert!(essential.groups.len() < profile.groups.len());
-        assert!(minimal.groups.len() < essential.groups.len());
+    #[test]
+    fn dynamic_template_honors_preferred_candidates_and_manual_only_shared_auth() {
+        let topo = sample_topology();
+        let tpl = VpnTemplatePayload {
+            id: "xboard".into(),
+            name: "XBoard 完整分组".into(),
+            description: "Server-hosted test template".into(),
+            sha256: "test".into(),
+            updated_at: None,
+            groups: vec![
+                VpnTemplateGroupDef {
+                    name: "OpenAI · ChatGPT".into(),
+                    category: "ai".into(),
+                    default_target: GROUP_NODE_SELECT.into(),
+                    preferred_candidates: vec![
+                        "🇺🇸 美国".into(),
+                        "🇯🇵 日本".into(),
+                        "🇦🇺 澳大利亚".into(),
+                        "🇭🇰 香港".into(),
+                        GROUP_NODE_SELECT.into(),
+                        GROUP_AUTO_SELECT.into(),
+                        "DIRECT".into(),
+                    ],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+                VpnTemplateGroupDef {
+                    name: "Google · Gemini".into(),
+                    category: "ai".into(),
+                    default_target: GROUP_NODE_SELECT.into(),
+                    preferred_candidates: vec![
+                        "🇭🇰 香港".into(),
+                        "🇯🇵 日本".into(),
+                        "🇺🇸 美国".into(),
+                        GROUP_NODE_SELECT.into(),
+                    ],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+                VpnTemplateGroupDef {
+                    name: "🔐 共享认证".into(),
+                    category: "dev_prod".into(),
+                    default_target: GROUP_NODE_SELECT.into(),
+                    preferred_candidates: vec![GROUP_NODE_SELECT.into(), "DIRECT".into()],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: true,
+                },
+                VpnTemplateGroupDef {
+                    name: GROUP_DOMESTIC.into(),
+                    category: "base".into(),
+                    default_target: "DIRECT".into(),
+                    preferred_candidates: vec!["DIRECT".into()],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+                VpnTemplateGroupDef {
+                    name: GROUP_FINAL.into(),
+                    category: "base".into(),
+                    default_target: GROUP_NODE_SELECT.into(),
+                    preferred_candidates: vec![GROUP_NODE_SELECT.into(), "DIRECT".into()],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+            ],
+            rules: vec![
+                "DOMAIN,challenges.cloudflare.com,🔐 共享认证".into(),
+                "DOMAIN-SUFFIX,openai.com,OpenAI · ChatGPT".into(),
+                "DOMAIN-SUFFIX,antigravity.google,Google · Gemini".into(),
+                format!("MATCH,{GROUP_FINAL}"),
+            ],
+        };
+
+        let mut selections = HashMap::new();
+        selections.insert("OpenAI · ChatGPT".into(), "🇯🇵 日本".into());
+        // Ungranted secret exit must be ignored safely
+        selections.insert("Google · Gemini".into(), "📍 secret-exit".into());
+
+        let profile = compile_dynamic_template(&topo, &tpl, &selections, &[]);
+
+        // User override applied when valid
+        let openai = profile
+            .groups
+            .iter()
+            .find(|g| g.name == "OpenAI · ChatGPT")
+            .unwrap();
+        assert_eq!(openai.proxies[0], "🇯🇵 日本");
+        // Missing AU region omitted automatically
+        assert!(!openai.proxies.contains(&"🇦🇺 澳大利亚".to_string()));
+
+        // Without valid user override, Gemini picks first available preferred region (🇭🇰 香港)
+        let gemini = profile
+            .groups
+            .iter()
+            .find(|g| g.name == "Google · Gemini")
+            .unwrap();
+        assert_eq!(gemini.proxies[0], "🇭🇰 香港");
+        assert!(!gemini.proxies.contains(&"📍 secret-exit".to_string()));
+
+        // `🔐 共享认证` strictly honors manual_only: NEVER transitively routes via
+        // `🚀 节点选择 -> ♻️ 自动选择 (UrlTest)`, defaults directly to `DIRECT`,
+        // and exposes only concrete manual exits (no UrlTest/Fallback/LoadBalance).
+        let auth = profile
+            .groups
+            .iter()
+            .find(|g| g.name == "🔐 共享认证")
+            .unwrap();
+        assert_eq!(auth.proxies[0], "DIRECT");
+        assert!(!auth.proxies.contains(&GROUP_NODE_SELECT.to_string()));
+        assert!(!auth.proxies.contains(&GROUP_AUTO_SELECT.to_string()));
+        assert!(!auth.proxies.contains(&GROUP_FAILOVER.to_string()));
+        assert!(!auth.proxies.contains(&GROUP_LOAD_BALANCE.to_string()));
+        assert!(auth.proxies.contains(&"📍 HK-BGP-01".to_string()));
+        assert!(auth.proxies.contains(&"📍 JP-Tokyo-01".to_string()));
+        assert!(auth.proxies.contains(&"📍 US-LAX-01".to_string()));
+
+        // Explicit YAML service groups do NOT receive undeclared Auto Select / Failover / Load Balance!
+        assert!(!openai.proxies.contains(&GROUP_FAILOVER.to_string()));
+        assert!(!openai.proxies.contains(&GROUP_LOAD_BALANCE.to_string()));
+        assert!(!gemini.proxies.contains(&GROUP_AUTO_SELECT.to_string()));
+        assert!(!gemini.proxies.contains(&GROUP_FAILOVER.to_string()));
+        assert!(!gemini.proxies.contains(&GROUP_LOAD_BALANCE.to_string()));
+    }
+
+    #[test]
+    fn template_payload_rejects_cycles_dangling_targets_and_bad_sha256() {
+        let mut cyclic = builtin_none_template();
+        cyclic.groups.push(VpnTemplateGroupDef {
+            name: "GroupA".into(),
+            category: "service".into(),
+            default_target: "GroupB".into(),
+            preferred_candidates: vec!["GroupB".into()],
+            offer_direct: false,
+            offer_reject: false,
+            manual_only: false,
+        });
+        cyclic.groups.push(VpnTemplateGroupDef {
+            name: "GroupB".into(),
+            category: "service".into(),
+            default_target: "GroupA".into(),
+            preferred_candidates: vec!["GroupA".into()],
+            offer_direct: false,
+            offer_reject: false,
+            manual_only: false,
+        });
+        assert!(
+            cyclic
+                .validate_structure()
+                .unwrap_err()
+                .contains("cyclic policy group")
+        );
+
+        let mut dangling = builtin_none_template();
+        dangling
+            .rules
+            .insert(0, "DOMAIN-SUFFIX,example.com,NoSuchGroup".into());
+        assert!(
+            dangling
+                .validate_structure()
+                .unwrap_err()
+                .contains("unknown target group")
+        );
+
+        let valid = builtin_none_template();
+        assert!(valid.verify_integrity("none", Some(&valid.sha256)).is_ok());
+        assert!(valid.verify_integrity("xboard", None).is_err());
+
+        let mut tampered = valid.clone();
+        tampered.rules.push("DOMAIN,evil.example,DIRECT".into());
+        assert!(tampered.verify_integrity("none", None).is_err());
+    }
+
+    #[test]
+    fn template_preset_legacy_aliases_normalize_cleanly() {
+        assert_eq!(TemplatePreset::parse_strict("xboard"), Ok(TemplatePreset::Xboard));
+        assert_eq!(TemplatePreset::parse_strict("full"), Ok(TemplatePreset::Xboard));
+        assert_eq!(TemplatePreset::parse_strict("essential"), Ok(TemplatePreset::Xboard));
+        assert_eq!(TemplatePreset::parse_strict("none"), Ok(TemplatePreset::None));
+        assert_eq!(TemplatePreset::parse_strict("minimal"), Ok(TemplatePreset::None));
+        assert!(TemplatePreset::parse_strict("huge").is_err());
+
+        assert_eq!(normalize_template_id("full"), "xboard");
+        assert_eq!(normalize_template_id("essential"), "xboard");
+        assert_eq!(normalize_template_id("minimal"), "none");
+        assert_eq!(normalize_template_id("corp-custom"), "corp-custom");
+
+        // Serde compatibility for persisted legacy JSON/TOML
+        assert_eq!(
+            serde_json::from_str::<TemplatePreset>("\"full\"").unwrap(),
+            TemplatePreset::Xboard
+        );
+        assert_eq!(
+            serde_json::from_str::<TemplatePreset>("\"essential\"").unwrap(),
+            TemplatePreset::Xboard
+        );
+        assert_eq!(
+            serde_json::from_str::<TemplatePreset>("\"minimal\"").unwrap(),
+            TemplatePreset::None
+        );
+        assert_eq!(
+            serde_json::to_string(&TemplatePreset::Xboard).unwrap(),
+            "\"xboard\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TemplatePreset::None).unwrap(),
+            "\"none\""
+        );
     }
 }

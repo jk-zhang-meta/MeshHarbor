@@ -1130,6 +1130,11 @@
         "gateways": "可管路由器网关"
       },
       "tabs": {
+        "home": "首页",
+        "proxies": "代理",
+        "connections": "连接",
+        "rules": "规则",
+        "settings": "设置",
         "profile": "策略分组",
         "gateways": "路由器网关",
         "adminNodes": "节点角色与协议",
@@ -1137,10 +1142,43 @@
         "adminGrants": "账号授权"
       },
       "profile": {
-        "title": "个人分流配置",
-        "subtitle": "保存后会自动同步至你的桌面端、移动端及绑定设备。",
+        "title": "个人分流偏好",
+        "subtitle": "更改会自动同步至你的桌面端、移动端及绑定设备。",
         "saveBtn": "保存配置",
-        "savedNotice": "分流配置已保存（版本 rev {rev}）。"
+        "saving": "同步中…",
+        "savedNotice": "已保存（rev {rev}）"
+      },
+      "home": {
+        "modeRuleDesc": "按分流规则智能路由",
+        "modeGlobalDesc": "全部流量经所选代理转发",
+        "modeDirectDesc": "全部流量直接连接",
+        "smartRouteLabel": "智能多跳链路",
+        "smartRouteIdle": "{online}/{total} 个落地节点就绪 · 按需自动择路",
+        "exitsSummary": "{online}/{total} 落地在线",
+        "currentSelector": "当前出口：{target}",
+        "openProxies": "选择节点"
+      },
+      "connections": {
+        "activePathsTitle": "当前生效链路",
+        "empty": "暂未上报活动数据面链路。"
+      },
+      "templates": {
+        "title": "服务端托管分流模板",
+        "subtitle": "由服务器动态编译下发，客户端零硬编码规则，服务端更新即刻生效。",
+        "activeLabel": "当前分流模板",
+        "syncBtn": "刷新同步",
+        "stats": "{groups} 个分组 · {rules} 条规则",
+        "xboardFallbackDesc": "由服务端托管的完整 XBoard ClashMeta 分流模板。",
+        "adminUploadTitle": "管理员：上传 / 更新服务端 ClashMeta YAML 模板",
+        "adminIdLabel": "模板 ID（如 xboard）",
+        "adminNameLabel": "展示名称",
+        "adminDescLabel": "模板说明",
+        "adminYamlLabel": "ClashMeta YAML 原文",
+        "adminUploadBtn": "上传并发布",
+        "adminUploaded": "模板「{id}」已发布（#{sha}）。"
+      },
+      "settings": {
+        "adminSectionTitle": "VPN 组织管理"
       },
       "controls": {
         "enabled": "启用 VPN",
@@ -1160,17 +1198,27 @@
         "disable": "禁用 IPv6"
       },
       "preset": {
-        "full": "完整 40+ 组",
-        "essential": "精简 AI+开发",
-        "minimal": "极简"
+        "xboard": "XBoard 完整分组",
+        "none": "无分组模板",
+        "full": "XBoard 完整分组",
+        "essential": "XBoard 完整分组",
+        "minimal": "无分组模板"
       },
       "actions": {
-        "probe": "测速"
+        "probe": "测速",
+        "probeAll": "全部测速"
       },
       "groups": {
-        "title": "零订阅模板策略分组",
+        "title": "分流策略分组",
         "subtitle": "共 {count} 个分组，仅展示当前账号已授权的落地节点与地区分组。",
-        "searchPlaceholder": "搜索服务或地区分组…",
+        "searchPlaceholder": "搜索策略组或节点…",
+        "sortDefault": "默认顺序",
+        "sortLatency": "按延迟",
+        "expandAll": "展开全部",
+        "collapseAll": "收起全部",
+        "manualOnlyHint": "仅允许手动节点（不含自动测速组，避免登录认证 IP 跳变）",
+        "kindRegion": "地区",
+        "kindGroup": "策略组",
         "noExitsHint": "当前账号暂无可见的落地节点，请联系 VPN 管理员分配权限。",
         "noNodes": "暂无可见落地节点"
       },
@@ -1192,10 +1240,36 @@
       },
       "rules": {
         "title": "自定义规则",
-        "hint": "优先于内置模板规则匹配（例如 DOMAIN-SUFFIX,example.com,🚀 节点选择）。",
+        "hint": "优先于服务端模板规则匹配（例如 DOMAIN-SUFFIX,example.com,🚀 节点选择）。",
         "placeholder": "DOMAIN-SUFFIX,example.com,DIRECT",
+        "searchPlaceholder": "搜索规则（域名、IP、策略组）…",
+        "testPlaceholder": "域名分流测试：输入域名或 IP（如 claude.ai）…",
+        "sourceCustom": "自定义",
+        "sourceTemplate": "模板",
+        "colSource": "来源",
+        "colType": "类型",
+        "colPayload": "匹配项",
+        "colPolicy": "策略目标",
+        "showingCount": "已展示 {shown} / {total} 条规则",
         "add": "添加规则",
-        "empty": "暂未配置自定义规则。"
+        "empty": "暂未配置自定义规则。",
+        "reasonPrivateIp": "私网 / 回环 IP 强制直连",
+        "reasonAdblock": "全局广告拦截",
+        "reasonModeDirect": "当前模式：直连",
+        "reasonModeGlobal": "当前模式：全局",
+        "testServerSideGeosite": "需服务端 / 客户端 GeoSite 数据库判定",
+        "testServerSideGeoip": "需服务端 / 客户端 GeoIP 数据库判定",
+        "testFallbackHint": "若未命中则回退：{target}",
+        "validation": {
+          "format": "规则格式无效，请使用 TYPE,PAYLOAD,POLICY（如 DOMAIN-SUFFIX,example.com,DIRECT）或 MATCH,POLICY。",
+          "unsupportedType": "不支持的规则类型「{type}」。",
+          "invalidCidr": "无效的 IPv4 CIDR「{cidr}」（例如 10.0.0.0/8）。",
+          "invalidCidr6": "无效的 IPv6 CIDR「{cidr}」（例如 2001:db8::/32）。",
+          "invalidRegex": "不支持的 DOMAIN-REGEX 表达式「{pattern}」。",
+          "tooLong": "单条规则长度不能超过 {max} 字节。",
+          "tooMany": "自定义规则数量已达上限（{max} 条）。",
+          "controlChars": "规则不能包含控制字符。"
+        }
       },
       "gateway": {
         "none": "当前组织下暂无可管理的远程路由器网关。",

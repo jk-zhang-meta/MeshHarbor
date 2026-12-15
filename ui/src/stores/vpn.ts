@@ -3,8 +3,13 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import {
+  BUILTIN_NONE_TEMPLATE,
+  DEFAULT_TEMPLATE_PRESET,
+  NONE_TEMPLATE_PRESET,
+  normalizeTemplatePreset,
   vpnApi,
   type ProbeVpnGatewayRequest,
+  type PutAdminVpnTemplateRequest,
   type PutVpnGatewayConfigRequest,
   type PutVpnProfileRequest,
   type UpdateAdminVpnGrantRequest,
@@ -15,6 +20,8 @@ import {
   type VpnAdminTransitPolicyView,
   type VpnGatewayProbeAnswer,
   type VpnGatewayStatusResponse,
+  type VpnTemplatePayload,
+  type VpnTemplateSummary,
   type VpnTopologyPayload,
   type VpnTransitPolicyWire,
   type VpnUserProfileWire,
@@ -47,6 +54,13 @@ export const useVpnStore = defineStore('vpn', () => {
   const gatewaysById = ref<Record<string, VpnGatewayStatusResponse>>({})
   const gatewayProbesById = ref<Record<string, VpnGatewayProbeAnswer>>({})
 
+  const templates = ref<VpnTemplateSummary[]>([])
+  const templatesById = ref<Record<string, VpnTemplatePayload>>({
+    [NONE_TEMPLATE_PRESET]: BUILTIN_NONE_TEMPLATE,
+  })
+  const loadingTemplate = ref(false)
+  const savingTemplate = ref(false)
+
   const loadingTopology = ref(false)
   const savingProfile = ref(false)
   const loadingAdmin = ref(false)
@@ -59,8 +73,17 @@ export const useVpnStore = defineStore('vpn', () => {
   const probingGatewayId = ref<string | null>(null)
   const error = ref<string | null>(null)
 
+  let tenantEpoch = 0
   let topologySeq = 0
   let adminSeq = 0
+  let templateListSeq = 0
+  let templateFetchSeq = 0
+  let activeTemplateFetchCount = 0
+  const inFlightTemplateFetches = new Map<
+    string,
+    { seq: number; epoch: number; promise: Promise<VpnTemplatePayload> }
+  >()
+  const appliedTemplateSeqByKey = new Map<string, number>()
 
   const isAdmin = computed(() => topology.value?.is_admin === true)
   const exits = computed(() => topology.value?.exits ?? [])
@@ -134,8 +157,13 @@ export const useVpnStore = defineStore('vpn', () => {
   })
 
   function reset() {
+    tenantEpoch += 1
     topologySeq += 1
     adminSeq += 1
+    templateListSeq += 1
+    activeTemplateFetchCount = 0
+    inFlightTemplateFetches.clear()
+    appliedTemplateSeqByKey.clear()
     activeTenantId.value = null
     topology.value = null
     profile.value = null
@@ -144,6 +172,20 @@ export const useVpnStore = defineStore('vpn', () => {
     transitPolicies.value = []
     gatewaysById.value = {}
     gatewayProbesById.value = {}
+    templates.value = []
+    templatesById.value = {
+      [NONE_TEMPLATE_PRESET]: BUILTIN_NONE_TEMPLATE,
+    }
+    loadingTemplate.value = false
+    savingTemplate.value = false
+    savingProfile.value = false
+    savingAdminNodeId.value = null
+    savingAdminGrantUserId.value = null
+    resettingGrantUserId.value = null
+    savingTransit.value = false
+    loadingGatewayId.value = null
+    savingGatewayId.value = null
+    probingGatewayId.value = null
     error.value = null
     loadingTopology.value = false
     loadingAdmin.value = false
@@ -156,25 +198,177 @@ export const useVpnStore = defineStore('vpn', () => {
     }
   }
 
+  /**
+   * Bind an uninitialized store to `tenantId`, but NEVER reactivate or overwrite
+   * a different tenant that is already active.
+   */
+  function adoptTenantIfUnset(tenantId: string) {
+    if (activeTenantId.value === null) {
+      activeTenantId.value = tenantId
+    }
+  }
+
+  function isActiveTenantEpoch(tenantId: string, epoch: number): boolean {
+    return tenantEpoch === epoch && activeTenantId.value === tenantId
+  }
+
   async function fetchTopology(tenantId: string): Promise<VpnTopologyPayload | null> {
     ensureTenantScope(tenantId)
+    const epoch = tenantEpoch
     const seq = ++topologySeq
     loadingTopology.value = true
     error.value = null
     try {
       const payload = await vpnApi.getTopology(tenantId)
-      if (seq !== topologySeq || activeTenantId.value !== tenantId) return null
+      if (seq !== topologySeq || !isActiveTenantEpoch(tenantId, epoch)) return null
       topology.value = payload
-      if (payload.profile) {
-        profile.value = payload.profile
+      profile.value = payload.profile ?? null
+      if (Array.isArray(payload.available_templates) && payload.available_templates.length > 0) {
+        templates.value = payload.available_templates
+      }
+      const wantedId = normalizeTemplatePreset(
+        payload.template_id || payload.profile?.template_preset || DEFAULT_TEMPLATE_PRESET,
+      )
+      const wantedSha = (payload.template_sha256 ?? '').trim()
+      if (wantedId !== NONE_TEMPLATE_PRESET && wantedSha) {
+        const cached = templatesById.value[wantedId]
+        if (!cached || cached.sha256 !== wantedSha) {
+          void fetchTemplate(tenantId, wantedId, { force: true }).catch(() => {})
+        }
       }
       return payload
     } catch (err) {
-      if (seq !== topologySeq) return null
+      if (seq !== topologySeq || !isActiveTenantEpoch(tenantId, epoch)) return null
       error.value = err instanceof Error ? err.message : String(err)
       throw err
     } finally {
-      if (seq === topologySeq) loadingTopology.value = false
+      if (seq === topologySeq && isActiveTenantEpoch(tenantId, epoch)) {
+        loadingTopology.value = false
+      }
+    }
+  }
+
+  async function fetchTemplates(tenantId: string): Promise<VpnTemplateSummary[]> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    const seq = ++templateListSeq
+    try {
+      const res = await vpnApi.listTemplates(tenantId)
+      const list = res.templates ?? []
+      if (isActive && seq === templateListSeq && isActiveTenantEpoch(tenantId, epoch)) {
+        templates.value = list
+      }
+      return list
+    } catch (err) {
+      if (isActive && seq === templateListSeq && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    }
+  }
+
+  async function fetchTemplate(
+    tenantId: string,
+    templateId: string,
+    opts: { force?: boolean } = {},
+  ): Promise<VpnTemplatePayload> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    const normId = normalizeTemplatePreset(templateId)
+    if (normId === NONE_TEMPLATE_PRESET && !opts.force) {
+      return BUILTIN_NONE_TEMPLATE
+    }
+    const key = `${tenantId}:${normId}`
+    if (!opts.force) {
+      if (isActive && templatesById.value[normId]) {
+        return templatesById.value[normId]
+      }
+      const existing = inFlightTemplateFetches.get(key)
+      if (existing) {
+        return existing.promise
+      }
+    }
+
+    const seq = ++templateFetchSeq
+    if (isActive) {
+      activeTemplateFetchCount += 1
+      loadingTemplate.value = true
+      error.value = null
+    }
+
+    const promise = (async () => {
+      try {
+        const tpl = await vpnApi.getTemplate(tenantId, normId)
+        if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+          const prevNormSeq = appliedTemplateSeqByKey.get(key) ?? 0
+          const idKey = `${tenantId}:${tpl.id}`
+          const prevIdSeq = appliedTemplateSeqByKey.get(idKey) ?? 0
+          if (seq >= prevNormSeq && seq >= prevIdSeq) {
+            appliedTemplateSeqByKey.set(key, seq)
+            appliedTemplateSeqByKey.set(idKey, seq)
+            templatesById.value = { ...templatesById.value, [normId]: tpl, [tpl.id]: tpl }
+          }
+        }
+        return tpl
+      } catch (err) {
+        if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+          error.value = err instanceof Error ? err.message : String(err)
+        }
+        throw err
+      } finally {
+        const cur = inFlightTemplateFetches.get(key)
+        if (cur && cur.seq === seq) {
+          inFlightTemplateFetches.delete(key)
+        }
+        if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+          activeTemplateFetchCount = Math.max(0, activeTemplateFetchCount - 1)
+          loadingTemplate.value = activeTemplateFetchCount > 0
+        }
+      }
+    })()
+
+    inFlightTemplateFetches.set(key, { seq, epoch, promise })
+    return promise
+  }
+
+  async function saveAdminTemplate(
+    tenantId: string,
+    templateId: string,
+    req: PutAdminVpnTemplateRequest,
+  ): Promise<VpnTemplatePayload> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    const normId = normalizeTemplatePreset(templateId)
+    if (isActive) {
+      savingTemplate.value = true
+      error.value = null
+    }
+    try {
+      const saved = await vpnApi.putAdminTemplate(tenantId, normId, req)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        const appliedSeq = ++templateFetchSeq
+        const normKey = `${tenantId}:${normId}`
+        const savedKey = `${tenantId}:${saved.id}`
+        appliedTemplateSeqByKey.set(normKey, appliedSeq)
+        appliedTemplateSeqByKey.set(savedKey, appliedSeq)
+        inFlightTemplateFetches.delete(normKey)
+        inFlightTemplateFetches.delete(savedKey)
+        templatesById.value = { ...templatesById.value, [normId]: saved, [saved.id]: saved }
+        await fetchTemplates(tenantId).catch(() => {})
+      }
+      return saved
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        savingTemplate.value = false
+      }
     }
   }
 
@@ -182,12 +376,16 @@ export const useVpnStore = defineStore('vpn', () => {
     tenantId: string,
     req: PutVpnProfileRequest,
   ): Promise<VpnUserProfileWire> {
-    ensureTenantScope(tenantId)
-    savingProfile.value = true
-    error.value = null
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      savingProfile.value = true
+      error.value = null
+    }
     try {
       const saved = await vpnApi.putProfile(tenantId, req)
-      if (activeTenantId.value === tenantId) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         profile.value = saved
         if (topology.value) {
           topology.value = { ...topology.value, profile: saved }
@@ -195,15 +393,21 @@ export const useVpnStore = defineStore('vpn', () => {
       }
       return saved
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      savingProfile.value = false
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        savingProfile.value = false
+      }
     }
   }
 
   async function fetchAdminData(tenantId: string): Promise<void> {
-    ensureTenantScope(tenantId)
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    if (!isActiveTenantEpoch(tenantId, epoch)) return
     const seq = ++adminSeq
     loadingAdmin.value = true
     error.value = null
@@ -213,16 +417,18 @@ export const useVpnStore = defineStore('vpn', () => {
         vpnApi.listAdminGrants(tenantId),
         vpnApi.listTransitPolicies(tenantId),
       ])
-      if (seq !== adminSeq || activeTenantId.value !== tenantId) return
+      if (seq !== adminSeq || !isActiveTenantEpoch(tenantId, epoch)) return
       adminNodes.value = nodesRes.nodes ?? []
       adminGrants.value = grantsRes.members ?? []
       transitPolicies.value = transitRes.policies ?? []
     } catch (err) {
-      if (seq !== adminSeq) return
+      if (seq !== adminSeq || !isActiveTenantEpoch(tenantId, epoch)) return
       error.value = err instanceof Error ? err.message : String(err)
       throw err
     } finally {
-      if (seq === adminSeq) loadingAdmin.value = false
+      if (seq === adminSeq && isActiveTenantEpoch(tenantId, epoch)) {
+        loadingAdmin.value = false
+      }
     }
   }
 
@@ -231,26 +437,34 @@ export const useVpnStore = defineStore('vpn', () => {
     nodeId: string,
     req: UpdateAdminVpnNodeRequest,
   ): Promise<VpnAdminNodeView> {
-    ensureTenantScope(tenantId)
-    savingAdminNodeId.value = nodeId
-    error.value = null
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      savingAdminNodeId.value = nodeId
+      error.value = null
+    }
     try {
       const updated = await vpnApi.updateAdminNode(tenantId, nodeId, req)
-      if (activeTenantId.value === tenantId) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         const idx = adminNodes.value.findIndex((n) => n.node_id === nodeId)
         if (idx >= 0) {
           adminNodes.value.splice(idx, 1, updated)
         } else {
           adminNodes.value.push(updated)
         }
+        await fetchTopology(tenantId).catch(() => {})
       }
-      await fetchTopology(tenantId).catch(() => {})
       return updated
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      if (savingAdminNodeId.value === nodeId) savingAdminNodeId.value = null
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && savingAdminNodeId.value === nodeId) {
+        savingAdminNodeId.value = null
+      }
     }
   }
 
@@ -259,26 +473,34 @@ export const useVpnStore = defineStore('vpn', () => {
     userId: string,
     req: UpdateAdminVpnGrantRequest,
   ): Promise<VpnAdminMemberGrantView> {
-    ensureTenantScope(tenantId)
-    savingAdminGrantUserId.value = userId
-    error.value = null
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      savingAdminGrantUserId.value = userId
+      error.value = null
+    }
     try {
       const updated = await vpnApi.updateAdminGrant(tenantId, userId, req)
-      if (activeTenantId.value === tenantId) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         const idx = adminGrants.value.findIndex((m) => m.user_id === userId)
         if (idx >= 0) {
           adminGrants.value.splice(idx, 1, updated)
         } else {
           adminGrants.value.push(updated)
         }
+        await fetchTopology(tenantId).catch(() => {})
       }
-      await fetchTopology(tenantId).catch(() => {})
       return updated
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      if (savingAdminGrantUserId.value === userId) savingAdminGrantUserId.value = null
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && savingAdminGrantUserId.value === userId) {
+        savingAdminGrantUserId.value = null
+      }
     }
   }
 
@@ -286,26 +508,34 @@ export const useVpnStore = defineStore('vpn', () => {
     tenantId: string,
     userId: string,
   ): Promise<VpnAdminMemberGrantView> {
-    ensureTenantScope(tenantId)
-    resettingGrantUserId.value = userId
-    error.value = null
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      resettingGrantUserId.value = userId
+      error.value = null
+    }
     try {
       const updated = await vpnApi.resetAdminGrantTraffic(tenantId, userId)
-      if (activeTenantId.value === tenantId) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         const idx = adminGrants.value.findIndex((m) => m.user_id === userId)
         if (idx >= 0) {
           adminGrants.value.splice(idx, 1, updated)
         } else {
           adminGrants.value.push(updated)
         }
+        await fetchTopology(tenantId).catch(() => {})
       }
-      await fetchTopology(tenantId).catch(() => {})
       return updated
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      if (resettingGrantUserId.value === userId) resettingGrantUserId.value = null
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && resettingGrantUserId.value === userId) {
+        resettingGrantUserId.value = null
+      }
     }
   }
 
@@ -313,21 +543,29 @@ export const useVpnStore = defineStore('vpn', () => {
     tenantId: string,
     req: UpsertTransitPolicyRequest,
   ): Promise<VpnAdminTransitPolicyView[]> {
-    ensureTenantScope(tenantId)
-    savingTransit.value = true
-    error.value = null
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      savingTransit.value = true
+      error.value = null
+    }
     try {
       const res = await vpnApi.upsertTransitPolicy(tenantId, req)
-      if (activeTenantId.value === tenantId) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         transitPolicies.value = res.policies ?? []
+        await fetchTopology(tenantId).catch(() => {})
       }
-      await fetchTopology(tenantId).catch(() => {})
       return res.policies ?? []
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      savingTransit.value = false
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        savingTransit.value = false
+      }
     }
   }
 
@@ -355,21 +593,29 @@ export const useVpnStore = defineStore('vpn', () => {
     tenantId: string,
     agentId: string,
   ): Promise<VpnGatewayStatusResponse> {
-    ensureTenantScope(tenantId)
-    loadingGatewayId.value = agentId
-    error.value = null
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      loadingGatewayId.value = agentId
+      error.value = null
+    }
     try {
       const gw = await vpnApi.getGateway(tenantId, agentId)
-      if (activeTenantId.value === tenantId) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         gatewaysById.value = { ...gatewaysById.value, [agentId]: gw }
         syncGatewaySummary(gw)
       }
       return gw
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      if (loadingGatewayId.value === agentId) loadingGatewayId.value = null
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && loadingGatewayId.value === agentId) {
+        loadingGatewayId.value = null
+      }
     }
   }
 
@@ -378,21 +624,29 @@ export const useVpnStore = defineStore('vpn', () => {
     agentId: string,
     req: PutVpnGatewayConfigRequest,
   ): Promise<VpnGatewayStatusResponse> {
-    ensureTenantScope(tenantId)
-    savingGatewayId.value = agentId
-    error.value = null
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      savingGatewayId.value = agentId
+      error.value = null
+    }
     try {
       const gw = await vpnApi.putGatewayConfig(tenantId, agentId, req)
-      if (activeTenantId.value === tenantId) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         gatewaysById.value = { ...gatewaysById.value, [agentId]: gw }
         syncGatewaySummary(gw)
       }
       return gw
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      if (savingGatewayId.value === agentId) savingGatewayId.value = null
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && savingGatewayId.value === agentId) {
+        savingGatewayId.value = null
+      }
     }
   }
 
@@ -401,20 +655,28 @@ export const useVpnStore = defineStore('vpn', () => {
     agentId: string,
     req: ProbeVpnGatewayRequest = {},
   ): Promise<VpnGatewayProbeAnswer> {
-    ensureTenantScope(tenantId)
-    probingGatewayId.value = agentId
-    error.value = null
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      probingGatewayId.value = agentId
+      error.value = null
+    }
     try {
       const answer = await vpnApi.probeGateway(tenantId, agentId, req)
-      if (activeTenantId.value === tenantId) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         gatewayProbesById.value = { ...gatewayProbesById.value, [agentId]: answer }
       }
       return answer
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      if (probingGatewayId.value === agentId) probingGatewayId.value = null
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && probingGatewayId.value === agentId) {
+        probingGatewayId.value = null
+      }
     }
   }
 
@@ -427,6 +689,10 @@ export const useVpnStore = defineStore('vpn', () => {
     transitPolicies,
     gatewaysById,
     gatewayProbesById,
+    templates,
+    templatesById,
+    loadingTemplate,
+    savingTemplate,
     loadingTopology,
     savingProfile,
     loadingAdmin,
@@ -447,6 +713,9 @@ export const useVpnStore = defineStore('vpn', () => {
     activePaths,
     reset,
     fetchTopology,
+    fetchTemplates,
+    fetchTemplate,
+    saveAdminTemplate,
     saveProfile,
     fetchAdminData,
     saveAdminNode,

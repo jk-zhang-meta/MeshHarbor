@@ -218,6 +218,7 @@ import { useTheme } from 'vuetify'
 import MeshGlobe from '@/components/globe/MeshGlobe.vue'
 import type { GlobeArc, GlobeCenter, GlobeManagementPath, GlobeNode, GlobePresence } from '@/components/globe/types'
 import { isWebGL2Supported } from '@/components/globe/webgl'
+import { formatDisplayVersion } from '@/utils/format'
 import {
   edgeSides,
   participatingCarriers,
@@ -588,7 +589,8 @@ const tooltip = computed(() => {
     if (!n) return null
     const bits = [n.name, n.online ? t('mh.mesh.status.online') : t('mh.mesh.status.offline')]
     if (n.relay_home) bits.push(t('mh.mesh.homePrefix', { region: n.relay_home }))
-    if (n.version) bits.push(`v${n.version}`)
+    const displayVersion = formatDisplayVersion(n.version)
+    if (displayVersion) bits.push(`v${displayVersion}`)
     return bits.join(' · ')
   }
   return null

@@ -1032,7 +1032,7 @@
     const mode = modeNow();
     if (mode === 'booting' || mode === 'idle' || mode === 'reauthRequired') {
       setText('ov-link', t('ov.device.linkNotSignedIn', null, 'Not signed in'));
-      setText('ov-daemon-version', dv.available && dv.status && dv.status.version ? dv.status.version : '—');
+      setText('ov-daemon-version', fmtVer(dv.available && dv.status ? dv.status.version : null));
       setText('ov-name', '—');
       setText('ov-ip', '—');
       paintExit(null);
@@ -1058,7 +1058,7 @@
     const st = dv.status || {};
     const curStatus = get ? get('status') : null;
     setText('ov-name', st.name || (curStatus && curStatus.device_name) || '—');
-    setText('ov-daemon-version', st.version || '—');
+    setText('ov-daemon-version', fmtVer(st.version));
     const tempOrgOnline =
       Array.isArray(st.orgs) && st.orgs.some((o) => o && o.temporary && o.connected);
     if (invitedOnly) {

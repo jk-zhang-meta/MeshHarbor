@@ -31,6 +31,10 @@ meshharbor-node-core = { path = "../../crates/agent-core" }
 # say `meshharbor_localapi as localapi`, byte-compatible with the wire either way
 # because tunnel-core's own `localapi` is a re-export of this same crate.
 meshharbor-localapi = { path = "../../crates/localapi" }
+# Shared VPN rule compiler + RuleEngine + built-in zero-group template so the
+# desktop Rule Tester evaluates queries with 100% daemon parity (templates-only
+# feature keeps local-proxy/ingress/outbounds disabled).
+meshharbor-vpn-core = { path = "../../crates/vpn-core", default-features = false, features = ["templates"] }
 
 # Tauri 2.x runtime + tray + plugins.
 #

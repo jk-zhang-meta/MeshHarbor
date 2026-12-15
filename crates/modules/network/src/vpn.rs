@@ -469,9 +469,11 @@ pub fn should_bill_usage_for_node_role(role: VpnNodeRole) -> bool {
 }
 
 pub fn profile_to_wire(p: &VpnUserProfile) -> VpnUserProfileWire {
+    let norm_preset = meshharbor_db::models::vpn::validate_template_id(&p.template_preset)
+        .unwrap_or_else(|_| meshharbor_db::models::vpn::DEFAULT_TEMPLATE_PRESET.to_string());
     VpnUserProfileWire {
         route_mode: route_mode_to_wire(p.route_mode),
-        template_preset: p.template_preset.clone(),
+        template_preset: norm_preset,
         group_selections: p.group_selections.clone(),
         custom_rules: p.custom_rules.clone(),
         adblock_enabled: p.adblock_enabled,
@@ -877,6 +879,9 @@ pub fn build_topology_payload_pure_with_devices(
             manageable_gateways: Vec::new(),
             usage: None,
             client_region_code: None,
+            template_id: None,
+            template_sha256: None,
+            available_templates: Vec::new(),
         };
     }
 
@@ -1046,6 +1051,9 @@ pub fn build_topology_payload_pure_with_devices(
         manageable_gateways,
         usage,
         client_region_code: normalize_region_code(client_region_code),
+        template_id: None,
+        template_sha256: None,
+        available_templates: Vec::new(),
     }
 }
 
@@ -1512,6 +1520,34 @@ pub(crate) fn build_caps_map(
     map
 }
 
+/// Attach server-hosted template catalog summaries and active template ETag onto
+/// `payload`. When `template_id_override` is `Some` (e.g. a router gateway's own
+/// `VpnGatewayConfig.template_preset`), it takes precedence over the entitlement
+/// user's profile preset. NEVER silently substitutes an unrelated template when
+/// the requested ID is missing.
+pub fn apply_active_template_metadata(
+    payload: &mut VpnTopologyPayload,
+    templates: &[meshharbor_remote_control::models::VpnTemplatePayloadWire],
+    template_id_override: Option<&str>,
+) {
+    let summaries = crate::vpn_templates::summarize_templates(templates);
+    let desired_tpl_id = template_id_override
+        .and_then(|raw| meshharbor_db::models::vpn::validate_template_id(raw).ok())
+        .or_else(|| {
+            payload
+                .profile
+                .as_ref()
+                .and_then(|p| {
+                    meshharbor_db::models::vpn::validate_template_id(&p.template_preset).ok()
+                })
+        })
+        .unwrap_or_else(|| meshharbor_db::models::vpn::DEFAULT_TEMPLATE_PRESET.to_string());
+    let active_tpl = templates.iter().find(|t| t.id == desired_tpl_id);
+    payload.template_id = Some(desired_tpl_id);
+    payload.template_sha256 = active_tpl.map(|t| t.sha256.clone());
+    payload.available_templates = summaries;
+}
+
 /// Build the strictly RBAC-filtered [`VpnTopologyPayload`] for `(tenant_id, user_id)`.
 pub async fn build_topology_for_user(
     state: &NetworkState,
@@ -1520,6 +1556,30 @@ pub async fn build_topology_for_user(
     caller_is_temporary: bool,
     include_manageable_gateways: bool,
     client_region_code: Option<String>,
+) -> Result<VpnTopologyPayload, ApiError> {
+    build_topology_for_user_with_template(
+        state,
+        tenant_id,
+        user_id,
+        caller_is_temporary,
+        include_manageable_gateways,
+        client_region_code,
+        None,
+    )
+    .await
+}
+
+/// Build [`VpnTopologyPayload`] for `(tenant_id, user_id)` with an optional explicit
+/// template ID override (used by router gateways so they receive their own
+/// `template_id`/`template_sha256` instead of their entitlement user's profile preset).
+pub async fn build_topology_for_user_with_template(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    caller_is_temporary: bool,
+    include_manageable_gateways: bool,
+    client_region_code: Option<String>,
+    template_id_override: Option<&str>,
 ) -> Result<VpnTopologyPayload, ApiError> {
     if caller_is_temporary {
         let zero_secret = [0u8; 32];
@@ -1618,6 +1678,11 @@ pub async fn build_topology_for_user(
             }
         }
     }
+
+    // Attach server-hosted template catalog summaries and active template ETag so
+    // clients immediately detect template updates and download on demand.
+    let templates = crate::vpn_templates::load_tenant_templates(state, tenant_id).await;
+    apply_active_template_metadata(&mut payload, &templates, template_id_override);
 
     Ok(payload)
 }
@@ -1731,13 +1796,14 @@ pub async fn build_gateway_config_payload(
                 .or_else(|| normalize_region_code(n.vpn_region.as_deref()))
         }),
     };
-    let topology = match build_topology_for_user(
+    let topology = match build_topology_for_user_with_template(
         state,
         tenant_id,
         cfg.entitlement_user_id,
         false,
         false,
         client_region_code,
+        Some(cfg.template_preset.as_str()),
     )
     .await
     {
@@ -1760,6 +1826,9 @@ pub async fn build_gateway_config_payload(
                 manageable_gateways: Vec::new(),
                 usage: None,
                 client_region_code: None,
+                template_id: None,
+                template_sha256: None,
+                available_templates: Vec::new(),
             }
         }
         Err(e) => return Err(e),
@@ -1772,7 +1841,8 @@ pub async fn build_gateway_config_payload(
         enabled: cfg.enabled,
         gateway_mode: gateway_mode_to_wire(cfg.gateway_mode),
         route_mode: route_mode_to_wire(cfg.route_mode),
-        template_preset: cfg.template_preset.clone(),
+        template_preset: meshharbor_db::models::vpn::validate_template_id(&cfg.template_preset)
+            .unwrap_or_else(|_| cfg.template_preset.clone()),
         group_selections: cfg.group_selections.clone(),
         custom_rules: cfg.custom_rules.clone(),
         lan_fail_policy: lan_fail_policy_to_wire(cfg.lan_fail_policy),
@@ -4079,5 +4149,76 @@ mod tests {
             resolve_usage_billing_for_node(ex, VpnNodeRole::Entry, 1.25, &grace, t0 + 1_000),
             None
         );
+    }
+
+    #[test]
+    fn active_template_metadata_honors_gateway_override_and_never_substitutes_missing_template() {
+        use meshharbor_remote_control::models::VpnTemplatePayloadWire;
+
+        let none_tpl = crate::vpn_templates::builtin_none_template();
+        let corp_tpl = VpnTemplatePayloadWire {
+            id: "corp-edge".into(),
+            name: "Corp Edge".into(),
+            description: "Custom".into(),
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            updated_at: None,
+            groups: vec![],
+            rules: vec!["MATCH,DIRECT".into()],
+        };
+        let xboard_tpl = VpnTemplatePayloadWire {
+            id: "xboard".into(),
+            name: "XBoard".into(),
+            description: "Default".into(),
+            sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            updated_at: None,
+            groups: vec![],
+            rules: vec!["MATCH,DIRECT".into()],
+        };
+        let catalog = vec![xboard_tpl.clone(), none_tpl.clone(), corp_tpl.clone()];
+
+        let mut payload = VpnTopologyPayload {
+            tenant_id: ObjectId::new().to_hex(),
+            user_id: ObjectId::new().to_hex(),
+            is_admin: false,
+            allow_direct_exit: true,
+            exits: vec![],
+            entries: vec![],
+            regions: vec![],
+            transit_policies: vec![],
+            user_vpn_token: String::new(),
+            credential_rev: 1,
+            expires_at_ms: 0,
+            profile: Some(VpnUserProfileWire {
+                route_mode: VpnRouteMode::Rule,
+                template_preset: "xboard".into(),
+                group_selections: BTreeMap::new(),
+                custom_rules: vec![],
+                adblock_enabled: false,
+                cn_bypass: true,
+                ipv6_policy: "prefer_ipv4".into(),
+                revision: 1,
+            }),
+            manageable_gateways: vec![],
+            usage: None,
+            client_region_code: None,
+            template_id: None,
+            template_sha256: None,
+            available_templates: vec![],
+        };
+
+        // 1. Gateway override selects gateway's own template (`corp-edge`), NOT the entitlement user's `xboard`.
+        apply_active_template_metadata(&mut payload, &catalog, Some("corp-edge"));
+        assert_eq!(payload.template_id.as_deref(), Some("corp-edge"));
+        assert_eq!(payload.template_sha256.as_deref(), Some(corp_tpl.sha256.as_str()));
+
+        // 2. Missing requested template does NOT silently substitute `templates.first()` (`xboard`).
+        apply_active_template_metadata(&mut payload, &catalog, Some("deleted-custom"));
+        assert_eq!(payload.template_id.as_deref(), Some("deleted-custom"));
+        assert_eq!(payload.template_sha256, None);
+
+        // 3. No override falls back to user profile preset (`xboard`).
+        apply_active_template_metadata(&mut payload, &catalog, None);
+        assert_eq!(payload.template_id.as_deref(), Some("xboard"));
+        assert_eq!(payload.template_sha256.as_deref(), Some(xboard_tpl.sha256.as_str()));
     }
 }

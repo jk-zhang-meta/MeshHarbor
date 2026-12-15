@@ -1,0 +1,982 @@
+# Maintained ClashMeta template. Source and update checks: README.clashmeta.md.
+# Render through XBoard; service selectors retain explicit choices and order.
+# Providers are revision-pinned. interval refreshes a pinned snapshot, not upstream history.
+# Only the final catch-all may run TLS fallback; named services honor their selection.
+
+mixed-port: 7890
+allow-lan: true
+bind-address: '*'
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+external-controller: '127.0.0.1:9090'
+secret: ''
+geodata-mode: true
+geo-auto-update: true
+geo-update-interval: 24
+geox-url:
+  geoip: 'https://www.itachi.fans/rules/geoip.dat'
+  geosite: 'https://www.itachi.fans/rules/geosite.dat'
+  mmdb: 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb'
+
+tls-fallback:
+  enable: true
+  hedge-base: 500ms
+  # Four rendered proxy leaves consume four slots per logical race. Preserve
+  # the eight-request admission budget of the original one-proxy fallback.
+  max-hedges-per-source: 32
+  max-hedges-in-flight: 128
+  family-affinity-ttl: 10m
+  max-family-affinities: 256
+  profiles:
+    "🐟 漏网之鱼":
+      mode: direct-race-proxies
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+dns:
+  enable: true
+  prefer-h3: false
+  ipv6: false
+  default-nameserver: [223.5.5.5, 119.29.29.29]
+  proxy-server-nameserver:
+    - 'https://doh.pub/dns-query'
+    - 'https://dns.alidns.com/dns-query'
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - '+.itachi.fans'
+    - '*.lan'
+    - '*.local'
+    - '+.msftconnecttest.com'
+    - '+.msftncsi.com'
+    - 'localhost.ptlogin2.qq.com'
+    - 'localhost.sec.qq.com'
+    - 'localhost.work.weixin.qq.com'
+  use-hosts: true
+  nameserver:
+    - 'https://doh.pub/dns-query'
+    - 'https://dns.alidns.com/dns-query'
+  fallback:
+    - 'https://1.1.1.1/dns-query'
+    - 'https://8.8.8.8/dns-query'
+    - 'tls://9.9.9.9'
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    ipcidr:
+      - 240.0.0.0/4
+      - 0.0.0.0/32
+
+# ============================================================================
+# 规则集 (rule-providers) — 固定版本维护源 + 显式窄范围例外
+# ============================================================================
+rule-providers:
+  rs-google:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/google.yaml
+    interval: 86400
+    path: ./ruleset/maintained/google.yaml
+  rs-microsoft:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/microsoft.yaml
+    interval: 86400
+    path: ./ruleset/maintained/microsoft.yaml
+  rs-github-affinity:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/github.yaml
+    interval: 86400
+    path: ./ruleset/maintained/github-affinity.yaml
+  rs-discord:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/discord.yaml
+    interval: 86400
+    path: ./ruleset/maintained/discord.yaml
+  rs-whatsapp:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/whatsapp.yaml
+    interval: 86400
+    path: ./ruleset/maintained/whatsapp.yaml
+  rs-reddit:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/reddit.yaml
+    interval: 86400
+    path: ./ruleset/maintained/reddit.yaml
+  rs-twitch:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/twitch.yaml
+    interval: 86400
+    path: ./ruleset/maintained/twitch.yaml
+  rs-notion:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/notion.yaml
+    interval: 86400
+    path: ./ruleset/maintained/notion.yaml
+  rs-zoom:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/zoom.yaml
+    interval: 86400
+    path: ./ruleset/maintained/zoom.yaml
+  rs-cursor:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/cursor.yaml
+    interval: 86400
+    path: ./ruleset/maintained/cursor.yaml
+  rs-openai:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/openai.yaml
+    interval: 86400
+    path: ./ruleset/maintained/openai.yaml
+  rs-anthropic:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/anthropic.yaml
+    interval: 86400
+    path: ./ruleset/maintained/anthropic.yaml
+  rs-xai:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/xai.yaml
+    interval: 86400
+    path: ./ruleset/maintained/xai.yaml
+  rs-perplexity:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/perplexity.yaml
+    interval: 86400
+    path: ./ruleset/maintained/perplexity.yaml
+  rs-steam-cn:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/steam@cn.yaml
+    interval: 86400
+    path: ./ruleset/maintained/steam-cn.yaml
+  rs-cn:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/cn.yaml
+    interval: 86400
+    path: ./ruleset/maintained/cn.yaml
+
+
+  # === Loyalsoldier 主集合 — 大陆/海外分流 (域名 + IP CIDR) ===
+  reject:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/reject.txt'
+    interval: 86400
+    path: ./ruleset/loyalsoldier/reject.txt
+  proxy:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/proxy.txt'
+    interval: 86400
+    path: ./ruleset/loyalsoldier/proxy.txt
+  direct:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/direct.txt'
+    interval: 86400
+    path: ./ruleset/loyalsoldier/direct.txt
+  private:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/private.txt'
+    interval: 86400
+    path: ./ruleset/loyalsoldier/private.txt
+  gfw:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/gfw.txt'
+    interval: 86400
+    path: ./ruleset/loyalsoldier/gfw.txt
+  telegramcidr:
+    type: http
+    behavior: ipcidr
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/telegramcidr.txt'
+    interval: 86400
+    path: ./ruleset/loyalsoldier/telegramcidr.txt
+  cncidr:
+    type: http
+    behavior: ipcidr
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/cncidr.txt'
+    interval: 86400
+    path: ./ruleset/loyalsoldier/cncidr.txt
+  lancidr:
+    type: http
+    behavior: ipcidr
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@6e1dd2b65afd34dc2bd3efbfcff9e4bd3f0c7d06/lancidr.txt'
+    interval: 86400
+    path: ./ruleset/loyalsoldier/lancidr.txt
+
+  # === 审计后固定版本的亲和规则集 ===
+  # All remote service sources are pinned; local exceptions are explicit routing rules.
+  # Validate source updates with check_clashmeta.py and the rendered target core.
+  rs-affinity-telegram:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/telegram.yaml'
+    interval: 86400
+    path: ./ruleset/affinity/telegram.yaml
+  rs-affinity-apple:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/apple.yaml'
+    interval: 86400
+    path: ./ruleset/affinity/apple.yaml
+  rs-affinity-icloud:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/icloud.yaml'
+    interval: 86400
+    path: ./ruleset/affinity/icloud.yaml
+  rs-affinity-steam:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/steam.yaml'
+    interval: 86400
+    path: ./ruleset/affinity/steam.yaml
+  rs-affinity-twitter:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/twitter.yaml'
+    interval: 86400
+    path: ./ruleset/affinity/twitter.yaml
+  rs-affinity-instagram:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/instagram.yaml'
+    interval: 86400
+    path: ./ruleset/affinity/instagram.yaml
+  rs-affinity-facebook:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/facebook.yaml'
+    interval: 86400
+    path: ./ruleset/affinity/facebook.yaml
+  rs-affinity-bilibili:
+    type: http
+    behavior: domain
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/bilibili.yaml'
+    interval: 86400
+    path: ./ruleset/affinity/bilibili.yaml
+
+  # === Maintained service providers; narrow local exceptions live in rules below. ===
+  # Google AI-specific endpoints are maintained separately from general Google services.
+  rs-gemini:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/google-gemini.yaml
+    interval: 86400
+    path: ./ruleset/maintained/gemini.yaml
+  # AWS 仅保留有来源的 Netflix 专用主机正则，不接管整片区域后缀。
+  rs-netflix:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/netflix.yaml
+    interval: 86400
+    path: ./ruleset/maintained/netflix.yaml
+  # 保留原 Disney 家族归组，补 MyDisney 与美国 Hulu 核心域名；新闻规则优先。
+  rs-disney:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/disney.yaml
+    interval: 86400
+    path: ./ruleset/maintained/disney.yaml
+  # 保留原 HBO/Max/NOW 归组，删除共享 API Gateway、播放器和遥测入口。
+  rs-hbo:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/hbo.yaml
+    interval: 86400
+    path: ./ruleset/maintained/hbo.yaml
+  # Amazon 首页、共享图片及通用统计交给 Amazon 组；保留视频 API/CDN。
+  rs-primevideo:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/primevideo.yaml
+    interval: 86400
+    path: ./ruleset/maintained/primevideo.yaml
+  rs-youtube:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/YouTube/YouTube.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/youtube.yaml
+  rs-spotify:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Spotify/Spotify.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/spotify.yaml
+  rs-tiktok:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/TikTok/TikTok.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/tiktok.yaml
+  # HiNet 只保留两个已核对的 gamer CDN 主机，不接管 hinet.net 整站。
+  rs-bahamut:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@1852a7d214920d77c753293c49eb26a996e52081/geo/geosite/bahamut.yaml
+    interval: 86400
+    path: ./ruleset/maintained/bahamut.yaml
+  rs-paypal:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/PayPal/PayPal.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/paypal.yaml
+  rs-crypto:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Cryptocurrency/Cryptocurrency.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/crypto.yaml
+  rs-amazon:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Amazon/Amazon.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/amazon.yaml
+  rs-github:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/GitHub/GitHub.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/github.yaml
+  rs-gitlab:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/GitLab/GitLab.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/gitlab.yaml
+  rs-docker:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Docker/Docker.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/docker.yaml
+  rs-stackexchange:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Stackexchange/Stackexchange.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/stackexchange.yaml
+  rs-scholar:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/Scholar/Scholar.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/scholar.yaml
+  rs-bbcimg:
+    type: http
+    behavior: classical
+    format: yaml
+    url: 'https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@7dd06b44f5093dd5404e1e5f3bca5452d97146ef/rule/Clash/BBC/BBC.yaml'
+    interval: 86400
+    path: ./ruleset/bm7/bbc.yaml
+proxies: []   # Xboard 自动注入
+
+proxy-groups:
+  # ================ 顶层入口 ================
+  - name: "$app_name"
+    type: select
+    proxies:
+      - "/^___nomatch___$/"
+      - 🚀 节点选择
+      - ♻️ 自动选择
+      - 🔄 故障转移
+      - ⚖️ 负载均衡
+      - 🇭🇰 香港
+      - 🇹🇼 台湾
+      - 🇯🇵 日本
+      - 🇰🇷 韩国
+      - 🇸🇬 新加坡
+      - 🇺🇸 美国
+      - 🇨🇦 加拿大
+      - 🇬🇧 英国
+      - 🇩🇪 德国
+      - 🇫🇷 法国
+      - 🇳🇱 荷兰
+      - 🇦🇺 澳大利亚
+      - DIRECT
+
+  - { name: 🚀 节点选择, type: select, proxies: [], url: 'https://www.gstatic.com/generate_204', interval: 300 }
+  - { name: ♻️ 自动选择, type: url-test, proxies: [], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🔄 故障转移, type: fallback, proxies: [], url: 'https://www.gstatic.com/generate_204', interval: 300 }
+  - { name: ⚖️ 负载均衡, type: load-balance, proxies: [], strategy: consistent-hashing, url: 'https://www.gstatic.com/generate_204', interval: 300 }
+
+  # ================ 国家/地区 (regex 自动归类, 0 匹配自动 drop) ================
+  - { name: 🇭🇰 香港,       type: url-test,  proxies: ["/(?i)港|HK|HongKong|hong\\s?kong|HKG|🇭🇰|九龙|中环|新界/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇹🇼 台湾,       type: url-test,  proxies: ["/(?i)台|TW|Taiwan|🇹🇼|TPE|Taipei|台北|台中|高雄/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇯🇵 日本,       type: url-test,  proxies: ["/(?i)日|JP|Japan|🇯🇵|Tokyo|TYO|NRT|Osaka|大阪|東京|日本/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇰🇷 韩国,       type: url-test,  proxies: ["/(?i)韩|韓|KR|Korea|🇰🇷|Seoul|首尔/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇸🇬 新加坡,     type: url-test,  proxies: ["/(?i)新加坡|狮城|🇸🇬|Singapore|SIN/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇺🇸 美国,       type: url-test,  proxies: ["/(?i)美|🇺🇸|USA|United\\s?States|America|(?<![A-Za-z])LA(?![A-Za-z])|LAX|Los\\s?Angeles|LosAngeles|San\\s?Jose|Phoenix|Ashburn|Seattle|Chicago|New\\s?York|NewYork|Dallas|Miami|圣何塞|洛杉矶|纽约|凤凰城|阿什本|西雅图|达拉斯|迈阿密/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇨🇦 加拿大,     type: url-test,  proxies: ["/(?i)加拿大|🇨🇦|Canada|Canadian|Toronto|Montreal|Vancouver|多伦多|蒙特利尔|温哥华/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇬🇧 英国,       type: url-test,  proxies: ["/(?i)英国|🇬🇧|United\\s?Kingdom|Britain|British|London|伦敦|不列颠|英伦/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇩🇪 德国,       type: url-test,  proxies: ["/(?i)德国|🇩🇪|Germany|German|Deutschland|Frankfurt|Berlin|Munich|法兰克福|柏林|慕尼黑/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇫🇷 法国,       type: url-test,  proxies: ["/(?i)法国|🇫🇷|France|French|Paris|Marseille|巴黎|马赛/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇳🇱 荷兰,       type: url-test,  proxies: ["/(?i)荷兰|🇳🇱|Netherlands|Holland|Dutch|Amsterdam|阿姆斯特丹/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇪🇸 西班牙,     type: url-test,  proxies: ["/(?i)西班牙|🇪🇸|Spain|Spanish|España|Madrid|Barcelona|马德里|巴塞罗那/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇮🇹 意大利,     type: url-test,  proxies: ["/(?i)意大利|🇮🇹|Italy|Italia|Italian|Milan|Milano|Rome|Roma|罗马|米兰/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇨🇭 瑞士,       type: url-test,  proxies: ["/(?i)瑞士|🇨🇭|Switzerland|Swiss|Zurich|Zürich|苏黎世|日内瓦/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇸🇪 瑞典,       type: url-test,  proxies: ["/(?i)瑞典|🇸🇪|Sweden|Swedish|Stockholm|斯德哥尔摩/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇫🇮 芬兰,       type: url-test,  proxies: ["/(?i)芬兰|🇫🇮|Finland|Finnish|Helsinki|赫尔辛基/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇷🇺 俄罗斯,     type: url-test,  proxies: ["/(?i)俄|🇷🇺|Russia|Russian|Moscow|俄罗斯|莫斯科|圣彼得堡/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇹🇷 土耳其,     type: url-test,  proxies: ["/(?i)土耳其|🇹🇷|Turkey|Turkish|Istanbul|伊斯坦布尔/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇦🇪 阿联酋,     type: url-test,  proxies: ["/(?i)阿联酋|🇦🇪|UAE|United\\s?Arab|Dubai|Abu\\s?Dhabi|迪拜|阿布扎比/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇮🇳 印度,       type: url-test,  proxies: ["/(?i)印度|🇮🇳|India|Indian|Mumbai|Bombay|Delhi|Bangalore|孟买|新德里|班加罗尔/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇵🇭 菲律宾,     type: url-test,  proxies: ["/(?i)菲律宾|🇵🇭|Philippines|Manila|马尼拉/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇲🇾 马来西亚,   type: url-test,  proxies: ["/(?i)马来|🇲🇾|Malaysia|Kuala\\s?Lumpur|吉隆坡/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇮🇩 印尼,       type: url-test,  proxies: ["/(?i)印尼|🇮🇩|Indonesia|Indonesian|Jakarta|雅加达/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇹🇭 泰国,       type: url-test,  proxies: ["/(?i)泰国|🇹🇭|Thailand|Thai|Bangkok|曼谷/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇻🇳 越南,       type: url-test,  proxies: ["/(?i)越南|🇻🇳|Vietnam|Vietnamese|Saigon|Hanoi|河内|胡志明/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇦🇺 澳大利亚,   type: url-test,  proxies: ["/(?i)澳大利亚|澳洲|🇦🇺|Australia|Australian|Sydney|Melbourne|Brisbane|悉尼|墨尔本/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇳🇿 新西兰,     type: url-test,  proxies: ["/(?i)新西兰|🇳🇿|New\\s?Zealand|Auckland|奥克兰/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇧🇷 巴西,       type: url-test,  proxies: ["/(?i)巴西|🇧🇷|Brazil|Brasil|Brazilian|São\\s?Paulo|圣保罗|里约/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇦🇷 阿根廷,     type: url-test,  proxies: ["/(?i)阿根廷|🇦🇷|Argentina|Buenos\\s?Aires|布宜诺斯/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇿🇦 南非,       type: url-test,  proxies: ["/(?i)南非|🇿🇦|South\\s?Africa|Johannesburg|Cape\\s?Town|约翰内斯堡|开普敦/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+  - { name: 🇪🇬 埃及,       type: url-test,  proxies: ["/(?i)埃及|🇪🇬|Egypt|Cairo|开罗/"], url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, lazy: true }
+
+  # ================ 应用分组 (保留显式候选与顺序，不隐式加入所有节点) ================
+  - { name: OpenAI · ChatGPT, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇦🇺 澳大利亚, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: Anthropic · Claude, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇦🇺 澳大利亚, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: xAI · Grok, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇦🇺 澳大利亚, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: Microsoft · Copilot, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇦🇺 澳大利亚, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: Meta · AI, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇦🇺 澳大利亚, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: Perplexity, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇦🇺 澳大利亚, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: Cursor, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇦🇺 澳大利亚, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: 🤖 其它 AI, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇦🇺 澳大利亚, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: Google · Gemini, type: select, proxies: [🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🚀 节点选择, 🇦🇺 澳大利亚, ♻️ 自动选择, DIRECT] }
+  - { name: 📲 Telegram,   type: select, proxies: [🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🚀 节点选择, 🇦🇺 澳大利亚, ♻️ 自动选择, DIRECT] }
+  - { name: 🍎 Apple,      type: select, proxies: [🇦🇺 澳大利亚, ♻️ 自动选择, DIRECT, 🇭🇰 香港, 🇺🇸 美国, 🚀 节点选择] }
+  - { name: Ⓜ️  Microsoft,  type: select, proxies: [🇦🇺 澳大利亚, ♻️ 自动选择, DIRECT, 🇭🇰 香港, 🇺🇸 美国, 🚀 节点选择] }
+  - { name: 🐱 GitHub,     type: select, proxies: [🇦🇺 澳大利亚, 🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: 🎓 学术检索,    type: select, proxies: [🇺🇸 美国, 🇦🇺 澳大利亚, 🇯🇵 日本, 🇭🇰 香港, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: 🎬 Netflix,    type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 🐭 Disney+,    type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 🍿 HBO,        type: select, proxies: [🇺🇸 美国, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 🎬 Prime Video, type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 📺 YouTube,    type: select, proxies: [🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🚀 节点选择, 🇦🇺 澳大利亚, ♻️ 自动选择] }
+  - { name: 🎵 Spotify,    type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: 🎮 Steam,      type: select, proxies: [🇦🇺 澳大利亚, ♻️ 自动选择, DIRECT, 🇭🇰 香港, 🇺🇸 美国, 🚀 节点选择] }
+  - { name: 📱 TikTok,     type: select, proxies: [🇯🇵 日本, 🇺🇸 美国, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 🐦 Twitter,    type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 📸 Instagram,  type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 💬 Facebook,   type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 🎮 Bahamut,    type: select, proxies: [🇹🇼 台湾, 🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择] }
+  - { name: 📺 Bilibili,   type: select, proxies: [🇺🇸 美国, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择, DIRECT, 🇭🇰 香港, 🇹🇼 台湾] }
+  - { name: 🛒 Amazon,     type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: 💰 PayPal,     type: select, proxies: [🇺🇸 美国, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: 🪙 加密货币,    type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🇦🇺 澳大利亚, 🚀 节点选择, ♻️ 自动选择, DIRECT] }
+  - { name: 📰 国际媒体,    type: select, proxies: [🇺🇸 美国, 🇯🇵 日本, 🇭🇰 香港, 🚀 节点选择, 🇦🇺 澳大利亚, ♻️ 自动选择] }
+  - { name: 🌐 Google 服务, type: select, proxies: [🚀 节点选择, 🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🇦🇺 澳大利亚, DIRECT] }
+  - { name: 💬 Discord, type: select, proxies: [🚀 节点选择, 🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🇦🇺 澳大利亚, DIRECT] }
+  - { name: 💬 WhatsApp, type: select, proxies: [🚀 节点选择, 🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🇦🇺 澳大利亚, DIRECT] }
+  - { name: 👽 Reddit, type: select, proxies: [🚀 节点选择, 🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🇦🇺 澳大利亚, DIRECT] }
+  - { name: 🎮 Twitch, type: select, proxies: [🚀 节点选择, 🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🇦🇺 澳大利亚, DIRECT] }
+  - { name: 📝 Notion, type: select, proxies: [🚀 节点选择, 🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🇦🇺 澳大利亚, DIRECT] }
+  - { name: 📹 Zoom, type: select, proxies: [🚀 节点选择, 🇭🇰 香港, 🇯🇵 日本, 🇺🇸 美国, 🇦🇺 澳大利亚, DIRECT] }
+  # Shared authentication is not owned by Cursor or any other single application.
+  - { name: 🔐 共享认证, type: select, proxies: [🚀 节点选择, DIRECT] }
+  - { name: 🧭 国内优先,    type: select, proxies: ["/^___nomatch___$/", DIRECT] }
+  - { name: 🐟 漏网之鱼,    type: select, proxies: ["/^___nomatch___$/", DIRECT] }
+  - { name: 🛡 广告拦截,    type: select, proxies: ["/^___nomatch___$/", REJECT, DIRECT] }
+
+# ============================================================================
+# 分流规则 (rules) — 精确业务/例外优先，服务规则集随后，平台与区域规则兜底
+# ============================================================================
+rules:
+  # === 自家域名 (rule-providers 之前) ===
+  - DOMAIN-SUFFIX,itachi.fans,DIRECT
+  # Steam game downloads use domestic direct egress; store/community keep their selector.
+  # dl1 is a sibling of dl, so the frontend suffix does not cover the redirect.
+  - DOMAIN,dl1.steam.clngaa.com,🧭 国内优先
+  - DOMAIN-SUFFIX,steamcontent.com,🧭 国内优先
+  - DOMAIN-SUFFIX,dl.steam.clngaa.com,🧭 国内优先
+  - DOMAIN-SUFFIX,st.dl.eccdnx.com,🧭 国内优先
+  - DOMAIN-SUFFIX,xz.pphimalayanrt.com,🧭 国内优先
+  - DOMAIN-SUFFIX,st.dl.bscstorage.net,🧭 国内优先
+  - DOMAIN-SUFFIX,st.dl.pinyuncloud.com,🧭 国内优先
+  - DOMAIN-SUFFIX,steampowered.com.8686c.com,🧭 国内优先
+  - DOMAIN-SUFFIX,steamstatic.com.8686c.com,🧭 国内优先
+  - DOMAIN-SUFFIX,wmsjsteam.com,🧭 国内优先
+  - DOMAIN,steamconnecttest.com,DIRECT
+  # Intentional Steam China/download and game exceptions bypass the Steam selector.
+  - RULE-SET,rs-steam-cn,DIRECT
+  - IP-CIDR,45.121.184.0/24,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,dota2.com,DIRECT
+  - DOMAIN-SUFFIX,dota2.net,DIRECT
+  - DOMAIN-SUFFIX,steamserver.net,DIRECT
+  - DOMAIN,panel.itachi.fans,DIRECT
+  - DOMAIN,iplc.itachi.fans,DIRECT
+
+  # === 局域网 / 私有 ===
+  - RULE-SET,private,DIRECT
+  - RULE-SET,lancidr,DIRECT,no-resolve
+  - GEOIP,private,DIRECT,no-resolve
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+
+  # === Anthropic · Claude：专属域名例外，先于广告和平台通用规则 ===
+  # 本块只处理 Claude 专属域名；不将共享云/CDN/遥测平台整站划给 Claude。
+  # 官方： https://code.claude.com/docs/en/desktop#network-access-requirements
+  # 参考： https://ip.net.coffee/claude/site.html
+  # 社区原始列表： https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/anthropic
+  - DOMAIN-SUFFIX,anthropic.com,Anthropic · Claude
+  - DOMAIN-SUFFIX,claude.ai,Anthropic · Claude
+  - DOMAIN-SUFFIX,claude.com,Anthropic · Claude
+  - DOMAIN-SUFFIX,claudeusercontent.com,Anthropic · Claude
+  # 新增：短域名、MCP 相关域名、官方桌面端/预览域名。
+  - DOMAIN-SUFFIX,clau.de,Anthropic · Claude
+  - DOMAIN-SUFFIX,claudemcpclient.com,Anthropic · Claude
+  - DOMAIN-SUFFIX,claudemcpcontent.com,Anthropic · Claude
+  - DOMAIN-SUFFIX,claude.app,Anthropic · Claude
+  - DOMAIN,servd-anthropic-website.b-cdn.net,Anthropic · Claude
+  # anthropic.com 已覆盖 api/cdn/console/mcp/mcp-proxy/assets-proxy 等子域名；不重复添加。
+  # claudeusercontent.com 已覆盖 bridge 和动态 *.frame 子域名。
+  # 下面三个候选仅见于参考页面，本次未从官方网络清单独立确认；默认不启用。
+  # 只有实际连接日志显示使用时，才在本位置取消相应行注释。
+  # - DOMAIN,anthropic.com.cdn.cloudflare.net,Anthropic · Claude
+  # - DOMAIN,anthropic.auth0.com,Anthropic · Claude
+  # - DOMAIN,anthropic-com.ghost.io,Anthropic · Claude
+  # 以下两个主机出现在官方 CLI 网络清单，但属于共享 Datadog 接收端点。
+  # 可选遥测：默认沿用原广告/平台规则，避免连带改动其他应用的上报。
+  # 确认接受“所有应用访问同一主机都会改组”后，可在本位置取消注释；放到 reject 后可能无效。
+  # https://code.claude.com/docs/en/network-config#network-access-requirements
+  # - DOMAIN,http-intake.logs.us5.datadoghq.com,Anthropic · Claude
+  # - DOMAIN,browser-intake-us5-datadoghq.com,Anthropic · Claude
+  # 不添加 sentry/datadog/sift 关键词、共享 intercom/statsig 整站或全局 NTP 规则。
+  # Named groups never race other choices; only the final catch-all has TLS fallback.
+
+  # === 广告拦截 (Claude 专属域名例外之后，其它广告策略不变) ===
+  # Required shared authentication/challenge hosts precede optional advertising rules.
+  # All applications visiting these hosts share this policy; align it with the app when needed.
+  - DOMAIN-SUFFIX,workos.com,🔐 共享认证
+  - DOMAIN-SUFFIX,workos.dev,🔐 共享认证
+  - DOMAIN,challenges.cloudflare.com,🔐 共享认证
+  # Cursor and Grok share these login hosts; do not reclassify their entire services.
+  - DOMAIN,accounts.x.ai,🔐 共享认证
+  - DOMAIN,accounts.spacex.ai,🔐 共享认证
+  - DOMAIN,auth.x.ai,🔐 共享认证
+  - DOMAIN,auth.grok.com,🔐 共享认证
+  - DOMAIN,auth.grokusercontent.com,🔐 共享认证
+  - DOMAIN,auth.grokipedia.com,🔐 共享认证
+  # Copilot's shared experimentation endpoint is intentionally assigned to Copilot.
+  - DOMAIN,default.exp-tas.com,Microsoft · Copilot
+  # Apple's documented Private Cloud Compute endpoints (not whole CDN suffixes).
+  - DOMAIN,apple-relay.cloudflare.com,🍎 Apple
+  - DOMAIN,apple-relay.fastly-edge.com,🍎 Apple
+  - DOMAIN,cp4.cloudflare.com,🍎 Apple
+  - RULE-SET,rs-anthropic,Anthropic · Claude
+  - RULE-SET,reject,🛡 广告拦截
+
+  # === AI (精分类先于 Google/Microsoft/Facebook/Twitter/GitHub 平台大类) ===
+  # Claude 专属域名见上方例外；OpenAI 不接管 auth0.com/stripe.com/sentry.io 等共享服务。
+  - DOMAIN-SUFFIX,chatgpt.com,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,openai.com,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,oaistatic.com,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,oaiusercontent.com,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,chatgpt.livekit.cloud,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,openaiapi-site.azureedge.net,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,openaicom.imgix.net,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,sora.com,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,crixet.com,OpenAI · ChatGPT
+  - RULE-SET,rs-openai,OpenAI · ChatGPT
+  - DOMAIN,chat.openai.com.cdn.cloudflare.net,OpenAI · ChatGPT
+  - DOMAIN,openaicomproductionae4b.blob.core.windows.net,OpenAI · ChatGPT
+  - DOMAIN,production-openaicom-storage.azureedge.net,OpenAI · ChatGPT
+  - DOMAIN,openai-api.arkoselabs.com,OpenAI · ChatGPT
+  # OpenAI 官方网络清单补充：独立静态/实验服务域名。
+  - DOMAIN-SUFFIX,oaistatsig.com,OpenAI · ChatGPT
+  - DOMAIN,cdn.openaimerge.com,OpenAI · ChatGPT
+  - DOMAIN-SUFFIX,x.ai,xAI · Grok
+  - DOMAIN-SUFFIX,grok.com,xAI · Grok
+  - DOMAIN-SUFFIX,grok.x.com,xAI · Grok
+  - DOMAIN-SUFFIX,grokipedia.com,xAI · Grok
+  - DOMAIN-SUFFIX,grokusercontent.com,xAI · Grok
+  - RULE-SET,rs-xai,xAI · Grok
+  # Copilot 网页 + GitHub Copilot API（必须在 githubusercontent 大类之前）
+  - DOMAIN-SUFFIX,copilot.microsoft.com,Microsoft · Copilot
+  - DOMAIN-SUFFIX,githubcopilot.com,Microsoft · Copilot
+  - DOMAIN,copilot.github.com,Microsoft · Copilot
+  - DOMAIN,copilot-proxy.githubusercontent.com,Microsoft · Copilot
+  - DOMAIN,copilot-telemetry.githubusercontent.com,Microsoft · Copilot
+  - DOMAIN,copilot-workspace.githubnext.com,Microsoft · Copilot
+  - DOMAIN,origin-tracker.githubusercontent.com,Microsoft · Copilot
+  - DOMAIN,sydney.bing.com,Microsoft · Copilot
+  - DOMAIN-SUFFIX,bingapis.com,Microsoft · Copilot
+  - DOMAIN-SUFFIX,edgeservices.bing.com,Microsoft · Copilot
+  - DOMAIN,gateway.bingviz.microsoft.net,Microsoft · Copilot
+  - DOMAIN,gateway.bingviz.microsoftapp.net,Microsoft · Copilot
+  - DOMAIN-SUFFIX,copilot.com,Microsoft · Copilot
+  - DOMAIN-SUFFIX,copilot.ai,Microsoft · Copilot
+  - DOMAIN-SUFFIX,copilot.cloud.microsoft,Microsoft · Copilot
+  - DOMAIN-SUFFIX,perplexity.ai,Perplexity
+  - DOMAIN-SUFFIX,perplexity.com,Perplexity
+  - DOMAIN-SUFFIX,pplx.ai,Perplexity
+  - DOMAIN,ppl-ai-file-upload.s3.amazonaws.com,Perplexity
+  - DOMAIN,pplx-res.cloudinary.com,Perplexity
+  - RULE-SET,rs-perplexity,Perplexity
+  - DOMAIN-SUFFIX,cursor.com,Cursor
+  - DOMAIN-SUFFIX,cursor.sh,Cursor
+  - DOMAIN-SUFFIX,cursor-cdn.com,Cursor
+  - DOMAIN-SUFFIX,cursorapi.com,Cursor
+  - DOMAIN-SUFFIX,cursorvm.com,Cursor
+  - DOMAIN-SUFFIX,anysphere.co,Cursor
+  - RULE-SET,rs-cursor,Cursor
+  - DOMAIN,anysphere-binaries.s3.us-east-1.amazonaws.com,Cursor
+  - DOMAIN,cloud-agent-artifacts.s3.us-east-1.amazonaws.com,Cursor
+  - DOMAIN-SUFFIX,meta.ai,Meta · AI
+  - DOMAIN,ai.meta.com,Meta · AI
+  # Google AI 显式入口；保留后面的 Google 平台统一兜底。
+  - DOMAIN,aistudio.google.com,Google · Gemini
+  - DOMAIN,notebooklm.google.com,Google · Gemini
+  - DOMAIN,generativelanguage.googleapis.com,Google · Gemini
+  - DOMAIN-SUFFIX,notebooklm.google,Google · Gemini
+  - DOMAIN-SUFFIX,notebook.google,Google · Gemini
+  - DOMAIN-SUFFIX,jules.google,Google · Gemini
+  - DOMAIN-SUFFIX,antigravity.google,Google · Gemini
+  - RULE-SET,rs-gemini,Google · Gemini
+  # 其它海外 AI（不吞 Discord/Notion/Replit 整站）
+  - DOMAIN-SUFFIX,huggingface.co,🤖 其它 AI
+  - DOMAIN-SUFFIX,hf.co,🤖 其它 AI
+  - DOMAIN-SUFFIX,openrouter.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,groq.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,together.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,together.xyz,🤖 其它 AI
+  - DOMAIN-SUFFIX,fireworks.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,replicate.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,fal.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,mistral.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,cohere.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,cohere.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,character.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,poe.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,midjourney.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,runwayml.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,pika.art,🤖 其它 AI
+  - DOMAIN-SUFFIX,elevenlabs.io,🤖 其它 AI
+  - DOMAIN-SUFFIX,lmarena.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,lmsys.org,🤖 其它 AI
+  - DOMAIN-SUFFIX,phind.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,genspark.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,windsurf.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,codeium.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,v0.dev,🤖 其它 AI
+  - DOMAIN-SUFFIX,v0.app,🤖 其它 AI
+  - DOMAIN-SUFFIX,cerebras.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,novita.ai,🤖 其它 AI
+  # 模型托管、生成产物、AI IDE 下载；TRAE/MarsCode 必须先于 TikTok。
+  - DOMAIN-SUFFIX,hf.space,🤖 其它 AI
+  - DOMAIN-SUFFIX,endpoints.huggingface.cloud,🤖 其它 AI
+  - DOMAIN-SUFFIX,replicate.delivery,🤖 其它 AI
+  - DOMAIN-SUFFIX,fal.run,🤖 其它 AI
+  - DOMAIN-SUFFIX,fal.media,🤖 其它 AI
+  - DOMAIN-SUFFIX,codeiumdata.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,windsurf.build,🤖 其它 AI
+  - DOMAIN-SUFFIX,devin.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,arena.ai,🤖 其它 AI
+  - DOMAIN-SUFFIX,trae.ai,🤖 其它 AI
+  - DOMAIN,trae-api-sg.mchost.guru,🤖 其它 AI
+  - DOMAIN-SUFFIX,marscode.com,🤖 其它 AI
+  - DOMAIN-SUFFIX,devinenterprise.com,🤖 其它 AI
+
+  # === 学术检索（先于流媒体、云平台和国内/海外兜底）===
+  # 国内数据库不再被 rs-scholar 送入海外学术组；国内优先仍可能参与代理竞速。
+  # 需要校园出口/机构 IP 的用户应在客户端将相关精确域名设为 DIRECT。
+  - DOMAIN-SUFFIX,cnki.net,🧭 国内优先
+  - DOMAIN-SUFFIX,wanfangdata.com,🧭 国内优先
+  - DOMAIN-SUFFIX,wanfangdata.com.cn,🧭 国内优先
+  - DOMAIN-SUFFIX,cqvip.com,🧭 国内优先
+  # 论文评审、会议论文、写作编译、开放数据及 AI 文献工具。
+  - DOMAIN-SUFFIX,openreview.net,🎓 学术检索
+  - DOMAIN-SUFFIX,aclanthology.org,🎓 学术检索
+  - DOMAIN-SUFFIX,mlr.press,🎓 学术检索
+  - DOMAIN-SUFFIX,overleaf.com,🎓 学术检索
+  - DOMAIN-SUFFIX,overleafusercontent.com,🎓 学术检索
+  - DOMAIN-SUFFIX,openalex.org,🎓 学术检索
+  - DOMAIN-SUFFIX,alphaxiv.org,🎓 学术检索
+  - DOMAIN-SUFFIX,medrxiv.org,🎓 学术检索
+  - DOMAIN-SUFFIX,zenodo.org,🎓 学术检索
+  - DOMAIN-SUFFIX,elicit.com,🎓 学术检索
+  - DOMAIN-SUFFIX,consensus.app,🎓 学术检索
+  - DOMAIN-SUFFIX,scite.ai,🎓 学术检索
+  - RULE-SET,rs-scholar,🎓 学术检索
+
+  # === 开发服务（沿用 GitHub 组；AI 专属 API 已在前面分流）===
+  - DOMAIN,mavenregistryv2prod.blob.core.windows.net,🐱 GitHub
+  - DOMAIN,npmregistryv2prod.blob.core.windows.net,🐱 GitHub
+  - DOMAIN,nugetregistryv2prod.blob.core.windows.net,🐱 GitHub
+  - DOMAIN,rubygemsregistryv2prod.blob.core.windows.net,🐱 GitHub
+  - RULE-SET,rs-github-affinity,🐱 GitHub
+  - RULE-SET,rs-github,🐱 GitHub
+  - DOMAIN-SUFFIX,github.com,🐱 GitHub
+  - DOMAIN-SUFFIX,githubusercontent.com,🐱 GitHub
+  - DOMAIN-SUFFIX,githubassets.com,🐱 GitHub
+  - DOMAIN-SUFFIX,github.io,🐱 GitHub
+  - DOMAIN-SUFFIX,github.dev,🐱 GitHub
+  - DOMAIN-SUFFIX,githubapp.com,🐱 GitHub
+  - DOMAIN-SUFFIX,githubstatus.com,🐱 GitHub
+  - DOMAIN-SUFFIX,ghcr.io,🐱 GitHub
+  - DOMAIN-SUFFIX,git.io,🐱 GitHub
+  - DOMAIN-SUFFIX,gh.io,🐱 GitHub
+  - DOMAIN-SUFFIX,npmjs.com,🐱 GitHub
+  - DOMAIN-SUFFIX,npmjs.org,🐱 GitHub
+  - DOMAIN-SUFFIX,octocaptcha.com,🐱 GitHub
+  - DOMAIN,github-cloud.s3.amazonaws.com,🐱 GitHub
+  - DOMAIN-REGEX,^github-production-release-asset-[0-9A-Za-z]{6}\.s3\.amazonaws\.com$,🐱 GitHub
+  - RULE-SET,rs-gitlab,🐱 GitHub
+  - DOMAIN-SUFFIX,dhi.io,🐱 GitHub
+  - DOMAIN,docker-pinata-support.s3.amazonaws.com,🐱 GitHub
+  - RULE-SET,rs-docker,🐱 GitHub
+  - RULE-SET,rs-stackexchange,🐱 GitHub
+  - DOMAIN-SUFFIX,pypi.org,🐱 GitHub
+  - DOMAIN-SUFFIX,pythonhosted.org,🐱 GitHub
+  - DOMAIN-SUFFIX,crates.io,🐱 GitHub
+  - DOMAIN-SUFFIX,rust-lang.org,🐱 GitHub
+  - DOMAIN-SUFFIX,jetbrains.com,🐱 GitHub
+
+  # === 国际媒体（先于 Disney 等流媒体，避免新闻归入视频组）===
+  - RULE-SET,rs-bbcimg,📰 国际媒体
+  - DOMAIN-SUFFIX,nytimes.com,📰 国际媒体
+  - DOMAIN-SUFFIX,reuters.com,📰 国际媒体
+  - DOMAIN-SUFFIX,wsj.com,📰 国际媒体
+  - DOMAIN-SUFFIX,economist.com,📰 国际媒体
+  - DOMAIN-SUFFIX,ft.com,📰 国际媒体
+  - DOMAIN-SUFFIX,bloomberg.com,📰 国际媒体
+  - DOMAIN-SUFFIX,cnn.com,📰 国际媒体
+  - DOMAIN-SUFFIX,nbcnews.com,📰 国际媒体
+  - DOMAIN-SUFFIX,nyt.com,📰 国际媒体
+  - DOMAIN-SUFFIX,nyt.net,📰 国际媒体
+  - DOMAIN-SUFFIX,nytimg.com,📰 国际媒体
+  - DOMAIN-SUFFIX,nyti.ms,📰 国际媒体
+  - DOMAIN-SUFFIX,reutersmedia.net,📰 国际媒体
+  - DOMAIN-SUFFIX,reut.rs,📰 国际媒体
+  - DOMAIN-SUFFIX,reuters.tv,📰 国际媒体
+  - DOMAIN-SUFFIX,wsj.net,📰 国际媒体
+  - DOMAIN-SUFFIX,wsjplus.com,📰 国际媒体
+  - DOMAIN-SUFFIX,ftchinese.com,📰 国际媒体
+  - DOMAIN-SUFFIX,bwbx.io,📰 国际媒体
+  - DOMAIN-SUFFIX,gotraffic.net,📰 国际媒体
+  - DOMAIN-SUFFIX,s-nbcnews.com,📰 国际媒体
+  - DOMAIN-SUFFIX,cnn.io,📰 国际媒体
+  - DOMAIN-SUFFIX,cnn.it,📰 国际媒体
+  - DOMAIN-SUFFIX,theguardian.com,📰 国际媒体
+  - DOMAIN-SUFFIX,guim.co.uk,📰 国际媒体
+  - DOMAIN-SUFFIX,guardianapis.com,📰 国际媒体
+  - DOMAIN-SUFFIX,gu-web.net,📰 国际媒体
+  - DOMAIN-SUFFIX,abcnews.com,📰 国际媒体
+  # ABC News 的 go.com 入口、国家地理和 Guardian 应用资源。
+  - DOMAIN,abcnews.go.com,📰 国际媒体
+  - DOMAIN-SUFFIX,abcnews.edgesuite.net,📰 国际媒体
+  - DOMAIN-SUFFIX,nationalgeographic.com,📰 国际媒体
+  - DOMAIN-SUFFIX,nationalgeographicpartners.com,📰 国际媒体
+  - DOMAIN-SUFFIX,natgeomaps.com,📰 国际媒体
+  - DOMAIN-SUFFIX,ngeo.com,📰 国际媒体
+  - DOMAIN-SUFFIX,guardianapps.co.uk,📰 国际媒体
+  - DOMAIN-SUFFIX,guimcode.co.uk,📰 国际媒体
+  - DOMAIN-SUFFIX,theguardiandns.com,📰 国际媒体
+
+  # === 共享域名 / 跨业务例外（不是新的应用分组）===
+  # Google 下载/测量基础设施不专属于 YouTube；保留原 Google 平台归组。
+  - DOMAIN-SUFFIX,gvt1.com,🌐 Google 服务
+  - DOMAIN-SUFFIX,gvt2.com,🌐 Google 服务
+  # CapCut 不是 TikTok；通用节点处理，不让它参与 TikTok 的 service-family 亲和。
+  - DOMAIN-SUFFIX,capcut.com,🚀 节点选择
+  # Amazon 首页、共享图片与统计不专属于 Prime Video。
+  # 同一域名下的视频网页与购物路径无法仅凭域名拆分：此处选择平台组。
+  - DOMAIN,www.amazon.com,🛒 Amazon
+  - DOMAIN,fls-na.amazon.com,🛒 Amazon
+  - DOMAIN-SUFFIX,media-amazon.com,🛒 Amazon
+
+  # === 流媒体（维护源 + 保留的专属 CDN/端点例外）===
+  - RULE-SET,rs-discord,💬 Discord
+  - RULE-SET,rs-whatsapp,💬 WhatsApp
+  - RULE-SET,rs-reddit,👽 Reddit
+  - RULE-SET,rs-twitch,🎮 Twitch
+  - RULE-SET,rs-notion,📝 Notion
+  - RULE-SET,rs-zoom,📹 Zoom
+  - DOMAIN-SUFFIX,zoomgov.com,📹 Zoom
+  # Retained narrow exceptions not covered by the maintained netflix provider.
+  - DOMAIN,e13252.dscg.akamaiedge.net,🎬 Netflix
+  - DOMAIN,h-netflix.online-metrix.net,🎬 Netflix
+  - DOMAIN-SUFFIX,flxvpn.net,🎬 Netflix
+  - DOMAIN-SUFFIX,netflix.com.au,🎬 Netflix
+  - DOMAIN-SUFFIX,netflixstudios.com,🎬 Netflix
+  - DOMAIN-REGEX,(^|\.)apiproxy-device-prod-nlb-.+\.amazonaws\.com$,🎬 Netflix
+  - DOMAIN-REGEX,(^|\.)apiproxy-website-nlb-prod-.+\.amazonaws\.com$,🎬 Netflix
+  - DOMAIN-REGEX,(^|\.)dualstack\.apiproxy-.+\.amazonaws\.com$,🎬 Netflix
+  - DOMAIN-REGEX,(^|\.)dualstack\.ichnaea-web-.+\.amazonaws\.com$,🎬 Netflix
+  - PROCESS-NAME,com.netflix.mediaclient,🎬 Netflix
+  - RULE-SET,rs-netflix,🎬 Netflix
+  # Retained narrow exceptions not covered by the maintained disney provider.
+  - DOMAIN-SUFFIX,abcnews.edgesuite.net,🐭 Disney+
+  - DOMAIN-SUFFIX,disney.demdex.net,🐭 Disney+
+  - DOMAIN-SUFFIX,disney.my.sentry.io,🐭 Disney+
+  - DOMAIN-SUFFIX,disneyplus.com.ssl.sc.omtrdc.net,🐭 Disney+
+  - DOMAIN-SUFFIX,dlp-media.com,🐭 Disney+
+  - DOMAIN-SUFFIX,dssedge.com,🐭 Disney+
+  - DOMAIN-SUFFIX,espn.hb.omtrdc.net,🐭 Disney+
+  - DOMAIN-SUFFIX,espndotcom.tt.omtrdc.net,🐭 Disney+
+  - PROCESS-NAME,com.disney.datg.videoplatforms.android.abc,🐭 Disney+
+  - PROCESS-NAME,com.disney.disneyplus,🐭 Disney+
+  - RULE-SET,rs-disney,🐭 Disney+
+  # Retained narrow exceptions not covered by the maintained hbo provider.
+  - DOMAIN-SUFFIX,bcbolthboa-a.akamaihd.net,🍿 HBO
+  - DOMAIN-SUFFIX,dai3fd1oh325y.cloudfront.net,🍿 HBO
+  - DOMAIN-SUFFIX,hboasia1-i.akamaihd.net,🍿 HBO
+  - DOMAIN-SUFFIX,hboasia2-i.akamaihd.net,🍿 HBO
+  - DOMAIN-SUFFIX,hboasia3-i.akamaihd.net,🍿 HBO
+  - DOMAIN-SUFFIX,hboasia4-i.akamaihd.net,🍿 HBO
+  - DOMAIN-SUFFIX,hboasia5-i.akamaihd.net,🍿 HBO
+  - DOMAIN-SUFFIX,hboasialive.akamaized.net,🍿 HBO
+  - DOMAIN-SUFFIX,hbogeo.cust.footprint.net,🍿 HBO
+  - DOMAIN-SUFFIX,hbogoprod-vod.akamaized.net,🍿 HBO
+  - DOMAIN-SUFFIX,hbolb.onwardsmg.com,🍿 HBO
+  - DOMAIN-SUFFIX,hbounify-prod.evergent.com,🍿 HBO
+  - DOMAIN-SUFFIX,now-ashare.com,🍿 HBO
+  - DOMAIN-SUFFIX,now-tv.com,🍿 HBO
+  - DOMAIN-SUFFIX,now.com,🍿 HBO
+  - DOMAIN-SUFFIX,now.com.hk,🍿 HBO
+  - DOMAIN-SUFFIX,nowe.com,🍿 HBO
+  - DOMAIN-SUFFIX,nowe.hk,🍿 HBO
+  - DOMAIN-SUFFIX,warnermediacdn.com,🍿 HBO
+  - PROCESS-NAME,com.hbo.hbonow,🍿 HBO
+  - RULE-SET,rs-hbo,🍿 HBO
+  # Retained narrow exceptions not covered by the maintained primevideo provider.
+  - DOMAIN,atv-ps.amazon.com,🎬 Prime Video
+  - DOMAIN,avodmp4s3ww-a.akamaihd.net,🎬 Prime Video
+  - DOMAIN-SUFFIX,aiv-delivery.net,🎬 Prime Video
+  - DOMAIN-SUFFIX,pv-cdn.net,🎬 Prime Video
+  - DOMAIN-KEYWORD,avoddashs,🎬 Prime Video
+  - RULE-SET,rs-primevideo,🎬 Prime Video
+  - RULE-SET,rs-youtube,📺 YouTube
+  - RULE-SET,rs-spotify,🎵 Spotify
+  - RULE-SET,rs-tiktok,📱 TikTok
+  - RULE-SET,rs-bahamut,🎮 Bahamut
+
+  # === 金融 (blackmatrix7 精分类) ===
+  - RULE-SET,rs-paypal,💰 PayPal
+  - RULE-SET,rs-crypto,🪙 加密货币
+
+  # === 社交媒体 (geosite.dat 标准 list) ===
+  - RULE-SET,rs-affinity-twitter,🐦 Twitter
+  - RULE-SET,rs-affinity-instagram,📸 Instagram
+  - RULE-SET,rs-affinity-facebook,💬 Facebook
+
+  # === 通信 / 协作 ===
+  - RULE-SET,rs-affinity-telegram,📲 Telegram
+  - RULE-SET,telegramcidr,📲 Telegram,no-resolve
+
+  # === Anthropic 官方入站 IP 兜底：域名规则之后、平台和国内兜底之前 ===
+  # 官方： https://platform.claude.com/docs/en/api/ip-addresses
+  # 使用入站 160.79.104.0/23 与 2607:6bc0::/48；不将出站 /21 当成客户端目的地址清单。
+  # no-resolve 不主动为本条 IP 规则触发 DNS；若已有目标 IP，仍会检查该 IP。
+  # 仅为已进入代理内核且目的地址属于这些范围的连接兜底，不覆盖所有 Claude/CDN 流量。
+  - IP-CIDR,160.79.104.0/23,Anthropic · Claude,no-resolve
+  - IP-CIDR6,2607:6bc0::/48,Anthropic · Claude,no-resolve
+  # 保持现有 ipv6: false；以上 IPv6 匹配规则不会开启 IPv6，也不等同于禁用系统 IPv6。
+  # 不新增 IP-ASN，避免为本次改动引入额外 ASN 数据库依赖或扩大匹配范围。
+
+  # === 平台基础 ===
+  - RULE-SET,rs-affinity-icloud,🍎 Apple
+  - RULE-SET,rs-affinity-apple,🍎 Apple
+  - RULE-SET,rs-microsoft,Ⓜ️  Microsoft
+  # geosite:github stays after Microsoft because it includes broad Azure Blob domains.
+  - RULE-SET,rs-google,🌐 Google 服务
+  - RULE-SET,rs-affinity-steam,🎮 Steam
+
+  # === 电商 / AWS broad fallback (放在细分服务之后，避免过早吞 amazonaws) ===
+  - RULE-SET,rs-amazon,🛒 Amazon
+
+  # === 国内站点 ===
+  - RULE-SET,rs-affinity-bilibili,📺 Bilibili
+
+  # === 明确直连 / 中国大陆 fallback ===
+  # Public CN traffic races DIRECT with every rendered real proxy leaf. The
+  # first path that returns a valid TLS ServerHello wins this connection.
+  - RULE-SET,direct,🧭 国内优先
+  - RULE-SET,cncidr,🧭 国内优先,no-resolve
+  - RULE-SET,rs-cn,🧭 国内优先
+  - GEOIP,cn,🧭 国内优先,no-resolve
+
+  # === 明确代理 fallback ===
+  # These broad proxy lists are after CN checks so domestic .com/.net/CDN
+  # domains still get a chance to stay DIRECT by resolved IP.
+  - RULE-SET,gfw,🚀 节点选择
+  - RULE-SET,proxy,🚀 节点选择
+
+  # === 未知公网 fallback：DIRECT 与全部真实代理叶子并发竞速 ===
+  - MATCH,🐟 漏网之鱼
+

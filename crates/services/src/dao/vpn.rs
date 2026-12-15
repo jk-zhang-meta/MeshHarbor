@@ -13,9 +13,8 @@ use hmac::{Hmac, Mac};
 use meshharbor_db::models::vpn::{
     DEFAULT_NON_ADMIN_MAX_CONCURRENT_FLOWS, DEFAULT_TRAFFIC_RESET_DAY, MAX_TRAFFIC_MULTIPLIER,
     VpnActivePathRecord, VpnCapsRecord, VpnGatewayApplyStateDb, VpnGatewayConfig, VpnGatewayModeDb,
-    VpnLanFailPolicyDb, VpnRouteModeDb, VpnTransitChainSpecDb, VpnTransitModeDb, VpnTransitPolicy,
-    VpnUserGrant,
-    VpnUserProfile,
+    VpnLanFailPolicyDb, VpnRouteModeDb, VpnTemplateDoc, VpnTransitChainSpecDb, VpnTransitModeDb,
+    VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
 };
 use meshharbor_remote_control::models::{
     OverlayNetwork, OverlayNode, VpnIngressEndpointSpec, VpnNodeRole, VpnNodeSecretConfig,
@@ -327,6 +326,7 @@ pub struct VpnDao {
     pub transit_policies: BaseDao<VpnTransitPolicy>,
     pub profiles: BaseDao<VpnUserProfile>,
     pub gateway_configs: BaseDao<VpnGatewayConfig>,
+    pub templates: BaseDao<VpnTemplateDoc>,
     overlay_networks: BaseDao<OverlayNetwork>,
     overlay_nodes: BaseDao<OverlayNode>,
 }
@@ -338,9 +338,70 @@ impl VpnDao {
             transit_policies: BaseDao::new(db, VpnTransitPolicy::COLLECTION),
             profiles: BaseDao::new(db, VpnUserProfile::COLLECTION),
             gateway_configs: BaseDao::new(db, VpnGatewayConfig::COLLECTION),
+            templates: BaseDao::new(db, VpnTemplateDoc::COLLECTION),
             overlay_networks: BaseDao::new(db, OverlayNetwork::COLLECTION),
             overlay_nodes: BaseDao::new(db, OverlayNode::COLLECTION),
         }
+    }
+
+    // ── Server-hosted VPN routing templates (`vpn_templates`) ───────────────
+
+    pub async fn list_templates(&self, tenant_id: ObjectId) -> DaoResult<Vec<VpnTemplateDoc>> {
+        self.templates
+            .find_many(doc! { "tenant_id": tenant_id }, None)
+            .await
+    }
+
+    pub async fn find_template(
+        &self,
+        tenant_id: ObjectId,
+        template_id: &str,
+    ) -> DaoResult<Option<VpnTemplateDoc>> {
+        self.templates
+            .find_one(doc! { "tenant_id": tenant_id, "template_id": template_id })
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_template(
+        &self,
+        tenant_id: ObjectId,
+        template_id: &str,
+        name: &str,
+        description: &str,
+        raw_yaml: &str,
+        sha256: &str,
+        group_count: u32,
+        rule_count: u32,
+        updated_by: ObjectId,
+    ) -> DaoResult<VpnTemplateDoc> {
+        let now = DateTime::now();
+        let row = self
+            .templates
+            .collection()
+            .find_one_and_update(
+                doc! { "tenant_id": tenant_id, "template_id": template_id },
+                doc! {
+                    "$set": {
+                        "name": name,
+                        "description": description,
+                        "raw_yaml": raw_yaml,
+                        "sha256": sha256,
+                        "group_count": group_count as i32,
+                        "rule_count": rule_count as i32,
+                        "updated_by": updated_by,
+                        "updated_at": now,
+                    },
+                    "$setOnInsert": {
+                        "tenant_id": tenant_id,
+                        "template_id": template_id,
+                    },
+                },
+            )
+            .upsert(true)
+            .return_document(ReturnDocument::After)
+            .await?;
+        row.ok_or(DaoError::NotFound)
     }
 
     // ── Tenant VPN HMAC secret & monotonic revision ─────────────────────────

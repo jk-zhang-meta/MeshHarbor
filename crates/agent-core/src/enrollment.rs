@@ -601,6 +601,7 @@ pub async fn enroll_with_existing_identity(
         vpn_template_preset: crate::config::default_vpn_template_preset(),
         vpn_cn_bypass: true,
         vpn_adblock: true,
+        vpn_ipv6_policy: crate::config::default_vpn_ipv6_policy(),
         vpn_lan_fail_policy: crate::config::default_vpn_lan_fail_policy(),
         vpn_group_selections: std::collections::BTreeMap::new(),
         vpn_custom_rules: Vec::new(),

@@ -35,6 +35,7 @@ axum.workspace = true
 base64.workspace = true
 blake3 = "1"
 bson.workspace = true
+chrono.workspace = true
 dashmap.workspace = true
 hex.workspace = true
 # Subnet / static-endpoint validation in the overlay ACL and relay routes (not a workspace dep).
@@ -44,6 +45,8 @@ rand.workspace = true
 redis.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml = "0.9"
+sha2.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 futures.workspace = true
@@ -53,3 +56,5 @@ tracing.workspace = true
 # FR-115 P4a — the relay allowance tests' month boundary (UTC); the
 # arithmetic itself lives in `meshharbor-services::relay_allowance`.
 chrono.workspace = true
+# Contract tests validating server-parsed ClashMeta YAML against client RuleEngine.
+meshharbor-vpn-core = { path = "../../vpn-core", default-features = false, features = ["templates"] }

@@ -8,7 +8,16 @@ export type VpnGatewayMode = 'off' | 'proxy' | 'tun' | 'router_mix'
 export type VpnRouteMode = 'rule' | 'global' | 'direct'
 export type VpnLanFailPolicy = 'availability_first' | 'strict_vpn'
 export type VpnGatewayApplyState = 'pending' | 'applied' | 'failed'
-export type VpnTemplatePreset = 'full' | 'essential' | 'minimal'
+export type VpnTemplatePreset = 'xboard' | 'none' | string
+export const DEFAULT_TEMPLATE_PRESET = 'xboard'
+export const NONE_TEMPLATE_PRESET = 'none'
+
+export function normalizeTemplatePreset(raw?: string | null): string {
+  const s = (raw ?? '').trim().toLowerCase()
+  if (!s || s === 'xboard' || s === 'full' || s === 'essential') return DEFAULT_TEMPLATE_PRESET
+  if (s === 'none' || s === 'minimal') return NONE_TEMPLATE_PRESET
+  return s
+}
 export type VpnIpv6Policy = 'prefer_ipv4' | 'dual_stack' | 'disable'
 export type VpnProtocol = 'wireguard' | 'vless_reality' | 'hysteria2' | 'ss2022'
 
@@ -20,23 +29,37 @@ export const VPN_PROTOCOLS: readonly { id: VpnProtocol; label: string; defaultPo
 ]
 
 export const VPN_REGION_PRESETS: readonly { code: string; label: string }[] = [
-  { code: 'JP', label: '🇯🇵 日本' },
-  { code: 'US', label: '🇺🇸 美国' },
-  { code: 'SG', label: '🇸🇬 新加坡' },
   { code: 'HK', label: '🇭🇰 香港' },
-  { code: 'DE', label: '🇩🇪 德国' },
-  { code: 'AU', label: '🇦🇺 澳大利亚' },
-  { code: 'GB', label: '🇬🇧 英国' },
   { code: 'TW', label: '🇹🇼 台湾' },
+  { code: 'JP', label: '🇯🇵 日本' },
+  { code: 'SG', label: '🇸🇬 新加坡' },
+  { code: 'US', label: '🇺🇸 美国' },
   { code: 'KR', label: '🇰🇷 韩国' },
-  { code: 'CA', label: '🇨🇦 加拿大' },
-  { code: 'NL', label: '🇳🇱 荷兰' },
+  { code: 'GB', label: '🇬🇧 英国' },
+  { code: 'DE', label: '🇩🇪 德国' },
   { code: 'FR', label: '🇫🇷 法国' },
-  { code: 'CH', label: '🇨🇭 瑞士' },
-  { code: 'SE', label: '🇸🇪 瑞典' },
+  { code: 'NL', label: '🇳🇱 荷兰' },
+  { code: 'AU', label: '🇦🇺 澳大利亚' },
+  { code: 'CA', label: '🇨🇦 加拿大' },
   { code: 'IN', label: '🇮🇳 印度' },
   { code: 'MY', label: '🇲🇾 马来西亚' },
+  { code: 'TH', label: '🇹🇭 泰国' },
+  { code: 'VN', label: '🇻🇳 越南' },
+  { code: 'PH', label: '🇵🇭 菲律宾' },
+  { code: 'ID', label: '🇮🇩 印尼' },
   { code: 'TR', label: '🇹🇷 土耳其' },
+  { code: 'RU', label: '🇷🇺 俄罗斯' },
+  { code: 'IT', label: '🇮🇹 意大利' },
+  { code: 'ES', label: '🇪🇸 西班牙' },
+  { code: 'CH', label: '🇨🇭 瑞士' },
+  { code: 'SE', label: '🇸🇪 瑞典' },
+  { code: 'NO', label: '🇳🇴 挪威' },
+  { code: 'FI', label: '🇫🇮 芬兰' },
+  { code: 'PL', label: '🇵🇱 波兰' },
+  { code: 'BR', label: '🇧🇷 巴西' },
+  { code: 'AR', label: '🇦🇷 阿根廷' },
+  { code: 'AE', label: '🇦🇪 阿联酋' },
+  { code: 'ZA', label: '🇿🇦 南非' },
 ]
 
 export interface VpnIngressEndpointSpec {
@@ -46,6 +69,7 @@ export interface VpnIngressEndpointSpec {
   short_id?: string | null
   sni?: string | null
   obfs?: string | null
+  obfs_password?: string | null
   cipher?: string | null
 }
 
@@ -60,6 +84,7 @@ export interface VpnCaps {
   ipv6?: boolean
   firewall_backend?: string | null
   gateway_modes?: string[]
+  chain_mhvf?: boolean
 }
 
 export interface VpnTopologyNode {
@@ -72,7 +97,7 @@ export interface VpnTopologyNode {
   region_label?: string | null
   public_host?: string | null
   flow_port?: number | null
-  endpoints: VpnIngressEndpointSpec[]
+  endpoints?: VpnIngressEndpointSpec[]
   online: boolean
   supports_udp?: boolean
   supports_ipv6?: boolean
@@ -162,6 +187,48 @@ export interface VpnUserProfileWire {
   revision: number
 }
 
+export interface VpnTemplateSummary {
+  id: string
+  name: string
+  description: string
+  group_count: number
+  rule_count: number
+  sha256: string
+  is_default: boolean
+  is_builtin?: boolean
+  updated_at?: string | null
+}
+
+export interface VpnTemplateGroupDef {
+  name: string
+  category?: string
+  default_target: string
+  preferred_candidates?: string[]
+  offer_direct?: boolean
+  offer_reject?: boolean
+  manual_only?: boolean
+}
+
+export interface VpnTemplatePayload {
+  id: string
+  name: string
+  description: string
+  sha256: string
+  updated_at?: string | null
+  groups: VpnTemplateGroupDef[]
+  rules: string[]
+}
+
+export interface VpnTemplateListResponse {
+  templates: VpnTemplateSummary[]
+}
+
+export interface PutAdminVpnTemplateRequest {
+  name?: string | null
+  description?: string | null
+  raw_yaml: string
+}
+
 export interface VpnTopologyPayload {
   tenant_id: string
   user_id: string
@@ -177,8 +244,12 @@ export interface VpnTopologyPayload {
   profile?: VpnUserProfileWire | null
   manageable_gateways: VpnManageableGatewaySummary[]
   usage?: VpnAccountUsageSummary | null
+  client_region_code?: string | null
   active_path?: SelectedPathSummary | null
   active_paths?: VpnActivePathInfo[]
+  template_id?: string | null
+  template_sha256?: string | null
+  available_templates?: VpnTemplateSummary[]
 }
 
 export interface PutVpnProfileRequest {
@@ -189,7 +260,7 @@ export interface PutVpnProfileRequest {
   adblock_enabled: boolean
   cn_bypass: boolean
   ipv6_policy: string
-  expected_revision?: number
+  expected_revision?: number | null
 }
 
 export interface VpnAdminNodeView {
@@ -392,7 +463,7 @@ export interface VpnGatewayProbeAnswer {
   error?: string | null
 }
 
-// ── Zero-Subscription Template Policy Group Catalog (mirrors crates/vpn-core/src/templates.rs) ──
+// ── Dynamic Server-Hosted Template Policy Groups & Rule Matching ─────────────
 
 export const GROUP_NODE_SELECT = '🚀 节点选择'
 export const GROUP_AUTO_SELECT = '♻️ 自动选择'
@@ -401,6 +472,7 @@ export const GROUP_LOAD_BALANCE = '⚖️ 负载均衡'
 export const GROUP_DOMESTIC = '🧭 国内优先'
 export const GROUP_ADBLOCK = '🛡 广告拦截'
 export const GROUP_FINAL = '🐟 漏网之鱼'
+export const GROUP_SHARED_AUTH = '🔐 共享认证'
 
 export type TemplateCategory =
   | 'meta'
@@ -411,74 +483,65 @@ export type TemplateCategory =
   | 'tech_commerce_gaming'
   | 'base'
 
-export interface ServiceTemplateSpec {
-  name: string
-  category: Exclude<TemplateCategory, 'meta' | 'region'>
-  essential: boolean
-  minimal?: boolean
-  defaultTarget: string
-  offerDirect: boolean
-  offerReject: boolean
+export const BUILTIN_NONE_TEMPLATE: VpnTemplatePayload = {
+  id: NONE_TEMPLATE_PRESET,
+  name: '无分组模板',
+  description: '零服务分组：仅保留核心选择、动态地区、国内优先与漏网之鱼。',
+  sha256: 'builtin-none',
+  updated_at: null,
+  groups: [
+    {
+      name: GROUP_DOMESTIC,
+      category: 'base',
+      default_target: 'DIRECT',
+      preferred_candidates: ['DIRECT', GROUP_NODE_SELECT],
+      offer_direct: true,
+      offer_reject: false,
+      manual_only: false,
+    },
+    {
+      name: GROUP_FINAL,
+      category: 'base',
+      default_target: GROUP_NODE_SELECT,
+      preferred_candidates: [GROUP_NODE_SELECT, 'DIRECT'],
+      offer_direct: true,
+      offer_reject: false,
+      manual_only: false,
+    },
+  ],
+  rules: [
+    'GEOSITE,private,DIRECT',
+    'GEOIP,PRIVATE,DIRECT,no-resolve',
+    'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+    'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+    'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+    'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+    'IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
+    `GEOSITE,cn,${GROUP_DOMESTIC}`,
+    `GEOIP,CN,${GROUP_DOMESTIC},no-resolve`,
+    `MATCH,${GROUP_FINAL}`,
+  ],
 }
-
-export const SERVICE_TEMPLATE_CATALOG: readonly ServiceTemplateSpec[] = [
-  // Base (AdBlock)
-  { name: GROUP_ADBLOCK, category: 'base', essential: true, minimal: true, defaultTarget: 'REJECT', offerDirect: true, offerReject: true },
-  // AI (9)
-  { name: 'OpenAI · ChatGPT', category: 'ai', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: 'Anthropic · Claude', category: 'ai', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: 'Google · Gemini', category: 'ai', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: 'xAI · Grok', category: 'ai', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: 'Cursor', category: 'ai', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: 'Perplexity', category: 'ai', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: 'Microsoft · Copilot', category: 'ai', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: 'Meta · AI', category: 'ai', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🤖 其它 AI', category: 'ai', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  // Dev / Productivity (5)
-  { name: '🐱 GitHub', category: 'dev_prod', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🎓 学术检索', category: 'dev_prod', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '📝 Notion', category: 'dev_prod', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '📹 Zoom', category: 'dev_prod', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🔐 共享认证', category: 'dev_prod', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  // Media & Social (16)
-  { name: '📺 YouTube', category: 'media_social', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🎬 Netflix', category: 'media_social', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🐭 Disney+', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🍿 HBO', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🎬 Prime Video', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🎵 Spotify', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '📱 TikTok', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '📲 Telegram', category: 'media_social', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🐦 Twitter', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '📸 Instagram', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '💬 Facebook', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '💬 Discord', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '💬 WhatsApp', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '👽 Reddit', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🎮 Twitch', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '📺 Bilibili', category: 'media_social', essential: false, defaultTarget: GROUP_DOMESTIC, offerDirect: true, offerReject: false },
-  { name: '🎮 Bahamut', category: 'media_social', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  // Tech / Commerce / Gaming (8)
-  { name: '🍎 Apple', category: 'tech_commerce_gaming', essential: true, defaultTarget: GROUP_DOMESTIC, offerDirect: true, offerReject: false },
-  { name: 'Ⓜ️ Microsoft', category: 'tech_commerce_gaming', essential: true, defaultTarget: GROUP_DOMESTIC, offerDirect: true, offerReject: false },
-  { name: '🌐 Google 服务', category: 'tech_commerce_gaming', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🛒 Amazon', category: 'tech_commerce_gaming', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '💰 PayPal', category: 'tech_commerce_gaming', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🪙 加密货币', category: 'tech_commerce_gaming', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '📰 国际媒体', category: 'tech_commerce_gaming', essential: false, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  { name: '🎮 Steam', category: 'tech_commerce_gaming', essential: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-  // Base (Domestic & Final)
-  { name: GROUP_DOMESTIC, category: 'base', essential: true, minimal: true, defaultTarget: 'DIRECT', offerDirect: true, offerReject: false },
-  { name: GROUP_FINAL, category: 'base', essential: true, minimal: true, defaultTarget: GROUP_NODE_SELECT, offerDirect: true, offerReject: false },
-]
 
 export interface ResolvedTemplateGroup {
   name: string
   category: TemplateCategory
   kind: 'select' | 'url_test' | 'fallback' | 'load_balance'
   editable: boolean
+  manualOnly?: boolean
   options: string[]
   selected: string
+}
+
+function normalizeTemplateCategory(raw?: string | null): TemplateCategory {
+  const s = (raw ?? '').trim().toLowerCase()
+  if (s === 'meta' || s === 'region' || s === 'ai' || s === 'base') return s
+  if (s === 'dev' || s === 'dev_prod' || s === 'academic' || s === 'productivity') return 'dev_prod'
+  if (s === 'streaming' || s === 'media' || s === 'social' || s === 'media_social') return 'media_social'
+  if (s === 'platform' || s === 'commerce' || s === 'gaming' || s === 'finance' || s === 'tech_commerce_gaming') {
+    return 'tech_commerce_gaming'
+  }
+  return 'base'
 }
 
 export function regionLabelForCode(code?: string | null, explicitLabel?: string | null): string {
@@ -496,15 +559,20 @@ function pushUnique(arr: string[], val: string) {
 }
 
 /**
- * Resolve visible template policy groups strictly constrained to the user's
- * RBAC-filtered visible exits and region buckets from `VpnTopologyPayload`.
+ * Resolve visible policy groups strictly constrained to the user's RBAC-filtered
+ * exits & regions from `VpnTopologyPayload`, driven dynamically by a server-hosted
+ * `VpnTemplatePayload` (or falling back to `BUILTIN_NONE_TEMPLATE` for `"none"`).
  */
 export function buildVisibleTemplateGroups(
   topology: Pick<VpnTopologyPayload, 'exits' | 'regions'> | null | undefined,
-  preset: string,
+  templateOrPreset: VpnTemplatePayload | string | null | undefined,
   selections: Record<string, string> = {},
 ): ResolvedTemplateGroup[] {
-  const normPreset = (preset || 'full').toLowerCase()
+  const isPayload = typeof templateOrPreset === 'object' && templateOrPreset !== null
+  const activeTemplate: VpnTemplatePayload = isPayload
+    ? templateOrPreset
+    : BUILTIN_NONE_TEMPLATE
+
   const exits = topology?.exits ?? []
   const exitDisplayNames = exits.map((e) => `📍 ${e.name}`)
   const exitById = new Map(exits.map((e) => [e.node_id, `📍 ${e.name}`]))
@@ -525,7 +593,16 @@ export function buildVisibleTemplateGroups(
     pushUnique(list, `📍 ${e.name}`)
     regionBuckets.set(label, list)
   }
-  const regionNames = [...regionBuckets.keys()]
+
+  // Order regions canonically matching VPN_REGION_PRESETS first, then custom labels.
+  const canonicalOrder = new Map(VPN_REGION_PRESETS.map((r, i) => [r.label, i]))
+  const regionNames = [...regionBuckets.keys()].sort((a, b) => {
+    const ia = canonicalOrder.get(a) ?? 999
+    const ib = canonicalOrder.get(b) ?? 999
+    return ia !== ib ? ia - ib : a.localeCompare(b)
+  })
+  const visibleRegionSet = new Set(regionNames)
+  const visibleExitSet = new Set(exitDisplayNames)
 
   const groups: ResolvedTemplateGroup[] = []
 
@@ -571,57 +648,915 @@ export function buildVisibleTemplateGroups(
     selected: exitDisplayNames[0] || 'DIRECT',
   })
 
-  // 2. Dynamic visible region groups
-  for (const [regionName, members] of regionBuckets.entries()) {
+  // 2. Dynamic visible region groups (Rust `compile_dynamic_template` emits `PolicyGroupKind::UrlTest`)
+  for (const regionName of regionNames) {
+    const members = regionBuckets.get(regionName) ?? []
     const chosen = selections[regionName]
     groups.push({
       name: regionName,
       category: 'region',
-      kind: 'select',
-      editable: members.length > 1,
+      kind: 'url_test',
+      editable: false,
       options: members,
       selected: chosen && members.includes(chosen) ? chosen : members[0] || 'DIRECT',
     })
   }
 
-  // 3. Service / Base template groups filtered by preset
-  for (const def of SERVICE_TEMPLATE_CATALOG) {
-    if (normPreset === 'minimal' && !def.minimal) continue
-    if (normPreset === 'essential' && !def.essential) continue
+  // 3. Dynamic groups from downloaded server template (or BUILTIN_NONE_TEMPLATE)
+  const emittedNames = new Set(groups.map((g) => g.name))
+  const knownDynamicNames = new Set(activeTemplate.groups.map((g) => g.name))
 
+  const isCandidateAvailable = (cand: string, manualOnly: boolean): boolean => {
+    if (!cand) return false
+    if (cand === 'DIRECT' || cand === 'REJECT' || cand === GROUP_NODE_SELECT) return true
+    if (cand === GROUP_AUTO_SELECT || cand === GROUP_FAILOVER || cand === GROUP_LOAD_BALANCE) {
+      return !manualOnly
+    }
+    if (visibleRegionSet.has(cand) || visibleExitSet.has(cand)) return true
+    if (knownDynamicNames.has(cand)) return true
+    return false
+  }
+
+  for (const def of activeTemplate.groups) {
+    if (!def.name || emittedNames.has(def.name)) continue
+    emittedNames.add(def.name)
+    const manualOnly = def.manual_only === true || (def.manual_only !== false && def.name === GROUP_SHARED_AUTH)
     const opts: string[] = []
-    if (def.name === GROUP_ADBLOCK) {
+
+    if (manualOnly) {
+      // Strictly honor manual_only candidates (matching Rust `templates.rs:341-362`):
+      // never inject auto/failover/LB or unconditionally append main selector/DIRECT/REJECT.
+      for (const cand of def.preferred_candidates ?? []) {
+        if (cand !== def.name && isCandidateAvailable(cand, true)) {
+          pushUnique(opts, cand)
+        }
+      }
+      if (opts.length === 0) {
+        pushUnique(opts, GROUP_NODE_SELECT)
+        if (def.offer_direct !== false) pushUnique(opts, 'DIRECT')
+      }
+    } else if (def.name === GROUP_ADBLOCK) {
       pushUnique(opts, 'REJECT')
       pushUnique(opts, 'DIRECT')
     } else if (def.name === GROUP_DOMESTIC) {
+      for (const cand of def.preferred_candidates ?? []) {
+        if (cand !== def.name && isCandidateAvailable(cand, false)) {
+          pushUnique(opts, cand)
+        }
+      }
       pushUnique(opts, 'DIRECT')
       pushUnique(opts, GROUP_NODE_SELECT)
       for (const r of regionNames) pushUnique(opts, r)
     } else {
-      pushUnique(opts, def.defaultTarget)
+      for (const cand of def.preferred_candidates ?? []) {
+        if (cand !== def.name && isCandidateAvailable(cand, false)) {
+          pushUnique(opts, cand)
+        }
+      }
+      if (opts.length === 0) {
+        if (def.default_target && def.default_target !== def.name && isCandidateAvailable(def.default_target, false)) {
+          pushUnique(opts, def.default_target)
+        } else {
+          pushUnique(opts, GROUP_NODE_SELECT)
+        }
+      }
       pushUnique(opts, GROUP_NODE_SELECT)
       pushUnique(opts, GROUP_AUTO_SELECT)
       pushUnique(opts, GROUP_FAILOVER)
       pushUnique(opts, GROUP_LOAD_BALANCE)
       for (const r of regionNames) pushUnique(opts, r)
       for (const e of exitDisplayNames) pushUnique(opts, e)
-      if (def.offerDirect) pushUnique(opts, 'DIRECT')
-      if (def.offerReject) pushUnique(opts, 'REJECT')
+      if (def.offer_direct !== false) pushUnique(opts, 'DIRECT')
+      if (def.offer_reject) pushUnique(opts, 'REJECT')
     }
 
+    // Match Rust `templates.rs:430-437`: prefer explicit valid selection; otherwise
+    // fall back to `opts[0]` (first visible preferred candidate, then `default_target`).
     const chosen = selections[def.name]
-    const resolved = chosen && opts.includes(chosen) ? chosen : def.defaultTarget
+    const resolved = chosen && opts.includes(chosen) ? chosen : opts[0] || GROUP_NODE_SELECT
+
     groups.push({
       name: def.name,
-      category: def.category,
+      category: normalizeTemplateCategory(def.category),
       kind: 'select',
       editable: true,
+      manualOnly,
       options: opts,
       selected: resolved,
     })
   }
 
   return groups
+}
+
+export const MAX_CUSTOM_RULES = 512
+export const MAX_CUSTOM_RULE_LEN = 256
+const MAX_RULE_TEST_RAW_LEN = 2048
+const MAX_RULE_TEST_HOST_LEN = 255
+
+const SUPPORTED_VPN_RULE_TYPES = new Set([
+  'DOMAIN',
+  'DOMAIN-SUFFIX',
+  'DOMAIN-KEYWORD',
+  'DOMAIN-GLOB',
+  'DOMAIN-REGEX',
+  'IP-CIDR',
+  'IP-CIDR6',
+  'GEOIP',
+  'GEOSITE',
+  'MATCH',
+  'FINAL',
+])
+
+const GEOSITE_PRIVATE_DOMAINS: readonly string[] = [
+  'home.arpa',
+  'internal',
+  'intranet',
+  'lan',
+  'local',
+  'localdomain',
+  'localhost',
+]
+
+// Exact parity with `crates/vpn-core/src/geosite.rs` (`GEOSITE_ADS`).
+const GEOSITE_ADS_DOMAINS: readonly string[] = [
+  'ad.qq.com',
+  'adjust.com',
+  'adnxs.com',
+  'ads.facebook.com',
+  'ads.tiktok.com',
+  'ads.twitter.com',
+  'adservice.google.com',
+  'adsrvr.org',
+  'applovin.com',
+  'appsflyer.com',
+  'branch.io',
+  'chartboost.com',
+  'cpro.baidu.com',
+  'criteo.com',
+  'doubleclick.net',
+  'e.qq.com',
+  'flurry.com',
+  'gdt.qq.com',
+  'google-analytics.com',
+  'googleadservices.com',
+  'googlesyndication.com',
+  'hm.baidu.com',
+  'inmobi.com',
+  'ironsrc.com',
+  'mmstat.com',
+  'mopub.com',
+  'openx.net',
+  'outbrain.com',
+  'pangolin-sdk-toutiao.com',
+  'pglstatp-toutiao.com',
+  'pos.baidu.com',
+  'pubmatic.com',
+  'rubiconproject.com',
+  'scorecardresearch.com',
+  'taboola.com',
+  'tanx.com',
+  'umeng.com',
+  'unityads.unity3d.com',
+  'vungle.com',
+]
+
+const GEOSITE_PRIVATE_SET = new Set(GEOSITE_PRIVATE_DOMAINS)
+const GEOSITE_ADS_SET = new Set(GEOSITE_ADS_DOMAINS)
+
+function domainMatchesSuffixSet(domain: string, set: ReadonlySet<string>): boolean {
+  let slice = domain.trim().replace(/\.+$/, '').toLowerCase()
+  if (!slice) return false
+  while (slice) {
+    if (set.has(slice)) return true
+    const dot = slice.indexOf('.')
+    if (dot < 0 || dot + 1 >= slice.length) return false
+    slice = slice.slice(dot + 1)
+  }
+  return false
+}
+
+export interface ParsedVpnRuleRow {
+  type: string
+  payload: string
+  target: string
+  noResolve?: boolean
+  raw: string
+  source: 'custom' | 'template'
+}
+
+export function parseVpnRuleLine(
+  rawLine: string,
+  source: 'custom' | 'template' = 'template',
+): ParsedVpnRuleRow | null {
+  const raw = (rawLine ?? '').trim()
+  if (!raw || raw.startsWith('#')) return null
+  const parts = raw.split(',').map((p) => p.trim())
+  if (parts.length < 2) return null
+  const type = parts[0].toUpperCase()
+  if (type === 'MATCH' || type === 'FINAL') {
+    if (!parts[1]) return null
+    return { type: 'MATCH', payload: '*', target: parts[1], raw, source }
+  }
+  if (parts.length < 3 || !parts[1] || !parts[2]) return null
+  const noResolve = parts.slice(3).some((p) => p.toLowerCase() === 'no-resolve')
+  return {
+    type,
+    payload: parts[1],
+    target: parts[2],
+    noResolve,
+    raw,
+    source,
+  }
+}
+
+/**
+ * Linear two-pointer glob matcher matching Rust `crates/vpn-core/src/rules.rs`:
+ * `*` matches 0+ chars, `?` matches 1 non-`.` char.
+ */
+function globMatchLinear(text: string, pat: string): boolean {
+  let ti = 0
+  let pi = 0
+  let starPi = -1
+  let starTi = 0
+
+  while (ti < text.length) {
+    if (pi < pat.length && (pat[pi] === text[ti] || (pat[pi] === '?' && text[ti] !== '.'))) {
+      ti += 1
+      pi += 1
+    } else if (pi < pat.length && pat[pi] === '*') {
+      starPi = pi
+      starTi = ti
+      pi += 1
+    } else if (starPi >= 0) {
+      pi = starPi + 1
+      starTi += 1
+      ti = starTi
+    } else {
+      return false
+    }
+  }
+  while (pi < pat.length && pat[pi] === '*') {
+    pi += 1
+  }
+  return pi === pat.length
+}
+
+/**
+ * Match a normalized lowercase domain against a ClashMeta glob pattern:
+ * - Leading `+.` matches either the full domain or any dot-aligned subdomain suffix.
+ * - `*` matches zero or more chars; `?` matches any single non-`.` char.
+ */
+export function domainMatchesGlob(domain: string, pattern: string): boolean {
+  const d = domain.replace(/\.+$/, '').toLowerCase()
+  const p = pattern.replace(/\.+$/, '').toLowerCase()
+  if (!d || !p) return false
+  if (p.startsWith('+.')) {
+    const rest = p.slice(2)
+    if (!rest) return false
+    if (globMatchLinear(d, rest)) return true
+    for (let idx = 0; idx < d.length; idx++) {
+      if (d[idx] === '.' && idx + 1 < d.length) {
+        if (globMatchLinear(d.slice(idx + 1), rest)) return true
+      }
+    }
+    return false
+  }
+  return globMatchLinear(d, p)
+}
+
+/**
+ * Exact linear port of Rust `clashmeta_regex_to_glob` (`crates/vpn-core/src/rules.rs:382-462`).
+ * Fails closed (`null`) on any unhandled regex metacharacter (zero ReDoS risk).
+ */
+export function clashmetaRegexToGlob(raw: string): string | null {
+  let s = (raw ?? '').trim()
+  if (!s || s.length > MAX_CUSTOM_RULE_LEN) return null
+  let out = ''
+  if (s.startsWith('(^|\\.)')) {
+    out += '+.'
+    s = s.slice(6)
+  } else if (s.startsWith('^')) {
+    s = s.slice(1)
+  }
+  if (s.endsWith('$')) {
+    s = s.slice(0, -1)
+  }
+
+  let i = 0
+  while (i < s.length) {
+    const ch = s[i]
+    if (ch === '\\') {
+      if (i + 1 >= s.length) return null
+      const next = s[i + 1]
+      if (next === '.' || next === '-' || next === '_') {
+        out += next
+      } else {
+        return null
+      }
+      i += 2
+    } else if (ch === '.' && i + 1 < s.length && s[i + 1] === '+') {
+      out += '?*'
+      i += 2
+    } else if (ch === '.' && i + 1 < s.length && s[i + 1] === '*') {
+      out += '*'
+      i += 2
+    } else if (ch === '[') {
+      const closeBracket = s.indexOf(']', i + 1)
+      if (closeBracket < 0) return null
+      const cls = s.slice(i + 1, closeBracket)
+      if (
+        cls !== '0-9A-Za-z' &&
+        cls !== '0-9a-zA-Z' &&
+        cls !== 'A-Za-z0-9' &&
+        cls !== 'a-zA-Z0-9' &&
+        cls !== 'a-z0-9' &&
+        cls !== '0-9a-z'
+      ) {
+        return null
+      }
+      const afterIdx = closeBracket + 1
+      if (afterIdx < s.length && s[afterIdx] === '{') {
+        const closeBrace = s.indexOf('}', afterIdx + 1)
+        if (closeBrace < 0) return null
+        const countStr = s.slice(afterIdx + 1, closeBrace)
+        if (!/^\d{1,2}$/.test(countStr)) return null
+        const count = Number(countStr)
+        if (count <= 0 || count > 64) return null
+        out += '?'.repeat(count)
+        i = closeBrace + 1
+      } else if (afterIdx < s.length && s[afterIdx] === '+') {
+        out += '?*'
+        i = afterIdx + 1
+      } else if (afterIdx < s.length && s[afterIdx] === '*') {
+        out += '*'
+        i = afterIdx + 1
+      } else {
+        out += '?'
+        i = afterIdx
+      }
+    } else if (/^[A-Za-z0-9_-]$/.test(ch)) {
+      out += ch.toLowerCase()
+      i += 1
+    } else {
+      return null
+    }
+  }
+  if (!out || out === '+.') return null
+  return out
+}
+
+function parseIpv4ToUint(ip: string): number | null {
+  const parts = ip.split('.')
+  if (parts.length !== 4) return null
+  let out = 0
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null
+    const n = Number(part)
+    if (n < 0 || n > 255) return null
+    out = (out << 8) | n
+  }
+  return out >>> 0
+}
+
+function parseIpv4Cidr(cidr: string): { net: number; prefix: number } | null {
+  const parts = cidr.split('/')
+  if (parts.length !== 2) return null
+  const [netStr, prefixStr] = parts
+  if (!/^(?:0|[1-9]\d?)$/.test(prefixStr)) return null
+  const prefix = Number(prefixStr)
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null
+  const net = parseIpv4ToUint(netStr)
+  if (net === null) return null
+  return { net, prefix }
+}
+
+function matchIpv4CidrNum(ipNum: number, cidr: string): boolean {
+  const parsed = parseIpv4Cidr(cidr)
+  if (!parsed) return false
+  if (parsed.prefix === 0) return true
+  const mask = (~0 << (32 - parsed.prefix)) >>> 0
+  return (ipNum & mask) === (parsed.net & mask)
+}
+
+function parseIpv6GroupList(raw: string, allowEmbeddedIpv4: boolean): number[] | null {
+  if (!raw) return []
+  const parts = raw.split(':')
+  const vals: number[] = []
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i]
+    if (!seg) return null
+    if (allowEmbeddedIpv4 && i === parts.length - 1 && seg.includes('.')) {
+      const v4 = parseIpv4ToUint(seg)
+      if (v4 === null) return null
+      vals.push((v4 >>> 16) & 0xffff, v4 & 0xffff)
+    } else {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) return null
+      vals.push(parseInt(seg, 16))
+    }
+  }
+  return vals
+}
+
+export function parseIpv6ToBigInt(rawIp: string): bigint | null {
+  const ip = (rawIp ?? '').trim()
+  if (!ip || ip.length > 45 || !ip.includes(':')) return null
+  const halves = ip.split('::')
+  if (halves.length > 2) return null
+  let groups: number[]
+  if (halves.length === 2) {
+    const left = parseIpv6GroupList(halves[0], false)
+    const right = parseIpv6GroupList(halves[1], true)
+    if (!left || !right) return null
+    const missing = 8 - left.length - right.length
+    if (missing < 1) return null
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right]
+  } else {
+    const parsed = parseIpv6GroupList(halves[0], true)
+    if (!parsed || parsed.length !== 8) return null
+    groups = parsed
+  }
+  let out = 0n
+  for (const g of groups) {
+    out = (out << 16n) | BigInt(g)
+  }
+  return out
+}
+
+function parseIpv6Cidr(cidr: string): { net: bigint; prefix: number } | null {
+  const parts = cidr.split('/')
+  if (parts.length !== 2) return null
+  const [netStr, prefixStr] = parts
+  if (!/^(?:0|[1-9]\d{0,2})$/.test(prefixStr)) return null
+  const prefix = Number(prefixStr)
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) return null
+  const net = parseIpv6ToBigInt(netStr)
+  if (net === null) return null
+  return { net, prefix }
+}
+
+function matchIpv6CidrVal(ipVal: bigint, cidr: string): boolean {
+  const parsed = parseIpv6Cidr(cidr)
+  if (!parsed) return false
+  if (parsed.prefix === 0) return true
+  const shift = BigInt(128 - parsed.prefix)
+  return (ipVal >> shift) === (parsed.net >> shift)
+}
+
+/**
+ * Exact parity with Rust `geoip_cn::is_safety_bypass_ip` + `geoip_cn::is_private_ip`
+ * (`crates/vpn-core/src/geoip_cn.rs:288-338`). Explicitly excludes Fake-IP `198.18.0.0/15`.
+ */
+function isPrivateOrLoopbackIpv4(ipNum: number): boolean {
+  const a = (ipNum >>> 24) & 0xff
+  const b = (ipNum >>> 16) & 0xff
+  const c = (ipNum >>> 8) & 0xff
+  if (a === 198 && (b === 18 || b === 19)) return false
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && (b & 0xc0) === 64) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  )
+}
+
+function isPrivateOrLoopbackIpv6(ipVal: bigint): boolean {
+  if (ipVal === 0n || ipVal === 1n) return true
+  const s0 = Number((ipVal >> 112n) & 0xffffn)
+  return (
+    (s0 & 0xff00) === 0xff00 || // multicast ff00::/8
+    (s0 & 0xfe00) === 0xfc00 || // ULA fc00::/7
+    (s0 & 0xffc0) === 0xfe80    // link-local fe80::/10
+  )
+}
+
+export type CustomRuleValidationErrorCode =
+  | 'empty'
+  | 'tooLong'
+  | 'controlChars'
+  | 'tooMany'
+  | 'format'
+  | 'unsupportedType'
+  | 'invalidCidr'
+  | 'invalidCidr6'
+  | 'invalidRegex'
+
+export type CustomRuleValidationResult =
+  | { ok: true; normalized: string; parsed: ParsedVpnRuleRow }
+  | { ok: false; code: CustomRuleValidationErrorCode; detail?: string }
+
+function utf8ByteLength(str: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).length
+  }
+  return str.length
+}
+
+/**
+ * Validate a single custom routing rule before adding it so malformed rules cannot
+ * silently disappear from the rules table or fail server validation.
+ */
+export function validateVpnCustomRuleLine(
+  rawLine: string,
+  existingCount = 0,
+): CustomRuleValidationResult {
+  const trimmed = (rawLine ?? '').trim()
+  if (!trimmed || trimmed.startsWith('#')) {
+    return { ok: false, code: 'empty' }
+  }
+  if (existingCount >= MAX_CUSTOM_RULES) {
+    return { ok: false, code: 'tooMany', detail: String(MAX_CUSTOM_RULES) }
+  }
+  if (utf8ByteLength(trimmed) > MAX_CUSTOM_RULE_LEN) {
+    return { ok: false, code: 'tooLong', detail: String(MAX_CUSTOM_RULE_LEN) }
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) {
+      return { ok: false, code: 'controlChars' }
+    }
+  }
+  const parsed = parseVpnRuleLine(trimmed, 'custom')
+  if (!parsed) {
+    return { ok: false, code: 'format' }
+  }
+  if (!SUPPORTED_VPN_RULE_TYPES.has(parsed.type)) {
+    return { ok: false, code: 'unsupportedType', detail: parsed.type }
+  }
+  switch (parsed.type) {
+    case 'DOMAIN': {
+      const norm = parsed.payload.replace(/\.+$/, '')
+      if (!norm) return { ok: false, code: 'format' }
+      break
+    }
+    case 'DOMAIN-SUFFIX': {
+      const norm = parsed.payload.replace(/^\.+/, '').replace(/\.+$/, '')
+      if (!norm) return { ok: false, code: 'format' }
+      break
+    }
+    case 'DOMAIN-GLOB': {
+      const norm = parsed.payload.replace(/\.+$/, '')
+      if (!norm || norm === '+.') return { ok: false, code: 'format' }
+      break
+    }
+    case 'DOMAIN-REGEX': {
+      if (clashmetaRegexToGlob(parsed.payload) === null) {
+        return { ok: false, code: 'invalidRegex', detail: parsed.payload }
+      }
+      break
+    }
+    case 'IP-CIDR': {
+      if (parseIpv4Cidr(parsed.payload) === null) {
+        return { ok: false, code: 'invalidCidr', detail: parsed.payload }
+      }
+      break
+    }
+    case 'IP-CIDR6': {
+      if (parseIpv6Cidr(parsed.payload) === null) {
+        return { ok: false, code: 'invalidCidr6', detail: parsed.payload }
+      }
+      break
+    }
+  }
+  return { ok: true, normalized: trimmed, parsed }
+}
+
+export type RuleMatchStatus = 'matched' | 'unsupported' | 'unmatched'
+
+export type RuleMatchReason =
+  | 'private_ip'
+  | 'adblock'
+  | 'route_mode_direct'
+  | 'route_mode_global'
+  | 'rule'
+  | 'server_side_geosite'
+  | 'server_side_geoip'
+  | 'fallback'
+
+export interface EvaluateVpnRuleOptions {
+  routeMode?: VpnRouteMode
+  adblockEnabled?: boolean
+  activeGroup?: string
+}
+
+export interface RuleMatchEvaluation {
+  query: string
+  matched: boolean
+  status: RuleMatchStatus
+  unsupported: boolean
+  reason: RuleMatchReason
+  rule: ParsedVpnRuleRow | null
+  unsupportedRules: ParsedVpnRuleRow[]
+  target: string
+  fallbackTarget?: string | null
+}
+
+function normalizeRuleTestQuery(rawQuery: string): {
+  query: string
+  ipv4Num: number | null
+  ipv6Val: bigint | null
+} | null {
+  const bounded = (rawQuery ?? '').trim().slice(0, MAX_RULE_TEST_RAW_LEN)
+  if (!bounded) return null
+
+  let q = bounded
+  // Linear scheme strip (no backtracking regex).
+  const schemeSep = q.indexOf('://')
+  if (schemeSep > 0 && schemeSep <= 16) {
+    const scheme = q.slice(0, schemeSep)
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*$/.test(scheme)) {
+      q = q.slice(schemeSep + 3)
+    }
+  }
+  // Strip path, query, fragment linearly.
+  let end = q.length
+  for (let i = 0; i < q.length; i++) {
+    const ch = q[i]
+    if (ch === '/' || ch === '?' || ch === '#') {
+      end = i
+      break
+    }
+  }
+  q = q.slice(0, end)
+  // Strip userinfo if present.
+  const atIdx = q.lastIndexOf('@')
+  if (atIdx >= 0) {
+    q = q.slice(atIdx + 1)
+  }
+  q = q.trim()
+  if (!q) return null
+
+  // Handle bracketed IPv6 host `[2001:db8::1]:443`
+  if (q.startsWith('[')) {
+    const close = q.indexOf(']')
+    if (close <= 1) return null
+    q = q.slice(1, close)
+    const pct = q.indexOf('%')
+    if (pct >= 0) q = q.slice(0, pct)
+  } else {
+    const pct = q.indexOf('%')
+    const candidateWithoutZone = pct >= 0 ? q.slice(0, pct) : q
+    if (parseIpv6ToBigInt(candidateWithoutZone) !== null) {
+      q = candidateWithoutZone
+    } else {
+      const firstColon = q.indexOf(':')
+      const lastColon = q.lastIndexOf(':')
+      if (firstColon > 0 && firstColon === lastColon) {
+        q = q.slice(0, firstColon)
+      }
+    }
+  }
+
+  q = q.trim().toLowerCase()
+  if (!q || q.length > MAX_RULE_TEST_HOST_LEN) return null
+
+  const ipv6Val = parseIpv6ToBigInt(q)
+  if (ipv6Val !== null) {
+    return { query: q, ipv4Num: null, ipv6Val }
+  }
+  const ipv4Num = parseIpv4ToUint(q)
+  if (ipv4Num !== null) {
+    return { query: q, ipv4Num, ipv6Val: null }
+  }
+  // Domain: strip trailing dot(s) linearly.
+  let endDot = q.length
+  while (endDot > 0 && q[endDot - 1] === '.') endDot -= 1
+  q = q.slice(0, endDot)
+  if (!q) return null
+  return { query: q, ipv4Num: null, ipv6Val: null }
+}
+
+/**
+ * Pure client-side Surge-grade rule tester aligned with Rust `crates/vpn-core/src/rules.rs`:
+ * enforces mandatory private/loopback IP DIRECT bypass, global AdBlock, route mode
+ * (`direct`/`global`/`rule`), custom-before-template precedence, IPv4/IPv6 CIDR,
+ * trailing-dot normalization, `DOMAIN-GLOB` (`+.`, `?`, `*`), `DOMAIN-REGEX`, and
+ * explicit `status: 'unsupported'` indicators when encountering server/agent-side
+ * `GEOSITE`/`GEOIP` rules.
+ */
+export function evaluateVpnRuleMatch(
+  rawQuery: string,
+  customRules: readonly string[],
+  templateRules: readonly string[],
+  options: EvaluateVpnRuleOptions = {},
+): RuleMatchEvaluation | null {
+  const parsedQuery = normalizeRuleTestQuery(rawQuery)
+  if (!parsedQuery) return null
+  const { query: q, ipv4Num, ipv6Val } = parsedQuery
+  const isIpv4 = ipv4Num !== null
+  const isIpv6 = ipv6Val !== null
+  const isIp = isIpv4 || isIpv6
+
+  // 0. Non-overridable safety & private/loopback IP bypass (matches Rust `rules.rs:330-342`).
+  if ((isIpv4 && isPrivateOrLoopbackIpv4(ipv4Num)) || (isIpv6 && isPrivateOrLoopbackIpv6(ipv6Val))) {
+    return {
+      query: q,
+      matched: true,
+      status: 'matched',
+      unsupported: false,
+      reason: 'private_ip',
+      rule: null,
+      unsupportedRules: [],
+      target: 'DIRECT',
+      fallbackTarget: null,
+    }
+  }
+
+  // 1. Global AdBlock (matches Rust `rules.rs:344-350`).
+  if (options.adblockEnabled === true && !isIp && domainMatchesSuffixSet(q, GEOSITE_ADS_SET)) {
+    return {
+      query: q,
+      matched: true,
+      status: 'matched',
+      unsupported: false,
+      reason: 'adblock',
+      rule: null,
+      unsupportedRules: [],
+      target: 'REJECT',
+      fallbackTarget: null,
+    }
+  }
+
+  // 2. Route mode short-circuits (`direct` / `global`).
+  const routeMode = options.routeMode ?? 'rule'
+  if (routeMode === 'direct') {
+    return {
+      query: q,
+      matched: true,
+      status: 'matched',
+      unsupported: false,
+      reason: 'route_mode_direct',
+      rule: null,
+      unsupportedRules: [],
+      target: 'DIRECT',
+      fallbackTarget: null,
+    }
+  }
+  if (routeMode === 'global') {
+    return {
+      query: q,
+      matched: true,
+      status: 'matched',
+      unsupported: false,
+      reason: 'route_mode_global',
+      rule: null,
+      unsupportedRules: [],
+      target: options.activeGroup || GROUP_NODE_SELECT,
+      fallbackTarget: null,
+    }
+  }
+
+  // 3. Rule mode: custom rules first, then template rules in exact precedence order.
+  const rows: ParsedVpnRuleRow[] = []
+  for (const r of customRules) {
+    const parsed = parseVpnRuleLine(r, 'custom')
+    if (parsed) rows.push(parsed)
+  }
+  for (const r of templateRules) {
+    const parsed = parseVpnRuleLine(r, 'template')
+    if (parsed) rows.push(parsed)
+  }
+
+  const unsupportedRules: ParsedVpnRuleRow[] = []
+  const buildUnsupportedResult = (fallbackTarget: string): RuleMatchEvaluation => {
+    const first = unsupportedRules[0]
+    return {
+      query: q,
+      matched: false,
+      status: 'unsupported',
+      unsupported: true,
+      reason: first.type === 'GEOIP' ? 'server_side_geoip' : 'server_side_geosite',
+      rule: first,
+      unsupportedRules,
+      target: '',
+      fallbackTarget,
+    }
+  }
+  const resolveMatch = (row: ParsedVpnRuleRow): RuleMatchEvaluation => {
+    if (unsupportedRules.length > 0) {
+      return buildUnsupportedResult(row.target)
+    }
+    return {
+      query: q,
+      matched: true,
+      status: 'matched',
+      unsupported: false,
+      reason: 'rule',
+      rule: row,
+      unsupportedRules: [],
+      target: row.target,
+      fallbackTarget: null,
+    }
+  }
+
+  for (const row of rows) {
+    switch (row.type) {
+      case 'DOMAIN': {
+        if (isIp) break
+        const pat = row.payload.replace(/\.+$/, '').toLowerCase()
+        if (pat && q === pat) return resolveMatch(row)
+        break
+      }
+      case 'DOMAIN-SUFFIX': {
+        if (isIp) break
+        const pat = row.payload.replace(/^\.+/, '').replace(/\.+$/, '').toLowerCase()
+        if (pat && (q === pat || q.endsWith(`.${pat}`))) {
+          return resolveMatch(row)
+        }
+        break
+      }
+      case 'DOMAIN-KEYWORD': {
+        if (isIp) break
+        const pat = row.payload.toLowerCase()
+        if (pat && q.includes(pat)) return resolveMatch(row)
+        break
+      }
+      case 'DOMAIN-GLOB': {
+        if (isIp) break
+        if (domainMatchesGlob(q, row.payload)) return resolveMatch(row)
+        break
+      }
+      case 'DOMAIN-REGEX': {
+        if (isIp) break
+        const glob = clashmetaRegexToGlob(row.payload)
+        if (glob !== null && domainMatchesGlob(q, glob)) {
+          return resolveMatch(row)
+        }
+        break
+      }
+      case 'IP-CIDR': {
+        if (isIpv4 && matchIpv4CidrNum(ipv4Num, row.payload)) {
+          return resolveMatch(row)
+        }
+        break
+      }
+      case 'IP-CIDR6': {
+        if (isIpv6 && matchIpv6CidrVal(ipv6Val, row.payload)) {
+          return resolveMatch(row)
+        }
+        break
+      }
+      case 'GEOIP': {
+        const code = row.payload.trim().toUpperCase()
+        if (code === 'PRIVATE' || code === 'LAN' || code === 'LOCAL') {
+          if ((isIpv4 && isPrivateOrLoopbackIpv4(ipv4Num)) || (isIpv6 && isPrivateOrLoopbackIpv6(ipv6Val))) {
+            return resolveMatch(row)
+          }
+          if (!isIp && !row.noResolve) {
+            unsupportedRules.push(row)
+          }
+        } else if (isIp || !row.noResolve) {
+          // Server/agent GeoIP database is required to evaluate country codes accurately.
+          unsupportedRules.push(row)
+        }
+        break
+      }
+      case 'GEOSITE': {
+        if (isIp) break
+        const cat = row.payload.trim().toLowerCase()
+        if (cat === 'private') {
+          if (domainMatchesSuffixSet(q, GEOSITE_PRIVATE_SET)) {
+            return resolveMatch(row)
+          }
+        } else if (
+          cat === 'ads' ||
+          cat === 'category-ads' ||
+          cat === 'category-ads-all' ||
+          cat === 'adblock' ||
+          cat === 'reject'
+        ) {
+          if (domainMatchesSuffixSet(q, GEOSITE_ADS_SET)) {
+            return resolveMatch(row)
+          }
+        } else {
+          // Server/agent GeoSite database is required (e.g. cn, openai, google, netflix).
+          unsupportedRules.push(row)
+        }
+        break
+      }
+      case 'MATCH':
+        return resolveMatch(row)
+    }
+  }
+  if (unsupportedRules.length > 0) {
+    return buildUnsupportedResult(GROUP_FINAL)
+  }
+  return {
+    query: q,
+    matched: false,
+    status: 'unmatched',
+    unsupported: false,
+    reason: 'fallback',
+    rule: null,
+    unsupportedRules: [],
+    target: GROUP_FINAL,
+    fallbackTarget: null,
+  }
 }
 
 export const BYTES_PER_GB = 1024 * 1024 * 1024
@@ -750,6 +1685,32 @@ export function formatActivePathSummary(
 export const vpnApi = {
   getTopology(tenantId: string): Promise<VpnTopologyPayload> {
     return api.get<VpnTopologyPayload>(`/tenant/${encodeURIComponent(tenantId)}/vpn/topology`)
+  },
+
+  listTemplates(tenantId: string): Promise<VpnTemplateListResponse> {
+    return api.get<VpnTemplateListResponse>(`/tenant/${encodeURIComponent(tenantId)}/vpn/templates`)
+  },
+
+  getTemplate(tenantId: string, templateId: string): Promise<VpnTemplatePayload> {
+    return api.get<VpnTemplatePayload>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/templates/${encodeURIComponent(templateId)}`,
+    )
+  },
+
+  putAdminTemplate(
+    tenantId: string,
+    templateId: string,
+    body: PutAdminVpnTemplateRequest,
+  ): Promise<VpnTemplatePayload> {
+    const wireBody: PutAdminVpnTemplateRequest = {
+      name: body.name ?? null,
+      description: body.description ?? null,
+      raw_yaml: body.raw_yaml,
+    }
+    return api.put<VpnTemplatePayload>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/templates/${encodeURIComponent(templateId)}`,
+      wireBody,
+    )
   },
 
   getProfile(tenantId: string): Promise<VpnUserProfileWire> {

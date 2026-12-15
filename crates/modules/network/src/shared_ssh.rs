@@ -57,6 +57,7 @@ pub(crate) struct SharedSshSession {
     pub recipient: ObjectId,
     pub grant: ObjectId,
     pub revision: u32,
+    pub session_end_ms: i64,
     pub authority: SessionAuthority,
     pub lease: SharedSessionLease,
     pub policy: SshPolicy,
@@ -64,6 +65,43 @@ pub(crate) struct SharedSshSession {
     pub last_challenge: Arc<AtomicU64>,
     pub prepared: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
     pub revocation_audited: Arc<AtomicBool>,
+}
+
+/// Anchor a live shared-SSH session's end timestamp directly to
+/// `effective_expires_at_ms` (bounded by `max_session_secs`), so setup latency
+/// can never push the live deadline past the share/invitation expiry.
+fn compute_anchored_session_end(
+    start_now_ms: i64,
+    effective_expires_at_ms: i64,
+    max_session_secs: u64,
+) -> Option<(i64, u64)> {
+    if effective_expires_at_ms <= start_now_ms || max_session_secs == 0 {
+        return None;
+    }
+    let secs_left = ((effective_expires_at_ms - start_now_ms) / 1000).max(0) as u64;
+    let session_secs = max_session_secs.min(secs_left);
+    if session_secs == 0 {
+        return None;
+    }
+    let duration_ms = i64::try_from(session_secs)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000))
+        .unwrap_or(i64::MAX);
+    let session_end_ms = start_now_ms
+        .saturating_add(duration_ms)
+        .min(effective_expires_at_ms);
+    if session_end_ms <= start_now_ms {
+        return None;
+    }
+    Some((session_end_ms, session_secs))
+}
+
+fn remaining_secs_until(session_end_ms: i64, now_ms: i64) -> Option<u64> {
+    let rem_ms = session_end_ms.checked_sub(now_ms)?;
+    if rem_ms <= 0 {
+        return None;
+    }
+    Some(((rem_ms + 999) / 1_000).max(1) as u64)
 }
 #[derive(Serialize)]
 pub struct SharedSshDevice {
@@ -97,8 +135,15 @@ pub(crate) async fn authorization_policy(
     tokio::time::timeout(Duration::from_secs(3),async {
         let access=authorize_grant(&state.core,user,grant,DeviceShareOperation::Ssh).await?;
         let a=&access.agent;
-        if !meshharbor_mod_fleet::device_invite::allows_feature(&state.fleet, a.id.unwrap_or_default(), user,
-            meshharbor_remote_control::models::DeviceAccessFeature::Ssh).await.unwrap_or(false) {
+        if !meshharbor_mod_fleet::device_invite::allows_shared_feature(
+            &state.fleet,
+            a.id.unwrap_or_default(),
+            access.grant.owner_user_id,
+            meshharbor_remote_control::models::DeviceAccessFeature::Ssh,
+        )
+        .await
+        .unwrap_or(false)
+        {
             return Err(deny("Device holder did not allow SSH for this recipient"));
         }
 
@@ -464,9 +509,16 @@ async fn audit_live_revocation_once(
     }
 }
 async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
+    let now_ms = bson::DateTime::now().timestamp_millis();
+    if now_ms >= s.session_end_ms {
+        if let SessionAuthority::NativeGrant { row, expires_at_ms } = &s.authority {
+            audit_live_revocation_once(state, s, row, *expires_at_ms).await;
+        }
+        return false;
+    }
     match &s.authority {
         SessionAuthority::Account(claims) => {
-            if (bson::DateTime::now().timestamp_millis() / 1000) >= claims.exp
+            if (now_ms / 1000) >= claims.exp
                 || meshharbor_core::admission::authorize_claims(&state.core, claims)
                     .await
                     .is_err()
@@ -475,7 +527,7 @@ async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
             }
         }
         SessionAuthority::NativeGrant { row, expires_at_ms } => {
-            if bson::DateTime::now().timestamp_millis() >= *expires_at_ms
+            if now_ms >= *expires_at_ms
                 || !crate::native_ssh_authorization::live_session_scope_valid(state, row).await
             {
                 audit_live_revocation_once(state, s, row, *expires_at_ms).await;
@@ -590,15 +642,9 @@ async fn run(
     let Ok(access) = pdp(&state, user, grant).await else {
         return;
     };
-    let secs_left = ((access.grant.expires_at.timestamp_millis()
-        - bson::DateTime::now().timestamp_millis())
-        / 1000)
-        .max(0) as u64;
-    if secs_left == 0 {
-        return;
-    }
-    let session_secs = match &auth {
-        SessionAuth::Account(_) => ssh_limits::clamp_session_secs(q.session_secs).min(secs_left),
+    let effective_expires_at_ms = access.effective_expires_at.timestamp_millis();
+    let max_session_secs = match &auth {
+        SessionAuth::Account(_) => ssh_limits::clamp_session_secs(q.session_secs),
         SessionAuth::NativeGrant { row, .. } => {
             if !crate::native_ssh_authorization::live_session_scope_valid(&state, row).await {
                 return;
@@ -608,22 +654,21 @@ async fn run(
             } else {
                 q.session_secs.min(row.session_secs)
             };
-            ssh_limits::clamp_session_secs(requested)
-                .min(row.session_secs)
-                .min(secs_left)
+            ssh_limits::clamp_session_secs(requested).min(row.session_secs)
         }
     };
-    if session_secs == 0 {
+    let start_now_ms = bson::DateTime::now().timestamp_millis();
+    let Some((session_end_ms, session_secs)) =
+        compute_anchored_session_end(start_now_ms, effective_expires_at_ms, max_session_secs)
+    else {
         return;
-    }
+    };
     let authority = match auth {
         SessionAuth::Account(auth) => SessionAuthority::Account(auth.claims),
-        SessionAuth::NativeGrant { row, .. } => {
-            let expires_at_ms = (bson::DateTime::now().timestamp_millis()
-                + (session_secs as i64) * 1000)
-                .min(access.grant.expires_at.timestamp_millis());
-            SessionAuthority::NativeGrant { row, expires_at_ms }
-        }
+        SessionAuth::NativeGrant { row, .. } => SessionAuthority::NativeGrant {
+            row,
+            expires_at_ms: session_end_ms,
+        },
     };
     let (out, mut rx) = mpsc::channel(64);
     let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
@@ -643,6 +688,7 @@ async fn run(
         recipient: user,
         grant,
         revision: access.grant.revision,
+        session_end_ms,
         lease: lease.clone(),
         policy: access.agent.ssh_policy.clone(),
         outbound: out.clone(),
@@ -700,8 +746,9 @@ async fn run(
         } else {
             ConsentMode::Prompt
         }),
-        expires_at_ms: (bson::DateTime::now().timestamp_millis().max(0) as u64)
-            + ssh_limits::GRANT_TTL_SECS * 1000,
+        expires_at_ms: (start_now_ms.max(0) as u64)
+            .saturating_add(ssh_limits::GRANT_TTL_SECS * 1000)
+            .min(session_end_ms.max(0) as u64),
         session_secs,
     };
     let audit = meshharbor_remote_control::models::SshAuditEvent {
@@ -764,6 +811,9 @@ async fn run(
     }
     let _ = state.ssh_audit.record(audit.clone()).await;
     let now = bson::DateTime::now();
+    let Some(remaining_secs) = remaining_secs_until(session_end_ms, now.timestamp_millis()) else {
+        return;
+    };
     state
         .fleet
         .rc_hub
@@ -784,10 +834,8 @@ async fn run(
             phase: "active",
             started_at: now,
             last_activity_at: now,
-            expires_at_ms: Some(
-                (now.timestamp_millis().max(0) as u64) + session_secs.saturating_mul(1_000),
-            ),
-            session_secs: Some(session_secs),
+            expires_at_ms: Some(session_end_ms.max(0) as u64),
+            session_secs: Some(remaining_secs),
             activity_count: 0,
         });
     let mut opened = false;
@@ -850,4 +898,50 @@ pub(crate) fn agent_frame_allowed(state: &NetworkState, ctx: &AgentCtx, msg: &Cl
             .map(|s| s.device == ctx.agent_id)
     })
     .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchored_session_end_never_exceeds_effective_expires_at_after_setup_latency() {
+        let start_now_ms = 1_000_000;
+        let effective_expires_at_ms = 1_010_000; // 10 seconds left on share/invite
+
+        let (session_end_ms, session_secs) =
+            compute_anchored_session_end(start_now_ms, effective_expires_at_ms, 3600)
+                .expect("10s remaining should start");
+        assert_eq!(session_secs, 10);
+        assert_eq!(session_end_ms, effective_expires_at_ms);
+
+        // Simulate 4s of setup / `prepared_rx` latency: live end MUST stay anchored
+        // at `effective_expires_at_ms` (not `now + 10s`), leaving only 6s.
+        let post_setup_now_ms = start_now_ms + 4_000;
+        let rem = remaining_secs_until(session_end_ms, post_setup_now_ms).unwrap();
+        assert_eq!(rem, 6);
+        assert!(session_end_ms <= effective_expires_at_ms);
+
+        // If setup latency crosses `effective_expires_at_ms`, session must abort.
+        assert_eq!(
+            remaining_secs_until(session_end_ms, effective_expires_at_ms),
+            None
+        );
+        assert_eq!(
+            remaining_secs_until(session_end_ms, effective_expires_at_ms + 500),
+            None
+        );
+
+        // If max_session_secs is shorter than remaining time, end honors max_session_secs.
+        let (shorter_end, shorter_secs) =
+            compute_anchored_session_end(start_now_ms, start_now_ms + 600_000, 30).unwrap();
+        assert_eq!(shorter_secs, 30);
+        assert_eq!(shorter_end, start_now_ms + 30_000);
+
+        // Less than 1 second left refuses to start.
+        assert_eq!(
+            compute_anchored_session_end(start_now_ms, start_now_ms + 500, 60),
+            None
+        );
+    }
 }

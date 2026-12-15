@@ -10196,10 +10196,322 @@ pub async fn cmd_vpn_probe(group: String) -> Result<Vec<localapi::LocalVpnProbeI
     res
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct VpnEvalRuleReq {
+    pub query: String,
+    pub route_mode: String,
+    pub active_group: Option<String>,
+    pub adblock_enabled: bool,
+    pub template_preset: Option<String>,
+    pub template_rules: Vec<String>,
+    pub custom_rules: Vec<String>,
+    pub control_plane_hosts: Vec<String>,
+    pub transport_bypass_ips: Vec<String>,
+}
+
+impl Default for VpnEvalRuleReq {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            route_mode: "rule".to_string(),
+            active_group: None,
+            adblock_enabled: false,
+            template_preset: None,
+            template_rules: Vec::new(),
+            custom_rules: Vec::new(),
+            control_plane_hosts: Vec::new(),
+            transport_bypass_ips: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VpnEvalRuleResp {
+    pub query: String,
+    pub action: String,
+    pub target: String,
+    pub matched_rule: Option<String>,
+    pub rule_source: String,
+    pub reason: String,
+}
+
+fn normalize_vpn_eval_query(raw: &str) -> (String, Option<String>, Option<std::net::IpAddr>) {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return (String::new(), None, None);
+    }
+    if let Some(pos) = s.find("://") {
+        let scheme = &s[..pos];
+        if !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            s = &s[pos + 3..];
+        }
+    }
+    s = s.split(&['/', '?', '#'][..]).next().unwrap_or("").trim();
+    if let Some(at) = s.rfind('@') {
+        s = &s[at + 1..];
+    }
+    let host = if let Some(rest) = s.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest).trim()
+    } else if s.parse::<std::net::IpAddr>().is_ok() {
+        s
+    } else if let Some((h, port)) = s.rsplit_once(':') {
+        if !h.contains(':') && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return (ip.to_string(), None, Some(ip));
+    }
+    let dom = host.trim_end_matches('.').to_ascii_lowercase();
+    if dom.is_empty() {
+        (String::new(), None, None)
+    } else {
+        (dom.clone(), Some(dom), None)
+    }
+}
+
+fn eval_vpn_rule_impl(req: VpnEvalRuleReq) -> Result<VpnEvalRuleResp, String> {
+    use meshharbor_vpn_core::rules::{Rule, RuleAction, RuleEngine, RuleKind, SafetyBypassSet};
+    use meshharbor_vpn_core::templates::{
+        DEFAULT_TEMPLATE_ID, GROUP_FINAL, GROUP_NODE_SELECT, NONE_TEMPLATE_ID,
+        VpnTemplateGroupDef, VpnTemplatePayload, VpnTopologySnapshot, builtin_none_template,
+        compile_dynamic_template, normalize_template_id,
+    };
+    use meshharbor_vpn_core::{RouteMode, geoip_cn, geosite};
+
+    let (norm_query, domain_opt, ip_opt) = normalize_vpn_eval_query(&req.query);
+    if norm_query.is_empty() {
+        return Err("Empty query".to_string());
+    }
+    let dom_ref = domain_opt.as_deref();
+
+    let route_mode = match req.route_mode.trim().to_ascii_lowercase().as_str() {
+        "global" => RouteMode::Global,
+        "direct" => RouteMode::Direct,
+        _ => RouteMode::Rule,
+    };
+    let active_group = req
+        .active_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(GROUP_NODE_SELECT)
+        .to_string();
+
+    let mut safety = SafetyBypassSet::default();
+    for h in &req.control_plane_hosts {
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            safety.ips.push(ip);
+        } else {
+            safety
+                .domains
+                .push(trimmed.trim_end_matches('.').to_ascii_lowercase());
+        }
+    }
+    for raw_ip in &req.transport_bypass_ips {
+        if let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() {
+            safety.ips.push(ip);
+        }
+    }
+
+    let topology = VpnTopologySnapshot {
+        control_plane_hosts: req.control_plane_hosts.clone(),
+        transport_bypass_ips: req.transport_bypass_ips.clone(),
+        ..Default::default()
+    };
+
+    let norm_preset = normalize_template_id(
+        req.template_preset
+            .as_deref()
+            .unwrap_or(DEFAULT_TEMPLATE_ID),
+    );
+    let template_payload = if req.template_rules.is_empty() || norm_preset == NONE_TEMPLATE_ID {
+        builtin_none_template()
+    } else {
+        let mut groups = Vec::new();
+        if req
+            .template_rules
+            .iter()
+            .any(|r| r.contains(GROUP_FINAL))
+        {
+            groups.push(VpnTemplateGroupDef {
+                name: GROUP_FINAL.to_string(),
+                category: "base".to_string(),
+                default_target: GROUP_NODE_SELECT.to_string(),
+                preferred_candidates: vec![GROUP_NODE_SELECT.to_string()],
+                offer_direct: true,
+                offer_reject: false,
+                manual_only: false,
+            });
+        }
+        VpnTemplatePayload {
+            id: norm_preset,
+            name: String::new(),
+            description: String::new(),
+            sha256: String::new(),
+            updated_at: None,
+            groups,
+            rules: req.template_rules.clone(),
+        }
+    };
+
+    let empty_selections = HashMap::new();
+    let compiled = compile_dynamic_template(
+        &topology,
+        &template_payload,
+        &empty_selections,
+        &req.custom_rules,
+    );
+
+    let engine = RuleEngine::build_with_safety(
+        route_mode,
+        active_group.clone(),
+        req.adblock_enabled,
+        safety.clone(),
+        &req.custom_rules,
+        &compiled.rules,
+    );
+    let evaluated = engine.evaluate(dom_ref, ip_opt);
+
+    let (matched_rule, rule_source, reason) = if safety.matches(dom_ref, ip_opt) {
+        (None, "safety_bypass", "safety_bypass")
+    } else if ip_opt.is_some_and(geoip_cn::is_private_ip) {
+        (None, "private_ip", "private_ip")
+    } else if req.adblock_enabled && dom_ref.is_some_and(geosite::is_ad_domain) {
+        (None, "adblock", "adblock")
+    } else {
+        match route_mode {
+            RouteMode::Direct => (None, "route_mode", "route_mode_direct"),
+            RouteMode::Global => (None, "route_mode", "route_mode_global"),
+            RouteMode::Rule => {
+                let mut found: Option<(Option<String>, &'static str, &'static str)> = None;
+                for raw in &req.custom_rules {
+                    if let Ok(rule) = Rule::parse(raw)
+                        && rule.matches(dom_ref, ip_opt)
+                    {
+                        found = Some((Some(raw.trim().to_string()), "custom", "rule_match"));
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    for raw in &template_payload.rules {
+                        if let Ok(rule) = Rule::parse(raw)
+                            && rule.matches(dom_ref, ip_opt)
+                        {
+                            found = Some((Some(raw.trim().to_string()), "template", "rule_match"));
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    let has_match = req
+                        .custom_rules
+                        .iter()
+                        .chain(template_payload.rules.iter())
+                        .filter_map(|r| Rule::parse(r).ok())
+                        .any(|r| matches!(r.kind, RuleKind::Match));
+                    if !has_match {
+                        for raw in &compiled.rules {
+                            if let Ok(rule) = Rule::parse(raw)
+                                && rule.matches(dom_ref, ip_opt)
+                            {
+                                found = Some((
+                                    Some(raw.trim().to_string()),
+                                    "default",
+                                    "default_match",
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                found.unwrap_or_else(|| {
+                    (
+                        Some(format!("MATCH,{active_group}")),
+                        "default",
+                        "fallback",
+                    )
+                })
+            }
+        }
+    };
+
+    let (action, target) = match evaluated {
+        RuleAction::Direct => ("DIRECT".to_string(), "DIRECT".to_string()),
+        RuleAction::Reject => ("REJECT".to_string(), "REJECT".to_string()),
+        RuleAction::Target(t) => ("TARGET".to_string(), t),
+    };
+
+    Ok(VpnEvalRuleResp {
+        query: norm_query,
+        action,
+        target,
+        matched_rule,
+        rule_source: rule_source.to_string(),
+        reason: reason.to_string(),
+    })
+}
+
+/// Smart Mesh VPN — evaluate a domain/IP against `meshharbor_vpn_core`'s real
+/// template compiler and `RuleEngine` (100% parity with the daemon data plane).
+#[tauri::command]
+pub async fn cmd_vpn_eval_rule(req: VpnEvalRuleReq) -> Result<VpnEvalRuleResp, String> {
+    const SURFACE: &str = "vpn_eval_rule";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    eval_vpn_rule_impl(req)
+}
+
+fn validate_vpn_template_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Invalid template_id (must be 1..64 ASCII letters, digits, '-' or '_')".into());
+    }
+    Ok(trimmed)
+}
+
 /// Smart Mesh VPN — fetch strictly RBAC-filtered topology & manageable gateways.
 #[tauri::command]
 pub async fn cmd_vpn_topology() -> Result<serde_json::Value, String> {
     vpn_api_request("vpn_topology", reqwest::Method::GET, "/topology", None).await
+}
+
+/// Smart Mesh VPN — list available server-hosted routing templates.
+#[tauri::command]
+pub async fn cmd_vpn_templates() -> Result<serde_json::Value, String> {
+    vpn_api_request("vpn_templates", reqwest::Method::GET, "/templates", None).await
+}
+
+/// Smart Mesh VPN — download compiled server-hosted routing template payload.
+#[tauri::command]
+pub async fn cmd_vpn_template_get(template_id: String) -> Result<serde_json::Value, String> {
+    let tid = validate_vpn_template_id(&template_id)?;
+    vpn_api_request(
+        "vpn_template_get",
+        reqwest::Method::GET,
+        &format!("/templates/{tid}"),
+        None,
+    )
+    .await
 }
 
 /// Smart Mesh VPN — save user routing profile (`PUT /vpn/profile`).
@@ -10208,52 +10520,6 @@ pub async fn cmd_vpn_profile_save(
     profile: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     vpn_api_request("vpn_profile_save", reqwest::Method::PUT, "/profile", Some(&profile)).await
-}
-
-/// Smart Mesh VPN — read remote router gateway status & desired/applied state.
-#[tauri::command]
-pub async fn cmd_vpn_gateway_get(agent_id: String) -> Result<serde_json::Value, String> {
-    let aid = validate_vpn_oid(&agent_id, "agent_id")?;
-    vpn_api_request(
-        "vpn_gateway_get",
-        reqwest::Method::GET,
-        &format!("/gateway/{aid}"),
-        None,
-    )
-    .await
-}
-
-/// Smart Mesh VPN — save & push desired configuration to a remote router gateway.
-#[tauri::command]
-pub async fn cmd_vpn_gateway_put(
-    agent_id: String,
-    config: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let aid = validate_vpn_oid(&agent_id, "agent_id")?;
-    vpn_api_request(
-        "vpn_gateway_put",
-        reqwest::Method::PUT,
-        &format!("/gateway/{aid}/config"),
-        Some(&config),
-    )
-    .await
-}
-
-/// Smart Mesh VPN — trigger live latency probe RPC on a remote router gateway.
-#[tauri::command]
-pub async fn cmd_vpn_gateway_probe(
-    agent_id: String,
-    req: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    let aid = validate_vpn_oid(&agent_id, "agent_id")?;
-    let payload = req.unwrap_or_else(|| serde_json::json!({}));
-    vpn_api_request(
-        "vpn_gateway_probe",
-        reqwest::Method::POST,
-        &format!("/gateway/{aid}/probe"),
-        Some(&payload),
-    )
-    .await
 }
 
 /// Smart Mesh VPN (Admin) — list all permanent overlay nodes with VPN roles & protocols.
@@ -14888,5 +15154,101 @@ mod system_login_purpose_tests {
         invalidate_live_service_on_disconnect();
         assert!(SERVICE_PROBE_CACHE.read().unwrap().is_none());
         invalidate_service_probe_cache();
+    }
+
+    #[test]
+    fn vpn_eval_rule_matches_vpn_core_precedence_and_builtin_rules() {
+        // 1. Custom rule takes priority over template rules; URL normalization strips scheme/path/port.
+        let r_custom = eval_vpn_rule_impl(VpnEvalRuleReq {
+            query: "https://Claude.ai:443/chat".to_string(),
+            route_mode: "rule".to_string(),
+            active_group: Some("🚀 节点选择".to_string()),
+            adblock_enabled: true,
+            template_preset: Some("xboard".to_string()),
+            template_rules: vec![
+                "DOMAIN-SUFFIX,claude.ai,Anthropic · Claude".to_string(),
+                "MATCH,🐟 漏网之鱼".to_string(),
+            ],
+            custom_rules: vec!["DOMAIN,claude.ai,DIRECT".to_string()],
+            control_plane_hosts: vec![],
+            transport_bypass_ips: vec![],
+        })
+        .unwrap();
+        assert_eq!(r_custom.query, "claude.ai");
+        assert_eq!(r_custom.action, "DIRECT");
+        assert_eq!(r_custom.target, "DIRECT");
+        assert_eq!(r_custom.rule_source, "custom");
+        assert_eq!(r_custom.matched_rule.as_deref(), Some("DOMAIN,claude.ai,DIRECT"));
+
+        // 2. Built-in `none` template evaluates CN GeoSite and China GeoIP identically to vpn-core.
+        let r_cn_dom = eval_vpn_rule_impl(VpnEvalRuleReq {
+            query: "weixin.qq.com".to_string(),
+            route_mode: "rule".to_string(),
+            template_preset: Some("none".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(r_cn_dom.action, "TARGET");
+        assert_eq!(r_cn_dom.target, "🧭 国内优先");
+        assert_eq!(r_cn_dom.rule_source, "template");
+
+        let r_cn_ip = eval_vpn_rule_impl(VpnEvalRuleReq {
+            query: "223.5.5.5".to_string(),
+            route_mode: "rule".to_string(),
+            template_preset: Some("none".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(r_cn_ip.action, "TARGET");
+        assert_eq!(r_cn_ip.target, "🧭 国内优先");
+
+        // 3. AdBlock & Global mode & non-overridable safety bypasses.
+        let r_ad = eval_vpn_rule_impl(VpnEvalRuleReq {
+            query: "ads.doubleclick.net".to_string(),
+            route_mode: "rule".to_string(),
+            adblock_enabled: true,
+            template_preset: Some("none".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(r_ad.action, "REJECT");
+        assert_eq!(r_ad.rule_source, "adblock");
+
+        let r_global = eval_vpn_rule_impl(VpnEvalRuleReq {
+            query: "weixin.qq.com".to_string(),
+            route_mode: "global".to_string(),
+            template_preset: Some("none".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(r_global.action, "TARGET");
+        assert_eq!(r_global.target, "🚀 节点选择");
+        assert_eq!(r_global.reason, "route_mode_global");
+
+        let r_safety = eval_vpn_rule_impl(VpnEvalRuleReq {
+            query: "127.0.0.1".to_string(),
+            route_mode: "global".to_string(),
+            template_preset: Some("none".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(r_safety.action, "DIRECT");
+        assert_eq!(r_safety.rule_source, "safety_bypass");
+
+        // 4. ClashMeta DOMAIN-REGEX matches via vpn-core's zero-dep glob compiler.
+        let r_regex = eval_vpn_rule_impl(VpnEvalRuleReq {
+            query: "github-production-release-asset-2e65be.s3.amazonaws.com".to_string(),
+            route_mode: "rule".to_string(),
+            template_preset: Some("xboard".to_string()),
+            template_rules: vec![
+                r"DOMAIN-REGEX,^github-production-release-asset-[0-9A-Za-z]{6}\.s3\.amazonaws\.com$,🐱 GitHub".to_string(),
+                "MATCH,🐟 漏网之鱼".to_string(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(r_regex.action, "TARGET");
+        assert_eq!(r_regex.target, "🐱 GitHub");
+        assert_eq!(r_regex.rule_source, "template");
     }
 }

@@ -73,6 +73,7 @@ pub mod ssh_grant_acks;
 pub mod tunnel;
 pub mod turn_usage;
 pub mod vpn;
+pub mod vpn_templates;
 pub mod routes {
     pub mod agent_ssh;
     pub mod business_authority;
@@ -717,6 +718,13 @@ impl Module for NetworkState {
                 "/profile",
                 get(routes::vpn::get_profile).put(routes::vpn::put_profile),
             )
+            .route("/templates", get(routes::vpn::list_templates))
+            .route("/templates/{template_id}", get(routes::vpn::get_template))
+            .route(
+                "/admin/templates/{template_id}",
+                put(routes::vpn::put_admin_template)
+                    .layer(axum::extract::DefaultBodyLimit::max(640 * 1024)),
+            )
             .route("/admin/nodes", get(routes::vpn::list_admin_nodes))
             .route(
                 "/admin/nodes/{node_id}",
@@ -806,6 +814,10 @@ impl Module for NetworkState {
             .route(
                 "/agent/self/vpn/topology",
                 get(routes::vpn::get_agent_self_topology),
+            )
+            .route(
+                "/agent/self/vpn/templates/{template_id}",
+                get(routes::vpn::get_agent_self_template),
             )
             .route(
                 "/agent/self/services",
@@ -1170,6 +1182,13 @@ impl Module for NetworkState {
                     index_unique(bson::doc! { "tenant_id": 1, "name": 1 }),
                     index(bson::doc! { "tenant_id": 1, "vip_v4": 1 }),
                 ],
+            },
+            IndexSet {
+                collection: meshharbor_db::models::vpn::VpnTemplateDoc::COLLECTION,
+                pre_ops: Vec::new(),
+                indexes: vec![index_unique(
+                    bson::doc! { "tenant_id": 1, "template_id": 1 },
+                )],
             },
         ]
     }

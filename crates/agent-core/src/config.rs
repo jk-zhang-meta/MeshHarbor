@@ -2146,7 +2146,8 @@ pub struct AgentConfig {
     /// Local Fake-IP Split-DNS listen port (default `1053`, OpenWrt `dnsmasq` coexistence).
     #[serde(default = "default_vpn_dns_port")]
     pub vpn_dns_port: u16,
-    /// Native zero-subscription service template preset: `"full"` | `"essential"` | `"minimal"`.
+    /// Server-hosted VPN routing template preset: `"xboard"` (default) | `"none"`
+    /// (legacy aliases `"full"` / `"essential"` → `"xboard"`, `"minimal"` → `"none"`).
     #[serde(default = "default_vpn_template_preset")]
     pub vpn_template_preset: String,
     /// Bypass mainland China domains/IPs direct when in `rule` mode (default `true`).
@@ -2155,6 +2156,9 @@ pub struct AgentConfig {
     /// Reject ad/tracker domains via built-in AdBlock rules (default `true`).
     #[serde(default = "default_true")]
     pub vpn_adblock: bool,
+    /// Smart Mesh VPN IPv6 routing policy: `"prefer_ipv4"` (default) | `"dual_stack"` | `"disable"`.
+    #[serde(default = "default_vpn_ipv6_policy")]
+    pub vpn_ipv6_policy: String,
     /// Router LAN failure posture: `"availability_first"` | `"strict_vpn"`.
     #[serde(default = "default_vpn_lan_fail_policy")]
     pub vpn_lan_fail_policy: String,
@@ -2729,11 +2733,15 @@ pub(crate) fn default_vpn_dns_port() -> u16 {
 }
 
 pub(crate) fn default_vpn_template_preset() -> String {
-    "full".to_string()
+    "xboard".to_string()
 }
 
 pub(crate) fn default_vpn_lan_fail_policy() -> String {
     "availability_first".to_string()
+}
+
+pub(crate) fn default_vpn_ipv6_policy() -> String {
+    "prefer_ipv4".to_string()
 }
 
 /// Current schema version. Bumped whenever [`migrate`] gains a new
@@ -3437,6 +3445,7 @@ pub fn test_fixture() -> AgentConfig {
         vpn_template_preset: default_vpn_template_preset(),
         vpn_cn_bypass: true,
         vpn_adblock: true,
+        vpn_ipv6_policy: default_vpn_ipv6_policy(),
         vpn_lan_fail_policy: default_vpn_lan_fail_policy(),
         vpn_group_selections: BTreeMap::new(),
         vpn_custom_rules: Vec::new(),

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 #[cfg(feature = "rc-webrtc")]
 use std::sync::atomic::AtomicBool;
@@ -15,7 +15,11 @@ use meshharbor_remote_control::models::{
     VpnIngressEndpointSpec, VpnRouteMode, VpnTopologyNode, VpnTopologyPayload, VpnTransitMode,
     VpnTransitPolicyWire, VpnUserProfileWire,
 };
-use meshharbor_vpn_core::templates::TemplatePreset;
+use meshharbor_vpn_core::templates::{
+    DEFAULT_TEMPLATE_ID, NONE_TEMPLATE_ID, TemplatePreset, VpnTemplatePayload,
+    normalize_template_id, validate_template_id,
+};
+use sha2::{Digest, Sha256};
 use meshharbor_vpn_core::topology::{
     AdminTransitPolicy, ScopedTransitPolicy, TransitPolicyMode, VpnEntryNodeInfo, VpnExitNodeInfo,
     VpnProtocolEndpoint, VpnTopologySnapshot, VpnTransitChainSpec, resolve_default_transit_policy,
@@ -106,7 +110,8 @@ struct AppliedNativeTopologyKey {
     snapshot: VpnTopologySnapshot,
     group_selections: BTreeMap<String, String>,
     custom_rules: Vec<String>,
-    preset: &'static str,
+    preset: String,
+    template_sha256: Option<String>,
 }
 
 fn build_applied_native_key(
@@ -114,13 +119,19 @@ fn build_applied_native_key(
     snapshot: &VpnTopologySnapshot,
     profile: &VpnUserProfileWire,
     preset: TemplatePreset,
+    template_sha256: Option<&str>,
 ) -> AppliedNativeTopologyKey {
     AppliedNativeTopologyKey {
         account_id: account_id.to_string(),
         snapshot: snapshot.clone(),
         group_selections: profile.group_selections.clone(),
         custom_rules: profile.custom_rules.clone(),
-        preset: template_preset_wire(preset),
+        preset: if preset == TemplatePreset::None {
+            NONE_TEMPLATE_ID.to_string()
+        } else {
+            normalize_template_id(&profile.template_preset)
+        },
+        template_sha256: template_sha256.map(ToString::to_string),
     }
 }
 
@@ -154,9 +165,42 @@ fn is_http_conflict_error(err: &MobileError) -> bool {
     matches!(err, MobileError::Network(msg) if msg.contains("(HTTP 409)"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VpnTemplateCacheKey {
+    server_hash: String,
+    scope_hash: String,
+    template_id: String,
+}
+
+fn short_sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    hex::encode(&digest[..8])
+}
+
+fn build_vpn_template_cache_key(
+    server_url: &str,
+    tenant_id: Option<&str>,
+    account_id: &str,
+    template_id: &str,
+) -> VpnTemplateCacheKey {
+    let norm_server = server_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let scope = match tenant_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => format!("tenant:{}", tid.to_ascii_lowercase()),
+        None => format!("account:{}", account_id.trim()),
+    };
+    let canonical_id = validate_template_id(template_id)
+        .unwrap_or_else(|_| normalize_template_id(template_id));
+    VpnTemplateCacheKey {
+        server_hash: short_sha256_hex(&norm_server),
+        scope_hash: short_sha256_hex(&scope),
+        template_id: canonical_id,
+    }
+}
+
 /// Opaque runtime handle owned by Kotlin (`Long` pointer) or Swift (`OpaquePointer`).
 pub struct MhMobileHandle {
     rt: tokio::runtime::Runtime,
+    storage_dir: PathBuf,
     os: MobileOs,
     memory_profile: MemoryProfile,
     store: Arc<ConfigStore>,
@@ -170,6 +214,7 @@ pub struct MhMobileHandle {
     protector: SharedSocketProtector,
     tun_write_cb: RwLock<Option<InboundPacketCb>>,
     native_vpn_state: Arc<RwLock<Option<CachedNativeVpnState>>>,
+    vpn_template_cache: Arc<RwLock<HashMap<VpnTemplateCacheKey, VpnTemplatePayload>>>,
     native_selection_fence: Arc<RwLock<Option<NativeSelectionFence>>>,
     last_applied_native_key: Arc<RwLock<Option<AppliedNativeTopologyKey>>>,
     account_generation: Arc<AtomicU64>,
@@ -216,8 +261,11 @@ impl MhMobileHandle {
         );
         let overlay_bridge: SharedOverlayBridge = overlay.clone();
         let vpn = VpnEngine::new(memory_profile, overlay_bridge, Arc::clone(&protector));
+        let storage_dir_buf = PathBuf::from(storage_dir);
         let native_vpn_state: Arc<RwLock<Option<CachedNativeVpnState>>> =
             Arc::new(RwLock::new(None));
+        let vpn_template_cache: Arc<RwLock<HashMap<VpnTemplateCacheKey, VpnTemplatePayload>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let native_selection_fence: Arc<RwLock<Option<NativeSelectionFence>>> =
             Arc::new(RwLock::new(None));
         let last_applied_native_key: Arc<RwLock<Option<AppliedNativeTopologyKey>>> =
@@ -239,6 +287,8 @@ impl MhMobileHandle {
             let overlay_c = Arc::clone(&overlay);
             let vpn_c = Arc::clone(&vpn);
             let cache_c = Arc::clone(&native_vpn_state);
+            let tpl_cache_c = Arc::clone(&vpn_template_cache);
+            let storage_dir_c = storage_dir_buf.clone();
             let fence_c = Arc::clone(&native_selection_fence);
             let last_key_c = Arc::clone(&last_applied_native_key);
             let acc_gen_c = Arc::clone(&account_generation);
@@ -256,6 +306,8 @@ impl MhMobileHandle {
                     let last_key_c = Arc::clone(&last_key_c);
                     let acc_gen_c = Arc::clone(&acc_gen_c);
                     let apply_lock_c = Arc::clone(&apply_lock_c);
+                    let tpl_cache_c = Arc::clone(&tpl_cache_c);
+                    let storage_dir_c = storage_dir_c.clone();
                     let control_w = Weak::clone(&control_w);
                     let expected_acc_gen = acc_gen_c.load(Ordering::SeqCst);
                     rt_handle.spawn(async move {
@@ -285,12 +337,100 @@ impl MhMobileHandle {
                             &cache_c,
                             &fence_c,
                         );
-                        let preset = parse_template_preset(&profile.template_preset)
-                            .unwrap_or(TemplatePreset::Full);
+                        let tpl_id = validate_template_id(&profile.template_preset)
+                            .unwrap_or_else(|_| normalize_template_id(&profile.template_preset));
+                        let preset = if tpl_id == NONE_TEMPLATE_ID {
+                            TemplatePreset::None
+                        } else {
+                            TemplatePreset::Xboard
+                        };
+                        let cached_tpl = if preset == TemplatePreset::None {
+                            None
+                        } else {
+                            let scope_tid = Some(payload.tenant_id.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .or(acc.tenant_id.as_deref());
+                            let cache_key = build_vpn_template_cache_key(
+                                &acc.server_url,
+                                scope_tid,
+                                &acc.id,
+                                &tpl_id,
+                            );
+                            let mem_hit = {
+                                let guard = tpl_cache_c.read();
+                                guard.get(&cache_key).cloned()
+                            };
+                            let existing = match mem_hit {
+                                Some(hit) => Some(hit),
+                                None => match load_disk_vpn_template(&storage_dir_c, &cache_key) {
+                                    Some(disk) => {
+                                        tpl_cache_c
+                                            .write()
+                                            .insert(cache_key.clone(), disk.clone());
+                                        Some(disk)
+                                    }
+                                    None => None,
+                                },
+                            };
+                            let want_sha = payload
+                                .template_id
+                                .as_deref()
+                                .map(normalize_template_id)
+                                .is_none_or(|tid| tid == tpl_id)
+                                .then_some(payload.template_sha256.as_deref())
+                                .flatten();
+                            let sha_ok = existing
+                                .as_ref()
+                                .zip(want_sha)
+                                .is_some_and(|(t, w)| t.sha256.eq_ignore_ascii_case(w));
+                            if want_sha.is_some() && !sha_ok {
+                                match control_c
+                                    .fetch_vpn_template(
+                                        &acc,
+                                        scope_tid,
+                                        &tpl_id,
+                                        existing.as_ref().map(|t| t.sha256.as_str()),
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(val)) => {
+                                        match parse_and_verify_vpn_template(&tpl_id, val) {
+                                            Ok(parsed) => {
+                                                save_disk_vpn_template(
+                                                    &storage_dir_c,
+                                                    &cache_key,
+                                                    &parsed,
+                                                );
+                                                tpl_cache_c
+                                                    .write()
+                                                    .insert(cache_key, parsed.clone());
+                                                Some(parsed)
+                                            }
+                                            Err(err) => {
+                                                warn!(
+                                                    %err,
+                                                    template_id = %tpl_id,
+                                                    "rejecting invalid VPN template payload from server push sync"
+                                                );
+                                                existing
+                                            }
+                                        }
+                                    }
+                                    _ => existing,
+                                }
+                            } else {
+                                existing
+                            }
+                        };
                         let snapshot =
                             topology_payload_to_snapshot(&payload, &acc.server_url, &overlay_c);
-                        let applied_key =
-                            build_applied_native_key(&acc.id, &snapshot, &profile, preset);
+                        let applied_key = build_applied_native_key(
+                            &acc.id,
+                            &snapshot,
+                            &profile,
+                            preset,
+                            cached_tpl.as_ref().map(|t| t.sha256.as_str()),
+                        );
                         let selections: HashMap<String, String> = profile
                             .group_selections
                             .iter()
@@ -310,8 +450,9 @@ impl MhMobileHandle {
                             let already_applied = last_key_c.read().as_ref() == Some(&applied_key);
                             if !already_applied {
                                 if let Err(e) = vpn_c
-                                    .apply_topology_snapshot(
+                                    .apply_topology_with_template(
                                         snapshot.clone(),
+                                        cached_tpl.as_ref(),
                                         &selections,
                                         &custom_rules,
                                         preset,
@@ -362,6 +503,7 @@ impl MhMobileHandle {
 
         Ok(Self {
             rt,
+            storage_dir: storage_dir_buf,
             os,
             memory_profile,
             store,
@@ -375,6 +517,7 @@ impl MhMobileHandle {
             protector,
             tun_write_cb: RwLock::new(None),
             native_vpn_state,
+            vpn_template_cache,
             native_selection_fence,
             last_applied_native_key,
             account_generation,
@@ -524,6 +667,7 @@ impl MhMobileHandle {
         *self.native_vpn_state.write() = None;
         *self.native_selection_fence.write() = None;
         *self.last_applied_native_key.write() = None;
+        self.vpn_template_cache.write().clear();
     }
 
     fn highest_cached_profile_revision(&self, account_id: &str) -> u64 {
@@ -864,6 +1008,8 @@ impl MhMobileHandle {
                 Ok(json!({ "updated": true }))
             }
             "vpn.sync_topology" => self.rpc_vpn_sync_topology(params).await,
+            "vpn.list_templates" => self.rpc_vpn_list_templates(params).await,
+            "vpn.get_template" => self.rpc_vpn_get_template(params).await,
             "vpn.select_group_member" => self.rpc_vpn_select_group_member(params).await,
             "vpn.select_template_group" => self.rpc_vpn_select_template_group(params).await,
             "vpn.set_template_preset" => self.rpc_vpn_set_template_preset(params).await,
@@ -1200,6 +1346,98 @@ impl MhMobileHandle {
         ))
     }
 
+    async fn ensure_vpn_template_cached(
+        &self,
+        acc: &crate::types::AccountProfile,
+        tenant_id: Option<&str>,
+        raw_template_id: &str,
+        expected_sha256: Option<&str>,
+        force_sync: bool,
+    ) -> Option<VpnTemplatePayload> {
+        let id = match validate_template_id(raw_template_id) {
+            Ok(id) => id,
+            Err(err) => {
+                warn!(%err, raw_template_id, "rejecting invalid VPN template_id");
+                return None;
+            }
+        };
+        if id == NONE_TEMPLATE_ID {
+            return None;
+        }
+        let scope_tid = tenant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                acc.tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let cache_key = build_vpn_template_cache_key(&acc.server_url, scope_tid, &acc.id, &id);
+
+        // Drop the `RwLockReadGuard` before disk I/O and any `.write()` acquisition
+        // so a cold-memory + warm-disk hit can NEVER deadlock on `parking_lot::RwLock`.
+        let mem_hit = {
+            let guard = self.vpn_template_cache.read();
+            guard.get(&cache_key).cloned()
+        };
+        let cached = match mem_hit {
+            Some(hit) => Some(hit),
+            None => match load_disk_vpn_template(&self.storage_dir, &cache_key) {
+                Some(disk) => {
+                    self.vpn_template_cache
+                        .write()
+                        .insert(cache_key.clone(), disk.clone());
+                    Some(disk)
+                }
+                None => None,
+            },
+        };
+
+        let sha_matches = cached
+            .as_ref()
+            .zip(expected_sha256)
+            .is_some_and(|(t, want)| t.sha256.eq_ignore_ascii_case(want));
+        let should_fetch = force_sync
+            || cached.is_none()
+            || (expected_sha256.is_some() && !sha_matches);
+
+        if should_fetch {
+            let etag = if force_sync {
+                None
+            } else {
+                cached.as_ref().map(|t| t.sha256.as_str())
+            };
+            match self
+                .control
+                .fetch_vpn_template(acc, scope_tid, &id, etag)
+                .await
+            {
+                Ok(None) => return cached, // HTTP 304 Not Modified
+                Ok(Some(val)) => match parse_and_verify_vpn_template(&id, val) {
+                    Ok(parsed) => {
+                        save_disk_vpn_template(&self.storage_dir, &cache_key, &parsed);
+                        self.vpn_template_cache
+                            .write()
+                            .insert(cache_key, parsed.clone());
+                        return Some(parsed);
+                    }
+                    Err(err) => {
+                        warn!(
+                            %err,
+                            template_id = %id,
+                            "rejecting downloaded VPN template that failed integrity verification"
+                        );
+                    }
+                },
+                Err(err) => {
+                    debug!(%err, template_id = %id, "server VPN template fetch failed; keeping cache/fallback");
+                }
+            }
+        }
+        cached
+    }
+
     async fn reapply_cached_native_topology_if_present(&self) {
         let _apply_guard = self.native_apply_lock.lock().await;
         let has_external_sub = self
@@ -1211,13 +1449,48 @@ impl MhMobileHandle {
         if has_external_sub {
             return;
         }
-        let active_id = self.store.active_account_id();
+        let active_acc = self.store.active_account();
+        let active_id = active_acc.as_ref().map(|a| a.id.as_str());
         let cached = self.native_vpn_state.read().clone();
         if let Some(st) = cached
-            && active_id.as_deref() == Some(st.account_id.as_str())
+            && active_id == Some(st.account_id.as_str())
         {
-            let applied_key =
-                build_applied_native_key(&st.account_id, &st.snapshot, &st.profile, st.preset);
+            let tpl = if st.preset == TemplatePreset::None {
+                None
+            } else if let Some(ref acc) = active_acc {
+                let tid = validate_template_id(&st.profile.template_preset)
+                    .unwrap_or_else(|_| normalize_template_id(&st.profile.template_preset));
+                let scope_tid = Some(st.payload.tenant_id.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or(acc.tenant_id.as_deref());
+                let cache_key =
+                    build_vpn_template_cache_key(&acc.server_url, scope_tid, &acc.id, &tid);
+                let mem_hit = {
+                    let guard = self.vpn_template_cache.read();
+                    guard.get(&cache_key).cloned()
+                };
+                match mem_hit {
+                    Some(hit) => Some(hit),
+                    None => match load_disk_vpn_template(&self.storage_dir, &cache_key) {
+                        Some(disk) => {
+                            self.vpn_template_cache
+                                .write()
+                                .insert(cache_key, disk.clone());
+                            Some(disk)
+                        }
+                        None => None,
+                    },
+                }
+            } else {
+                None
+            };
+            let applied_key = build_applied_native_key(
+                &st.account_id,
+                &st.snapshot,
+                &st.profile,
+                st.preset,
+                tpl.as_ref().map(|t| t.sha256.as_str()),
+            );
             if self.last_applied_native_key.read().as_ref() == Some(&applied_key) {
                 return;
             }
@@ -1229,8 +1502,9 @@ impl MhMobileHandle {
                 .collect();
             if let Err(e) = self
                 .vpn
-                .apply_topology_snapshot(
+                .apply_topology_with_template(
                     st.snapshot,
+                    tpl.as_ref(),
                     &selections,
                     &st.profile.custom_rules,
                     st.preset,
@@ -1306,10 +1580,40 @@ impl MhMobileHandle {
         );
         payload.profile = Some(profile.clone());
 
-        let preset =
-            parse_template_preset(&profile.template_preset).unwrap_or(TemplatePreset::Full);
+        let tpl_id = validate_template_id(&profile.template_preset)
+            .unwrap_or_else(|_| normalize_template_id(&profile.template_preset));
+        let preset = if tpl_id == NONE_TEMPLATE_ID {
+            TemplatePreset::None
+        } else {
+            TemplatePreset::Xboard
+        };
+        let expected_sha = payload
+            .template_id
+            .as_deref()
+            .map(normalize_template_id)
+            .is_none_or(|tid| tid == tpl_id)
+            .then_some(payload.template_sha256.as_deref())
+            .flatten();
+        let tpl = if preset == TemplatePreset::None {
+            None
+        } else {
+            self.ensure_vpn_template_cached(
+                acc,
+                tenant_id.or(Some(payload.tenant_id.as_str())),
+                &tpl_id,
+                expected_sha,
+                false,
+            )
+            .await
+        };
         let snapshot = topology_payload_to_snapshot(&payload, &acc.server_url, &self.overlay);
-        let applied_key = build_applied_native_key(&acc.id, &snapshot, &profile, preset);
+        let applied_key = build_applied_native_key(
+            &acc.id,
+            &snapshot,
+            &profile,
+            preset,
+            tpl.as_ref().map(|t| t.sha256.as_str()),
+        );
 
         let has_external_sub = self
             .store
@@ -1328,8 +1632,9 @@ impl MhMobileHandle {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 self.vpn
-                    .apply_topology_snapshot(
+                    .apply_topology_with_template(
                         snapshot.clone(),
+                        tpl.as_ref(),
                         &selections,
                         &profile.custom_rules,
                         preset,
@@ -1364,6 +1669,45 @@ impl MhMobileHandle {
         Ok(cached)
     }
 
+    async fn rpc_vpn_list_templates(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize, Default)]
+        struct P {
+            #[serde(default)]
+            tenant_id: Option<String>,
+        }
+        let p: P = serde_json::from_value(params).unwrap_or_default();
+        let acc = self.require_active_account()?;
+        self.control
+            .fetch_vpn_templates(&acc, p.tenant_id.as_deref())
+            .await
+    }
+
+    async fn rpc_vpn_get_template(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(alias = "id")]
+            template_id: String,
+            #[serde(default)]
+            tenant_id: Option<String>,
+            #[serde(default)]
+            force: bool,
+        }
+        let p: P = serde_json::from_value(params)?;
+        let acc = self.require_active_account()?;
+        let id = validate_template_id(&p.template_id).map_err(MobileError::InvalidArgument)?;
+        if id == NONE_TEMPLATE_ID {
+            let none_tpl = meshharbor_vpn_core::templates::builtin_none_template();
+            return Ok(serde_json::to_value(none_tpl).unwrap_or_else(|_| json!({})));
+        }
+        let tpl = self
+            .ensure_vpn_template_cached(&acc, p.tenant_id.as_deref(), &id, None, p.force)
+            .await
+            .ok_or_else(|| {
+                MobileError::Network(format!("failed downloading VPN template '{id}'"))
+            })?;
+        Ok(serde_json::to_value(tpl).unwrap_or_else(|_| json!({})))
+    }
+
     async fn rpc_vpn_sync_topology(&self, params: Value) -> Result<Value> {
         #[derive(Deserialize, Default)]
         struct P {
@@ -1384,10 +1728,12 @@ impl MhMobileHandle {
         let proxies = self.vpn.list_groups_and_outbounds();
         let mut status = self.vpn.status_snapshot();
         self.enrich_native_status_snapshot(&mut status, &proxies);
+        let template_wire = validate_template_id(&cached.profile.template_preset)
+            .unwrap_or_else(|_| template_preset_wire(cached.preset).to_string());
         Ok(json!({
             "topology": redact_topology_for_ui(&cached.payload),
             "profile": cached.profile,
-            "template_preset": template_preset_wire(cached.preset),
+            "template_preset": template_wire,
             "groups": proxies.get("groups").cloned().unwrap_or_else(|| json!([])),
             "selected_paths": proxies.get("selected_paths").cloned().unwrap_or_else(|| json!([])),
             "proxies": proxies,
@@ -1749,8 +2095,12 @@ impl MhMobileHandle {
             apply: Option<bool>,
         }
         let p: P = serde_json::from_value(params)?;
-        let parsed_preset = parse_template_preset(&p.preset)?;
-        let preset_wire = template_preset_wire(parsed_preset);
+        let preset_wire = validate_template_id(&p.preset).map_err(MobileError::InvalidArgument)?;
+        let parsed_preset = if preset_wire == NONE_TEMPLATE_ID {
+            TemplatePreset::None
+        } else {
+            TemplatePreset::Xboard
+        };
         let requested_apply = p.apply_native_profile.or(p.apply).unwrap_or(true);
 
         let _write_guard = self.vpn_profile_write_lock.lock().await;
@@ -1791,7 +2141,7 @@ impl MhMobileHandle {
                     debug!(
                         attempt = attempt + 1,
                         expected_rev,
-                        preset = preset_wire,
+                        preset = %preset_wire,
                         "PUT /vpn/profile conflict on preset update (HTTP 409); refetching and retrying"
                     );
                     base_profile = self
@@ -1839,11 +2189,34 @@ impl MhMobileHandle {
 
             let should_apply = requested_apply && !self.has_external_subscription();
             if should_apply {
+                let expected_sha = latest_state
+                    .payload
+                    .template_id
+                    .as_deref()
+                    .map(normalize_template_id)
+                    .is_some_and(|tid| tid == saved_profile.template_preset)
+                    .then_some(latest_state.payload.template_sha256.as_deref())
+                    .flatten();
+                let tpl = if parsed_preset == TemplatePreset::None {
+                    None
+                } else {
+                    self.ensure_vpn_template_cached(
+                        &acc,
+                        p.tenant_id
+                            .as_deref()
+                            .or(Some(latest_state.payload.tenant_id.as_str())),
+                        &saved_profile.template_preset,
+                        expected_sha,
+                        false,
+                    )
+                    .await
+                };
                 let applied_key = build_applied_native_key(
                     &acc.id,
                     &latest_state.snapshot,
                     &saved_profile,
                     parsed_preset,
+                    tpl.as_ref().map(|t| t.sha256.as_str()),
                 );
                 if self.last_applied_native_key.read().as_ref() != Some(&applied_key) {
                     let selections: HashMap<String, String> = saved_profile
@@ -1852,8 +2225,9 @@ impl MhMobileHandle {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     self.vpn
-                        .apply_topology_snapshot(
+                        .apply_topology_with_template(
                             latest_state.snapshot.clone(),
+                            tpl.as_ref(),
                             &selections,
                             &saved_profile.custom_rules,
                             parsed_preset,
@@ -2094,13 +2468,70 @@ impl MhMobileHandle {
 fn default_vpn_user_profile_wire() -> VpnUserProfileWire {
     VpnUserProfileWire {
         route_mode: VpnRouteMode::Rule,
-        template_preset: "full".to_string(),
+        template_preset: DEFAULT_TEMPLATE_ID.to_string(),
         group_selections: BTreeMap::new(),
         custom_rules: Vec::new(),
         adblock_enabled: false,
         cn_bypass: true,
         ipv6_policy: "prefer_ipv4".to_string(),
         revision: 0,
+    }
+}
+
+fn vpn_template_cache_path(storage_dir: &Path, key: &VpnTemplateCacheKey) -> Option<PathBuf> {
+    let safe = validate_template_id(&key.template_id).ok()?;
+    Some(storage_dir.join(format!(
+        "vpn-template-{}-{}-{safe}.json",
+        key.server_hash, key.scope_hash
+    )))
+}
+
+fn parse_and_verify_vpn_template(
+    expected_id: &str,
+    val: Value,
+) -> std::result::Result<VpnTemplatePayload, String> {
+    let parsed: VpnTemplatePayload =
+        serde_json::from_value(val).map_err(|e| format!("invalid VPN template JSON: {e}"))?;
+    parsed.verify_integrity(expected_id, None)?;
+    Ok(parsed)
+}
+
+fn load_disk_vpn_template(
+    storage_dir: &Path,
+    key: &VpnTemplateCacheKey,
+) -> Option<VpnTemplatePayload> {
+    let path = vpn_template_cache_path(storage_dir, key)?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed: VpnTemplatePayload = serde_json::from_str(&raw).ok()?;
+    if let Err(err) = parsed.verify_integrity(&key.template_id, None) {
+        warn!(
+            %err,
+            path = %path.display(),
+            "discarding cached disk VPN template that failed SHA-256/id verification"
+        );
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(parsed)
+}
+
+fn save_disk_vpn_template(
+    storage_dir: &Path,
+    key: &VpnTemplateCacheKey,
+    tpl: &VpnTemplatePayload,
+) {
+    if let Err(err) = tpl.verify_integrity(&key.template_id, None) {
+        warn!(%err, template_id = %key.template_id, "refusing to persist unverified VPN template");
+        return;
+    }
+    let Some(path) = vpn_template_cache_path(storage_dir, key) else {
+        return;
+    };
+    if let Ok(bytes) = serde_json::to_vec(tpl) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -2249,29 +2680,14 @@ fn format_friendly_exit_label(
     }
 }
 
-fn parse_template_preset(raw: &str) -> Result<TemplatePreset> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "full" => Ok(TemplatePreset::Full),
-        "essential" => Ok(TemplatePreset::Essential),
-        "minimal" => Ok(TemplatePreset::Minimal),
-        other => Err(MobileError::InvalidArgument(format!(
-            "unsupported template_preset '{other}' (expected 'full', 'essential', or 'minimal')"
-        ))),
-    }
-}
-
 fn template_preset_wire(preset: TemplatePreset) -> &'static str {
-    match preset {
-        TemplatePreset::Full => "full",
-        TemplatePreset::Essential => "essential",
-        TemplatePreset::Minimal => "minimal",
-    }
+    preset.as_str()
 }
 
 fn normalize_server_ipv6_policy(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "dual_stack" | "allow_direct" | "proxy" => "dual_stack",
-        "disable" => "disable",
+        "dual_stack" | "dual-stack" | "proxy" => "dual_stack",
+        "disable" | "disabled" | "block_on_v4_only" | "block-on-v4-only" => "disable",
         _ => "prefer_ipv4",
     }
 }
@@ -2280,9 +2696,8 @@ fn profile_wire_to_put_body(
     profile: &VpnUserProfileWire,
     expected_revision: Option<u64>,
 ) -> Value {
-    let preset = parse_template_preset(&profile.template_preset)
-        .map(template_preset_wire)
-        .unwrap_or("full");
+    let preset = validate_template_id(&profile.template_preset)
+        .unwrap_or_else(|_| DEFAULT_TEMPLATE_ID.to_string());
     let mut body = json!({
         "route_mode": profile.route_mode,
         "template_preset": preset,
@@ -3236,9 +3651,11 @@ mod tests {
                                         "user_vpn_token": "22".repeat(32),
                                         "credential_rev": 5,
                                         "expires_at_ms": 1_900_000_000_000u64,
+                                        "template_id": "xboard",
+                                        "template_sha256": "test-xboard-sha",
                                         "profile": {
                                             "route_mode": "rule",
-                                            "template_preset": "full",
+                                            "template_preset": "xboard",
                                             "group_selections": {
                                                 "Anthropic · Claude": "🇺🇸 美国"
                                             },
@@ -3263,6 +3680,12 @@ mod tests {
                                             }
                                         ]
                                     }),
+                                    ("GET", "/api/tenant/tid-1/vpn/templates/xboard") => {
+                                        sample_xboard_template_json()
+                                    }
+                                    ("GET", "/api/tenant/tid-1/vpn/templates/none") => {
+                                        serde_json::to_value(meshharbor_vpn_core::templates::builtin_none_template()).unwrap()
+                                    }
                                     ("PUT", "/api/tenant/tid-1/vpn/profile") => {
                                         let mut parsed: Value = serde_json::from_str(&body_str).unwrap();
                                         assert!(parsed.get("revision").is_none(), "PUT profile must not send unknown revision field");
@@ -3390,13 +3813,22 @@ mod tests {
         );
         assert!(!h.is_null());
 
-        // 1. vpn.sync_topology compiles 40+ native groups, redacts user_vpn_token, and resolves active_path.
+        // 1. vpn.sync_topology downloads server-hosted XBoard template, compiles dynamic groups,
+        // redacts user_vpn_token, and resolves active_path.
         let synced = invoke_and_parse(h, "vpn.sync_topology", "{}");
         assert_eq!(synced["ok"], true, "sync failed: {synced}");
         assert_eq!(synced["result"]["topology"]["user_vpn_token"], "");
-        assert_eq!(synced["result"]["template_preset"], "full");
-        let full_group_count = synced["result"]["groups"].as_array().unwrap().len();
-        assert!(full_group_count >= 45, "expected 45+ groups, got {full_group_count}");
+        assert_eq!(synced["result"]["template_preset"], "xboard");
+        let full_groups = synced["result"]["groups"].as_array().unwrap();
+        let full_group_count = full_groups.len();
+        assert!(full_groups.iter().any(|g| g["name"] == "OpenAI · ChatGPT"));
+        assert!(full_groups.iter().any(|g| g["name"] == "Anthropic · Claude"));
+        let auth_group = full_groups
+            .iter()
+            .find(|g| g["name"] == "🔐 共享认证")
+            .expect("missing 🔐 共享认证 group");
+        let auth_opts = auth_group["members"].as_array().unwrap();
+        assert!(!auth_opts.iter().any(|o| o["name"] == "♻️ 自动选择"));
         assert_eq!(
             synced["result"]["active_path"]["entry_name"].as_str(),
             Some("po0-gz")
@@ -3418,11 +3850,13 @@ mod tests {
             "🇺🇸 美国"
         );
 
-        // 3. vpn.set_template_preset recompiles Minimal preset & persists via PUT /vpn/profile.
+        // 3. vpn.set_template_preset accepts legacy alias "minimal" -> normalizes to "none" (zero service groups) & persists via PUT /vpn/profile.
         let preset_res = invoke_and_parse(h, "vpn.set_template_preset", r#"{"preset":"minimal"}"#);
         assert_eq!(preset_res["ok"], true, "preset failed: {preset_res}");
-        let minimal_count = preset_res["result"]["groups"].as_array().unwrap().len();
-        assert!(minimal_count < full_group_count);
+        assert_eq!(preset_res["result"]["template_preset"], "none");
+        let none_groups = preset_res["result"]["groups"].as_array().unwrap();
+        assert!(none_groups.len() < full_group_count);
+        assert!(!none_groups.iter().any(|g| g["name"] == "OpenAI · ChatGPT"));
 
         // 4. Gateway get / update / probe RPCs.
         let gw_get = invoke_and_parse(h, "vpn.gateway_get", r#"{"agent_id":"gw-router-1"}"#);
@@ -3639,7 +4073,7 @@ mod tests {
                     snapshot.clone(),
                     &HashMap::new(),
                     &[],
-                    TemplatePreset::Full,
+                    TemplatePreset::Xboard,
                 )
                 .await
                 .unwrap();
@@ -3649,7 +4083,7 @@ mod tests {
             payload,
             snapshot,
             profile: default_vpn_user_profile_wire(),
-            preset: TemplatePreset::Full,
+            preset: TemplatePreset::Xboard,
         });
 
         let fake_ip = handle
@@ -3809,6 +4243,12 @@ mod tests {
 
                                 let resp_json = match (method, path) {
                                     ("GET", "/api/tenant/tid-1/vpn/topology") => topo,
+                                    ("GET", "/api/tenant/tid-1/vpn/templates/xboard") => {
+                                        sample_xboard_template_json()
+                                    }
+                                    ("GET", "/api/tenant/tid-1/vpn/templates/none") => {
+                                        serde_json::to_value(meshharbor_vpn_core::templates::builtin_none_template()).unwrap()
+                                    }
                                     ("PUT", "/api/tenant/tid-1/vpn/profile") => {
                                         let seq = cnt.fetch_add(1, Ordering::SeqCst);
                                         if seq == 0 && first_put_delay_ms > 0 {
@@ -3844,7 +4284,122 @@ mod tests {
         (port, put_bodies, shutdown_tx, handle)
     }
 
+    fn sample_xboard_template_payload() -> VpnTemplatePayload {
+        use meshharbor_vpn_core::templates::VpnTemplateGroupDef;
+        let groups = vec![
+            VpnTemplateGroupDef {
+                name: "Anthropic · Claude".into(),
+                category: "ai".into(),
+                default_target: "🇺🇸 美国".into(),
+                preferred_candidates: vec![
+                    "🇺🇸 美国".into(),
+                    "🇯🇵 日本".into(),
+                    "🚀 节点选择".into(),
+                    "♻️ 自动选择".into(),
+                    "DIRECT".into(),
+                ],
+                offer_direct: true,
+                offer_reject: false,
+                manual_only: false,
+            },
+            VpnTemplateGroupDef {
+                name: "OpenAI · ChatGPT".into(),
+                category: "ai".into(),
+                default_target: "🇺🇸 美国".into(),
+                preferred_candidates: vec![
+                    "🇺🇸 美国".into(),
+                    "🇯🇵 日本".into(),
+                    "🚀 节点选择".into(),
+                    "♻️ 自动选择".into(),
+                    "DIRECT".into(),
+                ],
+                offer_direct: true,
+                offer_reject: false,
+                manual_only: false,
+            },
+            VpnTemplateGroupDef {
+                name: "🔐 共享认证".into(),
+                category: "dev_prod".into(),
+                default_target: "DIRECT".into(),
+                preferred_candidates: vec!["DIRECT".into()],
+                offer_direct: true,
+                offer_reject: false,
+                manual_only: true,
+            },
+            VpnTemplateGroupDef {
+                name: "🐱 GitHub".into(),
+                category: "dev".into(),
+                default_target: "🚀 节点选择".into(),
+                preferred_candidates: vec![
+                    "🚀 节点选择".into(),
+                    "♻️ 自动选择".into(),
+                    "DIRECT".into(),
+                ],
+                offer_direct: true,
+                offer_reject: false,
+                manual_only: false,
+            },
+            VpnTemplateGroupDef {
+                name: "📺 YouTube".into(),
+                category: "streaming".into(),
+                default_target: "🇯🇵 日本".into(),
+                preferred_candidates: vec![
+                    "🇭🇰 香港".into(),
+                    "🇯🇵 日本".into(),
+                    "🇺🇸 美国".into(),
+                    "🚀 节点选择".into(),
+                    "DIRECT".into(),
+                ],
+                offer_direct: true,
+                offer_reject: false,
+                manual_only: false,
+            },
+            VpnTemplateGroupDef {
+                name: "🧭 国内优先".into(),
+                category: "base".into(),
+                default_target: "DIRECT".into(),
+                preferred_candidates: vec!["DIRECT".into(), "🚀 节点选择".into()],
+                offer_direct: true,
+                offer_reject: false,
+                manual_only: false,
+            },
+            VpnTemplateGroupDef {
+                name: "🐟 漏网之鱼".into(),
+                category: "base".into(),
+                default_target: "🚀 节点选择".into(),
+                preferred_candidates: vec!["🚀 节点选择".into(), "DIRECT".into()],
+                offer_direct: true,
+                offer_reject: false,
+                manual_only: false,
+            },
+        ];
+        let rules = vec![
+            "DOMAIN-SUFFIX,claude.ai,Anthropic · Claude".into(),
+            "DOMAIN-SUFFIX,openai.com,OpenAI · ChatGPT".into(),
+            "DOMAIN,challenges.cloudflare.com,🔐 共享认证".into(),
+            "DOMAIN-SUFFIX,github.com,🐱 GitHub".into(),
+            "DOMAIN-SUFFIX,youtube.com,📺 YouTube".into(),
+            "GEOIP,CN,🧭 国内优先,no-resolve".into(),
+            "MATCH,🐟 漏网之鱼".into(),
+        ];
+        let sha256 = VpnTemplatePayload::compute_sha256("xboard", &groups, &rules);
+        VpnTemplatePayload {
+            id: "xboard".into(),
+            name: "XBoard 完整分组".into(),
+            description: "Server-hosted XBoard template fixture".into(),
+            sha256,
+            updated_at: Some("2026-12-15T00:00:00Z".into()),
+            groups,
+            rules,
+        }
+    }
+
+    fn sample_xboard_template_json() -> Value {
+        serde_json::to_value(sample_xboard_template_payload()).unwrap()
+    }
+
     fn sample_two_exit_topology(profile_rev: u64) -> Value {
+        let xboard_sha = sample_xboard_template_payload().sha256;
         json!({
             "tenant_id": "tid-1",
             "user_id": "uid-1",
@@ -3883,9 +4438,11 @@ mod tests {
             "user_vpn_token": "22".repeat(32),
             "credential_rev": 5,
             "expires_at_ms": 1_900_000_000_000u64,
+            "template_id": "xboard",
+            "template_sha256": xboard_sha,
             "profile": {
                 "route_mode": "rule",
-                "template_preset": "full",
+                "template_preset": "xboard",
                 "group_selections": {
                     "🚀 节点选择": "🇺🇸 美国"
                 },
@@ -3943,7 +4500,13 @@ mod tests {
             .rt
             .block_on(handle.dispatch_rpc("vpn.sync_topology", json!({})))
             .unwrap();
-        assert!(first["groups"].as_array().unwrap().len() >= 45);
+        assert!(
+            first["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["name"] == "OpenAI · ChatGPT")
+        );
         let gen_after_first = handle.vpn.route_generation();
 
         // Identical second sync MUST skip redundant `apply_topology_snapshot` (zero churn).
@@ -4248,9 +4811,9 @@ proxy-groups:
                 json!({ "preset": "minimal" }),
             ))
             .expect("set_template_preset should persist metadata cleanly under external sub");
-        assert_eq!(preset_res["template_preset"], "minimal");
+        assert_eq!(preset_res["template_preset"], "none");
         assert_eq!(preset_res["applied_native_profile"], false);
-        assert_eq!(preset_res["profile"]["template_preset"], "minimal");
+        assert_eq!(preset_res["profile"]["template_preset"], "none");
         assert_eq!(preset_res["groups"], json!([]));
         let proxies_after_preset = handle.vpn.list_groups_and_outbounds();
         assert!(
@@ -4318,8 +4881,9 @@ proxy-groups:
         )
         .unwrap();
 
-        let payload_a: VpnTopologyPayload =
+        let mut payload_a: VpnTopologyPayload =
             serde_json::from_value(sample_two_exit_topology(7)).unwrap();
+        payload_a.template_sha256 = None;
         let gen_a = handle.control.set_test_ws_session(Some("acc-a"));
 
         // Hold `native_apply_lock` while queueing Account A's topology callback, then switch
@@ -4441,7 +5005,7 @@ proxy-groups:
         let server_profile: Arc<StdMutex<VpnUserProfileWire>> =
             Arc::new(StdMutex::new(VpnUserProfileWire {
                 route_mode: VpnRouteMode::Rule,
-                template_preset: "full".into(),
+                template_preset: "xboard".into(),
                 group_selections: BTreeMap::from([("🚀 节点选择".into(), "🇺🇸 美国".into())]),
                 custom_rules: Vec::new(),
                 adblock_enabled: true,
@@ -4514,6 +5078,16 @@ proxy-groups:
                                         topo["profile"] = serde_json::to_value(cur).unwrap();
                                         ("200 OK", topo)
                                     }
+                                    ("GET", "/api/tenant/tid-1/vpn/templates/xboard") => {
+                                        ("200 OK", sample_xboard_template_json())
+                                    }
+                                    ("GET", "/api/tenant/tid-1/vpn/templates/none") => (
+                                        "200 OK",
+                                        serde_json::to_value(
+                                            meshharbor_vpn_core::templates::builtin_none_template(),
+                                        )
+                                        .unwrap(),
+                                    ),
                                     ("GET", "/api/tenant/tid-1/vpn/profile") => {
                                         let cur = prof_lock.lock().unwrap().clone();
                                         ("200 OK", serde_json::to_value(cur).unwrap())
@@ -4600,16 +5174,16 @@ proxy-groups:
         }
 
         // Preset change sends expected_revision=5 -> HTTP 409 -> refetches rev=6 -> preserves
-        // "📺 YouTube" + "🐱 GitHub" + "OpenAI · ChatGPT" and saves "essential" at rev=7!
+        // "📺 YouTube" + "🐱 GitHub" + "OpenAI · ChatGPT" and saves "none" at rev=7!
         let preset_res = handle
             .rt
             .block_on(handle.dispatch_rpc(
                 "vpn.set_template_preset",
-                json!({ "preset": "essential" }),
+                json!({ "preset": "none" }),
             ))
             .expect("preset CAS 409 retry must merge and succeed");
         assert_eq!(preset_res["profile"]["revision"], 7);
-        assert_eq!(preset_res["profile"]["template_preset"], "essential");
+        assert_eq!(preset_res["profile"]["template_preset"], "none");
         assert_eq!(preset_res["profile"]["group_selections"]["📺 YouTube"], "🇺🇸 美国");
         assert_eq!(preset_res["profile"]["group_selections"]["🐱 GitHub"], "DIRECT");
         assert_eq!(
@@ -4620,6 +5194,227 @@ proxy-groups:
         let recorded = put_log.lock().unwrap();
         let expected_revs: Vec<Option<u64>> = recorded.iter().map(|(r, _)| *r).collect();
         assert_eq!(expected_revs, vec![Some(3), Some(4), Some(5), Some(6)]);
+
+        handle.shutdown();
+        let _ = shutdown_tx.send(());
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn p0_cold_memory_warm_disk_template_cache_never_deadlocks_and_isolates_tenants() {
+        let dir = TempDir::new().unwrap();
+        let store = ConfigStore::open(dir.path()).unwrap();
+        let acc_a = crate::types::AccountProfile {
+            id: "acc-a".into(),
+            label: "Tenant A".into(),
+            server_url: "http://127.0.0.1:1".into(),
+            user_id: Some("uid-a".into()),
+            tenant_id: Some("tid-a".into()),
+            user_access_token: Some("tok-a".into()),
+            agent_id: Some("agent-a".into()),
+            agent_token: Some("atok-a".into()),
+            machine_id: "m-a".into(),
+            device_name: "PhoneA".into(),
+            ..Default::default()
+        };
+        let acc_b = crate::types::AccountProfile {
+            id: "acc-b".into(),
+            label: "Tenant B".into(),
+            server_url: "http://127.0.0.1:1".into(),
+            user_id: Some("uid-b".into()),
+            tenant_id: Some("tid-b".into()),
+            user_access_token: Some("tok-b".into()),
+            agent_id: Some("agent-b".into()),
+            agent_token: Some("atok-b".into()),
+            machine_id: "m-b".into(),
+            device_name: "PhoneB".into(),
+            ..Default::default()
+        };
+        store.upsert_account(acc_a.clone(), true).unwrap();
+        store.upsert_account(acc_b.clone(), false).unwrap();
+        drop(store);
+
+        let handle = MhMobileHandle::new_with_rust_callbacks(
+            dir.path().to_str().unwrap(),
+            MobileOs::Ios,
+            MemoryProfile::IosExtension,
+            Arc::new(NoopProtector),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        let tpl_a = sample_xboard_template_payload();
+        let key_a =
+            build_vpn_template_cache_key(&acc_a.server_url, Some("tid-a"), &acc_a.id, "xboard");
+        let key_b =
+            build_vpn_template_cache_key(&acc_b.server_url, Some("tid-b"), &acc_b.id, "xboard");
+        assert_ne!(key_a, key_b);
+
+        // Pre-warm ONLY Tenant A on disk while in-memory cache is completely cold.
+        save_disk_vpn_template(&handle.storage_dir, &key_a, &tpl_a);
+        assert!(handle.vpn_template_cache.read().is_empty());
+
+        // Bounded timeout proves cold-memory + warm-disk hit NEVER deadlocks RwLock!
+        let loaded = handle.rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handle.ensure_vpn_template_cached(
+                    &acc_a,
+                    Some("tid-a"),
+                    "xboard",
+                    Some(&tpl_a.sha256),
+                    false,
+                ),
+            )
+            .await
+            .expect("cold-memory + warm-disk lookup must not deadlock")
+        });
+        assert_eq!(loaded.as_ref().map(|t| t.sha256.as_str()), Some(tpl_a.sha256.as_str()));
+        assert!(handle.vpn_template_cache.read().contains_key(&key_a));
+
+        // Tenant B must NEVER see Tenant A's cached template (different tenant scope).
+        assert!(load_disk_vpn_template(&handle.storage_dir, &key_b).is_none());
+        assert!(!handle.vpn_template_cache.read().contains_key(&key_b));
+
+        // clear_native_vpn_caches() MUST evict the in-memory template cache on sign-out / switch.
+        handle.clear_native_vpn_caches();
+        assert!(handle.vpn_template_cache.read().is_empty());
+
+        // Tampered disk cache (mutated rules without matching sha256) MUST be rejected and discarded.
+        let mut bad = tpl_a.clone();
+        bad.rules.push("DOMAIN,tampered.invalid,DIRECT".into());
+        let path_a = vpn_template_cache_path(&handle.storage_dir, &key_a).unwrap();
+        std::fs::write(&path_a, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(load_disk_vpn_template(&handle.storage_dir, &key_a).is_none());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn p1_agent_only_template_download_custom_slug_and_sha_verification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut custom_tpl = sample_xboard_template_payload();
+        custom_tpl.id = "corp-custom".into();
+        custom_tpl.name = "Corp Custom".into();
+        custom_tpl.sha256 =
+            VpnTemplatePayload::compute_sha256(&custom_tpl.id, &custom_tpl.groups, &custom_tpl.rules);
+        let custom_json = serde_json::to_value(&custom_tpl).unwrap();
+
+        let mut bad_sha_tpl = custom_tpl.clone();
+        bad_sha_tpl.id = "bad-sha".into();
+        bad_sha_tpl.sha256 = "0".repeat(64);
+        let bad_sha_json = serde_json::to_value(&bad_sha_tpl).unwrap();
+
+        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let _ = port_tx.send(listener.local_addr().unwrap().port());
+                let mut rx = shutdown_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut rx => break,
+                        accept = listener.accept() => {
+                            let Ok((mut sock, _)) = accept else { break };
+                            let cjson = custom_json.clone();
+                            let bjson = bad_sha_json.clone();
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 8192];
+                                let Ok(n) = sock.read(&mut buf).await else { return };
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let first = req.lines().next().unwrap_or("");
+                                let mut parts = first.split_whitespace();
+                                let method = parts.next().unwrap_or("");
+                                let path = parts.next().unwrap_or("");
+                                let has_agent_auth = req
+                                    .lines()
+                                    .any(|l| l.eq_ignore_ascii_case("authorization: bearer agent-only-jwt"));
+                                let (status, body) = match (method, path, has_agent_auth) {
+                                    ("GET", "/api/agent/self/vpn/templates/corp-custom", true) => {
+                                        ("200 OK", cjson)
+                                    }
+                                    ("GET", "/api/agent/self/vpn/templates/bad-sha", true) => {
+                                        ("200 OK", bjson)
+                                    }
+                                    _ => ("401 Unauthorized", json!({ "error": "unauthorized" })),
+                                };
+                                let payload = body.to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let port = port_rx.recv().unwrap();
+        let dir = TempDir::new().unwrap();
+        let store = ConfigStore::open(dir.path()).unwrap();
+        let agent_only_acc = crate::types::AccountProfile {
+            id: "acc-ext".into(),
+            label: "Extension".into(),
+            server_url: format!("http://127.0.0.1:{port}"),
+            user_id: None,
+            tenant_id: Some("tid-1".into()),
+            user_access_token: None, // Agent-only auth!
+            agent_id: Some("agent-ext".into()),
+            agent_token: Some("agent-only-jwt".into()),
+            machine_id: "m-ext".into(),
+            device_name: "Ext".into(),
+            ..Default::default()
+        };
+        store.upsert_account(agent_only_acc.clone(), true).unwrap();
+        drop(store);
+
+        let handle = MhMobileHandle::new_with_rust_callbacks(
+            dir.path().to_str().unwrap(),
+            MobileOs::Ios,
+            MemoryProfile::IosExtension,
+            Arc::new(NoopProtector),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        // Agent-only account downloads custom template via /api/agent/self/vpn/templates/corp-custom!
+        let got = handle.rt.block_on(handle.ensure_vpn_template_cached(
+            &agent_only_acc,
+            Some("tid-1"),
+            "corp-custom",
+            None,
+            false,
+        ));
+        assert_eq!(got.as_ref().map(|t| t.id.as_str()), Some("corp-custom"));
+        assert_eq!(
+            got.as_ref().map(|t| t.sha256.as_str()),
+            Some(custom_tpl.sha256.as_str())
+        );
+
+        // Corrupted SHA-256 response MUST be rejected!
+        let bad = handle.rt.block_on(handle.ensure_vpn_template_cached(
+            &agent_only_acc,
+            Some("tid-1"),
+            "bad-sha",
+            None,
+            false,
+        ));
+        assert!(bad.is_none());
+
+        // Custom slug MUST be preserved in PUT /vpn/profile payload (never collapsed to "xboard")!
+        let mut prof = default_vpn_user_profile_wire();
+        prof.template_preset = "corp-custom".into();
+        let put_body = profile_wire_to_put_body(&prof, Some(1));
+        assert_eq!(put_body["template_preset"], "corp-custom");
 
         handle.shutdown();
         let _ = shutdown_tx.send(());

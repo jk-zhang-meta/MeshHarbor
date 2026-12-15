@@ -439,13 +439,10 @@ fn derive_connection_phase(
     diag: Option<&InviteAgentDiag>,
     now_ms: i64,
 ) -> &'static str {
-    if r.state == STATE_ENDED {
+    if r.state == STATE_ENDED || r.access_until.timestamp_millis() <= now_ms {
         return "ended";
     }
     if r.state == STATE_OPEN {
-        if r.access_until.timestamp_millis() <= now_ms {
-            return "ended";
-        }
         return "waiting_accept";
     }
     if r.state == STATE_REDEEMED {
@@ -465,14 +462,24 @@ fn derive_connection_phase(
     }
 }
 
+fn active_invite_count_filter(tenant_id: ObjectId, now: DateTime) -> bson::Document {
+    doc! {
+        "tenant_id": tenant_id,
+        "state": { "$in": [STATE_ENROLLED, STATE_REDEEMED, STATE_OPEN] },
+        "access_until": { "$gt": now },
+    }
+}
+
 fn row_view(r: &DeviceInviteRow) -> Value {
     row_view_with_diag(r, None, DateTime::now().timestamp_millis())
 }
 
 fn row_view_with_diag(r: &DeviceInviteRow, diag: Option<&InviteAgentDiag>, now_ms: i64) -> Value {
     let connection_phase = derive_connection_phase(r, diag, now_ms);
-    let can_make_permanent =
-        r.state == STATE_ENROLLED && r.agent_id.is_some() && r.features.is_none();
+    let can_make_permanent = r.state == STATE_ENROLLED
+        && r.access_until.timestamp_millis() > now_ms
+        && r.agent_id.is_some()
+        && r.features.is_none();
     json!({
         "id": r.id.to_hex(),
         "features": r.features,
@@ -830,14 +837,7 @@ pub async fn list(
 
     let active_count = storage(
         coll!(state)
-            .count_documents(doc! {
-                "tenant_id": tid,
-                "$or": [
-                    { "state": STATE_ENROLLED },
-                    { "state": STATE_REDEEMED },
-                    { "state": STATE_OPEN, "access_until": { "$gt": now } },
-                ],
-            })
+            .count_documents(active_invite_count_filter(tid, now))
             .await,
     )?;
 
@@ -1809,6 +1809,132 @@ pub async fn features_for_caller(
     Ok(Some(selected_for_caller(&rows, user_id, &roles)))
 }
 
+/// Pure ceiling decision for a personal-access device accessed via an
+/// explicit device share: allowed ONLY when the share's owner IS the device's
+/// personal-access owner (never bypassed for platform admins).
+pub(crate) fn personal_access_features_for_shared_grant(
+    personal_access_owner_id: ObjectId,
+    agent_owner_user_id: Option<ObjectId>,
+    grant_owner_user_id: ObjectId,
+) -> DeviceAccessFeatures {
+    personal_access_features_for_caller(
+        personal_access_owner_id,
+        agent_owner_user_id,
+        grant_owner_user_id,
+        false,
+    )
+}
+
+async fn host_removal_pending(
+    state: &FleetState,
+    agent_id: ObjectId,
+) -> Result<bool, ApiError> {
+    let mut scopes = host_scopes(state, agent_id).await?;
+    scopes.push(doc! { "agent_id": agent_id });
+    scopes.push(doc! { "hosts.agent_id": agent_id });
+    Ok(storage(
+        coll!(state)
+            .find_one(doc! { "$and": [{ "$or": scopes }, { "removal_pending": true }] })
+            .await,
+    )?
+    .is_some())
+}
+
+fn resolve_shared_grant_features(
+    host_frozen: bool,
+    live_rows: &[DeviceInviteRow],
+    has_pending_or_expired_invite: bool,
+    personal_access_owner_id: Option<ObjectId>,
+    agent_owner_user_id: Option<ObjectId>,
+    grant_owner_user_id: ObjectId,
+    owner_roles: &[ObjectId],
+) -> Option<DeviceAccessFeatures> {
+    if host_frozen {
+        return Some(DeviceAccessFeatures::none());
+    }
+    if !live_rows.is_empty() {
+        return Some(selected_for_caller(
+            live_rows,
+            grant_owner_user_id,
+            owner_roles,
+        ));
+    }
+    if has_pending_or_expired_invite {
+        return Some(DeviceAccessFeatures::none());
+    }
+    personal_access_owner_id.map(|owner| {
+        personal_access_features_for_shared_grant(owner, agent_owner_user_id, grant_owner_user_id)
+    })
+}
+
+/// The host's capability ceiling for an explicit device share, evaluated
+/// against the share's owner (`grant_owner_user_id`) rather than the external
+/// recipient — NEVER bypassing for platform admins.
+pub async fn features_for_shared_grant(
+    state: &FleetState,
+    agent_id: ObjectId,
+    grant_owner_user_id: ObjectId,
+) -> Result<Option<DeviceAccessFeatures>, ApiError> {
+    if host_revocation_pending(state, agent_id).await?
+        || host_removal_pending(state, agent_id).await?
+    {
+        return Ok(Some(DeviceAccessFeatures::none()));
+    }
+    let rows = live_for_agent(state, agent_id).await?;
+    if !rows.is_empty() {
+        let roles = state
+            .tenants
+            .member_role_ids(rows[0].tenant_id, grant_owner_user_id)
+            .await
+            .map_err(|_| ApiError::ServiceUnavailable("Could not verify invitation roles".into()))?;
+        return Ok(resolve_shared_grant_features(
+            false,
+            &rows,
+            false,
+            None,
+            None,
+            grant_owner_user_id,
+            &roles,
+        ));
+    }
+    let has_pending_or_expired = grant_for_agent(state, agent_id).await?.is_some();
+    if has_pending_or_expired {
+        return Ok(resolve_shared_grant_features(
+            false,
+            &[],
+            true,
+            None,
+            None,
+            grant_owner_user_id,
+            &[],
+        ));
+    }
+    let raw = storage(
+        state
+            .core
+            .db
+            .collection::<bson::Document>("agents")
+            .find_one(doc! { "_id": agent_id })
+            .await,
+    )?;
+    let (personal_owner, agent_owner) = match raw {
+        Some(raw) => (
+            raw.get_object_id("personal_access_owner_id").ok(),
+            raw.get_object_id("owner_user_id").ok(),
+        ),
+        None => (None, None),
+    };
+    Ok(resolve_shared_grant_features(
+        false,
+        &[],
+        false,
+        personal_owner,
+        agent_owner,
+        grant_owner_user_id,
+        &[],
+    ))
+}
+
 fn selected_for_caller(
     rows: &[DeviceInviteRow],
     user: ObjectId,
@@ -1817,7 +1943,7 @@ fn selected_for_caller(
     let mut selected = DeviceAccessFeatures::none();
     if rows
         .iter()
-        .any(|row| row.revocation_pending || row.activation_pending)
+        .any(|row| row.revocation_pending || row.activation_pending || row.removal_pending)
     {
         return selected;
     }
@@ -1869,6 +1995,41 @@ pub async fn invite_consent_mode(
     )
 }
 
+/// Share-path equivalent of [`invite_consent_mode`]: evaluates live invitation
+/// consent against the share's owner (`grant_owner_user_id`), failing closed to
+/// [`ConsentMode::Prompt`] on pending revocation, activation, or removal.
+pub async fn invite_consent_mode_for_share(
+    state: &FleetState,
+    agent_id: ObjectId,
+    grant_owner_user_id: ObjectId,
+    configured: Option<ConsentMode>,
+) -> Result<ConsentMode, ApiError> {
+    if let Some(mode) = configured {
+        return Ok(mode);
+    }
+    if host_revocation_pending(state, agent_id).await?
+        || host_removal_pending(state, agent_id).await?
+    {
+        return Ok(ConsentMode::Prompt);
+    }
+    let rows = live_for_agent(state, agent_id).await?;
+    if rows.is_empty() {
+        return Ok(ConsentMode::Prompt);
+    }
+    let roles = state
+        .tenants
+        .member_role_ids(rows[0].tenant_id, grant_owner_user_id)
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable("Could not verify invitation roles".into()))?;
+    Ok(
+        if selected_for_caller(&rows, grant_owner_user_id, &roles) != DeviceAccessFeatures::none() {
+            ConsentMode::Auto
+        } else {
+            ConsentMode::Prompt
+        },
+    )
+}
+
 pub async fn allows_feature(
     state: &FleetState,
     agent_id: ObjectId,
@@ -1876,6 +2037,17 @@ pub async fn allows_feature(
     feature: DeviceAccessFeature,
 ) -> Result<bool, ApiError> {
     Ok(features_for_caller(state, agent_id, user)
+        .await?
+        .is_none_or(|f| f.allows(feature)))
+}
+
+pub async fn allows_shared_feature(
+    state: &FleetState,
+    agent_id: ObjectId,
+    grant_owner_user_id: ObjectId,
+    feature: DeviceAccessFeature,
+) -> Result<bool, ApiError> {
+    Ok(features_for_shared_grant(state, agent_id, grant_owner_user_id)
         .await?
         .is_none_or(|f| f.allows(feature)))
 }
@@ -3439,5 +3611,181 @@ mod tests {
         assert!(admin.allows(DeviceAccessFeature::Ssh));
         assert!(admin.allows(DeviceAccessFeature::DesktopControl));
         assert!(admin.allows(DeviceAccessFeature::Files));
+    }
+
+    #[test]
+    fn shared_grant_personal_access_allows_owner_only_and_refuses_others() {
+        let owner = ObjectId::new();
+        let other = ObjectId::new();
+
+        // Owner sharing their own personal-access device is allowed.
+        let owned = personal_access_features_for_shared_grant(owner, Some(owner), owner);
+        assert_eq!(owned, DeviceAccessFeatures::all());
+
+        // Anyone else (or mismatched agent owner) is refused with no bypass.
+        assert_eq!(
+            personal_access_features_for_shared_grant(owner, Some(owner), other),
+            DeviceAccessFeatures::none()
+        );
+        assert_eq!(
+            personal_access_features_for_shared_grant(owner, Some(other), owner),
+            DeviceAccessFeatures::none()
+        );
+        assert_eq!(
+            personal_access_features_for_shared_grant(owner, None, owner),
+            DeviceAccessFeatures::none()
+        );
+    }
+
+    #[test]
+    fn shared_grant_selected_features_fail_closed_on_pending_flags_and_narrowing() {
+        let owner = ObjectId::new();
+        let mut live = row(owner, vec![], i64::MAX);
+        live.features = Some(DeviceAccessFeatures {
+            ssh: true,
+            desktop_view: true,
+            ..DeviceAccessFeatures::none()
+        });
+        let f = selected_for_caller(&[live.clone()], owner, &[]);
+        assert!(f.allows(DeviceAccessFeature::Ssh));
+        assert!(f.allows(DeviceAccessFeature::DesktopView));
+        assert!(!f.allows(DeviceAccessFeature::DesktopControl));
+        assert!(!f.allows(DeviceAccessFeature::Files));
+
+        // Any pending flag immediately collapses selected features to none.
+        for mutate in [
+            |r: &mut DeviceInviteRow| r.revocation_pending = true,
+            |r: &mut DeviceInviteRow| r.activation_pending = true,
+            |r: &mut DeviceInviteRow| r.removal_pending = true,
+        ] {
+            let mut pending = live.clone();
+            mutate(&mut pending);
+            assert_eq!(
+                selected_for_caller(&[pending], owner, &[]),
+                DeviceAccessFeatures::none()
+            );
+        }
+
+        // Narrowing `ssh` off immediately denies `Ssh` while preserving `DesktopView`.
+        let mut narrowed = live;
+        narrowed.features = Some(DeviceAccessFeatures {
+            desktop_view: true,
+            ..DeviceAccessFeatures::none()
+        });
+        let after = selected_for_caller(&[narrowed], owner, &[]);
+        assert!(!after.allows(DeviceAccessFeature::Ssh));
+        assert!(after.allows(DeviceAccessFeature::DesktopView));
+    }
+
+    #[test]
+    fn shared_grant_resolver_covers_invited_expired_frozen_personal_and_ordinary_devices() {
+        let owner = ObjectId::new();
+        let other = ObjectId::new();
+        let mut live = row(owner, vec![], i64::MAX);
+        live.features = Some(DeviceAccessFeatures {
+            ssh: true,
+            desktop_view: true,
+            ..DeviceAccessFeatures::none()
+        });
+
+        // Ordinary device: no ceiling (`None`).
+        assert_eq!(
+            resolve_shared_grant_features(false, &[], false, None, Some(owner), owner, &[]),
+            None
+        );
+
+        // Live invited device: bounded by the owner's invitation features.
+        let invited =
+            resolve_shared_grant_features(false, &[live.clone()], false, None, Some(owner), owner, &[])
+                .unwrap();
+        assert!(invited.allows(DeviceAccessFeature::Ssh));
+        assert!(invited.allows(DeviceAccessFeature::DesktopView));
+        assert!(!invited.allows(DeviceAccessFeature::DesktopControl));
+        assert!(!invited.allows(DeviceAccessFeature::Files));
+
+        // Expired / pending-removal invited device: fails closed (`none()`).
+        assert_eq!(
+            resolve_shared_grant_features(false, &[], true, None, Some(owner), owner, &[]),
+            Some(DeviceAccessFeatures::none())
+        );
+
+        // Host-family revocation/activation/removal pending: fails closed (`none()`).
+        assert_eq!(
+            resolve_shared_grant_features(true, &[live.clone()], false, None, Some(owner), owner, &[]),
+            Some(DeviceAccessFeatures::none())
+        );
+
+        // Unauthorized sharer on an invited device: fails closed (`none()`).
+        assert_eq!(
+            resolve_shared_grant_features(false, &[live], false, None, Some(owner), other, &[]),
+            Some(DeviceAccessFeatures::none())
+        );
+
+        // Personal-access device: allows its own owner, refuses anyone else.
+        assert_eq!(
+            resolve_shared_grant_features(false, &[], false, Some(owner), Some(owner), owner, &[]),
+            Some(DeviceAccessFeatures::all())
+        );
+        assert_eq!(
+            resolve_shared_grant_features(false, &[], false, Some(owner), Some(owner), other, &[]),
+            Some(DeviceAccessFeatures::none())
+        );
+    }
+
+    #[test]
+    fn expired_enrolled_and_redeemed_invites_report_ended_and_are_excluded_from_active_count() {
+        let owner = ObjectId::new();
+        let tenant = ObjectId::new();
+        let now_ms = 5_000_000;
+        let now = DateTime::from_millis(now_ms);
+        let online_diag = InviteAgentDiag {
+            status: "online",
+            last_seen_ms: Some(now_ms),
+            ever_connected: true,
+            overlay_joined: true,
+        };
+
+        // Expired STATE_ENROLLED must report "ended" and cannot be made permanent.
+        let mut expired_enrolled = row(owner, vec![], now_ms);
+        expired_enrolled.state = STATE_ENROLLED.into();
+        expired_enrolled.agent_id = Some(ObjectId::new());
+        assert_eq!(
+            derive_connection_phase(&expired_enrolled, Some(&online_diag), now_ms),
+            "ended"
+        );
+        let expired_view = row_view_with_diag(&expired_enrolled, Some(&online_diag), now_ms);
+        assert_eq!(expired_view["connection_phase"], "ended");
+        assert_eq!(expired_view["can_make_permanent"], false);
+
+        // Expired STATE_REDEEMED must also report "ended".
+        let mut expired_redeemed = row(owner, vec![], now_ms - 1);
+        expired_redeemed.state = STATE_REDEEMED.into();
+        assert_eq!(
+            derive_connection_phase(&expired_redeemed, None, now_ms),
+            "ended"
+        );
+
+        // Live STATE_ENROLLED still reports online and allows make-permanent.
+        let mut live_enrolled = row(owner, vec![], now_ms + 60_000);
+        live_enrolled.state = STATE_ENROLLED.into();
+        live_enrolled.agent_id = Some(ObjectId::new());
+        assert_eq!(
+            derive_connection_phase(&live_enrolled, Some(&online_diag), now_ms),
+            "online"
+        );
+        let live_view = row_view_with_diag(&live_enrolled, Some(&online_diag), now_ms);
+        assert_eq!(live_view["can_make_permanent"], true);
+
+        // Active-count Mongo filter requires `access_until > now` across ALL active states.
+        let filter = active_invite_count_filter(tenant, now);
+        assert_eq!(filter.get_object_id("tenant_id").unwrap(), tenant);
+        let until_doc = filter.get_document("access_until").unwrap();
+        assert_eq!(until_doc.get_datetime("$gt").unwrap(), &now);
+        let state_in = filter
+            .get_document("state")
+            .unwrap()
+            .get_array("$in")
+            .unwrap();
+        assert_eq!(state_in.len(), 3);
     }
 }

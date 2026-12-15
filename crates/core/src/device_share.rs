@@ -2,10 +2,440 @@
 //! Additive sharing PDP. NEVER substitutes a share for org membership or relay eligibility.
 //! Callers retain device consent, service enablement, org kill switches and OS permissions.
 use crate::{ApiError, Core};
-use bson::{DateTime, oid::ObjectId};
-use meshharbor_db::models::{AccountApprovalState, DeviceShareGrant, DeviceShareOperation, User};
-use meshharbor_remote_control::models::{Agent, AgentStatus};
+use bson::{DateTime, doc, oid::ObjectId};
+use futures::TryStreamExt;
+use meshharbor_db::models::{
+    AccountApprovalState, DeviceShareGrant, DeviceShareOperation, DeviceSharePermissions, User,
+};
+use meshharbor_remote_control::models::{Agent, AgentStatus, DeviceAccessFeatures};
 use meshharbor_services::dao::{agent::AgentDao, device_share::DeviceShareDao};
+use serde::Deserialize;
+
+const DEVICE_INVITES_COLLECTION: &str = "device_invites";
+const STATE_ENROLLED: &str = "enrolled";
+const STATE_ENDED: &str = "ended";
+const HOST_FAMILY_BOUND: usize = 100;
+
+#[derive(Debug, Clone, Deserialize)]
+struct InviteHostLink {
+    #[serde(default)]
+    tenant_id: Option<ObjectId>,
+    agent_id: ObjectId,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct InviteRowSlim {
+    tenant_id: ObjectId,
+    inviter_user_id: ObjectId,
+    #[serde(default)]
+    allow_role_ids: Vec<ObjectId>,
+    #[serde(default)]
+    features: Option<DeviceAccessFeatures>,
+    #[serde(default)]
+    revocation_pending: bool,
+    #[serde(default)]
+    activation_pending: bool,
+    #[serde(default)]
+    removal_pending: bool,
+    state: String,
+    access_until: DateTime,
+    #[serde(default)]
+    agent_id: Option<ObjectId>,
+    #[serde(default)]
+    hosts: Vec<InviteHostLink>,
+}
+
+/// Live invitation capability and expiry ceiling for an invited device shared by
+/// its owner. Never combines a feature from a short-lived invitation with a
+/// longer deadline from another invitation that does not grant that feature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteShareCeiling {
+    pub access_until: DateTime,
+    pub features: DeviceAccessFeatures,
+    ssh_until: Option<DateTime>,
+    desktop_view_until: Option<DateTime>,
+    desktop_control_until: Option<DateTime>,
+    files_until: Option<DateTime>,
+    network_until: Option<DateTime>,
+}
+
+impl InviteShareCeiling {
+    pub fn from_operation_deadlines(
+        access_until: DateTime,
+        features: DeviceAccessFeatures,
+        ssh_until: Option<DateTime>,
+        desktop_view_until: Option<DateTime>,
+        desktop_control_until: Option<DateTime>,
+        files_until: Option<DateTime>,
+        network_until: Option<DateTime>,
+    ) -> Self {
+        Self {
+            access_until,
+            features,
+            ssh_until,
+            desktop_view_until,
+            desktop_control_until,
+            files_until,
+            network_until,
+        }
+    }
+
+    pub fn deadline_for(&self, operation: DeviceShareOperation) -> Option<DateTime> {
+        match operation {
+            DeviceShareOperation::Ssh => self.ssh_until,
+            DeviceShareOperation::DesktopView => self.desktop_view_until,
+            DeviceShareOperation::DesktopControl => self
+                .desktop_view_until
+                .zip(self.desktop_control_until)
+                .map(|(view, ctrl)| view.min(ctrl)),
+            DeviceShareOperation::FilesRead | DeviceShareOperation::FilesWrite => self.files_until,
+            DeviceShareOperation::TcpConnect(port) if port != 0 => self.network_until,
+            DeviceShareOperation::TcpConnect(_) => None,
+        }
+    }
+
+    pub fn allows_operation(&self, operation: DeviceShareOperation, now: DateTime) -> bool {
+        self.deadline_for(operation)
+            .is_some_and(|until| until > now)
+    }
+
+    /// Latest live deadline among the operations this grant actually carries
+    /// that are also permitted by this invitation ceiling; `None` if no
+    /// capability on the grant remains permitted.
+    pub fn deadline_for_grant(&self, grant: &DeviceShareGrant) -> Option<DateTime> {
+        let mut best: Option<DateTime> = None;
+        let mut consider = |op: DeviceShareOperation| {
+            if let Some(until) = self.deadline_for(op) {
+                best = Some(match best {
+                    Some(cur) => cur.max(until),
+                    None => until,
+                });
+            }
+        };
+        if grant.permissions.ssh {
+            consider(DeviceShareOperation::Ssh);
+        }
+        if grant.permissions.desktop_view {
+            consider(DeviceShareOperation::DesktopView);
+        }
+        if grant.permissions.desktop_view && grant.permissions.desktop_control {
+            consider(DeviceShareOperation::DesktopControl);
+        }
+        if grant.permissions.files_read {
+            consider(DeviceShareOperation::FilesRead);
+        }
+        if grant.permissions.files_read && grant.permissions.files_write {
+            consider(DeviceShareOperation::FilesWrite);
+        }
+        if let Some(&port) = grant.tcp_ports.iter().find(|&&p| p != 0) {
+            consider(DeviceShareOperation::TcpConnect(port));
+        }
+        best
+    }
+
+    /// Verify every requested share capability stays within this invitation
+    /// ceiling, and clamp `expires_at` to the tightest invitation deadline
+    /// covering the requested capabilities (never borrowing a longer deadline
+    /// from another invitation lacking a requested capability).
+    pub fn verify_and_clamp_share(
+        &self,
+        permissions: &DeviceSharePermissions,
+        tcp_ports: &[u16],
+        expires_at: DateTime,
+    ) -> Result<DateTime, ApiError> {
+        let mut min_until: Option<DateTime> = None;
+        let mut require = |op: DeviceShareOperation| -> Result<(), ApiError> {
+            let Some(until) = self.deadline_for(op) else {
+                return Err(ApiError::Forbidden(
+                    "Share permissions exceed the device invitation's allowed capabilities".into(),
+                ));
+            };
+            min_until = Some(match min_until {
+                Some(cur) => cur.min(until),
+                None => until,
+            });
+            Ok(())
+        };
+        if permissions.ssh {
+            require(DeviceShareOperation::Ssh)?;
+        }
+        if permissions.desktop_view {
+            require(DeviceShareOperation::DesktopView)?;
+        }
+        if permissions.desktop_control {
+            require(DeviceShareOperation::DesktopControl)?;
+        }
+        if permissions.files_read {
+            require(DeviceShareOperation::FilesRead)?;
+        }
+        if permissions.files_write {
+            require(DeviceShareOperation::FilesWrite)?;
+        }
+        if !tcp_ports.is_empty() {
+            if tcp_ports.contains(&0) {
+                return Err(ApiError::BadRequest(
+                    "At most 32 nonzero TCP ports are allowed".into(),
+                ));
+            }
+            require(DeviceShareOperation::TcpConnect(tcp_ports[0]))?;
+        }
+        let Some(ceiling_until) = min_until else {
+            return Err(ApiError::Forbidden(
+                "Share permissions exceed the device invitation's allowed capabilities".into(),
+            ));
+        };
+        Ok(expires_at.min(ceiling_until))
+    }
+}
+
+fn bump_deadline(slot: &mut Option<DateTime>, until: DateTime) {
+    *slot = Some(match *slot {
+        Some(cur) => cur.max(until),
+        None => until,
+    });
+}
+
+fn compute_invite_ceiling(
+    rows: &[InviteRowSlim],
+    owner_user_id: ObjectId,
+    owner_roles: &[ObjectId],
+    now: DateTime,
+) -> Result<Option<InviteShareCeiling>, ApiError> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if rows
+        .iter()
+        .any(|r| r.revocation_pending || r.activation_pending || r.removal_pending)
+    {
+        return Err(ApiError::Forbidden(
+            "Device invitation is pending change or revocation".into(),
+        ));
+    }
+    let live: Vec<&InviteRowSlim> = rows
+        .iter()
+        .filter(|r| r.state == STATE_ENROLLED && r.access_until > now)
+        .collect();
+    if live.is_empty() {
+        return Err(ApiError::Forbidden(
+            "Device invitation has expired or ended".into(),
+        ));
+    }
+    // NEVER bypass for platform_admin: an external share recipient of an
+    // invited device is strictly bounded by the live invitations authorizing
+    // the device owner.
+    let authorizing: Vec<&InviteRowSlim> = live
+        .into_iter()
+        .filter(|r| {
+            r.inviter_user_id == owner_user_id
+                || owner_roles
+                    .iter()
+                    .any(|role| r.allow_role_ids.contains(role))
+        })
+        .collect();
+    if authorizing.is_empty() {
+        return Err(ApiError::Forbidden(
+            "Device owner is not authorized by an active device invitation".into(),
+        ));
+    }
+    let mut features = DeviceAccessFeatures::none();
+    let mut ssh_until: Option<DateTime> = None;
+    let mut desktop_view_until: Option<DateTime> = None;
+    let mut desktop_control_until: Option<DateTime> = None;
+    let mut files_until: Option<DateTime> = None;
+    let mut network_until: Option<DateTime> = None;
+    let mut shareable_max_until: Option<DateTime> = None;
+    let mut any_max_until = authorizing[0].access_until;
+
+    for r in authorizing {
+        any_max_until = any_max_until.max(r.access_until);
+        let f = r.features.unwrap_or_else(DeviceAccessFeatures::all);
+        let row_view = f.desktop_view;
+        let row_control = f.desktop_view && f.desktop_control;
+        let row_clipboard = f.desktop_view && f.clipboard;
+        features.desktop_view |= row_view;
+        features.desktop_control |= row_control;
+        features.clipboard |= row_clipboard;
+        features.files |= f.files;
+        features.ssh |= f.ssh;
+        features.exec |= f.exec;
+        features.network |= f.network;
+
+        if f.ssh {
+            bump_deadline(&mut ssh_until, r.access_until);
+        }
+        if row_view {
+            bump_deadline(&mut desktop_view_until, r.access_until);
+        }
+        if row_control {
+            bump_deadline(&mut desktop_control_until, r.access_until);
+        }
+        if f.files {
+            bump_deadline(&mut files_until, r.access_until);
+        }
+        if f.network {
+            bump_deadline(&mut network_until, r.access_until);
+        }
+        if f.ssh || row_view || row_control || f.files || f.network {
+            bump_deadline(&mut shareable_max_until, r.access_until);
+        }
+    }
+
+    Ok(Some(InviteShareCeiling {
+        access_until: shareable_max_until.unwrap_or(any_max_until),
+        features,
+        ssh_until,
+        desktop_view_until,
+        desktop_control_until,
+        files_until,
+        network_until,
+    }))
+}
+
+async fn host_family_pending(
+    core: &Core,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+) -> Result<bool, ApiError> {
+    let coll = core
+        .db
+        .collection::<InviteRowSlim>(DEVICE_INVITES_COLLECTION);
+    let mut identities = vec![(agent_id, tenant_id)];
+    loop {
+        let mut scopes = Vec::with_capacity(identities.len() * 2 + 1);
+        for (id, tid) in &identities {
+            scopes.push(doc! { "agent_id": *id, "tenant_id": *tid });
+            scopes.push(doc! {
+                "hosts": { "$elemMatch": { "agent_id": *id, "tenant_id": *tid } }
+            });
+        }
+        scopes.push(doc! { "hosts.agent_id": agent_id });
+        let rows: Vec<InviteRowSlim> = coll
+            .find(doc! { "$or": scopes })
+            .sort(doc! { "_id": 1 })
+            .limit((HOST_FAMILY_BOUND + 1) as i64)
+            .await
+            .map_err(|_| {
+                ApiError::ServiceUnavailable("Could not verify device invitation state".into())
+            })?
+            .try_collect()
+            .await
+            .map_err(|_| {
+                ApiError::ServiceUnavailable("Could not verify device invitation state".into())
+            })?;
+        if rows.len() > HOST_FAMILY_BOUND {
+            return Err(ApiError::ServiceUnavailable(
+                "Host proof component exceeds verification bound".into(),
+            ));
+        }
+        let before = identities.len();
+        for row in &rows {
+            if row.revocation_pending || row.activation_pending || row.removal_pending {
+                return Ok(true);
+            }
+            if let Some(id) = row.agent_id
+                && !identities.contains(&(id, row.tenant_id))
+            {
+                identities.push((id, row.tenant_id));
+            }
+            for host in &row.hosts {
+                if let Some(tid) = host.tenant_id
+                    && !identities.contains(&(host.agent_id, tid))
+                {
+                    identities.push((host.agent_id, tid));
+                }
+            }
+        }
+        if identities.len() > HOST_FAMILY_BOUND {
+            return Err(ApiError::ServiceUnavailable(
+                "Host proof component exceeds verification bound".into(),
+            ));
+        }
+        if identities.len() == before {
+            return Ok(false);
+        }
+    }
+}
+
+/// Resolve the live invitation ceiling for `agent_id` when shared by
+/// `owner_user_id`. Returns `Ok(None)` for ordinary/personal-access devices
+/// owned by `owner_user_id`; fails closed on pending changes/revocations,
+/// expired/ended invitations, unauthorized owners, mismatched personal-access
+/// owners, or storage failures. NEVER bypasses for platform admins.
+pub async fn invite_ceiling_for_owner(
+    core: &Core,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    owner_user_id: ObjectId,
+    now: DateTime,
+) -> Result<Option<InviteShareCeiling>, ApiError> {
+    if host_family_pending(core, agent_id, tenant_id).await? {
+        return Err(ApiError::Forbidden(
+            "Device invitation is pending change or revocation".into(),
+        ));
+    }
+    let coll = core
+        .db
+        .collection::<InviteRowSlim>(DEVICE_INVITES_COLLECTION);
+    let rows: Vec<InviteRowSlim> = coll
+        .find(doc! {
+            "agent_id": agent_id,
+            "$or": [
+                { "state": { "$ne": STATE_ENDED } },
+                { "removal_pending": true },
+                { "revocation_pending": true },
+                { "activation_pending": true },
+            ],
+        })
+        .sort(doc! { "created_at": 1 })
+        .limit((HOST_FAMILY_BOUND + 1) as i64)
+        .await
+        .map_err(|_| {
+            ApiError::ServiceUnavailable("Could not verify device invitation ceiling".into())
+        })?
+        .try_collect()
+        .await
+        .map_err(|_| {
+            ApiError::ServiceUnavailable("Could not verify device invitation ceiling".into())
+        })?;
+    if rows.len() > HOST_FAMILY_BOUND {
+        return Err(ApiError::ServiceUnavailable(
+            "Device invitation set exceeds verification bound".into(),
+        ));
+    }
+    if rows.is_empty() {
+        let raw = core
+            .db
+            .collection::<bson::Document>("agents")
+            .find_one(doc! { "_id": agent_id })
+            .await
+            .map_err(|_| {
+                ApiError::ServiceUnavailable("Could not verify device access profile".into())
+            })?;
+        if let Some(raw) = raw
+            && let Ok(personal_owner) = raw.get_object_id("personal_access_owner_id")
+        {
+            let agent_owner = raw.get_object_id("owner_user_id").ok();
+            if personal_owner != owner_user_id || agent_owner != Some(owner_user_id) {
+                return Err(ApiError::Forbidden(
+                    "Personal-access device may only be shared by its owner".into(),
+                ));
+            }
+        }
+        return Ok(None);
+    }
+    if rows.iter().any(|r| r.tenant_id != tenant_id) {
+        return Err(ApiError::Forbidden(
+            "Device invitation organization mismatch".into(),
+        ));
+    }
+    let owner_roles = core
+        .tenants
+        .member_role_ids(tenant_id, owner_user_id)
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable("Could not verify invitation roles".into()))?;
+    compute_invite_ceiling(&rows, owner_user_id, &owner_roles, now)
+}
 
 pub fn require_enabled(core: &Core) -> Result<(), ApiError> {
     if !core.settings.auth.account_approval.enabled {
@@ -90,7 +520,29 @@ pub async fn authorize_metadata_view(
 pub struct SharedDeviceAccess {
     pub grant: DeviceShareGrant,
     pub agent: Agent,
+    pub effective_expires_at: DateTime,
+    pub invite_ceiling: Option<InviteShareCeiling>,
 }
+
+impl SharedDeviceAccess {
+    /// Tightest live deadline across every operation requested by a composite
+    /// session (e.g. `VIEW | INPUT | FILES`), bounded by both the grant's
+    /// `expires_at` and any per-operation invitation ceiling.
+    pub fn effective_expires_at_for_operations(
+        &self,
+        ops: impl IntoIterator<Item = DeviceShareOperation>,
+    ) -> Option<DateTime> {
+        let mut limit = self.effective_expires_at;
+        if let Some(ceiling) = &self.invite_ceiling {
+            for op in ops {
+                let op_until = ceiling.deadline_for(op)?;
+                limit = limit.min(op_until);
+            }
+        }
+        Some(limit)
+    }
+}
+
 async fn authorize_inner(
     core: &Core,
     recipient: ObjectId,
@@ -146,10 +598,372 @@ async fn authorize_inner(
             && grant.live_at(now)
             && operation.is_none_or(|op| grant.allows(op))
         {
-            return Ok(SharedDeviceAccess { grant, agent });
+            let invite_ceiling =
+                invite_ceiling_for_owner(core, device, agent.tenant_id, grant.owner_user_id, now)
+                    .await?;
+            let effective_expires_at = match (&invite_ceiling, operation) {
+                (Some(ceiling), Some(op)) => {
+                    let Some(op_until) = ceiling.deadline_for(op).filter(|&until| until > now)
+                    else {
+                        return Err(ApiError::Forbidden(
+                            "Device invitation does not permit this operation".into(),
+                        ));
+                    };
+                    grant.expires_at.min(op_until)
+                }
+                (Some(ceiling), None) => {
+                    let Some(grant_until) = ceiling
+                        .deadline_for_grant(&grant)
+                        .filter(|&until| until > now)
+                    else {
+                        continue;
+                    };
+                    grant.expires_at.min(grant_until)
+                }
+                (None, _) => grant.expires_at,
+            };
+            return Ok(SharedDeviceAccess {
+                grant,
+                agent,
+                effective_expires_at,
+                invite_ceiling,
+            });
         }
     }
     Err(ApiError::Forbidden(
         "No active device share permits this operation".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invite_row(
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        inviter_user_id: ObjectId,
+        allow_role_ids: Vec<ObjectId>,
+        features: Option<DeviceAccessFeatures>,
+        access_until_ms: i64,
+    ) -> InviteRowSlim {
+        InviteRowSlim {
+            tenant_id,
+            inviter_user_id,
+            allow_role_ids,
+            features,
+            revocation_pending: false,
+            activation_pending: false,
+            removal_pending: false,
+            state: STATE_ENROLLED.into(),
+            access_until: DateTime::from_millis(access_until_ms),
+            agent_id: Some(agent_id),
+            hosts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn invited_ceiling_bounds_capabilities_and_clamps_expiry_including_permanent() {
+        let tenant = ObjectId::new();
+        let agent = ObjectId::new();
+        let owner = ObjectId::new();
+        let now = DateTime::from_millis(1_000_000);
+        let until_ms = 2_000_000;
+        let row = invite_row(
+            tenant,
+            agent,
+            owner,
+            vec![],
+            Some(DeviceAccessFeatures {
+                ssh: true,
+                desktop_view: true,
+                desktop_control: false,
+                files: false,
+                network: false,
+                clipboard: false,
+                exec: false,
+            }),
+            until_ms,
+        );
+        let ceiling = compute_invite_ceiling(&[row], owner, &[], now)
+            .unwrap()
+            .expect("invited device produces a ceiling");
+        assert_eq!(ceiling.access_until, DateTime::from_millis(until_ms));
+        assert!(ceiling.allows_operation(DeviceShareOperation::Ssh, now));
+        assert!(ceiling.allows_operation(DeviceShareOperation::DesktopView, now));
+        assert!(!ceiling.allows_operation(DeviceShareOperation::DesktopControl, now));
+        assert!(!ceiling.allows_operation(DeviceShareOperation::FilesRead, now));
+        assert!(!ceiling.allows_operation(DeviceShareOperation::FilesWrite, now));
+        assert!(!ceiling.allows_operation(DeviceShareOperation::TcpConnect(22), now));
+
+        // Permitted share (`ssh` + `desktop_view`) with a longer requested expiry
+        // is clamped to `invite.access_until`.
+        let allowed = DeviceSharePermissions {
+            ssh: true,
+            desktop_view: true,
+            ..Default::default()
+        };
+        let clamped = ceiling
+            .verify_and_clamp_share(&allowed, &[], DateTime::from_millis(until_ms + 999_999))
+            .unwrap();
+        assert_eq!(clamped, DateTime::from_millis(until_ms));
+
+        // Permanent share cleanly clamps to `invite.access_until`.
+        let clamped_perm = ceiling
+            .verify_and_clamp_share(
+                &allowed,
+                &[],
+                DateTime::from_millis(DeviceShareGrant::PERMANENT_EXPIRES_AT_MS),
+            )
+            .unwrap();
+        assert_eq!(clamped_perm, DateTime::from_millis(until_ms));
+
+        // Shorter requested expiry is preserved verbatim.
+        let shorter = DateTime::from_millis(until_ms - 500);
+        assert_eq!(
+            ceiling
+                .verify_and_clamp_share(&allowed, &[], shorter)
+                .unwrap(),
+            shorter
+        );
+
+        // Requesting disallowed capabilities is refused.
+        let with_control = DeviceSharePermissions {
+            desktop_view: true,
+            desktop_control: true,
+            ..Default::default()
+        };
+        assert!(
+            ceiling
+                .verify_and_clamp_share(&with_control, &[], shorter)
+                .is_err()
+        );
+        let with_files_read = DeviceSharePermissions {
+            files_read: true,
+            ..Default::default()
+        };
+        assert!(
+            ceiling
+                .verify_and_clamp_share(&with_files_read, &[], shorter)
+                .is_err()
+        );
+        let with_files_write = DeviceSharePermissions {
+            files_read: true,
+            files_write: true,
+            ..Default::default()
+        };
+        assert!(
+            ceiling
+                .verify_and_clamp_share(&with_files_write, &[], shorter)
+                .is_err()
+        );
+        assert!(
+            ceiling
+                .verify_and_clamp_share(&allowed, &[8080], shorter)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn multi_row_ceiling_never_combines_short_feature_with_longer_row_deadline() {
+        let tenant = ObjectId::new();
+        let agent = ObjectId::new();
+        let owner = ObjectId::new();
+        let role = ObjectId::new();
+        let other_inviter = ObjectId::new();
+        let now = DateTime::from_millis(1_000_000);
+        let short_ms = 1_500_000;
+        let long_ms = 5_000_000;
+
+        let row_ssh = invite_row(
+            tenant,
+            agent,
+            owner,
+            vec![],
+            Some(DeviceAccessFeatures {
+                ssh: true,
+                ..DeviceAccessFeatures::none()
+            }),
+            short_ms,
+        );
+        let row_view = invite_row(
+            tenant,
+            agent,
+            other_inviter,
+            vec![role],
+            Some(DeviceAccessFeatures {
+                desktop_view: true,
+                ..DeviceAccessFeatures::none()
+            }),
+            long_ms,
+        );
+        // Unrelated inviter row with full access must never leak into owner's ceiling.
+        let row_stranger = invite_row(
+            tenant,
+            agent,
+            other_inviter,
+            vec![],
+            None,
+            long_ms + 1_000_000,
+        );
+
+        let ceiling =
+            compute_invite_ceiling(&[row_ssh, row_view, row_stranger], owner, &[role], now)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            ceiling.deadline_for(DeviceShareOperation::Ssh),
+            Some(DateTime::from_millis(short_ms))
+        );
+        assert_eq!(
+            ceiling.deadline_for(DeviceShareOperation::DesktopView),
+            Some(DateTime::from_millis(long_ms))
+        );
+        assert_eq!(
+            ceiling.deadline_for(DeviceShareOperation::DesktopControl),
+            None
+        );
+        assert_eq!(ceiling.deadline_for(DeviceShareOperation::FilesRead), None);
+
+        // Sharing SSH alone must clamp to `short_ms`, NEVER `long_ms`.
+        let ssh_only = DeviceSharePermissions {
+            ssh: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ceiling
+                .verify_and_clamp_share(&ssh_only, &[], DateTime::from_millis(long_ms))
+                .unwrap(),
+            DateTime::from_millis(short_ms)
+        );
+
+        // Sharing DesktopView alone can live until `long_ms`.
+        let view_only = DeviceSharePermissions {
+            desktop_view: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ceiling
+                .verify_and_clamp_share(&view_only, &[], DateTime::from_millis(long_ms + 1))
+                .unwrap(),
+            DateTime::from_millis(long_ms)
+        );
+
+        // Sharing both SSH and DesktopView clamps to the tighter deadline `short_ms`.
+        let both = DeviceSharePermissions {
+            ssh: true,
+            desktop_view: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ceiling
+                .verify_and_clamp_share(&both, &[], DateTime::from_millis(long_ms))
+                .unwrap(),
+            DateTime::from_millis(short_ms)
+        );
+    }
+
+    #[test]
+    fn expired_pending_or_unauthorized_invitation_fails_closed() {
+        let tenant = ObjectId::new();
+        let agent = ObjectId::new();
+        let owner = ObjectId::new();
+        let other = ObjectId::new();
+        let now = DateTime::from_millis(2_000_000);
+
+        // Empty slice = ordinary device (no ceiling).
+        assert_eq!(compute_invite_ceiling(&[], owner, &[], now).unwrap(), None);
+
+        // Expired invitation fails closed.
+        let expired = invite_row(tenant, agent, owner, vec![], None, 2_000_000);
+        assert!(compute_invite_ceiling(&[expired], owner, &[], now).is_err());
+
+        // Any pending change/revocation/removal fails closed even alongside a live row.
+        for mutate in [
+            |r: &mut InviteRowSlim| r.revocation_pending = true,
+            |r: &mut InviteRowSlim| r.activation_pending = true,
+            |r: &mut InviteRowSlim| r.removal_pending = true,
+        ] {
+            let live = invite_row(tenant, agent, owner, vec![], None, 3_000_000);
+            let mut pending = invite_row(tenant, agent, owner, vec![], None, 3_000_000);
+            mutate(&mut pending);
+            assert!(compute_invite_ceiling(&[live, pending], owner, &[], now).is_err());
+        }
+
+        // Non-authorizing owner (no matching inviter_user_id or allow_role_ids)
+        // fails closed (no platform_admin bypass exists here).
+        let live_other = invite_row(tenant, agent, other, vec![], None, 3_000_000);
+        assert!(compute_invite_ceiling(&[live_other], owner, &[], now).is_err());
+
+        // Narrowed invitation (all features false) still produces a ceiling whose
+        // deadlines are all `None` and rejects every share operation.
+        let narrowed = invite_row(
+            tenant,
+            agent,
+            owner,
+            vec![],
+            Some(DeviceAccessFeatures::none()),
+            3_000_000,
+        );
+        let ceiling = compute_invite_ceiling(&[narrowed], owner, &[], now)
+            .unwrap()
+            .unwrap();
+        assert!(!ceiling.allows_operation(DeviceShareOperation::Ssh, now));
+        assert!(!ceiling.allows_operation(DeviceShareOperation::DesktopView, now));
+        assert!(
+            ceiling
+                .verify_and_clamp_share(
+                    &DeviceSharePermissions {
+                        ssh: true,
+                        ..Default::default()
+                    },
+                    &[],
+                    DateTime::from_millis(2_500_000),
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn grant_deadline_fails_when_invite_narrowed_away_from_grant() {
+        let tenant = ObjectId::new();
+        let agent = ObjectId::new();
+        let owner = ObjectId::new();
+        let now = DateTime::from_millis(1_000_000);
+        let until = DateTime::from_millis(2_000_000);
+        let row = invite_row(
+            tenant,
+            agent,
+            owner,
+            vec![],
+            Some(DeviceAccessFeatures {
+                desktop_view: true,
+                ..DeviceAccessFeatures::none()
+            }),
+            until.timestamp_millis(),
+        );
+        let ceiling = compute_invite_ceiling(&[row], owner, &[], now)
+            .unwrap()
+            .unwrap();
+        let mut grant = DeviceShareGrant {
+            id: Some(ObjectId::new()),
+            device_id: ObjectId::new(),
+            tenant_id: ObjectId::new(),
+            owner_user_id: owner,
+            recipient_user_id: ObjectId::new(),
+            permissions: DeviceSharePermissions {
+                ssh: true,
+                ..Default::default()
+            },
+            tcp_ports: vec![],
+            created_at: now,
+            expires_at: until,
+            revoked_at: None,
+            revision: 0,
+            ssh_account: Some("alice".into()),
+        };
+        assert_eq!(ceiling.deadline_for_grant(&grant), None);
+        grant.permissions.desktop_view = true;
+        assert_eq!(ceiling.deadline_for_grant(&grant), Some(until));
+    }
 }

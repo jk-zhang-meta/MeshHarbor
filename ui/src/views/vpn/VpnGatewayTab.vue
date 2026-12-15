@@ -105,6 +105,7 @@
                 color="primary"
                 density="compact"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
             <v-col cols="12" sm="6" md="3">
@@ -117,6 +118,7 @@
                 density="compact"
                 variant="outlined"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
             <v-col cols="12" sm="6" md="3">
@@ -129,6 +131,7 @@
                 density="compact"
                 variant="outlined"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
             <v-col cols="12" sm="6" md="3">
@@ -141,6 +144,7 @@
                 density="compact"
                 variant="outlined"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
 
@@ -151,6 +155,7 @@
                 color="primary"
                 density="compact"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
             <v-col cols="12" sm="6" md="3">
@@ -160,6 +165,7 @@
                 color="primary"
                 density="compact"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
             <v-col cols="12" sm="6" md="3">
@@ -169,6 +175,7 @@
                 color="primary"
                 density="compact"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
             <v-col cols="12" sm="6" md="3">
@@ -178,6 +185,7 @@
                 color="primary"
                 density="compact"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
 
@@ -191,6 +199,7 @@
                 density="compact"
                 variant="outlined"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
             <v-col v-if="vpnStore.isAdmin && entitlementMemberItems.length" cols="12" sm="6" md="5">
@@ -203,6 +212,7 @@
                 density="compact"
                 variant="outlined"
                 hide-details
+                @update:model-value="markDraftDirty()"
               />
             </v-col>
             <v-col v-if="activeGateway?.live_caps?.firewall_backend" cols="12" sm="6" md="4" class="d-flex align-center">
@@ -319,14 +329,18 @@
         v-if="activeDraft"
         :topology="vpnStore.topology"
         :preset="activeDraft.template_preset"
+        :template-payload="activeGatewayTemplate"
+        :templates="vpnStore.templates"
         :group-selections="activeDraft.group_selections"
         :custom-rules="activeDraft.custom_rules"
+        :show-rules-section="true"
         :show-probe="true"
         :probing="vpnStore.probingGatewayId === selectedAgentId"
         :probe-disabled="!activeGateway?.online"
-        @update:preset="(val) => { if (activeDraft) activeDraft.template_preset = val }"
-        @update:group-selections="(val) => { if (activeDraft) activeDraft.group_selections = val }"
-        @update:custom-rules="(val) => { if (activeDraft) activeDraft.custom_rules = val }"
+        :loading-template="vpnStore.loadingTemplate"
+        @update:preset="onGatewayPresetChange"
+        @update:group-selections="onGatewayGroupSelectionsChange"
+        @update:custom-rules="onGatewayCustomRulesChange"
         @probe="runProbe"
       />
     </template>
@@ -336,12 +350,16 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type {
-  PutVpnGatewayConfigRequest,
-  VpnGatewayMode,
-  VpnGatewayStatusResponse,
-  VpnLanFailPolicy,
-  VpnRouteMode,
+import {
+  BUILTIN_NONE_TEMPLATE,
+  NONE_TEMPLATE_PRESET,
+  normalizeTemplatePreset,
+  type PutVpnGatewayConfigRequest,
+  type VpnGatewayMode,
+  type VpnGatewayStatusResponse,
+  type VpnLanFailPolicy,
+  type VpnRouteMode,
+  type VpnTemplatePayload,
 } from '@/api/vpn'
 import { useVpnStore } from '@/stores/vpn'
 import VpnTemplateGroupsCard from '@/views/vpn/VpnTemplateGroupsCard.vue'
@@ -361,6 +379,7 @@ interface GatewayDraft {
   allow_lan_proxy: boolean
   entitlement_user_id: string
   dirty: boolean
+  editSeq: number
 }
 
 const props = defineProps<{
@@ -375,6 +394,9 @@ const selectedAgentId = ref<string>('')
 const draftsByAgentId = reactive<Record<string, GatewayDraft>>({})
 const saveNotice = ref<string | null>(null)
 let convergeTimer: ReturnType<typeof setTimeout> | null = null
+let isUnmounted = false
+let scopeGeneration = 0
+let pollGeneration = 0
 
 const activeGateway = computed(() =>
   selectedAgentId.value ? vpnStore.gatewaysById[selectedAgentId.value] ?? null : null,
@@ -385,6 +407,50 @@ const activeProbe = computed(() =>
 const activeDraft = computed(() =>
   selectedAgentId.value ? draftsByAgentId[selectedAgentId.value] ?? null : null,
 )
+const activeGatewayTemplate = computed<VpnTemplatePayload>(() => {
+  const norm = normalizeTemplatePreset(activeDraft.value?.template_preset)
+  if (norm === NONE_TEMPLATE_PRESET) return BUILTIN_NONE_TEMPLATE
+  return vpnStore.templatesById[norm] ?? BUILTIN_NONE_TEMPLATE
+})
+
+function isActiveScope(gen: number, tid: string, aid?: string): boolean {
+  if (isUnmounted || gen !== scopeGeneration || props.tenantId !== tid) return false
+  if (aid !== undefined && selectedAgentId.value !== aid) return false
+  return true
+}
+
+function markDraftDirty(agentId = selectedAgentId.value) {
+  const draft = agentId ? draftsByAgentId[agentId] : null
+  if (!draft) return
+  draft.dirty = true
+  draft.editSeq += 1
+}
+
+function ensureGatewayTemplateLoaded(tid: string, preset: string | null | undefined, gen = scopeGeneration) {
+  const norm = normalizeTemplatePreset(preset)
+  if (!tid || norm === NONE_TEMPLATE_PRESET || !isActiveScope(gen, tid)) return
+  void vpnStore.fetchTemplate(tid, norm).catch(() => {})
+}
+
+function onGatewayPresetChange(val: string) {
+  if (!activeDraft.value) return
+  const norm = normalizeTemplatePreset(val)
+  activeDraft.value.template_preset = norm
+  markDraftDirty()
+  ensureGatewayTemplateLoaded(props.tenantId, norm)
+}
+
+function onGatewayGroupSelectionsChange(val: Record<string, string>) {
+  if (!activeDraft.value) return
+  activeDraft.value.group_selections = val
+  markDraftDirty()
+}
+
+function onGatewayCustomRulesChange(val: string[]) {
+  if (!activeDraft.value) return
+  activeDraft.value.custom_rules = val
+  markDraftDirty()
+}
 
 const gatewayModeItems = computed(() => [
   { value: 'off', title: t('mh.vpn.gateway.mode.off') },
@@ -412,9 +478,16 @@ const entitlementMemberItems = computed(() =>
 )
 
 function clearConvergeTimer() {
+  pollGeneration += 1
   if (convergeTimer !== null) {
     clearTimeout(convergeTimer)
     convergeTimer = null
+  }
+}
+
+function clearAllDrafts() {
+  for (const key of Object.keys(draftsByAgentId)) {
+    delete draftsByAgentId[key]
   }
 }
 
@@ -425,7 +498,7 @@ function hydrateDraft(gw: VpnGatewayStatusResponse, force = false) {
     enabled: gw.enabled,
     gateway_mode: gw.gateway_mode,
     route_mode: gw.route_mode,
-    template_preset: gw.template_preset || 'full',
+    template_preset: normalizeTemplatePreset(gw.template_preset),
     group_selections: { ...(gw.group_selections || {}) },
     custom_rules: [...(gw.custom_rules || [])],
     lan_fail_policy: gw.lan_fail_policy || 'availability_first',
@@ -436,20 +509,49 @@ function hydrateDraft(gw: VpnGatewayStatusResponse, force = false) {
     allow_lan_proxy: gw.allow_lan_proxy,
     entitlement_user_id: gw.entitlement_user_id || '',
     dirty: false,
+    editSeq: existing?.editSeq ?? 0,
   }
 }
 
-function scheduleConvergeCheckIfPending(gw: VpnGatewayStatusResponse | null) {
+function scheduleConvergeCheckIfPending(
+  gw: VpnGatewayStatusResponse | null,
+  pinnedTenantId = props.tenantId,
+  pinnedScopeGen = scopeGeneration,
+) {
   clearConvergeTimer()
-  if (!gw || gw.apply_state !== 'pending' || document.hidden) return
+  if (
+    isUnmounted ||
+    !gw ||
+    gw.apply_state !== 'pending' ||
+    document.hidden ||
+    !isActiveScope(pinnedScopeGen, pinnedTenantId, gw.agent_id)
+  ) {
+    return
+  }
   const targetId = gw.agent_id
-  const tid = props.tenantId
+  const myPollGen = pollGeneration
   convergeTimer = setTimeout(async () => {
     convergeTimer = null
-    if (document.hidden || selectedAgentId.value !== targetId || props.tenantId !== tid) return
+    if (
+      isUnmounted ||
+      myPollGen !== pollGeneration ||
+      document.hidden ||
+      !isActiveScope(pinnedScopeGen, pinnedTenantId, targetId)
+    ) {
+      return
+    }
     try {
-      const fresh = await vpnStore.fetchGateway(tid, targetId)
-      scheduleConvergeCheckIfPending(fresh)
+      const fresh = await vpnStore.fetchGateway(pinnedTenantId, targetId)
+      if (
+        isUnmounted ||
+        myPollGen !== pollGeneration ||
+        document.hidden ||
+        !isActiveScope(pinnedScopeGen, pinnedTenantId, targetId)
+      ) {
+        return
+      }
+      hydrateDraft(fresh, false)
+      scheduleConvergeCheckIfPending(fresh, pinnedTenantId, pinnedScopeGen)
     } catch {
       /* stop polling on error; user can click Refresh */
     }
@@ -457,10 +559,15 @@ function scheduleConvergeCheckIfPending(gw: VpnGatewayStatusResponse | null) {
 }
 
 async function loadGateway(agentId: string, forceHydrate = false) {
-  if (!props.tenantId || !agentId) return
-  const gw = await vpnStore.fetchGateway(props.tenantId, agentId)
+  const tid = props.tenantId
+  const gen = scopeGeneration
+  if (!tid || !agentId || isUnmounted) return
+  const gw = await vpnStore.fetchGateway(tid, agentId)
+  if (!isActiveScope(gen, tid, agentId)) return
   hydrateDraft(gw, forceHydrate)
-  scheduleConvergeCheckIfPending(gw)
+  const effectivePreset = draftsByAgentId[agentId]?.template_preset ?? gw.template_preset
+  ensureGatewayTemplateLoaded(tid, effectivePreset, gen)
+  scheduleConvergeCheckIfPending(gw, tid, gen)
 }
 
 async function refreshSelectedGateway() {
@@ -469,17 +576,20 @@ async function refreshSelectedGateway() {
 }
 
 async function saveSelectedGateway() {
+  const tid = props.tenantId
   const agentId = selectedAgentId.value
   const draft = activeDraft.value
   const current = activeGateway.value
-  if (!agentId || !draft || !props.tenantId) return
+  const gen = scopeGeneration
+  if (!agentId || !draft || !tid || isUnmounted) return
+  const savedEditSeq = draft.editSeq
   saveNotice.value = null
   const payload: PutVpnGatewayConfigRequest = {
     expected_desired_rev: current?.desired_rev ?? null,
     enabled: draft.enabled,
     gateway_mode: draft.gateway_mode,
     route_mode: draft.route_mode,
-    template_preset: draft.template_preset,
+    template_preset: normalizeTemplatePreset(draft.template_preset),
     group_selections: { ...draft.group_selections },
     custom_rules: [...draft.custom_rules],
     lan_fail_policy: draft.lan_fail_policy,
@@ -490,15 +600,23 @@ async function saveSelectedGateway() {
     allow_lan_proxy: draft.allow_lan_proxy,
     entitlement_user_id: draft.entitlement_user_id || null,
   }
-  const saved = await vpnStore.saveGatewayConfig(props.tenantId, agentId, payload)
-  hydrateDraft(saved, true)
-  saveNotice.value = t('mh.vpn.gateway.savedNotice', { rev: saved.desired_rev })
-  scheduleConvergeCheckIfPending(saved)
+  const saved = await vpnStore.saveGatewayConfig(tid, agentId, payload)
+  if (!isActiveScope(gen, tid)) return
+  const latestDraft = draftsByAgentId[agentId]
+  if (!latestDraft || latestDraft.editSeq === savedEditSeq) {
+    hydrateDraft(saved, true)
+  }
+  if (selectedAgentId.value === agentId) {
+    saveNotice.value = t('mh.vpn.gateway.savedNotice', { rev: saved.desired_rev })
+    scheduleConvergeCheckIfPending(saved, tid, gen)
+  }
 }
 
 async function runProbe() {
-  if (!selectedAgentId.value || !props.tenantId) return
-  await vpnStore.probeGateway(props.tenantId, selectedAgentId.value, { timeout_ms: 5000 })
+  const tid = props.tenantId
+  const aid = selectedAgentId.value
+  if (!aid || !tid || isUnmounted) return
+  await vpnStore.probeGateway(tid, aid, { timeout_ms: 5000 })
 }
 
 function convergenceColor(gw: VpnGatewayStatusResponse): string {
@@ -549,11 +667,21 @@ watch(
 )
 
 watch(
+  () => props.tenantId,
+  () => {
+    scopeGeneration += 1
+    clearConvergeTimer()
+    clearAllDrafts()
+    saveNotice.value = null
+  },
+)
+
+watch(
   [() => props.tenantId, selectedAgentId],
   ([tid, aid]) => {
     clearConvergeTimer()
     saveNotice.value = null
-    if (tid && aid) {
+    if (tid && aid && gateways.value.some((g) => g.agent_id === aid)) {
       void loadGateway(aid, !draftsByAgentId[aid])
     }
   },
@@ -561,6 +689,8 @@ watch(
 )
 
 onUnmounted(() => {
+  isUnmounted = true
+  scopeGeneration += 1
   clearConvergeTimer()
 })
 </script>

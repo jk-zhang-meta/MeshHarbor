@@ -1130,6 +1130,117 @@ impl ControlPlane {
         self.http_get_json(&url, user_tok, None).await
     }
 
+    /// List server-hosted VPN routing templates (`GET /api/tenant/{tid}/vpn/templates`).
+    pub async fn fetch_vpn_templates(
+        &self,
+        account: &AccountProfile,
+        tenant_id: Option<&str>,
+    ) -> Result<Value> {
+        let (user_tok, tid) =
+            require_user_token_and_tenant(account, tenant_id, "Smart Mesh VPN templates")?;
+        let url = format!(
+            "{}/api/tenant/{}/vpn/templates",
+            account.server_url,
+            urlencoding::encode(tid),
+        );
+        self.http_get_json(&url, user_tok, None).await
+    }
+
+    /// Download a server-hosted VPN routing template JSON using the authenticated user session
+    /// (`GET /api/tenant/{tid}/vpn/templates/{id}`), automatically falling back to agent-only auth
+    /// (`GET /api/agent/self/vpn/templates/{id}`) when no user access token is present (e.g.
+    /// iOS NetworkExtension or agent-only daemon contexts).
+    /// Supports optional `If-None-Match` ETag (`Ok(None)` on `304 Not Modified`).
+    pub async fn fetch_vpn_template(
+        &self,
+        account: &AccountProfile,
+        tenant_id: Option<&str>,
+        template_id: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<Value>> {
+        if account.is_invite_only {
+            return Err(MobileError::Auth(
+                "temporary invite accounts cannot access Smart Mesh VPN template".into(),
+            ));
+        }
+        let has_user_token = account
+            .user_access_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty());
+        if !has_user_token {
+            return self
+                .fetch_agent_self_vpn_template(account, template_id, if_none_match)
+                .await;
+        }
+        let (user_tok, tid) =
+            require_user_token_and_tenant(account, tenant_id, "Smart Mesh VPN template")?;
+        let id = require_non_empty_id(template_id, "template_id")?;
+        let url = format!(
+            "{}/api/tenant/{}/vpn/templates/{}",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(tid),
+            urlencoding::encode(id),
+        );
+        self.http_get_optional_etag_json(&url, user_tok, if_none_match)
+            .await
+    }
+
+    /// Download a server-hosted VPN routing template JSON via
+    /// `GET /api/agent/self/vpn/templates/{id}` using the enrolled device's `agent_token`.
+    pub async fn fetch_agent_self_vpn_template(
+        &self,
+        account: &AccountProfile,
+        template_id: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<Value>> {
+        if account.is_invite_only {
+            return Err(MobileError::Auth(
+                "temporary invite accounts cannot access Smart Mesh VPN template".into(),
+            ));
+        }
+        let agent_tok = require_agent_token(account)?;
+        let id = require_non_empty_id(template_id, "template_id")?;
+        let url = format!(
+            "{}/api/agent/self/vpn/templates/{}",
+            account.server_url.trim_end_matches('/'),
+            urlencoding::encode(id),
+        );
+        self.http_get_optional_etag_json(&url, agent_tok, if_none_match)
+            .await
+    }
+
+    async fn http_get_optional_etag_json(
+        &self,
+        url: &str,
+        bearer_token: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<Value>> {
+        let mut req = self.http.get(url).bearer_auth(bearer_token);
+        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = etag.trim_start_matches("W/").trim_matches('"');
+            if !clean.is_empty() {
+                req = req.header("If-None-Match", format!("\"{clean}\""));
+            }
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(MobileError::Network(format!(
+                "GET {url} failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_error_message(&body)
+            )));
+        }
+        let val = serde_json::from_str::<Value>(&body)
+            .map_err(|e| MobileError::Protocol(format!("invalid JSON from {url}: {e}")))?;
+        Ok(Some(val))
+    }
+
     /// Persist the user's Smart Mesh VPN template preset, per-group selections, and custom rules
     /// via `PUT /api/tenant/{tid}/vpn/profile`.
     pub async fn save_vpn_profile(

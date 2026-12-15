@@ -1,7 +1,8 @@
 //! Clash & Shadowrocket compatible split-routing rule engine.
 //!
 //! Supports `Rule`, `Global`, and `Direct` modes and rule types:
-//! `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `IP-CIDR6`,
+//! `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-GLOB`, `DOMAIN-REGEX`
+//! (safe zero-dependency glob subset), `IP-CIDR`, `IP-CIDR6`,
 //! `GEOIP`, `GEOSITE`, and `MATCH` (or Shadowrocket `FINAL`).
 //!
 //! Always enforces non-overridable safety bypasses for loopback (`127.0.0.0/8`, `::1`),
@@ -45,6 +46,9 @@ pub enum RuleKind {
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
+    /// Zero-dependency wildcard/glob pattern (`*` = 0+ chars, `?` = 1 non-dot char,
+    /// leading `+.` = root or dot-aligned subdomain match).
+    DomainGlob(String),
     IpCidr { net: IpNet, no_resolve: bool },
     GeoIp { code: String, no_resolve: bool },
     GeoSite(String),
@@ -63,13 +67,16 @@ impl Rule {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             bail!("empty or comment rule");
         }
+        if trimmed.chars().any(char::is_control) {
+            bail!("rule contains control characters: '{line}'");
+        }
         let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
         let rule_type = parts[0].to_ascii_uppercase();
 
         match rule_type.as_str() {
             "MATCH" | "FINAL" => {
-                if parts.len() < 2 {
-                    bail!("MATCH rule missing target: '{line}'");
+                if parts.len() != 2 || parts[1].is_empty() {
+                    bail!("MATCH rule requires exactly 2 non-empty fields: '{line}'");
                 }
                 Ok(Self {
                     kind: RuleKind::Match,
@@ -77,63 +84,96 @@ impl Rule {
                 })
             }
             "DOMAIN" => {
-                if parts.len() < 3 {
-                    bail!("DOMAIN rule requires 3 fields: '{line}'");
+                if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
+                    bail!("DOMAIN rule requires 3 non-empty fields: '{line}'");
+                }
+                let dom = parts[1].trim_end_matches('.').to_ascii_lowercase();
+                if dom.is_empty() {
+                    bail!("empty DOMAIN value in '{line}'");
                 }
                 Ok(Self {
-                    kind: RuleKind::Domain(
-                        parts[1].trim_end_matches('.').to_ascii_lowercase(),
-                    ),
+                    kind: RuleKind::Domain(dom),
                     action: RuleAction::parse(parts[2]),
                 })
             }
             "DOMAIN-SUFFIX" => {
-                if parts.len() < 3 {
-                    bail!("DOMAIN-SUFFIX rule requires 3 fields: '{line}'");
+                if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
+                    bail!("DOMAIN-SUFFIX rule requires 3 non-empty fields: '{line}'");
+                }
+                let suffix = parts[1]
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if suffix.is_empty() {
+                    bail!("empty DOMAIN-SUFFIX value in '{line}'");
                 }
                 Ok(Self {
-                    kind: RuleKind::DomainSuffix(
-                        parts[1]
-                            .trim_start_matches('.')
-                            .trim_end_matches('.')
-                            .to_ascii_lowercase(),
-                    ),
+                    kind: RuleKind::DomainSuffix(suffix),
                     action: RuleAction::parse(parts[2]),
                 })
             }
             "DOMAIN-KEYWORD" => {
-                if parts.len() < 3 {
-                    bail!("DOMAIN-KEYWORD rule requires 3 fields: '{line}'");
+                if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
+                    bail!("DOMAIN-KEYWORD rule requires 3 non-empty fields: '{line}'");
                 }
                 Ok(Self {
                     kind: RuleKind::DomainKeyword(parts[1].to_ascii_lowercase()),
                     action: RuleAction::parse(parts[2]),
                 })
             }
+            "DOMAIN-GLOB" => {
+                if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
+                    bail!("DOMAIN-GLOB rule requires 3 non-empty fields: '{line}'");
+                }
+                let pat = parts[1].trim_end_matches('.').to_ascii_lowercase();
+                if pat.is_empty() {
+                    bail!("empty DOMAIN-GLOB pattern in '{line}'");
+                }
+                Ok(Self {
+                    kind: RuleKind::DomainGlob(pat),
+                    action: RuleAction::parse(parts[2]),
+                })
+            }
+            "DOMAIN-REGEX" => {
+                if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
+                    bail!("DOMAIN-REGEX rule requires 3 non-empty fields: '{line}'");
+                }
+                let glob = clashmeta_regex_to_glob(parts[1]).ok_or_else(|| {
+                    anyhow::anyhow!("unsupported DOMAIN-REGEX pattern '{}'", parts[1])
+                })?;
+                Ok(Self {
+                    kind: RuleKind::DomainGlob(glob),
+                    action: RuleAction::parse(parts[2]),
+                })
+            }
             "IP-CIDR" | "IP-CIDR6" => {
-                if parts.len() < 3 {
-                    bail!("{rule_type} rule requires 3 fields: '{line}'");
+                if parts.len() < 3 || parts.len() > 4 || parts[1].is_empty() || parts[2].is_empty()
+                {
+                    bail!("{rule_type} rule requires 3 fields (optional no-resolve): '{line}'");
                 }
                 let net: IpNet = parts[1]
                     .parse()
                     .map_err(|e| anyhow::anyhow!("invalid CIDR '{}': {e}", parts[1]))?;
-                let no_resolve = parts
-                    .get(3..)
-                    .map(|rest| rest.iter().any(|p| p.eq_ignore_ascii_case("no-resolve")))
-                    .unwrap_or(false);
+                let no_resolve = match parts.get(3) {
+                    None => false,
+                    Some(opt) if opt.eq_ignore_ascii_case("no-resolve") => true,
+                    Some(other) => bail!("unsupported {rule_type} option '{other}' in '{line}'"),
+                };
                 Ok(Self {
                     kind: RuleKind::IpCidr { net, no_resolve },
                     action: RuleAction::parse(parts[2]),
                 })
             }
             "GEOIP" => {
-                if parts.len() < 3 {
-                    bail!("GEOIP rule requires 3 fields: '{line}'");
+                if parts.len() < 3 || parts.len() > 4 || parts[1].is_empty() || parts[2].is_empty()
+                {
+                    bail!("GEOIP rule requires 3 fields (optional no-resolve): '{line}'");
                 }
-                let no_resolve = parts
-                    .get(3..)
-                    .map(|rest| rest.iter().any(|p| p.eq_ignore_ascii_case("no-resolve")))
-                    .unwrap_or(false);
+                let no_resolve = match parts.get(3) {
+                    None => false,
+                    Some(opt) if opt.eq_ignore_ascii_case("no-resolve") => true,
+                    Some(other) => bail!("unsupported GEOIP option '{other}' in '{line}'"),
+                };
                 Ok(Self {
                     kind: RuleKind::GeoIp {
                         code: parts[1].to_ascii_uppercase(),
@@ -143,8 +183,8 @@ impl Rule {
                 })
             }
             "GEOSITE" => {
-                if parts.len() < 3 {
-                    bail!("GEOSITE rule requires 3 fields: '{line}'");
+                if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
+                    bail!("GEOSITE rule requires 3 non-empty fields: '{line}'");
                 }
                 Ok(Self {
                     kind: RuleKind::GeoSite(parts[1].to_ascii_lowercase()),
@@ -165,6 +205,7 @@ impl Rule {
                         && q.as_bytes()[q.len() - suffix.len() - 1] == b'.')
             }),
             RuleKind::DomainKeyword(kw) => domain.is_some_and(|q| q.contains(kw.as_str())),
+            RuleKind::DomainGlob(pat) => domain.is_some_and(|q| domain_matches_glob(q, pat)),
             RuleKind::IpCidr { net, .. } => ip.is_some_and(|addr| net.contains(&addr)),
             RuleKind::GeoIp { code, .. } => ip.is_some_and(|addr| geoip_cn::match_geoip(code, addr)),
             RuleKind::GeoSite(cat) => domain.is_some_and(|q| geosite::match_geosite(cat, q)),
@@ -339,6 +380,149 @@ impl RuleEngine {
     }
 }
 
+/// Convert safe ClashMeta `DOMAIN-REGEX` patterns (such as the AWS S3/NLB host regexes)
+/// into a zero-dependency `DOMAIN-GLOB` pattern without pulling in the `regex` crate.
+///
+/// Supported syntax:
+/// - Leading `(^|\.)` → `+.` (root or dot-aligned subdomain)
+/// - Leading `^` and trailing `$` anchors
+/// - Escaped dots `\.` → `.`
+/// - `[0-9A-Za-z]{N}` / `[0-9a-zA-Z]{N}` / `[a-z0-9]{N}` → `N` copies of `?` (`1..=64`)
+/// - `.+` → `?*`, `.*` → `*`
+///
+/// Returns `None` for any unhandled regex metacharacter so it fails closed safely.
+pub fn clashmeta_regex_to_glob(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    if let Some(rest) = s.strip_prefix(r"(^|\.)") {
+        out.push_str("+.");
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix('^') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix('$') {
+        s = rest;
+    }
+
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let next = bytes[i + 1] as char;
+            match next {
+                '.' | '-' | '_' => out.push(next.to_ascii_lowercase()),
+                _ => return None,
+            }
+            i += 2;
+        } else if bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1] == b'+' {
+            out.push_str("?*");
+            i += 2;
+        } else if bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push('*');
+            i += 2;
+        } else if bytes[i] == b'[' {
+            let rest = &s[i..];
+            let close_bracket = rest.find(']')?;
+            let class = &rest[1..close_bracket];
+            if !matches!(
+                class,
+                "0-9A-Za-z" | "0-9a-zA-Z" | "A-Za-z0-9" | "a-zA-Z0-9" | "a-z0-9" | "0-9a-z"
+            ) {
+                return None;
+            }
+            let after_class = &rest[close_bracket + 1..];
+            if let Some(after_brace) = after_class.strip_prefix('{') {
+                let close_brace = after_brace.find('}')?;
+                let count: usize = after_brace[..close_brace].parse().ok()?;
+                if count == 0 || count > 64 {
+                    return None;
+                }
+                for _ in 0..count {
+                    out.push('?');
+                }
+                i += close_bracket + 1 + 1 + close_brace + 1;
+            } else if after_class.starts_with('+') {
+                out.push_str("?*");
+                i += close_bracket + 2;
+            } else if after_class.starts_with('*') {
+                out.push('*');
+                i += close_bracket + 2;
+            } else {
+                out.push('?');
+                i += close_bracket + 1;
+            }
+        } else {
+            let ch = bytes[i] as char;
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                out.push(ch.to_ascii_lowercase());
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+    }
+    if out.is_empty() || out == "+." {
+        return None;
+    }
+    Some(out)
+}
+
+/// Match a normalized lowercase domain against a zero-dependency glob pattern.
+///
+/// - Leading `+.` matches either the full domain or any dot-aligned subdomain suffix.
+/// - `*` matches zero or more bytes.
+/// - `?` matches any single non-`.` byte.
+pub fn domain_matches_glob(domain: &str, pattern: &str) -> bool {
+    if let Some(rest) = pattern.strip_prefix("+.") {
+        if glob_match_bytes(domain.as_bytes(), rest.as_bytes()) {
+            return true;
+        }
+        for (idx, b) in domain.bytes().enumerate() {
+            if b == b'.' && idx + 1 < domain.len() {
+                if glob_match_bytes(&domain.as_bytes()[idx + 1..], rest.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        glob_match_bytes(domain.as_bytes(), pattern.as_bytes())
+    }
+}
+
+fn glob_match_bytes(text: &[u8], pat: &[u8]) -> bool {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == text[ti] || (pat[pi] == b'?' && text[ti] != b'.')) {
+            ti += 1;
+            pi += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +609,68 @@ mod tests {
         assert_eq!(
             engine.evaluate(None, Some("100.64.0.1".parse().unwrap())),
             RuleAction::Direct
+        );
+    }
+
+    #[test]
+    fn domain_glob_and_clashmeta_aws_regex_patterns_match_strictly() {
+        let g1 = clashmeta_regex_to_glob(
+            r"^github-production-release-asset-[0-9A-Za-z]{6}\.s3\.amazonaws\.com$",
+        )
+        .unwrap();
+        assert_eq!(g1, "github-production-release-asset-??????.s3.amazonaws.com");
+        assert!(domain_matches_glob(
+            "github-production-release-asset-2e65be.s3.amazonaws.com",
+            &g1
+        ));
+        assert!(!domain_matches_glob(
+            "github-production-release-asset-2e65b.s3.amazonaws.com",
+            &g1
+        ));
+        assert!(!domain_matches_glob(
+            "evil.github-production-release-asset-2e65be.s3.amazonaws.com",
+            &g1
+        ));
+
+        let g2 = clashmeta_regex_to_glob(r"(^|\.)apiproxy-device-prod-nlb-.+\.amazonaws\.com$")
+            .unwrap();
+        assert!(domain_matches_glob(
+            "apiproxy-device-prod-nlb-abc.us-east-1.amazonaws.com",
+            &g2
+        ));
+        assert!(domain_matches_glob(
+            "edge.apiproxy-device-prod-nlb-abc.us-east-1.amazonaws.com",
+            &g2
+        ));
+        assert!(!domain_matches_glob(
+            "unrelated-tenant.us-west-2.amazonaws.com",
+            &g2
+        ));
+
+        let engine = RuleEngine::build(
+            RouteMode::Rule,
+            "Proxy".into(),
+            false,
+            &[
+                r"DOMAIN-REGEX,(^|\.)dualstack\.ichnaea-web-.+\.amazonaws\.com$,🎬 Netflix".into(),
+                "DOMAIN-GLOB,github-production-release-asset-??????.s3.amazonaws.com,🐱 GitHub"
+                    .into(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            engine.evaluate(
+                Some("dualstack.ichnaea-web-123.us-east-1.amazonaws.com"),
+                None
+            ),
+            RuleAction::Target("🎬 Netflix".into())
+        );
+        assert_eq!(
+            engine.evaluate(
+                Some("github-production-release-asset-a1b2c3.s3.amazonaws.com"),
+                None
+            ),
+            RuleAction::Target("🐱 GitHub".into())
         );
     }
 }

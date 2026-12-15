@@ -1130,6 +1130,11 @@
         "gateways": "Router Gateways"
       },
       "tabs": {
+        "home": "Home",
+        "proxies": "Proxies",
+        "connections": "Connections",
+        "rules": "Rules",
+        "settings": "Settings",
         "profile": "Policy Groups",
         "gateways": "Router Gateways",
         "adminNodes": "Node Roles & Protocols",
@@ -1140,7 +1145,40 @@
         "title": "Personal Routing Profile",
         "subtitle": "Changes sync automatically to your Desktop, Mobile, and bound devices.",
         "saveBtn": "Save Profile",
-        "savedNotice": "Profile saved (rev {rev})."
+        "saving": "Syncing…",
+        "savedNotice": "Saved (rev {rev})"
+      },
+      "home": {
+        "modeRuleDesc": "Rule-based smart split routing",
+        "modeGlobalDesc": "Route all traffic through selected proxy",
+        "modeDirectDesc": "Direct connection for all traffic",
+        "smartRouteLabel": "Smart Mesh Chain",
+        "smartRouteIdle": "{online}/{total} exits ready · Smart Route active on demand",
+        "exitsSummary": "{online}/{total} Exits Online",
+        "currentSelector": "Active: {target}",
+        "openProxies": "Select Nodes"
+      },
+      "connections": {
+        "activePathsTitle": "Active Smart Route Paths",
+        "empty": "No active data-plane paths reported yet."
+      },
+      "templates": {
+        "title": "Server-Hosted Routing Templates",
+        "subtitle": "Downloaded dynamically from your server — zero hardcoded rules in client apps.",
+        "activeLabel": "Routing Template",
+        "syncBtn": "Sync Template",
+        "stats": "{groups} groups · {rules} rules",
+        "xboardFallbackDesc": "Full ClashMeta routing template hosted by your server.",
+        "adminUploadTitle": "Admin: Update Server ClashMeta YAML Template",
+        "adminIdLabel": "Template ID (e.g. xboard)",
+        "adminNameLabel": "Display Name",
+        "adminDescLabel": "Description",
+        "adminYamlLabel": "ClashMeta YAML Content",
+        "adminUploadBtn": "Upload & Publish",
+        "adminUploaded": "Published template \"{id}\" (#{sha})."
+      },
+      "settings": {
+        "adminSectionTitle": "VPN Administration"
       },
       "controls": {
         "enabled": "Enable VPN",
@@ -1160,17 +1198,27 @@
         "disable": "Disable IPv6"
       },
       "preset": {
-        "full": "Full (40+)",
-        "essential": "Essential",
-        "minimal": "Minimal"
+        "xboard": "XBoard Full Groups",
+        "none": "No Groups",
+        "full": "XBoard Full Groups",
+        "essential": "XBoard Full Groups",
+        "minimal": "No Groups"
       },
       "actions": {
-        "probe": "Probe Latency"
+        "probe": "Probe Latency",
+        "probeAll": "Test All"
       },
       "groups": {
         "title": "Template Policy Groups",
         "subtitle": "{count} active zero-subscription groups scoped strictly to your authorized Exits & Regions.",
-        "searchPlaceholder": "Filter service or region group…",
+        "searchPlaceholder": "Search groups or nodes…",
+        "sortDefault": "Default",
+        "sortLatency": "Latency",
+        "expandAll": "Expand All",
+        "collapseAll": "Collapse All",
+        "manualOnlyHint": "Manual selection only (no auto-switch to prevent auth IP bounce)",
+        "kindRegion": "Region",
+        "kindGroup": "Policy",
         "noExitsHint": "No authorized Exit nodes are currently visible for your account. Ask a VPN admin to grant access.",
         "noNodes": "No visible exits"
       },
@@ -1192,10 +1240,36 @@
       },
       "rules": {
         "title": "Custom Rules",
-        "hint": "Evaluated before built-in template rules (e.g. DOMAIN-SUFFIX,example.com,🚀 节点选择).",
+        "hint": "Evaluated before server template rules (e.g. DOMAIN-SUFFIX,example.com,🚀 节点选择).",
         "placeholder": "DOMAIN-SUFFIX,example.com,DIRECT",
+        "searchPlaceholder": "Search rules (domain, IP, policy)…",
+        "testPlaceholder": "Rule Test: type domain or IP (e.g. claude.ai)…",
+        "sourceCustom": "Custom",
+        "sourceTemplate": "Template",
+        "colSource": "Source",
+        "colType": "Type",
+        "colPayload": "Payload",
+        "colPolicy": "Policy",
+        "showingCount": "Showing {shown} of {total} rules",
         "add": "Add Rule",
-        "empty": "No custom rules configured."
+        "empty": "No custom rules configured.",
+        "reasonPrivateIp": "Private / loopback IP bypass",
+        "reasonAdblock": "Global AdBlock",
+        "reasonModeDirect": "Route mode: Direct",
+        "reasonModeGlobal": "Route mode: Global",
+        "testServerSideGeosite": "Server-side GeoSite (requires agent database)",
+        "testServerSideGeoip": "Server-side GeoIP (requires agent database)",
+        "testFallbackHint": "If unmatched: {target}",
+        "validation": {
+          "format": "Invalid rule format. Use TYPE,PAYLOAD,POLICY (e.g. DOMAIN-SUFFIX,example.com,DIRECT) or MATCH,POLICY.",
+          "unsupportedType": "Unsupported rule type \"{type}\".",
+          "invalidCidr": "Invalid IPv4 CIDR \"{cidr}\" (expected e.g. 10.0.0.0/8).",
+          "invalidCidr6": "Invalid IPv6 CIDR \"{cidr}\" (expected e.g. 2001:db8::/32).",
+          "invalidRegex": "Unsupported DOMAIN-REGEX pattern \"{pattern}\".",
+          "tooLong": "Rule exceeds maximum length of {max} bytes.",
+          "tooMany": "Maximum of {max} custom rules reached.",
+          "controlChars": "Rule cannot contain control characters."
+        }
       },
       "gateway": {
         "none": "No manageable router gateways found in this organization.",

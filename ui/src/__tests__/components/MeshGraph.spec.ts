@@ -100,6 +100,25 @@ describe('MeshGraph', () => {
     expect(w.find('svg').exists()).toBe(false)
     expect(w.text()).toContain('No devices')
   })
+
+  it('collapses generation versions like 7.0.0 to v7 in the node tooltip', async () => {
+    const w = mountGraph({
+      nodes: [
+        { id: 'n1', name: 'alpha', online: true, version: '7.0.0' },
+        { id: 'n2', name: 'beta', online: true, version: '0.7.2' },
+      ],
+      edges: [],
+    })
+    const vm = w.vm as unknown as { hoverNode: string | null }
+    vm.hoverNode = 'n1'
+    await w.vm.$nextTick()
+    expect(w.find('.mesh-tooltip').text()).toContain('v7')
+    expect(w.find('.mesh-tooltip').text()).not.toContain('7.0.0')
+
+    vm.hoverNode = 'n2'
+    await w.vm.$nextTick()
+    expect(w.find('.mesh-tooltip').text()).toContain('v0.7.2')
+  })
 })
 
 // FR-120 P1 — a carrier's line (its carrier and round trip) was hover-only, on

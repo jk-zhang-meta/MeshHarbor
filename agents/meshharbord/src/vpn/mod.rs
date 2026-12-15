@@ -60,7 +60,11 @@ mod runtime {
     };
     use meshharbor_vpn_core::flow_proto::DEFAULT_MHVF_PORT;
     use meshharbor_vpn_core::local_proxy::LocalProxyConfig;
-    use meshharbor_vpn_core::templates::{GROUP_NODE_SELECT, TemplatePreset};
+    use meshharbor_vpn_core::rules::Rule;
+    use meshharbor_vpn_core::templates::{
+        DEFAULT_TEMPLATE_ID, GROUP_DOMESTIC, GROUP_NODE_SELECT, NONE_TEMPLATE_ID, TemplatePreset,
+        VpnTemplatePayload, validate_template_id,
+    };
     use meshharbor_vpn_core::topology::{
         AdminTransitPolicy, ScopedTransitPolicy, TransitPolicyMode, VpnEntryNodeInfo,
         VpnExitNodeInfo, VpnProtocolEndpoint, VpnTopologySnapshot, VpnTransitChainSpec,
@@ -399,7 +403,7 @@ mod runtime {
                 template_preset: normalize_template_preset(&cfg.vpn_template_preset),
                 cn_bypass: cfg.vpn_cn_bypass,
                 adblock_enabled: cfg.vpn_adblock,
-                ipv6_policy: "block_on_v4_only".to_string(),
+                ipv6_policy: normalize_ipv6_policy(&cfg.vpn_ipv6_policy),
                 lan_fail_policy: normalize_lan_fail_policy(&cfg.vpn_lan_fail_policy),
                 group_selections: cfg.vpn_group_selections.clone(),
                 custom_rules: cfg.vpn_custom_rules.clone(),
@@ -416,6 +420,8 @@ mod runtime {
         apply_error: Option<String>,
         last_error: Option<String>,
         topology: Option<VpnTopologySnapshot>,
+        cached_templates: HashMap<String, VpnTemplatePayload>,
+        active_template_sha256: Option<String>,
         sys_proxy: sys_proxy::SystemProxyGuard,
         #[cfg(target_os = "linux")]
         openwrt_mix: Option<openwrt_mix::OpenWrtMixController>,
@@ -486,7 +492,10 @@ mod runtime {
 
     /// Top-level Smart Mesh VPN daemon runtime shared by `signaling`, `LocalAPI`, and `main`.
     pub struct VpnRuntimeManager {
+        server_url: String,
+        agent_token: String,
         server_host: Option<String>,
+        template_cache_dir: Option<PathBuf>,
         overlay_rx: watch::Receiver<OverlayView>,
         bridge: Arc<DaemonOverlayBridge>,
         engine: Arc<VpnEngine>,
@@ -548,11 +557,19 @@ mod runtime {
                 Arc::clone(&netstack_dialer),
             );
             let engine = VpnEngine::new(profile, bridge.clone(), binder.clone());
+            let server_url = cfg.server_url.trim().trim_end_matches('/').to_string();
+            let agent_token = cfg.agent_token.trim().to_string();
             let server_host = extract_host_from_url(&cfg.server_url);
+            let template_cache_dir = config_persist
+                .as_ref()
+                .and_then(|(p, _)| p.parent().map(|dir| dir.join("vpn-templates")));
             let gw_cfg = GatewayRuntimeConfig::from_agent_config(cfg);
 
             Arc::new(Self {
+                server_url,
+                agent_token,
                 server_host,
+                template_cache_dir,
                 overlay_rx,
                 bridge,
                 engine,
@@ -572,6 +589,8 @@ mod runtime {
                     apply_error: None,
                     last_error: None,
                     topology: None,
+                    cached_templates: HashMap::new(),
+                    active_template_sha256: None,
                     sys_proxy: sys_proxy::SystemProxyGuard::new(sys_proxy::default_backup_path()),
                     #[cfg(target_os = "linux")]
                     openwrt_mix: None,
@@ -662,14 +681,14 @@ mod runtime {
             self.engine.stop().await;
         }
 
-        /// Handle `ServerMsg::VpnTopology`: convert wire payload to `VpnTopologySnapshot`
-        /// and compile/hot-apply the 40+ service template profile.
+        /// Handle `ServerMsg::VpnTopology`: convert wire payload to `VpnTopologySnapshot`,
+        /// download/refresh the server-hosted template when ETag changed, and compile/hot-apply.
         pub async fn handle_topology(&self, payload: VpnTopologyPayload) -> Result<()> {
             let snapshot =
                 convert_topology_payload(&payload, self.server_host.as_deref());
             self.bridge.update_from_topology(&snapshot);
 
-            let (selections, custom_rules, preset, mut start_cfg) = {
+            let (selections, custom_rules, template_id, preset, mut start_cfg) = {
                 let mut st = self.state.lock().await;
                 // Adopt server-synced user profile defaults when present.
                 if let Some(ref prof) = payload.profile {
@@ -688,30 +707,57 @@ mod runtime {
                     st.cfg.cn_bypass = prof.cn_bypass;
                     st.cfg.adblock_enabled = prof.adblock_enabled;
                     if !prof.ipv6_policy.is_empty() {
-                        st.cfg.ipv6_policy = prof.ipv6_policy.clone();
+                        st.cfg.ipv6_policy = normalize_ipv6_policy(&prof.ipv6_policy);
                     }
                 }
                 st.topology = Some(snapshot.clone());
-                let sel_map: HashMap<String, String> = st
-                    .cfg
-                    .group_selections
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                let preset = parse_template_preset(&st.cfg.template_preset);
+                let sel_map = effective_group_selections(&st.cfg);
+                let tpl_id = st.cfg.template_preset.clone();
+                let preset = parse_template_preset(&tpl_id);
                 let start_cfg = build_vpn_start_config(&st.cfg);
-                (sel_map, st.cfg.custom_rules.clone(), preset, start_cfg)
+                (sel_map, st.cfg.custom_rules.clone(), tpl_id, preset, start_cfg)
+            };
+
+            let resolved_template = match self
+                .ensure_template_cached(
+                    &template_id,
+                    payload.template_sha256.as_deref(),
+                    false,
+                )
+                .await
+            {
+                Ok(tpl) => tpl,
+                Err(e) => {
+                    tracing::warn!(
+                        %e,
+                        template_id = %template_id,
+                        "vpn: server template sync failed during topology apply"
+                    );
+                    let mut st = self.state.lock().await;
+                    st.last_error = Some(e.to_string());
+                    st.cached_templates.get(&template_id).cloned()
+                }
             };
 
             // Update route/adblock/ipv6 base settings before applying topology snapshot.
             start_cfg.active_group = GROUP_NODE_SELECT.to_string();
             let _ = self.engine.update_config(start_cfg).await;
             self.engine
-                .apply_topology_snapshot(snapshot, &selections, &custom_rules, preset)
+                .apply_topology_with_template(
+                    snapshot,
+                    resolved_template.as_ref(),
+                    &selections,
+                    &custom_rules,
+                    preset,
+                )
                 .await?;
 
-            // Re-apply explicit manual selections after template compile.
-            let selections_after = self.state.lock().await.cfg.group_selections.clone();
+            // Re-apply explicit manual selections and effective `cn_bypass` steering after compile.
+            let selections_after = {
+                let mut st = self.state.lock().await;
+                st.active_template_sha256 = resolved_template.as_ref().map(|t| t.sha256.clone());
+                effective_group_selections(&st.cfg)
+            };
             for (g, m) in &selections_after {
                 let _ = self.engine.select_group_member(g, m);
             }
@@ -1505,6 +1551,12 @@ mod runtime {
                 system_proxy_enabled: st.sys_proxy.is_enabled(),
                 allow_lan: st.cfg.allow_lan,
                 template_preset: st.cfg.template_preset.clone(),
+                template_sha256: st.active_template_sha256.clone(),
+                cn_bypass: st.cfg.cn_bypass,
+                adblock_enabled: st.cfg.adblock_enabled,
+                ipv6_policy: st.cfg.ipv6_policy.clone(),
+                custom_rules: Some(st.cfg.custom_rules.clone()),
+                active_rules: self.engine.active_rules(),
                 active_flows_tcp: snap.active_tcp_flows as u64,
                 active_flows_udp: snap.active_udp_flows as u64,
                 bytes_tx: snap.tx_bytes,
@@ -1520,6 +1572,58 @@ mod runtime {
         }
 
         pub async fn local_apply(&self, req: LocalVpnApplyReq) -> Result<LocalVpnStatus> {
+            // Validate explicit custom rules and template/IPv6 fields BEFORE mutating state.
+            let validated_custom_rules = match req.custom_rules.as_ref() {
+                Some(rules) => {
+                    let mut cleaned = Vec::with_capacity(rules.len());
+                    for raw in rules {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty()
+                            || trimmed.len() > 256
+                            || trimmed.chars().any(char::is_control)
+                            || Rule::parse(trimmed).is_err()
+                        {
+                            bail!("invalid custom rule {raw:?}");
+                        }
+                        cleaned.push(trimmed.to_string());
+                    }
+                    Some(cleaned)
+                }
+                None => None,
+            };
+            let validated_ipv6 = match req.ipv6_policy.as_ref() {
+                Some(v6) => Some(normalize_ipv6_policy_strict(v6)?),
+                None => None,
+            };
+            let validated_preset = match req.template_preset.as_ref() {
+                Some(preset) => Some(normalize_template_preset_strict(preset)?),
+                None => None,
+            };
+            let validated_gateway_mode = match req.gateway_mode.as_ref() {
+                Some(mode) => Some(normalize_gateway_mode_strict(mode)?),
+                None => None,
+            };
+            let validated_route_mode = match req.route_mode.as_ref() {
+                Some(rm) => Some(normalize_route_mode_strict(rm)?),
+                None => None,
+            };
+            if req.listen_port == Some(0) {
+                bail!("listen_port must be 1..=65535");
+            }
+
+            // Optional inline template payload injection (e.g., from Desktop companion HTTP fetch).
+            if let Some(ref tpl_val) = req.template_payload_json {
+                let parsed: VpnTemplatePayload = serde_json::from_value(tpl_val.clone())
+                    .context("invalid template_payload_json in VpnApply")?;
+                let id = normalize_template_preset_strict(&parsed.id)?;
+                parsed
+                    .verify_integrity(&id, None)
+                    .map_err(|e| anyhow!("invalid template_payload_json '{id}': {e}"))?;
+                self.save_disk_template_cache(&id, &parsed);
+                let mut st = self.state.lock().await;
+                st.cached_templates.insert(id, parsed);
+            }
+
             // Optional inline topology injection (e.g., from Desktop companion HTTP fetch).
             if let Some(ref topo_val) = req.topology_json {
                 let parsed: VpnTopologyPayload = serde_json::from_value(topo_val.clone())
@@ -1527,31 +1631,30 @@ mod runtime {
                 self.handle_topology(parsed).await?;
             }
 
-            {
+            let force_sync = req.force_template_sync.unwrap_or(false);
+            let mut preset_changed = false;
+            let prev_template_preset = {
                 let mut st = self.state.lock().await;
+                let prev_preset = st.cfg.template_preset.clone();
                 if let Some(enabled) = req.enabled {
                     st.cfg.enabled = enabled;
-                    if enabled && st.cfg.gateway_mode == "off" && req.gateway_mode.is_none() {
+                    if enabled && st.cfg.gateway_mode == "off" && validated_gateway_mode.is_none() {
                         st.cfg.gateway_mode = "proxy".to_string();
                     }
-                    if !enabled && req.gateway_mode.is_none() {
+                    if !enabled && validated_gateway_mode.is_none() {
                         st.cfg.gateway_mode = "off".to_string();
                     }
                 }
-                if let Some(ref mode) = req.gateway_mode {
-                    let norm = normalize_gateway_mode_strict(mode)?;
+                if let Some(ref norm) = validated_gateway_mode {
                     st.cfg.gateway_mode = norm.clone();
                     if req.enabled.is_none() {
                         st.cfg.enabled = norm != "off";
                     }
                 }
-                if let Some(ref rm) = req.route_mode {
-                    st.cfg.route_mode = normalize_route_mode_strict(rm)?;
+                if let Some(ref rm) = validated_route_mode {
+                    st.cfg.route_mode = rm.clone();
                 }
                 if let Some(port) = req.listen_port {
-                    if port == 0 {
-                        bail!("listen_port must be 1..=65535");
-                    }
                     st.cfg.listen_port = port;
                 }
                 if let Some(allow_lan) = req.allow_lan {
@@ -1560,25 +1663,50 @@ mod runtime {
                 if let Some(sys_proxy) = req.system_proxy {
                     st.cfg.system_proxy = sys_proxy;
                 }
-                if let Some(ref preset) = req.template_preset {
-                    st.cfg.template_preset = normalize_template_preset_strict(preset)?;
+                if let Some(ref norm) = validated_preset {
+                    if st.cfg.template_preset != *norm {
+                        st.cfg.template_preset = norm.clone();
+                        preset_changed = true;
+                    }
                 }
                 if let Some(ref sels) = req.group_selections {
                     for (k, v) in sels {
                         st.cfg.group_selections.insert(k.clone(), v.clone());
                     }
                 }
-                if let Some(ref rules) = req.custom_rules {
-                    st.cfg.custom_rules = rules.clone();
+                if let Some(rules) = validated_custom_rules {
+                    st.cfg.custom_rules = rules;
                 }
                 if let Some(cn) = req.cn_bypass {
                     st.cfg.cn_bypass = cn;
+                    if !req
+                        .group_selections
+                        .as_ref()
+                        .is_some_and(|s| s.contains_key(GROUP_DOMESTIC))
+                    {
+                        st.cfg.group_selections.remove(GROUP_DOMESTIC);
+                    }
                 }
                 if let Some(ad) = req.adblock_enabled {
                     st.cfg.adblock_enabled = ad;
                 }
-                if let Some(ref v6) = req.ipv6_policy {
-                    st.cfg.ipv6_policy = v6.trim().to_ascii_lowercase();
+                if let Some(v6) = validated_ipv6 {
+                    st.cfg.ipv6_policy = v6;
+                }
+                prev_preset
+            };
+
+            if force_sync || preset_changed {
+                let tpl_id = self.state.lock().await.cfg.template_preset.clone();
+                if let Err(e) = self.ensure_template_cached(&tpl_id, None, force_sync).await {
+                    let mut st = self.state.lock().await;
+                    if preset_changed {
+                        st.cfg.template_preset = prev_template_preset;
+                    }
+                    st.apply_state = "failed".to_string();
+                    st.apply_error = Some(e.to_string());
+                    st.last_error = Some(e.to_string());
+                    return Err(e);
                 }
             }
 
@@ -1650,13 +1778,180 @@ mod runtime {
                 .collect())
         }
 
+        // ─────────────────────── Server Template Cache ─────────────────────────
+
+        fn server_scope_hash(&self) -> String {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in self.server_url.trim().trim_end_matches('/').to_ascii_lowercase().as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            format!("{h:016x}")
+        }
+
+        fn template_cache_path(&self, id: &str) -> Option<PathBuf> {
+            let dir = self.template_cache_dir.as_ref()?;
+            let safe_id = validate_template_id(id).ok()?;
+            let srv = self.server_scope_hash();
+            Some(dir.join(format!("vpn-template-{srv}-{safe_id}.json")))
+        }
+
+        fn load_disk_template_cache(&self, id: &str) -> Option<VpnTemplatePayload> {
+            let path = self.template_cache_path(id)?;
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let parsed: VpnTemplatePayload = serde_json::from_str(&raw).ok()?;
+            if let Err(err) = parsed.verify_integrity(id, None) {
+                tracing::warn!(
+                    path = %path.display(),
+                    template_id = %id,
+                    error = %err,
+                    "vpn: discarding corrupt/tampered disk template cache"
+                );
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Some(parsed)
+        }
+
+        fn save_disk_template_cache(&self, id: &str, tpl: &VpnTemplatePayload) {
+            let Some(path) = self.template_cache_path(id) else {
+                return;
+            };
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(bytes) = serde_json::to_vec(tpl) {
+                let tmp = path.with_extension("json.tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        }
+
+        /// Ensure the requested server-hosted template is loaded in memory/disk cache,
+        /// downloading from `GET /api/agent/self/vpn/templates/{id}` (with `If-None-Match` ETag)
+        /// on cold cache (`cached.is_none()`), when `expected_sha256` differs, or on `force_sync`.
+        async fn ensure_template_cached(
+            &self,
+            raw_id: &str,
+            expected_sha256: Option<&str>,
+            force_sync: bool,
+        ) -> Result<Option<VpnTemplatePayload>> {
+            let id = normalize_template_preset_strict(raw_id)?;
+            if id == NONE_TEMPLATE_ID {
+                return Ok(None);
+            }
+
+            let cached = {
+                let mut st = self.state.lock().await;
+                if let Some(hit) = st.cached_templates.get(&id).cloned() {
+                    Some(hit)
+                } else if let Some(disk_hit) = self.load_disk_template_cache(&id) {
+                    st.cached_templates.insert(id.clone(), disk_hit.clone());
+                    Some(disk_hit)
+                } else {
+                    None
+                }
+            };
+
+            let sha_matches = cached
+                .as_ref()
+                .zip(expected_sha256)
+                .is_some_and(|(tpl, want)| tpl.sha256.eq_ignore_ascii_case(want));
+            let need_fetch =
+                force_sync || cached.is_none() || (expected_sha256.is_some() && !sha_matches);
+
+            if !need_fetch {
+                return Ok(cached);
+            }
+
+            if self.server_url.is_empty() || self.agent_token.is_empty() {
+                if force_sync || cached.is_none() {
+                    bail!(
+                        "cannot download VPN template '{id}': daemon has no configured server_url or agent_token"
+                    );
+                }
+                return Ok(cached);
+            }
+
+            let url = format!("{}/api/agent/self/vpn/templates/{id}", self.server_url);
+            let http = meshharbor_node_core::http_client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .context("failed to build HTTP client for VPN template download")?;
+            let mut req = http.get(&url).bearer_auth(&self.agent_token);
+            if !force_sync
+                && let Some(ref existing) = cached
+                && !existing.sha256.is_empty()
+            {
+                req = req.header("If-None-Match", format!("\"{}\"", existing.sha256));
+            }
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("failed to download VPN template '{id}' from {url}"))?;
+            if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                if let Some(existing) = cached
+                    && expected_sha256.is_none_or(|want| existing.sha256.eq_ignore_ascii_case(want))
+                {
+                    return Ok(Some(existing));
+                }
+                bail!(
+                    "server returned 304 Not Modified for VPN template '{id}' without a matching cached copy"
+                );
+            }
+            if !resp.status().is_success() {
+                bail!(
+                    "server returned HTTP {} downloading VPN template '{id}'",
+                    resp.status()
+                );
+            }
+            let downloaded: VpnTemplatePayload = resp
+                .json()
+                .await
+                .with_context(|| format!("invalid JSON payload for VPN template '{id}'"))?;
+            downloaded
+                .verify_integrity(&id, expected_sha256)
+                .map_err(|e| anyhow!("VPN template '{id}' failed integrity verification: {e}"))?;
+            self.save_disk_template_cache(&id, &downloaded);
+            {
+                let mut st = self.state.lock().await;
+                st.cached_templates.insert(id, downloaded.clone());
+            }
+            Ok(Some(downloaded))
+        }
+
         // ─────────────────────── Internal Reconciliation ───────────────────────
 
         async fn reconcile_gateway(&self) -> Result<()> {
-            let (cfg_snap, topo_opt) = {
+            let (cfg_snap, topo_opt, mut cached_tpl) = {
                 let st = self.state.lock().await;
-                (st.cfg.clone(), st.topology.clone())
+                let tpl = st
+                    .cached_templates
+                    .get(&st.cfg.template_preset)
+                    .cloned();
+                (st.cfg.clone(), st.topology.clone(), tpl)
             };
+
+            if topo_opt.is_some()
+                && cached_tpl.is_none()
+                && cfg_snap.template_preset != NONE_TEMPLATE_ID
+            {
+                match self
+                    .ensure_template_cached(&cfg_snap.template_preset, None, false)
+                    .await
+                {
+                    Ok(tpl) => cached_tpl = tpl,
+                    Err(e) => {
+                        tracing::warn!(
+                            %e,
+                            template_id = %cfg_snap.template_preset,
+                            "vpn: cold-cache template download failed during gateway reconciliation"
+                        );
+                        self.state.lock().await.last_error = Some(e.to_string());
+                    }
+                }
+            }
 
             // 1. Update routing engine rules/mode/template.
             let mut start_cfg = build_vpn_start_config(&cfg_snap);
@@ -1664,18 +1959,22 @@ mod runtime {
                 start_cfg.active_group = GROUP_NODE_SELECT.to_string();
             }
             self.engine.update_config(start_cfg).await?;
+            let sel_map = effective_group_selections(&cfg_snap);
             if let Some(topo) = topo_opt.clone() {
-                let sel_map: HashMap<String, String> = cfg_snap
-                    .group_selections
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
                 let preset = parse_template_preset(&cfg_snap.template_preset);
                 self.engine
-                    .apply_topology_snapshot(topo, &sel_map, &cfg_snap.custom_rules, preset)
+                    .apply_topology_with_template(
+                        topo,
+                        cached_tpl.as_ref(),
+                        &sel_map,
+                        &cfg_snap.custom_rules,
+                        preset,
+                    )
                     .await?;
+                self.state.lock().await.active_template_sha256 =
+                    cached_tpl.as_ref().map(|t| t.sha256.clone());
             }
-            for (g, m) in &cfg_snap.group_selections {
+            for (g, m) in &sel_map {
                 let _ = self.engine.select_group_member(g, m);
             }
 
@@ -1867,6 +2166,7 @@ mod runtime {
             disk.vpn_template_preset = gw.template_preset.clone();
             disk.vpn_cn_bypass = gw.cn_bypass;
             disk.vpn_adblock = gw.adblock_enabled;
+            disk.vpn_ipv6_policy = gw.ipv6_policy.clone();
             disk.vpn_lan_fail_policy = gw.lan_fail_policy.clone();
             disk.vpn_group_selections = gw.group_selections.clone();
             disk.vpn_custom_rules = gw.custom_rules.clone();
@@ -1960,17 +2260,42 @@ mod runtime {
         })
     }
 
+    fn effective_group_selections(cfg: &GatewayRuntimeConfig) -> HashMap<String, String> {
+        let mut sel_map: HashMap<String, String> = cfg
+            .group_selections
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        sel_map.entry(GROUP_DOMESTIC.to_string()).or_insert_with(|| {
+            if cfg.cn_bypass {
+                "DIRECT".to_string()
+            } else {
+                GROUP_NODE_SELECT.to_string()
+            }
+        });
+        sel_map
+    }
+
+    fn ipv6_policy_to_core(policy: &str) -> Ipv6Policy {
+        match policy.trim().to_ascii_lowercase().as_str() {
+            "disable" | "disabled" | "block_on_v4_only" | "block-on-v4-only" => {
+                Ipv6Policy::BlockOnV4Only
+            }
+            "dual_stack" | "dual-stack" | "proxy" => Ipv6Policy::Proxy,
+            "prefer_ipv4" | "prefer-ipv4" | "allow_direct" | "allow-direct" | "direct" => {
+                Ipv6Policy::AllowDirect
+            }
+            _ => Ipv6Policy::AllowDirect,
+        }
+    }
+
     fn build_vpn_start_config(cfg: &GatewayRuntimeConfig) -> VpnStartConfig {
         let route_mode = match cfg.route_mode.as_str() {
             "global" => RouteMode::Global,
             "direct" => RouteMode::Direct,
             _ => RouteMode::Rule,
         };
-        let ipv6_policy = match cfg.ipv6_policy.as_str() {
-            "allow_direct" | "direct" => Ipv6Policy::AllowDirect,
-            "proxy" => Ipv6Policy::Proxy,
-            _ => Ipv6Policy::BlockOnV4Only,
-        };
+        let ipv6_policy = ipv6_policy_to_core(&cfg.ipv6_policy);
         VpnStartConfig {
             route_mode,
             ipv6_policy,
@@ -2253,15 +2578,29 @@ mod runtime {
     }
 
     fn normalize_template_preset(s: &str) -> String {
-        normalize_template_preset_strict(s).unwrap_or_else(|_| "full".to_string())
+        normalize_template_preset_strict(s).unwrap_or_else(|_| DEFAULT_TEMPLATE_ID.to_string())
     }
 
     fn normalize_template_preset_strict(s: &str) -> Result<String> {
+        validate_template_id(s).map_err(|e| anyhow!(e))
+    }
+
+    fn normalize_ipv6_policy(s: &str) -> String {
+        normalize_ipv6_policy_strict(s).unwrap_or_else(|_| "prefer_ipv4".to_string())
+    }
+
+    fn normalize_ipv6_policy_strict(s: &str) -> Result<String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "full" => Ok("full".to_string()),
-            "essential" => Ok("essential".to_string()),
-            "minimal" => Ok("minimal".to_string()),
-            other => bail!("invalid template_preset {other:?} (expected full|essential|minimal)"),
+            "disable" | "disabled" | "block_on_v4_only" | "block-on-v4-only" => {
+                Ok("disable".to_string())
+            }
+            "prefer_ipv4" | "prefer-ipv4" | "allow_direct" | "allow-direct" | "direct" => {
+                Ok("prefer_ipv4".to_string())
+            }
+            "dual_stack" | "dual-stack" | "proxy" => Ok("dual_stack".to_string()),
+            other => bail!(
+                "invalid ipv6_policy {other:?} (expected prefer_ipv4|dual_stack|disable)"
+            ),
         }
     }
 
@@ -2273,11 +2612,7 @@ mod runtime {
     }
 
     fn parse_template_preset(s: &str) -> TemplatePreset {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "essential" => TemplatePreset::Essential,
-            "minimal" => TemplatePreset::Minimal,
-            _ => TemplatePreset::Full,
-        }
+        TemplatePreset::parse_lossy(s)
     }
 
     fn gateway_mode_wire_to_str(m: VpnGatewayMode) -> &'static str {
@@ -2480,6 +2815,9 @@ mod runtime {
                 manageable_gateways: vec![],
                 usage: None,
                 client_region_code: Some("CN".into()),
+                template_id: None,
+                template_sha256: None,
+                available_templates: vec![],
             }
         }
 
@@ -2515,6 +2853,7 @@ mod runtime {
         async fn manager_handles_topology_local_proxy_lifecycle_and_gateway_config() {
             let mut cfg = crate::config::test_fixture();
             cfg.server_url = "https://www.itachi.fans".into();
+            cfg.agent_token = String::new();
             let (_tx, rx) = watch::channel(OverlayView::default());
             let mgr = VpnRuntimeManager::new(&cfg, rx, None);
 
@@ -2524,7 +2863,7 @@ mod runtime {
             assert!(!st0.running);
             assert_eq!(st0.gateway_mode, "off");
 
-            // Push topology -> native template profile compiles and populates active paths & groups.
+            // Push topology -> native zero-group fallback compiles and populates active paths & groups.
             mgr.handle_topology(sample_topology()).await.unwrap();
             let st1 = mgr.local_status().await;
             assert!(st1.topology_loaded);
@@ -2532,7 +2871,7 @@ mod runtime {
             assert!(
                 st1.groups["groups"]
                     .as_array()
-                    .is_some_and(|g| g.len() >= 10)
+                    .is_some_and(|g| g.len() >= 7)
             );
 
             // Start local proxy on an ephemeral port via LocalAPI apply.
@@ -3071,6 +3410,176 @@ mod runtime {
                     .is_none()
             );
 
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn daemon_cold_cache_template_download_verifies_sha_and_errors_on_failure() {
+            use meshharbor_vpn_core::templates::VpnTemplateGroupDef;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let groups = vec![
+                VpnTemplateGroupDef {
+                    name: GROUP_DOMESTIC.into(),
+                    category: "base".into(),
+                    default_target: "DIRECT".into(),
+                    preferred_candidates: vec!["DIRECT".into(), GROUP_NODE_SELECT.into()],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+                VpnTemplateGroupDef {
+                    name: "CorpApp".into(),
+                    category: "service".into(),
+                    default_target: GROUP_NODE_SELECT.into(),
+                    preferred_candidates: vec![GROUP_NODE_SELECT.into(), "DIRECT".into()],
+                    offer_direct: true,
+                    offer_reject: false,
+                    manual_only: false,
+                },
+            ];
+            let rules = vec![
+                "DOMAIN-SUFFIX,corp.example,CorpApp".to_string(),
+                format!("GEOSITE,cn,{GROUP_DOMESTIC}"),
+                format!("MATCH,{GROUP_NODE_SELECT}"),
+            ];
+            let sha = VpnTemplatePayload::compute_sha256("corp-tpl", &groups, &rules);
+            let valid_tpl = VpnTemplatePayload {
+                id: "corp-tpl".into(),
+                name: "Corp".into(),
+                description: "Corp split".into(),
+                sha256: sha.clone(),
+                updated_at: None,
+                groups: groups.clone(),
+                rules: rules.clone(),
+            };
+            let mut tampered_tpl = valid_tpl.clone();
+            tampered_tpl.id = "bad-sha".into();
+            tampered_tpl.sha256 = "0".repeat(64);
+
+            let valid_body = serde_json::to_string(&valid_tpl).unwrap();
+            let tampered_body = serde_json::to_string(&tampered_tpl).unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.contains("/api/agent/self/vpn/templates/corp-tpl ") {
+                        ("200 OK", valid_body.as_str())
+                    } else if first_line.contains("/api/agent/self/vpn/templates/bad-sha ") {
+                        ("200 OK", tampered_body.as_str())
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = format!("http://{addr}");
+            cfg.agent_token = "agent-jwt-test".into();
+            cfg.vpn_template_preset = "none".into();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+            mgr.handle_topology(sample_topology()).await.unwrap();
+
+            // 1. Cold-cache `template_preset: "corp-tpl"` downloads from `/api/agent/self/vpn/templates/corp-tpl`
+            //    even without `force_template_sync` or `expected_sha256`, verifies SHA-256, and applies!
+            let st_ok = mgr
+                .local_apply(LocalVpnApplyReq {
+                    template_preset: Some("corp-tpl".into()),
+                    ..Default::default()
+                })
+                .await
+                .expect("cold-cache template download must succeed");
+            assert_eq!(st_ok.template_preset, "corp-tpl");
+            assert_eq!(st_ok.template_sha256.as_deref(), Some(sha.as_str()));
+
+            // 2. Tampered SHA-256 is rejected and previous preset (`corp-tpl`) is preserved.
+            assert!(
+                mgr.local_apply(LocalVpnApplyReq {
+                    template_preset: Some("bad-sha".into()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+            );
+            assert_eq!(mgr.local_status().await.template_preset, "corp-tpl");
+
+            // 3. Missing 404 template returns an error (NEVER silently falls back to `none`).
+            assert!(
+                mgr.local_apply(LocalVpnApplyReq {
+                    template_preset: Some("missing-tpl".into()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+            );
+            assert_eq!(mgr.local_status().await.template_preset, "corp-tpl");
+
+            // 4. Invalid custom rule is rejected BEFORE mutating daemon config.
+            assert!(
+                mgr.local_apply(LocalVpnApplyReq {
+                    custom_rules: Some(vec!["NOT_A_VALID_RULE,foo".into()]),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+            );
+            assert_eq!(mgr.local_status().await.custom_rules, Some(vec![]));
+
+            // 5. Canonical IPv6 mapping + native proxy `--cn-bypass` toggle on `🧭 国内优先`.
+            assert_eq!(ipv6_policy_to_core("disable"), Ipv6Policy::BlockOnV4Only);
+            assert_eq!(ipv6_policy_to_core("block_on_v4_only"), Ipv6Policy::BlockOnV4Only);
+            assert_eq!(ipv6_policy_to_core("prefer_ipv4"), Ipv6Policy::AllowDirect);
+            assert_eq!(ipv6_policy_to_core("allow_direct"), Ipv6Policy::AllowDirect);
+            assert_eq!(ipv6_policy_to_core("dual_stack"), Ipv6Policy::Proxy);
+            assert_eq!(ipv6_policy_to_core("proxy"), Ipv6Policy::Proxy);
+
+            let st_no_cn = mgr
+                .local_apply(LocalVpnApplyReq {
+                    cn_bypass: Some(false),
+                    ipv6_policy: Some("proxy".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(!st_no_cn.cn_bypass);
+            assert_eq!(st_no_cn.ipv6_policy, "dual_stack");
+            assert_eq!(
+                mgr.engine.policy_groups().selected_member(GROUP_DOMESTIC).as_deref(),
+                Some(GROUP_NODE_SELECT),
+                "cn_bypass=false must steer 🧭 国内优先 to 🚀 节点选择 in native proxy mode"
+            );
+
+            let st_cn = mgr
+                .local_apply(LocalVpnApplyReq {
+                    cn_bypass: Some(true),
+                    ipv6_policy: Some("block_on_v4_only".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(st_cn.cn_bypass);
+            assert_eq!(st_cn.ipv6_policy, "disable");
+            assert_eq!(
+                mgr.engine.policy_groups().selected_member(GROUP_DOMESTIC).as_deref(),
+                Some("DIRECT"),
+                "cn_bypass=true must steer 🧭 国内优先 to DIRECT in native proxy mode"
+            );
+
+            srv.abort();
             mgr.shutdown().await;
         }
     }

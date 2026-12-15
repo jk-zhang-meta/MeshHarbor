@@ -2106,8 +2106,8 @@ const KEYS: &[KeyMeta] = &[
         group: Group::Network,
         tier: Tier::Standard,
         live: false,
-        kind: "enum:full|essential|minimal",
-        description: "Built-in zero-subscription Smart Mesh VPN service template preset: full | essential | minimal. Default: full.",
+        kind: "string",
+        description: "Server-hosted Smart Mesh VPN routing template ID (xboard | none | custom template slug). Default: xboard.",
     },
     KeyMeta {
         key: "vpn_cn_bypass",
@@ -2124,6 +2124,14 @@ const KEYS: &[KeyMeta] = &[
         live: false,
         kind: "bool",
         description: "Block advertising and tracking domains via built-in Smart Mesh VPN rules. Default: on.",
+    },
+    KeyMeta {
+        key: "vpn_ipv6_policy",
+        group: Group::Network,
+        tier: Tier::Standard,
+        live: false,
+        kind: "enum:prefer_ipv4|dual_stack|disable",
+        description: "Smart Mesh VPN IPv6 routing policy: prefer_ipv4 (default) | dual_stack | disable.",
     },
     KeyMeta {
         key: "vpn_lan_fail_policy",
@@ -2477,6 +2485,11 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         }),
         "vpn_cn_bypass" => Some(fmt_bool(cfg.vpn_cn_bypass)),
         "vpn_adblock" => Some(fmt_bool(cfg.vpn_adblock)),
+        "vpn_ipv6_policy" => Some(if cfg.vpn_ipv6_policy.is_empty() {
+            crate::config::default_vpn_ipv6_policy()
+        } else {
+            cfg.vpn_ipv6_policy.clone()
+        }),
         "vpn_lan_fail_policy" => Some(if cfg.vpn_lan_fail_policy.is_empty() {
             crate::config::default_vpn_lan_fail_policy()
         } else {
@@ -3294,20 +3307,55 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "vpn_template_preset" => {
             cfg.vpn_template_preset = match value.map(str::trim).filter(|s| !s.is_empty()) {
                 None => crate::config::default_vpn_template_preset(),
+                Some(raw) => {
+                    let lower = raw.to_ascii_lowercase();
+                    match lower.as_str() {
+                        "xboard" | "full" | "essential" => "xboard".to_string(),
+                        "none" | "minimal" => "none".to_string(),
+                        slug if slug.len() <= 64
+                            && slug
+                                .as_bytes()
+                                .first()
+                                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                            && slug.bytes().all(|b| {
+                                b.is_ascii_lowercase()
+                                    || b.is_ascii_digit()
+                                    || b == b'-'
+                                    || b == b'_'
+                            }) =>
+                        {
+                            slug.to_string()
+                        }
+                        other => {
+                            return Err(format!(
+                                "vpn_template_preset must be xboard, none, or a valid slug ^[a-z0-9][a-z0-9_-]{{0,63}}$ (got {other:?})"
+                            ));
+                        }
+                    }
+                }
+            };
+        }
+        "vpn_cn_bypass" => cfg.vpn_cn_bypass = parse_bool_or(value, true)?,
+        "vpn_adblock" => cfg.vpn_adblock = parse_bool_or(value, true)?,
+        "vpn_ipv6_policy" => {
+            cfg.vpn_ipv6_policy = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => crate::config::default_vpn_ipv6_policy(),
                 Some(raw) => match raw.to_ascii_lowercase().as_str() {
-                    "full" => "full".to_string(),
-                    "essential" => "essential".to_string(),
-                    "minimal" => "minimal".to_string(),
+                    "prefer_ipv4" | "prefer-ipv4" | "allow_direct" | "allow-direct" | "direct" => {
+                        "prefer_ipv4".to_string()
+                    }
+                    "dual_stack" | "dual-stack" | "proxy" => "dual_stack".to_string(),
+                    "disable" | "disabled" | "block_on_v4_only" | "block-on-v4-only" => {
+                        "disable".to_string()
+                    }
                     other => {
                         return Err(format!(
-                            "vpn_template_preset must be full|essential|minimal (got {other:?})"
+                            "vpn_ipv6_policy must be prefer_ipv4|dual_stack|disable (got {other:?})"
                         ));
                     }
                 },
             };
         }
-        "vpn_cn_bypass" => cfg.vpn_cn_bypass = parse_bool_or(value, true)?,
-        "vpn_adblock" => cfg.vpn_adblock = parse_bool_or(value, true)?,
         "vpn_lan_fail_policy" => {
             cfg.vpn_lan_fail_policy = match value.map(str::trim).filter(|s| !s.is_empty()) {
                 None => crate::config::default_vpn_lan_fail_policy(),
@@ -3334,8 +3382,24 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "vpn_custom_rules" => {
             cfg.vpn_custom_rules = match value.map(str::trim).filter(|s| !s.is_empty()) {
                 None => Vec::new(),
-                Some(v) => serde_json::from_str(v)
-                    .map_err(|e| format!("vpn_custom_rules: invalid JSON string array: {e}"))?,
+                Some(v) => {
+                    let rules: Vec<String> = serde_json::from_str(v)
+                        .map_err(|e| format!("vpn_custom_rules: invalid JSON string array: {e}"))?;
+                    for raw in &rules {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty()
+                            || trimmed.starts_with('#')
+                            || trimmed.len() > 256
+                            || trimmed.chars().any(char::is_control)
+                            || trimmed.split(',').count() < 2
+                        {
+                            return Err(format!(
+                                "vpn_custom_rules: invalid rule entry {raw:?}"
+                            ));
+                        }
+                    }
+                    rules
+                }
             };
         }
         other => return Err(format!("unknown or non-editable config key {other:?}")),
@@ -6236,7 +6300,8 @@ mod external_access_surface_tests {
         assert_eq!(cfg.vpn_dns_port, 1053);
         assert!(cfg.vpn_cn_bypass);
         assert!(cfg.vpn_adblock);
-        assert_eq!(cfg.vpn_template_preset, "full");
+        assert_eq!(cfg.vpn_ipv6_policy, "prefer_ipv4");
+        assert_eq!(cfg.vpn_template_preset, "xboard");
         assert_eq!(cfg.vpn_lan_fail_policy, "availability_first");
 
         apply(&mut cfg, "vpn_enabled", Some("true")).unwrap();
@@ -6247,9 +6312,23 @@ mod external_access_surface_tests {
         apply(&mut cfg, "vpn_dns_port", Some("5353")).unwrap();
         apply(&mut cfg, "vpn_allow_lan", Some("true")).unwrap();
         apply(&mut cfg, "vpn_system_proxy", Some("true")).unwrap();
+        apply(&mut cfg, "vpn_template_preset", Some("none")).unwrap();
+        assert_eq!(cfg.vpn_template_preset, "none");
+        // Custom server template slugs and legacy aliases normalize cleanly.
+        apply(&mut cfg, "vpn_template_preset", Some("corp-custom")).unwrap();
+        assert_eq!(cfg.vpn_template_preset, "corp-custom");
         apply(&mut cfg, "vpn_template_preset", Some("essential")).unwrap();
+        assert_eq!(cfg.vpn_template_preset, "xboard");
+        apply(&mut cfg, "vpn_template_preset", Some("minimal")).unwrap();
+        assert_eq!(cfg.vpn_template_preset, "none");
         apply(&mut cfg, "vpn_cn_bypass", Some("false")).unwrap();
         apply(&mut cfg, "vpn_adblock", Some("false")).unwrap();
+        apply(&mut cfg, "vpn_ipv6_policy", Some("block_on_v4_only")).unwrap();
+        assert_eq!(cfg.vpn_ipv6_policy, "disable");
+        apply(&mut cfg, "vpn_ipv6_policy", Some("proxy")).unwrap();
+        assert_eq!(cfg.vpn_ipv6_policy, "dual_stack");
+        apply(&mut cfg, "vpn_ipv6_policy", Some("allow_direct")).unwrap();
+        assert_eq!(cfg.vpn_ipv6_policy, "prefer_ipv4");
         apply(&mut cfg, "vpn_lan_fail_policy", Some("strict-vpn")).unwrap();
         assert_eq!(cfg.vpn_lan_fail_policy, "strict_vpn");
         apply(
@@ -6269,7 +6348,9 @@ mod external_access_surface_tests {
         assert!(apply(&mut cfg, "vpn_route_mode", Some("bogus")).is_err());
         assert!(apply(&mut cfg, "vpn_listen_port", Some("0")).is_err());
         assert!(apply(&mut cfg, "vpn_dns_port", Some("70000")).is_err());
-        assert!(apply(&mut cfg, "vpn_template_preset", Some("huge")).is_err());
+        assert!(apply(&mut cfg, "vpn_template_preset", Some("../evil")).is_err());
+        assert!(apply(&mut cfg, "vpn_template_preset", Some("-bad")).is_err());
+        assert!(apply(&mut cfg, "vpn_ipv6_policy", Some("ipv9")).is_err());
         assert!(apply(&mut cfg, "vpn_lan_fail_policy", Some("drop")).is_err());
         assert!(apply(&mut cfg, "vpn_group_selections", Some("not-json")).is_err());
         assert!(apply(&mut cfg, "vpn_custom_rules", Some("not-json")).is_err());
@@ -6285,6 +6366,7 @@ mod external_access_surface_tests {
             "vpn_template_preset",
             "vpn_cn_bypass",
             "vpn_adblock",
+            "vpn_ipv6_policy",
             "vpn_lan_fail_policy",
             "vpn_group_selections",
             "vpn_custom_rules",
@@ -6298,9 +6380,10 @@ mod external_access_surface_tests {
         assert_eq!(cfg.vpn_dns_port, 1053);
         assert!(!cfg.vpn_allow_lan);
         assert!(!cfg.vpn_system_proxy);
-        assert_eq!(cfg.vpn_template_preset, "full");
+        assert_eq!(cfg.vpn_template_preset, "xboard");
         assert!(cfg.vpn_cn_bypass);
         assert!(cfg.vpn_adblock);
+        assert_eq!(cfg.vpn_ipv6_policy, "prefer_ipv4");
         assert_eq!(cfg.vpn_lan_fail_policy, "availability_first");
         assert!(cfg.vpn_group_selections.is_empty());
         assert!(cfg.vpn_custom_rules.is_empty());

@@ -11979,6 +11979,9 @@ mod fr130_wire_tests {
                 quota_exceeded: false,
             }),
             client_region_code: None,
+            template_id: None,
+            template_sha256: None,
+            available_templates: vec![],
         };
         let topo_msg = ServerMsg::VpnTopology {
             payload: Box::new(topo_payload.clone()),

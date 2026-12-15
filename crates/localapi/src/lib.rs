@@ -1898,6 +1898,13 @@ pub struct LocalVpnStatus {
     pub system_proxy_enabled: bool,
     pub allow_lan: bool,
     pub template_preset: String,
+    pub template_sha256: Option<String>,
+    pub cn_bypass: bool,
+    pub adblock_enabled: bool,
+    pub ipv6_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rules: Option<Vec<String>>,
+    pub active_rules: Vec<String>,
     pub active_flows_tcp: u64,
     pub active_flows_udp: u64,
     pub bytes_tx: u64,
@@ -1922,6 +1929,8 @@ pub struct LocalVpnApplyReq {
     pub allow_lan: Option<bool>,
     pub system_proxy: Option<bool>,
     pub template_preset: Option<String>,
+    pub force_template_sync: Option<bool>,
+    pub template_payload_json: Option<serde_json::Value>,
     pub group_selections: Option<std::collections::BTreeMap<String, String>>,
     pub custom_rules: Option<Vec<String>>,
     pub cn_bypass: Option<bool>,
@@ -12069,7 +12078,13 @@ mod personal_system_status_tests {
                     listen_addr: Some("127.0.0.1:7890".into()),
                     system_proxy_enabled: true,
                     allow_lan: false,
-                    template_preset: "full".into(),
+                    template_preset: "xboard".into(),
+                    template_sha256: None,
+                    cn_bypass: true,
+                    adblock_enabled: false,
+                    ipv6_policy: "prefer_ipv4".into(),
+                    custom_rules: Some(vec![]),
+                    active_rules: vec![],
                     active_flows_tcp: 4,
                     active_flows_udp: 1,
                     bytes_tx: 1024,
@@ -12102,7 +12117,7 @@ mod personal_system_status_tests {
                     listen_addr: Some(format!("127.0.0.1:{}", req.listen_port.unwrap_or(7890))),
                     system_proxy_enabled: req.system_proxy.unwrap_or(false),
                     allow_lan: req.allow_lan.unwrap_or(false),
-                    template_preset: req.template_preset.unwrap_or_else(|| "full".into()),
+                    template_preset: req.template_preset.unwrap_or_else(|| "xboard".into()),
                     apply_state: "applied".into(),
                     topology_loaded: req.topology_json.is_some(),
                     ..Default::default()
@@ -12182,5 +12197,27 @@ mod personal_system_status_tests {
         assert_eq!(probes[0].rtt_ms, Some(22));
         drop(client);
         srv.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn local_vpn_status_distinguishes_omitted_vs_empty_custom_rules() {
+        let legacy: LocalVpnStatus =
+            serde_json::from_str(r#"{"running":true,"gateway_mode":"proxy"}"#).unwrap();
+        assert_eq!(legacy.custom_rules, None);
+
+        let modern_empty: LocalVpnStatus = serde_json::from_str(
+            r#"{"running":true,"gateway_mode":"proxy","custom_rules":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(modern_empty.custom_rules, Some(vec![]));
+
+        let modern_nonempty: LocalVpnStatus = serde_json::from_str(
+            r#"{"running":true,"gateway_mode":"proxy","custom_rules":["DOMAIN,a.com,DIRECT"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            modern_nonempty.custom_rules,
+            Some(vec!["DOMAIN,a.com,DIRECT".to_string()])
+        );
     }
 }
